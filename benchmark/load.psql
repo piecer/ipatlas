@@ -1,0 +1,19 @@
+-- Pipe CSV into psql -X -d ipam_bench -v expected_rows=1024 -f benchmark/load.psql
+\set ON_ERROR_STOP on
+BEGIN;
+CREATE TEMP TABLE ipam_fixture (
+    vrf text NOT NULL,
+    ip inet NOT NULL,
+    allocation text NOT NULL CHECK (allocation IN ('FREE','ASSIGNED','RESERVED','BLOCKED')),
+    department_code text,
+    CHECK ((allocation IN ('ASSIGNED','RESERVED')) = (department_code IS NOT NULL))
+) ON COMMIT DROP;
+\copy ipam_fixture(vrf,ip,allocation,department_code) FROM PSTDIN WITH (FORMAT csv, HEADER MATCH)
+-- Enforce the requested size before touching the target tables.
+CREATE TEMP TABLE ipam_check (ok boolean NOT NULL CHECK (ok)) ON COMMIT DROP;
+INSERT INTO ipam_check SELECT count(*) = :'expected_rows'::bigint AND count(*) > 0 FROM ipam_fixture;
+ANALYZE ipam_fixture;
+\ir load.sql
+COMMIT;
+ANALYZE ipam.address;
+ANALYZE ipam.allocation;

@@ -1,0 +1,125 @@
+openapi: 3.1.0
+info:
+  title: IPAtlas 로컬 샘플 조회
+  version: 0.1.0
+  description: 합성 데이터 2개 VRF와 단일 /24. HTTP 쓰기 및 운영망 접속 없음.
+servers:
+  - url: http://127.0.0.1:8765
+paths:
+  /api/v1/address:
+    get:
+      operationId: getAddress
+      parameters:
+        - $ref: '#/components/parameters/vrf'
+        - {name: ip, in: query, required: true, schema: {type: string, format: ipv4}}
+      responses:
+        '200':
+          description: 단일 IP
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Snapshot'
+                  - type: object
+                    required: [item]
+                    properties:
+                      item: {$ref: '#/components/schemas/Address'}
+        '400': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+  /api/v1/map:
+    get:
+      operationId: getMap
+      parameters:
+        - $ref: '#/components/parameters/vrf'
+        - {name: prefix, in: query, required: true, schema: {type: string, const: 10.10.10.0/24}}
+      responses:
+        '200':
+          description: IP 오름차순 256개
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Snapshot'
+                  - type: object
+                    required: [prefix, items]
+                    properties:
+                      prefix: {type: string, const: 10.10.10.0/24}
+                      items:
+                        type: array
+                        minItems: 256
+                        maxItems: 256
+                        items: {$ref: '#/components/schemas/Address'}
+        '400': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+  /api/v1/summary:
+    get:
+      operationId: getSummary
+      parameters:
+        - $ref: '#/components/parameters/vrf'
+      responses:
+        '200':
+          description: 담당 부서와 두 상태 축의 조합별 건수. 0건인 조합 생략.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Snapshot'
+                  - type: object
+                    required: [total, groups]
+                    properties:
+                      total: {type: integer, const: 256}
+                      groups:
+                        type: array
+                        items:
+                          type: object
+                          required: [department, allocation, activity, count]
+                          properties:
+                            department: {type: [string, 'null']}
+                            allocation: {$ref: '#/components/schemas/Allocation'}
+                            activity: {$ref: '#/components/schemas/Activity'}
+                            count: {type: integer, minimum: 1}
+        '400': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+components:
+  parameters:
+    vrf:
+      name: vrf
+      in: query
+      required: true
+      schema: {type: string, enum: [core, lab]}
+  responses:
+    Error:
+      description: 형식 오류 400 또는 미등록 VRF·IP 404
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error: {type: string, enum: [invalid_query, not_found]}
+  schemas:
+    Snapshot:
+      type: object
+      required: [vrf, as_of]
+      properties:
+        vrf: {type: string, enum: [core, lab]}
+        as_of: {type: string, format: date-time}
+    Allocation:
+      type: string
+      enum: [FREE, ASSIGNED, RESERVED, BLOCKED]
+    Activity:
+      type: string
+      enum: [SEEN, QUIET, UNKNOWN]
+    Address:
+      type: object
+      required: [vrf, ip, allocation, activity, department, owner_origin, purpose, last_seen, source]
+      properties:
+        vrf: {type: string, enum: [core, lab]}
+        ip: {type: string, format: ipv4}
+        allocation: {$ref: '#/components/schemas/Allocation'}
+        activity: {$ref: '#/components/schemas/Activity'}
+        department: {type: [string, 'null'], description: 개별 지정 우선인 담당 부서 표시명}
+        owner_origin: {type: [string, 'null'], description: override 또는 상속 대역 CIDR 또는 null}
+        purpose: {type: [string, 'null']}
+        last_seen: {type: [string, 'null'], format: date-time}
+        source: {type: [string, 'null']}

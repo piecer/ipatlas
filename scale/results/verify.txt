@@ -1,0 +1,155 @@
+Timing is on.
+BEGIN
+Time: 0.079 ms
+DO
+Time: 0.786 ms
+INSERT 0 1
+Time: 0.211 ms
+INSERT 0 4
+Time: 0.172 ms
+INSERT 0 4
+Time: 0.703 ms
+INSERT 0 20000000
+Time: 131115.987 ms (02:11.116)
+COMMIT
+Time: 0.838 ms
+VACUUM
+Time: 1495.307 ms (00:01.495)
+ANALYZE
+Time: 0.778 ms
+ vrf  |   min    |     max     |  count
+------+----------+-------------+---------
+ b000 | 10.0.0.0 | 10.76.75.63 | 5000000
+ b001 | 10.0.0.0 | 10.76.75.63 | 5000000
+ b002 | 10.0.0.0 | 10.76.75.63 | 5000000
+ b003 | 10.0.0.0 | 10.76.75.63 | 5000000
+(4 rows)
+
+Time: 1102.767 ms (00:01.103)
+ table_bytes | index_bytes
+-------------+-------------
+  1205075968 |  1081024512
+(1 row)
+
+Time: 4.685 ms
+                                                                                        QUERY PLAN
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort  (cost=4856.85..4857.53 rows=272 width=191) (actual time=1.319..1.329 rows=256 loops=1)
+   Sort Key: a.ip
+   Sort Method: quicksort  Memory: 45kB
+   Buffers: shared hit=768 read=13 written=2
+   ->  Nested Loop Left Join  (cost=23.45..4845.85 rows=272 width=191) (actual time=0.250..1.262 rows=256 loops=1)
+         Buffers: shared hit=768 read=13 written=2
+         ->  Hash Left Join  (cost=22.34..1086.33 rows=272 width=140) (actual time=0.230..0.512 rows=256 loops=1)
+               Hash Cond: (a.id = l.address_id)
+               Buffers: shared read=13 written=2
+               ->  Index Scan using address_vrf_ip_key on address a  (cost=0.56..1061.82 rows=272 width=28) (actual time=0.222..0.463 rows=256 loops=1)
+                     Index Cond: ((vrf = 'b001'::text) AND (ip >= '10.1.1.0'::inet) AND (ip <= '10.1.1.255'::inet))
+                     Buffers: shared read=13 written=2
+               ->  Hash  (cost=21.00..21.00 rows=62 width=120) (actual time=0.003..0.003 rows=0 loops=1)
+                     Buckets: 1024  Batches: 1  Memory Usage: 8kB
+                     ->  Seq Scan on allocation l  (cost=0.00..21.00 rows=62 width=120) (actual time=0.003..0.003 rows=0 loops=1)
+                           Filter: ((valid_from <= statement_timestamp()) AND ((valid_to IS NULL) OR (valid_to > statement_timestamp())))
+         ->  Limit  (cost=1.11..1.12 rows=1 width=15) (actual time=0.001..0.001 rows=1 loops=256)
+               Buffers: shared hit=256
+               ->  Sort  (cost=1.11..1.12 rows=1 width=15) (actual time=0.001..0.001 rows=1 loops=256)
+                     Sort Key: (masklen((prefix.network)::inet)) DESC
+                     Sort Method: quicksort  Memory: 25kB
+                     Buffers: shared hit=256
+                     ->  Seq Scan on prefix  (cost=0.00..1.10 rows=1 width=15) (actual time=0.000..0.001 rows=1 loops=256)
+                           Filter: (((network)::inet >>= a.ip) AND (vrf = a.vrf) AND (valid_from <= statement_timestamp()) AND ((valid_to IS NULL) OR (valid_to > statement_timestamp())))
+                           Rows Removed by Filter: 3
+                           Buffers: shared hit=256
+         SubPlan 1
+           ->  Aggregate  (cost=12.67..12.68 rows=1 width=8) (actual time=0.001..0.001 rows=1 loops=256)
+                 Buffers: shared hit=512
+                 ->  Bitmap Heap Scan on last_observation o  (cost=4.19..12.66 rows=5 width=8) (actual time=0.000..0.000 rows=0 loops=256)
+                       Recheck Cond: (address_id = a.id)
+                       Buffers: shared hit=512
+                       ->  Bitmap Index Scan on last_observation_pkey  (cost=0.00..4.19 rows=5 width=0) (actual time=0.000..0.000 rows=0 loops=256)
+                             Index Cond: (address_id = a.id)
+                             Buffers: shared hit=512
+ Planning:
+   Buffers: shared hit=182 read=4 dirtied=1 written=3
+ Planning Time: 0.859 ms
+ Execution Time: 1.371 ms
+(39 rows)
+
+Time: 5.427 ms
+Timing is on.
+BEGIN
+Time: 0.108 ms
+DO
+Time: 288.169 ms
+INSERT 0 2
+Time: 0.716 ms
+INSERT 0 78128
+Time: 22129.580 ms (00:22.130)
+INSERT 0 200000
+Time: 8237.479 ms (00:08.237)
+INSERT 0 400000
+Time: 4957.195 ms (00:04.957)
+COMMIT
+Time: 2.940 ms
+ANALYZE
+Time: 79.239 ms
+ANALYZE
+Time: 45.878 ms
+ANALYZE
+Time: 34.944 ms
+  state   | count
+----------+--------
+ ASSIGNED | 160000
+ BLOCKED  |  20000
+ RESERVED |  20000
+(3 rows)
+
+Time: 46.106 ms
+ count
+--------
+ 400000
+(1 row)
+
+Time: 49.548 ms
+                                                                        QUERY PLAN
+----------------------------------------------------------------------------------------------------------------------------------------------------------
+ Nested Loop Left Join  (cost=254.67..74418.71 rows=272 width=132) (actual time=0.788..119.228 rows=256 loops=1)
+   Buffers: shared hit=8170 read=43 written=17
+   ->  Nested Loop Left Join  (cost=0.98..3110.26 rows=272 width=57) (actual time=0.077..0.782 rows=256 loops=1)
+         Buffers: shared hit=770 read=14 written=3
+         ->  Index Scan using address_vrf_ip_key on address a  (cost=0.56..1061.82 rows=272 width=28) (actual time=0.066..0.288 rows=256 loops=1)
+               Index Cond: ((vrf = 'b001'::text) AND (ip >= '10.1.1.0'::inet) AND (ip <= '10.1.1.255'::inet))
+               Buffers: shared read=13 written=3
+         ->  Index Scan using allocation_pkey on allocation l  (cost=0.42..7.52 rows=1 width=37) (actual time=0.001..0.001 rows=0 loops=256)
+               Index Cond: ((address_id = a.id) AND (valid_from <= statement_timestamp()))
+               Filter: ((valid_to IS NULL) OR (valid_to > statement_timestamp()))
+               Buffers: shared hit=770 read=1
+   ->  Limit  (cost=253.69..253.69 rows=1 width=15) (actual time=0.459..0.459 rows=1 loops=256)
+         Buffers: shared hit=6630 read=26 written=12
+         ->  Sort  (cost=253.69..253.93 rows=98 width=15) (actual time=0.459..0.459 rows=1 loops=256)
+               Sort Key: (masklen((prefix.network)::inet)) DESC
+               Sort Method: quicksort  Memory: 25kB
+               Buffers: shared hit=6630 read=26 written=12
+               ->  Bitmap Heap Scan on prefix  (cost=5.28..253.20 rows=98 width=15) (actual time=0.456..0.457 rows=2 loops=256)
+                     Recheck Cond: ((vrf = a.vrf) AND ((network)::inet >>= a.ip))
+                     Filter: ((valid_from <= statement_timestamp()) AND ((valid_to IS NULL) OR (valid_to > statement_timestamp())))
+                     Heap Blocks: exact=512
+                     Buffers: shared hit=6630 read=26 written=12
+                     ->  Bitmap Index Scan on prefix_lookup  (cost=0.00..5.26 rows=98 width=0) (actual time=0.454..0.454 rows=2 loops=256)
+                           Index Cond: ((vrf = a.vrf) AND ((network)::inet >>= a.ip))
+                           Buffers: shared hit=6120 read=24 written=11
+   SubPlan 1
+     ->  Aggregate  (cost=8.44..8.45 rows=1 width=8) (actual time=0.002..0.002 rows=1 loops=256)
+           Buffers: shared hit=770 read=3 written=2
+           ->  Index Scan using last_observation_pkey on last_observation o  (cost=0.42..8.44 rows=1 width=8) (actual time=0.002..0.002 rows=0 loops=256)
+                 Index Cond: (address_id = a.id)
+                 Buffers: shared hit=770 read=3 written=2
+ Planning:
+   Buffers: shared hit=78 read=9 written=5
+ Planning Time: 0.822 ms
+ Execution Time: 119.313 ms
+(35 rows)
+
+Time: 120.726 ms
+view n = 100 ms {50: 93.087, 95: 133.935, 99: 164.569}
+candidates n = 100 ms {50: 3.588, 95: 4.665, 99: 5.692}

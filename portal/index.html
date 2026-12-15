@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IP 주소 현황 · IPAtlas</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <div class="wrap bar">
+      <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" fill="currentColor">
+        <rect width="13" height="13" rx="3"/><rect y="17" width="13" height="13" rx="3"/>
+        <rect x="17" y="17" width="13" height="13" rx="3"/>
+        <circle cx="23.5" cy="6.5" r="6.5" fill="#1aa987"/>
+      </svg>
+      <strong>IPAtlas</strong><span class="page">IP 주소 현황</span>
+      <small>샘플 데이터 · 읽기 전용</small>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="toolbar">
+      <h1>10.10.10.0/24</h1>
+      <label>VRF
+        <select id="vrf"><option>core</option><option>lab</option></select>
+      </label>
+      <div class="updated">
+        <span id="as-of"></span>
+        <button id="refresh">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M20 10a8 8 0 1 0 0 5m0-12v7h-7"/>
+          </svg>새로고침
+        </button>
+      </div>
+    </div>
+    <noscript>주소 지도를 보려면 JavaScript를 켜세요.</noscript>
+    <p id="message" role="status">주소를 불러오고 있습니다.</p>
+    <div id="result" hidden>
+      <section class="summary" aria-label="선택 대역 통계">
+        <div class="card">
+          <h2>할당 현황 <small>전체 256개</small></h2>
+          <div id="alloc"></div>
+        </div>
+        <div class="card">
+          <h2>관측 현황 <small>최근 30일</small></h2>
+          <div id="active"></div>
+        </div>
+        <div class="card alert">
+          <h2>미할당 IP에서 관측</h2>
+          <div><strong id="total"></strong><button id="next">위치 보기 →</button></div>
+        </div>
+      </section>
+      <div class="body-grid">
+        <section class="card map-panel">
+          <div class="map-toolbar">
+            <h2>주소 지도</h2>
+            <div role="group" aria-label="색상 기준" class="switch">
+              <button id="allocation" aria-pressed="true">할당</button>
+              <button id="activity" aria-pressed="false">관측</button>
+            </div>
+            <form id="find" role="search">
+              <input type="search" aria-label="현재 대역에서 IP 또는 끝자리 검색" placeholder="IP 또는 끝자리 검색" maxlength="15" required>
+              <button aria-label="주소 찾기">
+                <svg viewBox="0 0 24 24" width="17" height="17" stroke="currentColor" fill="none" stroke-width="2" aria-hidden="true">
+                  <circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/>
+                </svg>
+              </button>
+            </form>
+          </div>
+          <p id="search-error" role="alert" hidden></p>
+          <div class="hints" id="instructions">
+            <span>숫자는 IP의 마지막 옥텟입니다. 방향키로 이동할 수 있습니다.<span class="narrow"> 좌우로 밀어 나머지 주소를 보세요.</span></span>
+            <span class="flag">미할당 관측</span>
+          </div>
+          <div class="scroll">
+            <div id="map" role="group" aria-label="IP 주소 선택" aria-describedby="instructions"></div>
+          </div>
+        </section>
+        <aside id="details" class="card" tabindex="-1" aria-label="선택 IP 상세">
+          <h2>선택한 IP <small id="vrf-name"></small></h2>
+          <strong id="ip"></strong>
+          <div class="badges"><span id="allocation-tag"></span><span id="activity-tag"></span></div>
+          <p id="warning" hidden>미할당 IP에서 사용 흔적이 관측됐습니다. 할당 기록과 관측 출처를 확인하세요.</p>
+          <h3>관리 정보</h3>
+          <dl>
+            <dt>담당 부서</dt><dd id="department"></dd>
+            <dt>지정 기준</dt><dd id="origin"></dd>
+            <dt>용도</dt><dd id="purpose"></dd>
+          </dl>
+          <h3>관측 정보</h3>
+          <dl>
+            <dt>마지막 관측</dt><dd id="seen"></dd>
+            <dt>관측 출처</dt><dd id="source"></dd>
+          </dl>
+          <p class="note" id="note"></p>
+          <button id="back">주소 지도로 돌아가기 ↑</button>
+        </aside>
+      </div>
+      <section class="card departments" aria-labelledby="department-title">
+        <h2 id="department-title">담당 부서별 현황 <small id="scope"></small></h2>
+        <p id="department-help">부서명을 선택하면 해당 부서의 첫 주소로 이동합니다. ‘미할당 중 관측’은 미할당과 관측에 모두 포함됩니다.</p>
+        <div class="scroll" tabindex="0" role="region" aria-label="부서별 집계 표" aria-describedby="department-help">
+          <table aria-labelledby="department-title">
+            <thead>
+              <tr>
+                <th scope="col">담당 부서</th><th scope="col">전체</th>
+                <th scope="col">할당</th><th scope="col">예약</th><th scope="col">할당 제외</th><th scope="col">미할당</th>
+                <th scope="col">관측</th><th scope="col">미관측</th><th scope="col">판정 불가</th>
+                <th scope="col">미할당 중 관측</th>
+              </tr>
+            </thead>
+            <tbody id="departments"></tbody>
+            <tfoot id="department-total"></tfoot>
+          </table>
+        </div>
+      </section>
+      <button id="mobile-detail"><span></span>상세 보기 ↓</button>
+    </div>
+  </main>
+</body>
+</html>
