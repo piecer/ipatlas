@@ -1,8 +1,81 @@
 """Local runner must not modify or connect to a caller-supplied database."""
+import json
 import os
+import subprocess
 import sys
-from pathlib import Path
 import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from ops import local
+
+
+class InterruptedSetup(unittest.TestCase):
+    def test_ambiguous_creation_cleans_only_the_matching_container_by_full_id(self):
+        cid = 'a' * 64
+        for cause in ('timeout', 'malformed', 'interrupt', 'wrong_label', 'wrong_mount', 'wrong_id'):
+            with self.subTest(cause=cause):
+                calls = []
+                state = {}
+
+                def docker(command, *args, calls=calls, state=state, cause=cause):
+                    calls.append((command, args))
+                    if command in ('run', 'create'):
+                        if '--label' in args:
+                            state['label'] = args[args.index('--label') + 1].split('=', 1)[1]
+                            state['name'] = args[args.index('--name') + 1]
+                            state['path'] = args[args.index('--mount') + 1].split('src=')[1].split(',dst=')[0]
+                        if cause == 'interrupt':
+                            raise KeyboardInterrupt
+                        if cause == 'malformed':
+                            return 'short'
+                        if cause == 'wrong_id':
+                            return 'b' * 64
+                        raise subprocess.TimeoutExpired('create', 180)
+                    if command == 'ps':
+                        self.assertIn('label=org.ipatlas.run=' + state['label'], args)
+                        return cid
+                    if command == 'inspect':
+                        mount = {'Type': 'bind', 'Source': state['path'], 'Destination': '/var/run/postgresql', 'RW': True}
+                        if cause == 'wrong_mount':
+                            mount['Source'] = '/wrong'
+                        label = 'foreign' if cause == 'wrong_label' else state['label']
+                        return json.dumps([cid, '/' + state['name'], label, local.IMAGE, 'none', [mount]])
+                    if command not in ('stop', 'rm'):
+                        self.fail(command)
+
+                with (patch.object(local, 'docker', side_effect=docker),
+                      self.assertRaises((RuntimeError, subprocess.TimeoutExpired, KeyboardInterrupt)),
+                      local.private_postgres()):
+                    self.fail('unexpected yield')
+                if cause.startswith('wrong'):
+                    self.assertFalse([c for c, _ in calls if c in ('start', 'stop', 'rm')])
+                else:
+                    self.assertEqual([a for c, a in calls if c == 'rm'], [('-fv', cid)])
+
+    @unittest.skipUnless(os.getenv('IPATLAS_TEST_DOCKER') == 'yes', 'requires Docker')
+    def test_real_create_lost_response_removes_container_and_anonymous_volume(self):
+        original = local.docker
+        created = []
+
+        def lost(*args):
+            if args[0] == 'run':
+                self.fail('do not start a container before recording ownership')
+            result = original(*args)
+            if args[0] == 'create':
+                created.append(result)
+                created.append(original('inspect', '--format',
+                                        '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{end}}{{end}}', result))
+                raise subprocess.TimeoutExpired('lost reply', 180)
+            return result
+
+        with (patch.object(local, 'docker', side_effect=lost), self.assertRaises(subprocess.TimeoutExpired),
+              local.private_postgres()):
+            self.fail('lost response was accepted')
+        cid, volume = created
+        self.assertRegex(volume, r'^[a-f0-9]{64}$')
+        self.assertEqual('', original('ps', '-aq', '--filter', 'id=' + cid))
+        self.assertEqual('', original('volume', 'ls', '-q', '--filter', 'name=' + volume))
 
 
 class PrivateCluster(unittest.TestCase):

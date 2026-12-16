@@ -26,3 +26,8 @@ jobs:
         run: python -m ops.local integrate --browser
       - name: Read-only single VRF, directory, source replay and synthetic SSO
         run: python -m ops.local pilot --check --browser
+      - name: S4 dense smoke, physical switchover and WAL replay
+        run: |
+          set -euo pipefail
+          python -m ops.s4 --rows 100000 --workers 2 --peak 25
+          IPATLAS_FAILOVER_TEST=yes IPATLAS_PITR_TEST=yes python -m unittest -v tests.test_failover tests.test_pitr

@@ -1,0 +1,162 @@
+"""Run the publisher contract and differential fixtures on disposable PostgreSQL."""
+from datetime import timedelta
+
+from tests import test_projections
+
+
+def bulk(db, at):
+    from projections.worker import refresh
+    return refresh(db, at, bulk=True)
+
+
+class BulkProjectionTest(test_projections.ProjectionTest):
+    # Reuse the disposable-DB gate, caller-owned transaction, fixtures and
+    # publication tests (including write suppression and outbox overflow).
+    def setUp(self):
+        super().setUp()
+        self.refresh = bulk
+
+    def test_invalid_sql_time(self):
+        # Naive datetime validation belongs to the Python worker. At the SQL
+        # boundary the invalid instants are NULL and PostgreSQL infinities.
+        import psycopg
+
+        for invalid in (None, 'infinity', '-infinity'):
+            with self.subTest(invalid=invalid), self.assertRaises(psycopg.errors.InvalidParameterValue), \
+                    self.db.transaction():
+                self.db.execute('SELECT ipam.refresh_rollup_bulk(%s)', (invalid,))
+
+    def compare(self, at):
+        # Compare the entire generation, not just the counts in our own VRF.
+        query = """SELECT vrf,block::text,managing_department_code,using_department_code,
+                          department_code,allocation,activity,count,members::text
+                   FROM ipam.rollup ORDER BY 1,2,3,4,5,6,7"""
+        previous = self.db.execute("SELECT ipam.refresh_rollup(%s)", (at,)).fetchone()[0]
+        expected = self.db.execute(query).fetchall()
+        self.assertEqual(bulk(self.db, at), previous + 1)
+        self.assertEqual(self.db.execute(query).fetchall(), expected)
+        self.assertEqual(self.db.execute('''
+            WITH expected AS (
+                SELECT generation,vrf,network(set_masklen(block::inet,16)),managing_department_code,
+                       using_department_code,department_code,allocation,activity,sum(count)::bigint
+                FROM ipam.rollup GROUP BY 1,2,3,4,5,6,7,8
+            ) (TABLE expected EXCEPT ALL TABLE ipam.rollup_region)
+            UNION ALL (TABLE ipam.rollup_region EXCEPT ALL TABLE expected)''').fetchall(), [])
+
+    def test_region_suppression_cannot_publish_or_ack(self):
+        import psycopg
+
+        self.address('10.1.1.1')
+        previous = bulk(self.db, self.at)
+        self.db.execute('''CREATE FUNCTION pg_temp.drop_region() RETURNS trigger LANGUAGE plpgsql AS
+                              $$ BEGIN RETURN NULL; END $$;
+                           CREATE TRIGGER suppress BEFORE INSERT ON ipam.rollup_region
+                           FOR EACH ROW EXECUTE FUNCTION pg_temp.drop_region()''')
+        with self.assertRaises(psycopg.errors.CheckViolation), self.db.transaction():
+            bulk(self.db, self.at)
+        self.assertEqual(self.db.execute('SELECT generation FROM ipam.rollup_head').fetchall(), [(previous,)])
+
+    def scope(self, suffix, net, *, mandatory=True, fresh=0):
+        key = self.vrf + suffix
+        self.db.execute("""INSERT INTO ipam.observation_scope
+                (scope_id,source,vrf,network,mandatory,freshness_seconds)
+            VALUES (%s,%s,%s,%s,%s,%s)""", (key, key, self.vrf, net, mandatory, fresh))
+        return key
+
+    def coverage(self, key, start, end, done, quality='COMPLETE'):
+        self.db.execute("""INSERT INTO ipam.coverage_interval
+                (scope_id,start_at,end_at,completed_at,quality,reason)
+            VALUES (%s,%s,%s,%s,%s,%s)""",
+                        (key, start, end, done, quality, 'OK' if quality == 'COMPLETE' else 'FAULT'))
+
+    def test_empty_bootstrap_excludes_default_publisher(self):
+        import psycopg
+
+        self.db.execute('DELETE FROM ipam.rollup_head')
+        at = self.db.execute("""SELECT min(valid_from) - interval '1 microsecond'
+            FROM ipam.policy_history""").fetchone()[0]
+        self.assertEqual(bulk(self.db, at), 1)
+        self.assertEqual(self.db.execute('SELECT * FROM ipam.rollup_head').fetchall(), [(1, at)])
+        self.assertIsNone(self.db.execute('SELECT FROM ipam.rollup LIMIT 1').fetchone())
+        with psycopg.connect() as peer:
+            peer.execute("SET statement_timeout = '3s'")
+            with self.assertRaises(psycopg.errors.LockNotAvailable), peer.transaction():
+                peer.execute('SELECT ipam.refresh_rollup(%s)', (self.at,))
+
+    def test_mixed_prefixes_scopes_history_and_member_masks(self):
+        at = self.at
+        self.db.execute("""WITH hosts AS (
+                INSERT INTO ipam.address(vrf,ip)
+                SELECT %s,inet '10.1.255.0' + n FROM generate_series(0,520) n RETURNING id)
+            INSERT INTO ipam.address_lifecycle(address_id,valid_from) SELECT id,%s FROM hosts""",
+                        (self.vrf, self.start))
+        self.address('10.1.255.255', vrf=self.other)
+        self.address('10.2.1.255', complete=False)
+        self.address('255.255.255.255')
+        for network, code in [('10.0.0.0/8', self.owner), ('10.2.0.0/16', self.user),
+                              ('10.2.0.128/25', self.delegate), ('10.2.0.192/26', self.owner),
+                              ('10.2.0.255/32', self.user), ('255.255.255.254/31', self.owner)]:
+            self.db.execute("""INSERT INTO ipam.prefix(vrf,network,department_code,valid_from)
+                VALUES (%s,%s,%s,%s)""", (self.vrf, network, code, self.start))
+        self.db.execute("""INSERT INTO ipam.allocation(address_id,state,department_code,valid_from)
+            SELECT id,CASE WHEN n%%3=0 THEN 'RESERVED' ELSE 'ASSIGNED' END,
+                   CASE n%%4 WHEN 1 THEN %s WHEN 2 THEN %s WHEN 3 THEN %s END,%s
+            FROM ipam.address CROSS JOIN LATERAL (SELECT ip - inet '10.1.255.0' AS n) offsets
+            WHERE vrf=%s AND n BETWEEN 0 AND 520 AND n%%5<>0""",
+                        (self.owner, self.delegate, self.user, self.start, self.vrf))
+        broad = self.scope('broad', '10.0.0.0/8', fresh=20)
+        self.coverage(broad, self.start, at - timedelta(seconds=20), at)
+        self.scope('optional', '10.0.0.0/8', mandatory=False)
+        self.scope('gap', '10.2.0.96/27')
+        self.scope('single', '10.2.0.255/32')
+        branch = self.scope('branch', '10.2.0.0/16')
+        self.coverage(branch, self.start, at, at)
+        self.compare(at)
+        self.compare(at + timedelta(microseconds=1))
+        # Missing history on the most specific prefix must not fall through to
+        # the parent, even on an assignment with its own valid override.
+        self.db.execute("UPDATE ipam.department_history SET valid_to=%s WHERE code=%s",
+                        (at, self.delegate))
+        self.db.execute("UPDATE ipam.policy_history SET valid_to=%s WHERE vrf=%s", (at, self.other))
+        self.compare(at + timedelta(seconds=1))
+
+    def test_sub_block_only_coverage_and_interior_hole(self):
+        for octet in (0, 1, 127, 128, 129, 130, 255):
+            self.address(f'0.0.0.{octet}')
+        self.db.execute("""INSERT INTO ipam.prefix(vrf,network,department_code,valid_from)
+            VALUES (%s,'0.0.0.128/31',%s,%s)""", (self.vrf, self.owner, self.start))
+        half = self.scope('half', '0.0.0.128/25', fresh=300)
+        self.coverage(half, self.start, self.at, self.at)
+        hole = self.scope('hole', '0.0.0.129/32', fresh=300)
+        pivot = self.at - timedelta(days=1)
+        self.coverage(hole, self.start, pivot, self.at)
+        self.coverage(hole, pivot + timedelta(microseconds=1), self.at, self.at)
+        self.compare(self.at)
+        self.compare(self.at + timedelta(minutes=2))  # Future queries cannot use trailing tolerance.
+
+    def test_as_of_events_legacy_and_fault_replay(self):
+        # Discard only this transaction's copy of the head for a historical rebuild.
+        self.db.execute('DELETE FROM ipam.rollup_head')
+        at = self.at - timedelta(days=2)
+        start = at - timedelta(hours=720)
+        later = at + timedelta(days=1)
+        scope = self.scope('events', '10.0.0.0/8')
+        ids = [self.address(f'10.1.2.{octet}') for octet in range(6)]
+        for index, observed in [(0, start), (1, start - timedelta(microseconds=1)), (2, at)]:
+            self.db.execute("INSERT INTO ipam.last_observation VALUES (%s,%s,%s)",
+                            (ids[index], scope, observed))
+        for number, (index, observed) in enumerate([(3, start), (3, later), (4, later), (0, later), (1, later)]):
+            self.db.execute("""INSERT INTO ipam.observation_event
+                    (address_id,source,event_id,observed_at,scope_id)
+                VALUES (%s,%s,%s,%s,%s)""", (ids[index], scope, str(number), observed, scope))
+        self.db.execute("INSERT INTO ipam.last_observation VALUES (%s,'second',%s)", (ids[2], at))
+        self.coverage(scope, start, at, at)
+        self.coverage(scope, start, start + timedelta(hours=1), at, 'OUTAGE')
+        self.compare(at)  # Equal completion time: fault wins.
+        pivot = start + timedelta(minutes=30)
+        self.coverage(scope, self.start, pivot, later)
+        self.compare(at)  # Partial replay still leaves a fault.
+        self.coverage(scope, pivot, start + timedelta(hours=1), later)
+        self.compare(at)  # Adjacent replays together repair the affected interval.
+        self.compare(at + timedelta(microseconds=1))
+        self.compare(later)

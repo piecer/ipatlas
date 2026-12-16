@@ -2,7 +2,12 @@
 
 from collections import Counter, defaultdict
 from collections.abc import Iterable
+from functools import lru_cache
 from ipaddress import IPv4Address, IPv4Network, summarize_address_range
+
+
+# Cache only CIDR parsing, never grant membership or a user's scope.
+_parse_network = lru_cache(maxsize=512)(IPv4Network)
 
 
 def partition(
@@ -16,7 +21,7 @@ def partition(
     """
     changes: dict[int, Counter[str | None]] = defaultdict(Counter)
     for cidr, code in rules:
-        net = IPv4Network(cidr)
+        net = _parse_network(cidr)
         if requested is not None:
             # Overlapping CIDRs are nested, so the narrower one is the intersection.
             if not net.overlaps(requested):

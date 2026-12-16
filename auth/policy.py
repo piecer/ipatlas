@@ -41,7 +41,7 @@ def resolve(db, subject, *, edit=False):
     sources = ancestors(groups, direct)
     rights = tuple(Grant(gid, groups[gid].name, vrf, str(net), department, frozenset(actions))
                    for gid, vrf, net, department, actions in db.execute('''
-                       SELECT group_id, vrf, cidr, department_code, actions FROM ipam.access_grant
+                       SELECT group_id, vrf, cidr::text, department_code, actions FROM ipam.access_grant
                        WHERE group_id=ANY(%s) ORDER BY id LIMIT 129''', (sorted(sources),)))
     if len(rights) > 128:
         raise RuntimeError('invalid grant count')

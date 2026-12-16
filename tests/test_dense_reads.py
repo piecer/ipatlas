@@ -1,0 +1,105 @@
+"""Keep parameterized reads bounded after the server switches to a generic plan."""
+import os
+import unittest
+from ipaddress import IPv4Network
+from unittest.mock import patch
+
+from tests.test_live_read import CORE, LIVE, Client
+
+
+@unittest.skipUnless(LIVE, 'requires isolated seeded v2 server')
+class DenseReads(Client):
+    def test_dead_cursor_owner_invalidates_an_otherwise_healthy_read_pool(self):
+        from api import readers
+        original = readers._Owner.__enter__
+        managers = []
+
+        def capture(owner):
+            managers.append(original(owner))
+            return managers[-1]
+
+        with (patch.object(readers._Owner, '__enter__', capture),
+              self.assertRaisesRegex(RuntimeError, 'cursor owner unavailable'),
+              readers.serving(0, 1) as self.url):
+            first = self.call('addresses', {**CORE, 'limit': '64'})
+            self.assertTrue(first['next_cursor'])
+            managers[0].shutdown()
+            self.assertEqual(len(self.call('addresses', CORE)['items']), 256)
+            self.call('addresses', {**CORE, 'limit': '64', 'cursor': first['next_cursor']}, status=503)
+
+    def test_shared_workers_keep_cursors_and_policy(self):
+        from api.readers import serving
+        with serving(0, 2) as self.url:
+            first = self.call('addresses', {**CORE, 'limit': '64'})
+            token = first['next_cursor']
+            for _ in range(3):
+                page = self.call('addresses', {**CORE, 'limit': '64', 'cursor': token})
+                self.assertEqual(first['as_of'], page['as_of'])
+                self.assertEqual('10.10.10.64', page['items'][0]['ip'])
+            bad = self.call('addresses', {**CORE, 'limit': '64', 'cursor': token}, role='security', status=409)
+            self.assertEqual('CURSOR_STALE', bad['code'])
+            self.assertEqual(1, len(self.call('addresses', CORE, role='security')['items']))
+            self.assertFalse(self.call('session')['write_enabled'])
+
+    def test_full_and_partial_ranges_are_disjoint(self):
+        import psycopg
+
+        from api.inventory import rollups
+        from auth.policy import resolve
+
+        with psycopg.connect() as db, db.transaction(force_rollback=True):
+            db.execute("DELETE FROM ipam.access_grant WHERE group_id = 'observers'")
+            for cidr in ['10.10.10.0/26', '10.10.10.64/27', '10.10.10.128/25', '10.10.11.0/24']:
+                db.execute("""INSERT INTO ipam.access_grant(group_id,vrf,cidr,actions)
+                            VALUES ('observers','core',%s,ARRAY['read'])""", (cidr,))
+            actor = resolve(db, 'viewer')
+            result = rollups(db, actor, {'vrf': 'core', 'group_by': 'block'})
+            self.assertEqual(224, result['total'])
+            self.assertEqual({'10.10.10.0/24'}, {g['key'] for g in result['groups']})
+
+
+def assert_bounded(db):
+    """Run the actual prepared statement, not an unprepared EXPLAIN with constants."""
+    from psycopg import sql
+
+    from api.inventory import ADDRESS_SQL
+
+    with db.transaction(force_rollback=True):
+        db.execute('SET LOCAL plan_cache_mode=force_generic_plan')
+        db.execute('SET LOCAL jit=off')
+        query = ADDRESS_SQL + ' ORDER BY r.ip LIMIT %(limit)s /* bounded inventory probe */'
+        stamp, = db.execute('SELECT transaction_timestamp()').fetchone()
+        actual = {}
+        for cidr in ('10.10.10.2/32', '10.10.10.0/24'):
+            net = IPv4Network(cidr)
+            params = {'vrf': 'core', 'instant': stamp, 'nets': [net], 'departments': [None],
+                      'include_gap': False, 'code': None, 'allocation': None, 'activity': None, 'limit': 501}
+            db.execute(query, params, prepare=True)
+            name, = db.execute("""SELECT name FROM pg_prepared_statements
+                                  WHERE statement LIKE '%%bounded inventory probe */'""").fetchone()
+            plan = db.execute(sql.SQL('''EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) EXECUTE {}(
+                ARRAY[{}]::cidr[],ARRAY[NULL]::jsonb[],'core',now(),false,NULL,NULL,NULL,501)''').format(
+                sql.Identifier(name), sql.Literal(cidr))).fetchone()[0][0]['Plan']
+            nodes = [plan]
+            scans = {}
+            while nodes:
+                node = nodes.pop()
+                if node.get('Alias') in ('a', 'l', 'c', 'allocation', 'address_lifecycle') and node.get('Relation Name') in (
+                        'address', 'allocation', 'address_lifecycle'):
+                    size = node['Actual Loops'] * (node['Actual Rows'] + node.get('Rows Removed by Filter', 0))
+                    scans[node['Relation Name']] = scans.get(node['Relation Name'], 0) + size
+                nodes.extend(node.get('Plans', ()))
+            if (plan['Actual Rows'] != net.num_addresses or len(scans) != 3
+                    or any(n > net.num_addresses * 2 for n in scans.values())):
+                raise AssertionError(f'unbounded {cidr}: {scans}')
+            actual[cidr] = scans
+        return actual
+
+
+@unittest.skipUnless(os.environ.get('IPATLAS_MIXED_TEST') == 'yes' and os.getenv('IPAM_DISPOSABLE') == 'yes',
+                     'requires isolated mixed ledger')
+class ReadPlan(unittest.TestCase):
+    def test_parameterized_ledger(self):
+        import psycopg
+        with psycopg.connect() as db:
+            assert_bounded(db)
