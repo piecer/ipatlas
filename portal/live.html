@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/live.css">
   <link rel="stylesheet" href="/access.css">
   <link rel="stylesheet" href="/operations.css">
+  <link rel="stylesheet" href="/planning.css">
   <script type="module" src="/live.js"></script>
 </head>
 <body>
@@ -19,6 +20,14 @@
         <rect x="17" y="17" width="13" height="13" rx="3"/><circle cx="23.5" cy="6.5" r="6.5" fill="#16a588"/>
       </svg>IPAtlas</strong>
       <h1>주소 탐색</h1>
+      <nav id="views" hidden aria-label="IP 자원 관리">
+        <button id="show-map" aria-pressed="true">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 2h16v16H2zM2 8h16M8 2v16"/></svg>주소 탐색
+        </button>
+        <button id="show-plan" aria-pressed="false">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 2v16h16M6 14V9m5 5V4m5 10V7"/></svg>부서별 자원 계획
+        </button>
+      </nav>
       <button id="review" hidden>요청 확인 · 승인</button>
       <div class="account">
         <span class="demo">합성 데이터</span><span id="access"></span>
@@ -61,12 +70,18 @@
     <section id="operations" hidden aria-label="감사 및 내보내기"></section>
     <div class="toolbar">
       <label>VRF <select id="vrf" aria-label="VRF" disabled></select></label>
+      <label id="plan-scope" hidden>계획 범위 <select id="plan-range"></select></label>
+      <div id="plan-basis" role="group" class="switch" aria-label="부서 기준" hidden>
+        <button data-basis="department">담당 부서</button>
+        <button data-basis="managing">관리 부서</button>
+        <button data-basis="using">사용 부서</button>
+      </div>
       <form id="find" role="search">
         <input id="query" type="search" aria-label="IP, 끝자리 또는 CIDR" placeholder="IP, 끝자리 또는 CIDR" required maxlength="18" autocomplete="off">
         <button class="primary">조회</button>
       </form>
       <button id="up" hidden>/16 통계</button>
-      <div class="updated"><span id="as-of"></span><button id="refresh">새로고침</button></div>
+      <div class="updated"><span id="as-of"></span><span id="plan-time" hidden></span><button id="refresh">새로고침</button></div>
     </div>
     <p id="search-error" role="alert"></p>
     <div id="blocks" hidden>
@@ -84,6 +99,74 @@
       <button type="button" id="now" hidden>현재로 복귀</button>
     </form>
     <p role="status" id="message">접근 범위를 확인하고 있습니다.</p>
+    <section id="planning" hidden aria-label="부서별 자원 계획"></section>
+    <template id="plan-template">
+      <div id="plan-summary">
+        <section class="panel inventory-card" aria-label="할당 현황">
+          <div class="plan-title"><h2>관리 주소</h2><span id="plan-context"></span></div>
+          <div class="inventory-numbers"><strong id="plan-total"></strong><span id="plan-rates"></span></div>
+          <div id="plan-allocation"></div>
+        </section>
+        <section class="panel activity-card" aria-label="할당 주소 관측 분포">
+          <h2>할당 주소의 활동 <small>최근 30일</small></h2>
+          <div class="plan-observation"><div id="plan-donut"></div><div id="plan-observed"></div></div>
+        </section>
+        <section class="panel attention-card" aria-label="미할당 주소 확인">
+          <h2>미할당 주소 확인</h2>
+          <div id="plan-free"></div>
+        </section>
+      </div>
+      <div class="plan-layout">
+        <section class="panel plan-comparison" aria-labelledby="compare-title">
+          <div class="plan-title">
+            <h2 id="compare-title">부서별 비교</h2>
+            <div class="plan-tools">
+              <input id="plan-search" type="search" placeholder="부서명 또는 코드" aria-label="부서명 또는 코드 검색" maxlength="128" autocomplete="off">
+              <select id="plan-sort" aria-label="부서 정렬 기준">
+                <option value="assignedQuiet">수거 검토 많은 순</option>
+                <option value="rate">점유율 높은 순</option>
+                <option value="ASSIGNED">할당 많은 순</option>
+                <option value="freeQuiet">미할당 중 미관측 많은 순</option>
+                <option value="freeSeen">미할당 중 관측 많은 순</option>
+                <option value="assignedUnknown">할당 중 판정 불가 많은 순</option>
+                <option value="name">부서명 순</option>
+              </select>
+            </div>
+          </div>
+          <p id="basis-note"></p>
+          <div class="scroll" role="region" aria-label="부서별 할당과 활동" tabindex="0">
+            <table id="plan-table" aria-labelledby="compare-title">
+              <thead><tr><th scope="col">부서</th><th scope="col">전체</th><th scope="col">할당</th>
+                <th scope="col" class="activity-column">할당 중 관측 비중</th>
+                <th scope="col" title="할당 중 30일 미관측">수거 검토</th><th scope="col">판정 불가¹</th>
+                <th scope="col" id="plan-free-label">미할당</th><th scope="col">점유율</th></tr></thead>
+              <tbody id="plan-rows"></tbody>
+            </table>
+          </div>
+          <div class="plan-pager"><span id="plan-page" role="status"></span><button id="plan-prev">이전</button><button id="plan-next">다음</button></div>
+          <p class="plan-note">수거 검토는 할당 중 30일간 미관측된 주소입니다. ¹ 할당 중 수집 근거가 부족한 주소는 수거 검토에서 제외합니다.</p>
+        </section>
+        <aside id="plan-detail" class="panel" aria-label="선택 부서 계획" tabindex="-1"></aside>
+      </div>
+      <details class="plan-definitions panel"><summary>집계 기준과 수거 절차</summary>
+        <p>할당률은 전체에서 할당 제외를 뺀 주소 중 할당 비율입니다. 점유율은 예약까지 포함합니다. 분모가 없으면 —로 표시합니다.</p>
+        <p>최근 30일 관측은 현재 할당 이전의 기록을 포함할 수 있습니다. 수집 공백이라도 관측 근거가 있으면 관측으로 분류합니다. 부서의 실제 사용 여부는 주소 이력에서 확인하세요.</p>
+        <p>미관측만으로 미사용을 확정하지 않습니다. 담당자와 자산·DNS·보안 정책, 보호 대상, 향후 예약을 확인하세요. 반납 승인 후 최소 24시간 유예와 재검증·확정 승인을 거쳐야 재사용할 수 있습니다.</p>
+      </details>
+    </template>
+    <template id="inspection-template">
+      <dialog id="plan-inspection" aria-labelledby="inspection-title">
+        <div class="plan-title"><h2 id="inspection-title"></h2><button id="close-inspect">닫기</button></div>
+        <p id="plan-snapshot"></p>
+        <div id="inspection-controls" hidden>
+          <label>확인 항목<select id="plan-reason"></select></label>
+          <label>대역 · 집계 수<select id="plan-block"></select></label>
+        </div>
+        <p id="review-rule"></p>
+        <p id="plan-live-time" role="status"></p>
+        <div id="plan-addresses" class="scroll" role="region" aria-label="현재 조건에 맞는 IP 주소" tabindex="0"></div>
+      </dialog>
+    </template>
     <section class="panel" id="stats" hidden aria-labelledby="stats-title">
       <div class="head">
         <h2 id="stats-title"></h2>

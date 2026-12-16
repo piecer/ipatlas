@@ -109,11 +109,25 @@ def verify(browser, subject):
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         page.locator('#up').click()
         expect(page.locator('#rollups')).to_be_visible()
+        page.locator('#show-plan').click()
+        expect(page.locator('#plan-total')).to_have_text(str(count))
+        expect(page.locator('#plan-rows')).to_contain_text('정보보안팀')
+        page.locator('[data-basis=managing]').click()
+        expect(page.locator('#plan-total')).to_have_text(str(count))
+        if subject == 'security':
+            expect(page.locator('#plan-rows')).to_contain_text('비공개')
+            assert 'IDC' not in page.locator('#main').text_content()
+        page.locator('#inspect-plan').click()
+        expect(page.locator('#plan-addresses button').first).to_be_visible()
+        assert page.url == base + '/'
+        page.locator('#close-inspect').click()
         with page.expect_response('**/pilot/logout') as signed_out:
             page.locator('#pilot-logout').click()
         assert signed_out.value.ok
         expect(page.locator('#pilot-login')).to_be_enabled()
         expect(page.locator('#rollups')).to_be_hidden()
+        expect(page.locator('#planning')).to_be_empty()
+        expect(page.locator('#plan-time')).to_be_empty()
         expect(page.locator('#pilot-status')).to_be_empty()
         expect(page.locator('#my-access')).to_be_hidden()
         assert not page.evaluate('localStorage.length || sessionStorage.length || document.cookie')
