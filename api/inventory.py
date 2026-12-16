@@ -28,7 +28,9 @@ def parameters(parts):
 
 def public(row, departments):
     item = {k: utc(v) if isinstance(v, datetime) else v for k, v in row.items()
-            if k not in ('id', 'history_complete', 'allowed_codes')}
+            if k not in ('id', 'history_complete', 'allowed_codes', 'release_id', 'eligible_at')}
+    if row.get('release_id'):
+        item['release_hold'] = dict(release_id=str(row['release_id']), eligible_at=utc(row['eligible_at']))
     item['ip'] = str(row['ip'])
     if item['matched_prefix'] is not None:
         item['matched_prefix'] = str(item['matched_prefix'])
@@ -43,10 +45,12 @@ def public(row, departments):
 # Preserve the correlated range scan. Flattening this lateral query lets PG
 # evaluate evidence over an entire VRF before applying the IP range as a join filter.
 ADDRESS_SQL = """
-SELECT r.*, n.codes AS allowed_codes FROM unnest(%(nets)s::cidr[], %(departments)s::jsonb[]) AS n(cidr, codes)
+SELECT r.*, n.codes AS allowed_codes, h.release_id, h.eligible_at
+FROM unnest(%(nets)s::cidr[], %(departments)s::jsonb[]) AS n(cidr, codes)
 CROSS JOIN LATERAL (
     SELECT * FROM ipam.inventory_at(%(vrf)s, n.cidr, %(instant)s) OFFSET 0
 ) AS r
+LEFT JOIN ipam.release_hold h ON r.allocation='BLOCKED' AND h.address_id=r.id AND h.released_at=r.valid_from
 WHERE (n.codes IS NULL OR n.codes ? r.department_code)
   AND ((NOT r.history_complete AND %(include_gap)s) OR
        (r.history_complete
@@ -134,7 +138,9 @@ WITH target AS (
 ), times AS (
     SELECT DISTINCT ts FROM boundaries WHERE ts >= %(start)s AND ts < %(end)s ORDER BY ts LIMIT 501
 )
-SELECT times.ts, r.* FROM times CROSS JOIN LATERAL ipam.inventory_at(%(vrf)s,%(net)s,times.ts) r
+SELECT times.ts, r.*, h.release_id, h.eligible_at
+FROM times CROSS JOIN LATERAL ipam.inventory_at(%(vrf)s,%(net)s,times.ts) r
+LEFT JOIN ipam.release_hold h ON r.allocation='BLOCKED' AND h.address_id=r.id AND h.released_at=r.valid_from
 ORDER BY times.ts
 """
 

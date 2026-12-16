@@ -1,5 +1,5 @@
 // The parent owns authentication and cancellation. A mount owns just one access snapshot.
-const actions = {read: '조회·통계', history: '이력', request: '변경 요청', approve: '승인'};
+const actions = {read: '조회·통계', history: '이력', request: '변경 요청', approve: '승인', audit: '감사', export: '내보내기'};
 const operations = {
   create_group: '그룹 생성', update_group: '그룹 수정', delete_group: '그룹 삭제',
   create_user: '사용자 생성', update_user: '사용자 수정', add_grant: '권한 추가', revoke_grant: '권한 회수',

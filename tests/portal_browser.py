@@ -49,7 +49,7 @@ class Fixture:
     def __call__(self, route):
         request = route.request
         url = urlsplit(request.url)
-        if url.path in ("/", "/live.css", "/live.js", "/access.css", "/access.js"):
+        if url.path in ("/", "/live.css", "/live.js", "/access.css", "/access.js", "/operations.css", "/operations.js"):
             asset = ASSETS / (url.path[1:] or "live.html")
             if asset.is_file():
                 return route.fulfill(path=asset)
@@ -130,8 +130,10 @@ class Fixture:
                     assert payload["address_version"] == 7
                 if payload["action"] == "RELEASE":
                     assert "department_code" not in payload and "purpose" not in payload
+                    assert payload['checks'] == 'ASSET_DNS_SECURITY'
                 if payload["action"] == "RESERVE":
                     assert payload["valid_to"] == "2026-12-16T14:00:00Z"
+                    assert payload['valid_from'] == '2026-12-16T01:00:00Z'
                 result = {"change_id": None, "status": "PREVIEW", "diff_hash": "a" * 64,
                           "payload": payload, "affected_count": 126 if delegation else 1,
                           "requester": role, "expires_at": None, "audit_id": None}
@@ -332,7 +334,12 @@ def check_changes(page, fixture, write_ip, delegation):
         if action in ("ASSIGN", "RESERVE"):
             page.locator("#purpose").fill("IPAtlas 브라우저 검증")
         if action == "RESERVE":
+            page.locator('#valid-from').fill('2026-12-16T10:00:00')
             page.locator("#valid-to").fill("2026-12-16T23:00:00")
+        if action == 'RELEASE':
+            expect(page.locator('#release-checks')).to_be_visible()
+            assert not page.locator('#release-checks').evaluate('el => el.checkValidity()')
+            page.locator('#release-checks').check()
         page.locator("#reason").fill("합성 데이터 승인 경로 검증")
         page.locator("#ticket").fill("IPAM-2412")
         page.locator("#preview").click()

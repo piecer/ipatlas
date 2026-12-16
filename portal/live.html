@@ -7,6 +7,7 @@
   <title>주소 탐색 · IPAtlas</title>
   <link rel="stylesheet" href="/live.css">
   <link rel="stylesheet" href="/access.css">
+  <link rel="stylesheet" href="/operations.css">
   <script type="module" src="/live.js"></script>
 </head>
 <body>
@@ -27,6 +28,7 @@
             <option value="manager">대역 관리자</option><option value="approver">승인자</option>
             <option value="security">보안팀</option><option value="soc">SOC 분석가</option>
             <option value="viewer">열람자</option>
+            <option value="auditor">감사자</option>
             <option value="access">권한 관리자</option>
           </select>
         </label>
@@ -49,12 +51,14 @@
           <select id="permission-filter">
             <option value="">모든 기능</option><option value="read">조회 · 통계</option>
             <option value="history">이력</option><option value="request">신청</option><option value="approve">승인</option>
+            <option value="audit">감사</option><option value="export">내보내기</option>
           </select>
         </label>
         <small>소속 그룹과 상위 그룹의 허용 범위입니다. 대역을 누르면 해당 VRF로 이동합니다.</small>
       </div>
       <div id="access-rules"></div>
     </details>
+    <section id="operations" hidden aria-label="감사 및 내보내기"></section>
     <div class="toolbar">
       <label>VRF <select id="vrf" aria-label="VRF" disabled></select></label>
       <form id="find" role="search">
@@ -154,13 +158,17 @@
           <select id="action">
             <option value="ASSIGN">할당</option><option value="RESERVE">예약</option>
             <option value="RELEASE">반납</option><option value="DELEGATE">대역 위임</option>
+            <option value="FINALIZE">반납 확정</option><option value="COMPENSATE">반납 취소 · 보상 변경</option>
           </select>
         </label>
         <label>위임 대역 <input id="delegate" required maxlength="18" placeholder="선택 IP를 포함한 /24~32"></label>
         <label>대상 부서 코드 <input id="target-department" list="targets" required maxlength="40" placeholder="예: DEV"></label>
         <datalist id="targets"></datalist>
         <label>용도 <input id="purpose" required maxlength="200"></label>
+        <label>예약 시작 (KST · 비우면 승인 즉시) <input id="valid-from" type="datetime-local" step="1"></label>
         <label>예약 종료 (KST) <input id="valid-to" type="datetime-local" required step="1"></label>
+        <p class="notice" id="release-note" hidden></p>
+        <label class="attest"><input type="checkbox" id="release-checks" required>의존 자산·DNS·보안 정책을 확인했습니다.</label>
         <label>사유 <textarea id="reason" required maxlength="500" rows="2"></textarea></label>
         <label>티켓 <input id="ticket" required maxlength="100" placeholder="예: IPAM-1234"></label>
         <button id="preview">영향 미리보기</button>

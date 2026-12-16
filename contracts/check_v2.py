@@ -4,7 +4,7 @@ from ipaddress import IPv4Network
 from pathlib import Path
 
 import yaml
-from jsonschema import Draft202012Validator, FormatChecker
+from jsonschema import Draft202012Validator, FormatChecker, ValidationError
 
 SPEC = yaml.safe_load(Path(__file__).with_name("openapi-v2.yaml").read_text(encoding="utf-8"))
 FORMATS = FormatChecker()
@@ -54,10 +54,22 @@ def validate_request(path: str, body) -> None:
     _validator(request["content"]["application/json"]["schema"]).validate(body)
 
 
+def _response_media(response):
+    # 각 응답은 JSON 한 건 또는 CSV 파일 하나만 반환한다.
+    (mime, media), = _resolve(response)["content"].items()
+    if mime not in ("application/json", "text/csv"):
+        raise ValueError(f"지원하지 않는 응답 형식: {mime}")
+    return mime, media
+
+
 def validate(path: str, method: str, status: int, body) -> None:
     """경로 템플릿·메서드·상태별 응답 검증. 미등록 조합은 KeyError, 불일치는 ValidationError."""
     response = SPEC["paths"][path][method]["responses"][str(status)]
-    media = _resolve(response)["content"]["application/json"]
+    mime, media = _response_media(response)
+    if mime == "text/csv":
+        if not isinstance(body, bytes) or not 1 <= len(body) <= 65536:
+            raise ValidationError("CSV 응답은 1~65,536바이트여야 합니다")
+        return
     _validator(media["schema"]).validate(body)
 
 
@@ -75,7 +87,7 @@ def check() -> list[str]:
                 request = operation["requestBody"]["content"]["application/json"]
                 Draft202012Validator.check_schema(request["schema"])
             for status, response in operation["responses"].items():
-                media = _resolve(response)["content"]["application/json"]
+                _, media = _response_media(response)
                 Draft202012Validator.check_schema(media["schema"])
                 for name, example in media.get("examples", {}).items():
                     validate(path, method, int(status), _resolve(example)["value"])

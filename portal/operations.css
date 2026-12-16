@@ -1,0 +1,40 @@
+#operations {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  gap: 6px 18px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+#operations > details { min-width: 0; max-width: 100%; }
+#operations > details > summary { color: var(--blue); padding-block: 5px; }
+#operations > details[open] {
+  flex: 1 1 min(100%, 360px);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 14px 12px;
+  background: white;
+}
+#operations p:not(:empty) { margin-block: 5px; color: var(--dim); }
+#operations [role=alert]:not(:empty) { color: #854319; background: #fff2db; padding: 7px; border-radius: 6px; }
+#operations button { white-space: normal; }
+#operations form, #operations .ops-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  margin-top: 8px;
+  gap: 8px;
+}
+#operations form label { flex: 1 1 210px; min-width: 0; display: grid; gap: 4px; }
+#operations input { width: 100%; }
+#export-receipt:not(:empty), #operations .ops-list details {
+  padding: 10px;
+  margin-top: 8px;
+  border-radius: 7px;
+  background: var(--pale);
+}
+#operations .ops-list { max-height: min(52vh, 32rem); overflow-y: auto; }
+#operations .ops-list summary:focus-visible { outline-offset: 1px; }
+#operations dl { grid-template-columns: minmax(0, 6em) minmax(0, 1fr); margin-top: 10px; }
+#operations dd { text-align: start; }

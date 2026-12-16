@@ -7,7 +7,8 @@ from auth import Principal, authenticate
 
 # Subject -> actions, VRFs, address range, effective departments (None = all).
 ROLES = {
-    "manager": ({"read", "history", "request", "approve"}, {"core", "lab"}, "10.10.0.0/16", None),
+    "manager": ({"read", "history", "request", "approve", "export"}, {"core", "lab"}, "10.10.0.0/16", None),
+    "auditor": ({"read", "audit"}, {"core", "lab"}, "10.10.0.0/16", None),
     "approver": ({"read", "history", "approve"}, {"core", "lab"}, "10.10.0.0/16", None),
     "security": ({"read", "history"}, {"core"}, "10.10.10.0/24", {"SEC"}),
     "soc": ({"read", "history"}, {"core"}, "10.10.0.0/16", None),
@@ -17,7 +18,7 @@ ROLES = {
 
 class SyntheticAuthTests(unittest.TestCase):
     def test_action_vrf_address_and_effective_department_must_all_match(self):
-        actions = ("read", "history", "request", "approve", "export")
+        actions = ("read", "history", "request", "approve", "export", "audit")
         codes = ("SEC", "DEV", "sec", "D0001", None)
         for subject, (granted, vrfs, cidr, departments) in ROLES.items():
             actor = authenticate(f"Bearer demo-{subject}")

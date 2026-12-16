@@ -232,7 +232,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(after["diff_hash"], change["diff_hash"])
         self.assertEqual(event["vrf"], self.vrf)
         self.assertEqual(event["trace_id"], change["change_id"])
-        self.assertEqual(event["effective_at"], change["as_of"])
+        self.assertEqual(event["effective_at"], change['payload'].get('valid_from', change["as_of"]))
         self.assertEqual(set(event), {"event_id", "schema_version", "subject_type", "subject_id",
                                       "version", "vrf", "affected_cidr", "effective_at",
                                       "recorded_at", "trace_id"})
@@ -287,6 +287,7 @@ class WorkflowTests(unittest.TestCase):
     def release(self, ip, version):
         return {
             "action": "RELEASE",
+            "checks": "ASSET_DNS_SECURITY",
             "vrf": self.vrf,
             "ip": ip,
             "address_version": version,
@@ -322,12 +323,15 @@ class WorkflowTests(unittest.TestCase):
         self.denied(404, "NOT_FOUND", self.w.preview,
                     replace(self.requester, codes=frozenset({self.target})), release)
         released = self.approve(self.submit(release, str(uuid4())))
-        self.assertEqual(self.address(), (2, "FREE", self.source))
+        self.assertEqual(self.address(), (2, "BLOCKED", self.target))
         before, after, event = self.audit(released)
-        self.assertEqual((before["allocation"], after["allocation"]), ("ASSIGNED", "FREE"))
+        self.assertEqual((before["allocation"], after["allocation"]), ("ASSIGNED", "BLOCKED"))
+        self.assertEqual((after['release_id'], after['checks']), (released['change_id'], release['checks']))
+        self.assertEqual(datetime.fromisoformat(after['eligible_at']) - datetime.fromisoformat(released['as_of']),
+                         timedelta(hours=24))
         self.assertEqual(self.db.execute("""
             SELECT purpose, department_code, valid_from, valid_to FROM ipam.allocation l
-            JOIN ipam.address a ON a.id = l.address_id WHERE a.vrf = %s AND a.ip = %s
+            JOIN ipam.address a ON a.id = l.address_id WHERE a.vrf = %s AND a.ip = %s AND l.state='ASSIGNED'
         """, (self.vrf, self.assign["ip"])).fetchall(),
             [(self.assign["purpose"], self.target, datetime.fromisoformat(result["as_of"]),
               datetime.fromisoformat(released["as_of"]))])

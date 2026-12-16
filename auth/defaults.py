@@ -6,6 +6,7 @@ GROUPS = (
     Group('operations', '네트워크 운영'),
     Group('managers', '대역 관리', 'operations'),
     Group('approvers', '승인 담당', 'operations'),
+    Group('auditors', '감사 담당'),
     Group('security-team', '보안팀'),
     Group('analysts', 'SOC 분석'),
     Group('observers', '랩 열람'),
@@ -14,6 +15,7 @@ USERS = (
     ('access', '권한 관리자', ADMIN_GROUP),
     ('manager', '대역 관리자', 'managers'),
     ('approver', '승인자', 'approvers'),
+    ('auditor', '감사자', 'auditors'),
     ('security', '보안팀', 'security-team'),
     ('soc', 'SOC 분석가', 'analysts'),
     ('viewer', '열람자', 'observers'),
@@ -23,8 +25,8 @@ USERS = (
 def grants(vrfs):
     groups = {g.id: g.name for g in GROUPS}
     for vrf in vrfs:
-        for group, extra in [('operations', {'history'}), ('managers', {'request', 'approve'}),
-                             ('approvers', {'approve'})]:
+        for group, extra in [('operations', {'history'}), ('managers', {'request', 'approve', 'export'}),
+                             ('approvers', {'approve'}), ('auditors', {'audit'})]:
             yield Grant(group, groups[group], vrf, INVENTORY, None, frozenset({'read', *extra}))
         if vrf == 'core':
             yield Grant('security-team', groups['security-team'], vrf, '10.10.10.0/24', 'SEC',

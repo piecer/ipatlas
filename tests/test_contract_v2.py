@@ -133,8 +133,9 @@ class ContractTest(unittest.TestCase):
     def test_action_specific_change_requests(self):
         self.assertIn(CHANGES, list(SPEC["paths"]))
         release = dict(action="RELEASE", vrf="core", ip="10.10.10.2", policy_version=2,
-                       address_version=3, reason="변경", ticket="01")
+                       address_version=3, reason="변경", ticket="01", checks="ASSET_DNS_SECURITY")
         assign = release | dict(action="ASSIGN", department_code="SEC", purpose="장비")
+        del assign["checks"]
         reserve = assign | dict(action="RESERVE", valid_to="2027-03-01T00:00:00Z")
         delegate = dict(action="DELEGATE", vrf="lab", cidr="10.10.10.128/25", policy_version=1,
                         reason="이관", ticket="02", department_code="QA")

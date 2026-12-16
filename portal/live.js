@@ -1,5 +1,6 @@
 // Local synthetic demo only. The API, not the controls, enforces access.
 import {mountAccess} from './access.js';
+import {mountOperations} from './operations.js';
 
 const $ = id => document.getElementById(id);
 const allocation = {ASSIGNED: '할당', RESERVED: '예약', BLOCKED: '할당 제외', FREE: '미할당'};
@@ -23,6 +24,13 @@ const labels = {
   ALREADY_EXISTS: '동일한 ID 또는 권한이 이미 등록되어 있습니다.',
   NO_CHANGE: '기존 설정과 같습니다. 변경할 항목을 확인하세요.',
   REQUESTER_REVOKED: '신청자의 현재 권한으로는 적용할 수 없습니다. 새로 신청하세요.',
+  RELEASE_GRACE: '반납 유예 중입니다. 주소 상세의 재검증 가능 시각을 확인하세요.',
+  HOLD_MISMATCH: '원래 반납 기록과 현재 상태가 다릅니다. 주소와 위임 이력을 확인하세요.',
+  ORIGINAL_EXPIRED: '기존 할당·예약 기간이 끝나 복원할 수 없습니다.',
+  DEPENDENCY_BLOCKED: '의존 자산 또는 보호 정책이 남아 있어 처리를 보류합니다.',
+  RECENT_EVIDENCE: '최근 30일 내 관측 기록이 있어 변경을 보류합니다.',
+  COVERAGE_GAP: '수집 공백이 있어 변경을 보류합니다.',
+  NOT_FREE: '사용 중이거나 예약·유예 중인 주소입니다.',
 };
 const noFilter = {department_code: '', allocation: '', activity: ''};
 const initial = {vrf: 'core', cidr: '10.10.10.0/24', ip: '10.10.10.2', mode: 'allocation', as_of: '', group_by: '', ...noFilter};
@@ -32,6 +40,7 @@ const pilotMode = document.body.dataset.pilot === 'core';
 let pilot;
 const credentials = () => pilotMode ? pilot.headers() : {Authorization: 'Bearer demo-' + actor};
 let unmountAccess, reconnectAfterPublish = false;
+let unmountOperations, refreshingExports, jobs = {};
 const channels = new Map();
 const kstOffset = 9 * 3600 * 1000;
 const localTime = iso => new Date(Date.parse(iso) + kstOffset).toISOString().slice(0, 19);
@@ -62,7 +71,7 @@ function inside(ip, cidr) {
     octet(ip) < octet(net.ip) + 2 ** (32 - net.bits);
 }
 
-const rights = {read: '조회 · 통계', history: '이력', request: '신청', approve: '승인'};
+const rights = {read: '조회 · 통계', history: '이력', request: '신청', approve: '승인', audit: '감사', export: '내보내기'};
 const numericIP = ip => ip.split('.').reduce((n, part) => n * 256 + Number(part), 0);
 function intersects(left, right) {
   const a = network(left), b = network(right);
@@ -185,6 +194,12 @@ function cancel(channel) {
   channels.delete(channel);
 }
 
+function sameGrants(previous, current) {
+  return Array.isArray(current.grants) &&
+    ['subject', 'actions', 'vrfs', 'write_enabled', 'groups', 'grants'].every(key =>
+      JSON.stringify(previous[key]) === JSON.stringify(current[key]));
+}
+
 // A directory edit may affect a different team. Keep the open form only when
 // the server confirms the same identity, capabilities and exact grant sources.
 async function samePermissions(owner, rev, previous) {
@@ -193,9 +208,7 @@ async function samePermissions(owner, rev, previous) {
       signal: owner.signal, cache: 'no-store', redirect: 'error'});
     if (!reply.ok) return false;
     const current = await reply.json();
-    return String(current.revision) === rev && Array.isArray(current.grants) &&
-      ['subject', 'actions', 'vrfs', 'write_enabled', 'groups', 'grants'].every(key =>
-        JSON.stringify(previous[key]) === JSON.stringify(current[key]));
+    return String(current.revision) === rev && sameGrants(previous, current);
   } catch {
     return false;
   }
@@ -211,7 +224,7 @@ async function api(channel, path, params, done, onError, payload, key) {
   let code;
   try {
     const headers = credentials();
-    if (channel === 'publish' && session?.revision) headers['X-Access-Revision'] = String(session.revision);
+    if ((channel === 'publish' || key) && session?.revision) headers['X-Access-Revision'] = String(session.revision);
     const options = {headers, signal: owner.signal, cache: 'no-store', redirect: 'error'};
     if (payload) {
       headers['Content-Type'] = 'application/json';
@@ -255,7 +268,38 @@ async function api(channel, path, params, done, onError, payload, key) {
   }
 }
 
+async function download(jobId, signal) {
+  const current = jobs.current, owner = session;
+  requireData(!pilotMode && !signal.aborted && current?.job_id === jobId && uuid.test(jobId));
+  const headers = {...credentials(), 'Content-Type': 'application/json', 'X-Access-Revision': String(owner.revision)};
+  const response = await fetch(`/api/v2/exports/${jobId}/download`, {method: 'POST', body: '{}', headers,
+    cache: 'no-store', redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(20000)])});
+  requireData(!signal.aborted && session === owner);
+  const rev = response.headers.get('X-Access-Revision');
+  if (response.status === 401 || (rev && rev !== String(owner.revision))) {
+    connect(true);
+    throw new Error('세션 변경');
+  }
+  if (!response.ok) throw Object.assign(new Error('다운로드 실패'), {code: (await response.json()).code});
+  const size = Number(response.headers.get('Content-Length'));
+  requireData(rev === String(owner.revision) && response.headers.get('Content-Type')?.split(';')[0] === 'text/csv' &&
+    integer(size) && size > 0 && size <= 65536);
+  const bytes = await response.arrayBuffer();
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  requireData(!signal.aborted && session === owner && jobs.current === current && bytes.byteLength === size &&
+    Array.from(digest, n => n.toString(16).padStart(2, '0')).join('') === current.sha256);
+  return new Blob([bytes], {type: 'text/csv'});
+}
+
+function clearOperations() {
+  unmountOperations?.();
+  unmountOperations = null;
+  for (const channel of ['ops-export', 'ops-audit', 'ops-export-audit']) cancel(channel);
+}
+
 function validateRow(row, vrf) {
+  if (row.release_hold !== undefined) requireData(row.allocation === 'BLOCKED' &&
+    uuid.test(row.release_hold.release_id) && validTime(row.release_hold.eligible_at));
   requireData(row.vrf === vrf && validIP(row.ip) && integer(row.address_version) && integer(row.policy_version) &&
     Object.hasOwn(allocation, row.allocation) && Object.hasOwn(activity, row.activity) &&
     [row.covered, row.seen_during_assignment, row.future_reserved].every(v => typeof v === 'boolean') &&
@@ -274,6 +318,8 @@ function evidence(row) {
   const tags = node('div', '', 'tags');
   tags.append(node('span', allocation[row.allocation], row.allocation), node('span', activity[row.activity], row.activity));
   const parts = [tags];
+  if (row.release_hold) parts.push(node('p', `반납 유예 · ${stamp(row.release_hold.eligible_at)}부터 재검증 가능. ` +
+    '확정 승인 전에는 재사용할 수 없습니다.', 'notice'));
   if (row.reason) parts.push(node('p', reasons[row.reason], 'notice'));
   parts.push(node('h4', '담당 및 할당'), facts([
     ['담당 부서', department(row.department, row.department_code)],
@@ -334,6 +380,10 @@ function select(ip, focus = false, push = true) {
   $('to-detail').textContent = `${state.ip} · 상세 보기 ↓`;
   $('history').hidden = !row || !permits('history', row);
   $('request').hidden = !row || !permits('request', row) || Boolean(state.as_of);
+  if (!pilotMode && (allowed('audit') || (allowed('export') && !unmountOperations))) {
+    clearOperations();
+    unmountOperations = mountOperations($('operations'), {session, state: {...state}, api, download, stamp, jobs});
+  }
 }
 
 function summary(field, names) {
@@ -394,6 +444,7 @@ function render(data) {
 }
 
 function clearMap() {
+  clearOperations();
   clearHistory();
   cancel('stats');
   $('stats').hidden = $('rollups').hidden = true;
@@ -425,6 +476,7 @@ function load() {
 
 function clearSession() {
   pilot?.empty();
+  jobs = {};
   lastId = '';
   unmountAccess?.();
   unmountAccess = null;
@@ -457,6 +509,10 @@ function clearSession() {
 }
 
 function connect(reset = false) {
+  // A toolbar refresh is not an identity switch. Retire all old callbacks
+  // immediately; restore the receipt or unresolved key only after reauth.
+  if (reset || pilotMode) refreshingExports = null;
+  else if (session) refreshingExports = allowed('export') ? {owner: session, jobs} : null;
   if (reset) history.replaceState(null, '', location.pathname);
   clearSession();
   api('session', 'session', null, data => {
@@ -466,6 +522,9 @@ function connect(reset = false) {
       actor = data.subject;
     }
     requireData(data.subject === actor && Array.isArray(data.actions) && Array.isArray(data.vrfs));
+    const previous = refreshingExports?.owner;
+    if (previous && previous.revision === data.revision && sameGrants(previous, data)) jobs = refreshingExports.jobs;
+    refreshingExports = null;
     session = data;
     if (allowed('manage_access')) {
       document.querySelector('h1').textContent = '권한 관리';
@@ -488,7 +547,10 @@ function connect(reset = false) {
     $('access').textContent = data.write_enabled && (allowed('request') || allowed('approve')) ? '변경 허용' : '읽기 전용';
     pilot?.status();
     restore();
-  }, error => { $('message').textContent = error; });
+  }, (error, code) => {
+    if (code === 'UNAUTHENTICATED' || code === 'FORBIDDEN') refreshingExports = null;
+    $('message').textContent = error;
+  });
 }
 
 function switchUser(subject) {
@@ -747,7 +809,13 @@ $('map').addEventListener('keydown', event => {
   }
 });
 // Bind the dialog to one immutable selection, then to the server's reviewed change ID.
-const actions = {ASSIGN: '할당', RESERVE: '예약', RELEASE: '반납', DELEGATE: '대역 위임'};
+const actions = {ASSIGN: '할당', RESERVE: '예약', RELEASE: '반납', DELEGATE: '대역 위임',
+  FINALIZE: '반납 확정', COMPENSATE: '반납 취소 · 보상 변경'};
+const transitionNotes = {
+  RELEASE: '승인하면 기존 할당·예약을 종료하고 24시간 동안 재사용을 차단합니다. 유예 후 별도 검증과 확정 승인이 필요합니다.',
+  FINALIZE: '유예 기간, 최근 관측과 의존성을 다시 확인하고 승인 시 미할당으로 전환합니다.',
+  COMPENSATE: '기존 이력을 지우지 않고 반납 전 상태를 새 구간으로 복원합니다. 후속 변경이나 원래 기한이 지난 경우 거절됩니다.',
+};
 const statuses = {PREVIEW: '미리보기', PENDING: '승인 대기', APPLIED: '적용 완료'};
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 let selected, preview, review, lastId = '', publishing = false;
@@ -774,8 +842,11 @@ function dismissChange() {
 
 function actionFields() {
   const action = $('action').value;
-  const active = {delegate: action === 'DELEGATE', 'target-department': action !== 'RELEASE',
-    purpose: ['ASSIGN', 'RESERVE'].includes(action), 'valid-to': action === 'RESERVE'};
+  const active = {delegate: action === 'DELEGATE', 'target-department': !Object.hasOwn(transitionNotes, action),
+    purpose: ['ASSIGN', 'RESERVE'].includes(action), 'valid-to': action === 'RESERVE', 'valid-from': action === 'RESERVE',
+    'release-checks': ['RELEASE', 'FINALIZE'].includes(action)};
+  $('release-note').textContent = transitionNotes[action] ?? '';
+  $('release-note').hidden = !transitionNotes[action];
   for (const [id, enabled] of Object.entries(active)) {
     $(id).disabled = $(id).parentElement.hidden = !enabled;
   }
@@ -796,7 +867,12 @@ function openChange(isRequest) {
     $('target').textContent = `${selected.vrf} · ${selected.ip} · ${allocation[selected.allocation]} · ` +
       department(selected.department, selected.department_code);
     $('delegate').value = state.cidr;
-    $('action').value = selected.allocation === 'ASSIGNED' ? 'RELEASE' : 'ASSIGN';
+    for (const op of ['COMPENSATE', 'FINALIZE']) {
+      const option = $('action').querySelector(`[value="${op}"]`);
+      option.disabled = option.hidden = !selected.release_hold;
+    }
+    $('action').value = selected.release_hold ? 'FINALIZE' :
+      ['ASSIGNED', 'RESERVED'].includes(selected.allocation) ? 'RELEASE' : 'ASSIGN';
     actionFields();
   } else $('change-id').value = lastId;
   $('change-title').textContent = isRequest ? '변경 미리보기' : '요청 확인 · 승인';
@@ -813,11 +889,15 @@ function showChange(result) {
     node('p', `${stamp(result.as_of)} 기준`), facts([
       ['작업', actions[p.action]], ['대상', `${p.vrf} · ${p.cidr || p.ip}`],
       ['대상 부서', p.department_code ?? '—'], ['용도', p.purpose ?? '—'],
-      ['예약 종료', p.valid_to ? stamp(p.valid_to) : '—'], ['정책 버전', p.policy_version],
+      ['시작', p.valid_from ? stamp(p.valid_from) : '승인 시'], ['종료', p.valid_to ? stamp(p.valid_to) : '—'],
+      ['정책 버전', p.policy_version],
       ['주소 버전', p.address_version ?? '—'], ['사유', p.reason], ['티켓', p.ticket],
       ['요청자', result.requester], ['승인 만료', result.expires_at ? stamp(result.expires_at) : '—'],
       ['차이 해시', result.diff_hash],
     ])];
+  if (transitionNotes[p.action]) parts.push(node('p', transitionNotes[p.action], 'notice'));
+  if (p.checks === 'ASSET_DNS_SECURITY') parts.push(node('p', '의존 자산·DNS·보안 정책 확인 완료'));
+  if (p.release_id) parts.push(node('p', `원반납 요청 ${p.release_id}`));
   if (result.change_id) {
     const receipt = node('code', result.change_id);
     receipt.id = 'receipt';
@@ -845,7 +925,11 @@ $('request').onclick = () => openChange(true);
 $('review').onclick = () => openChange(false);
 $('close').onclick = dismissChange;
 $('change').oncancel = event => { event.preventDefault(); dismissChange(); };
-$('draft').oninput = () => { clearDiff(); actionFields(); };
+$('draft').oninput = event => {
+  if (event.target === $('action')) $('release-checks').checked = false;
+  clearDiff();
+  actionFields();
+};
 $('draft').onsubmit = event => {
   event.preventDefault();
   if (publishing || !selected || !allowed('request')) return;
@@ -857,9 +941,17 @@ $('draft').onsubmit = event => {
     payload.cidr = $('delegate').value.trim();
     if (!inside(ip, payload.cidr)) return changeError('선택한 IP를 포함하는 정렬된 /24~32 대역을 입력하세요.');
   } else Object.assign(payload, {ip, address_version});
-  if (action !== 'RELEASE') payload.department_code = $('target-department').value.trim();
+  if (!transitionNotes[action]) payload.department_code = $('target-department').value.trim();
+  if (['FINALIZE', 'COMPENSATE'].includes(action)) {
+    if (!selected.release_hold) return changeError('유예 중인 주소를 선택하세요.');
+    payload.release_id = selected.release_hold.release_id;
+  }
+  if (['RELEASE', 'FINALIZE'].includes(action) && $('release-checks').checked) payload.checks = 'ASSET_DNS_SECURITY';
   if (['ASSIGN', 'RESERVE'].includes(action)) payload.purpose = $('purpose').value.trim();
-  if (action === 'RESERVE') payload.valid_to = isoTime($('valid-to').value);
+  if (action === 'RESERVE') {
+    payload.valid_to = isoTime($('valid-to').value);
+    if ($('valid-from').value) payload.valid_from = isoTime($('valid-from').value);
+  }
   if (Object.values(payload).includes('')) return changeError('빈 항목을 확인하세요.');
   $('diff').textContent = '영향을 확인하고 있습니다.';
   api('change', 'changes/preview', null, result => {
