@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from psycopg import Error as DatabaseError
 from psycopg.errors import SerializationFailure
 from psycopg_pool import ConnectionPool, PoolTimeout, TooManyRequests
@@ -22,7 +22,7 @@ import workflow
 from auth import demo_subject
 from auth.policy import resolve
 
-from . import access, inventory
+from . import access, inventory, pilot as pilot_api
 from .inputs import Cursors, Problem
 
 PORTAL = Path(__file__).resolve().parents[1] / 'portal'
@@ -79,9 +79,11 @@ def body(request, *, policy=False):
         raise Problem() from exc
 
 
-def create_app(*, writes=False):
+def create_app(*, writes=False, pilot=None):
     if os.environ.get('IPAM_DISPOSABLE') != 'yes':
         raise RuntimeError('Only isolated IPAtlas demo databases are supported')
+    if pilot is not None and (writes or pilot not in ('soc', 'security')):
+        raise ValueError('The core pilot only supports read-only synthetic analysts')
     pool = ConnectionPool(open=False, min_size=1, max_size=16, max_waiting=48, timeout=4,
                           kwargs={'connect_timeout': 3, 'options': '-c timezone=UTC -c statement_timeout=5000 '
                                   '-c lock_timeout=3000 -c idle_in_transaction_session_timeout=10000'})
@@ -89,14 +91,23 @@ def create_app(*, writes=False):
 
     @asynccontextmanager
     async def lifespan(app):
+        app.state.broker = None
         try:
             pool.open(wait=True, timeout=10)
             with pool.connection() as db:
                 if db.execute('SELECT synthetic FROM ipam_demo.v2_marker').fetchall() != [(True,)]:
                     raise RuntimeError('Missing IPAtlas v2 demo marker')
                 app.state.integrated, = db.execute("SELECT to_regclass('ipam_demo.mixed') IS NOT NULL").fetchone()
+                restricted, = db.execute("SELECT to_regclass('ipam_demo.read_pilot') IS NOT NULL").fetchone()
+                if restricted and not pilot:
+                    raise RuntimeError('The pilot database requires pilot mode')
+                if pilot:
+                    from auth.pilot import Broker
+                    app.state.broker = Broker(pilot)
             yield
         finally:
+            if app.state.broker is not None:
+                app.state.broker.close()
             pool.close()
 
     app = FastAPI(openapi_url=None, lifespan=lifespan, redirect_slashes=False)
@@ -117,18 +128,23 @@ def create_app(*, writes=False):
                 request.state.raw = await receive_post(request)
             host = request.headers.get('host', '')
             origin = request.headers.get('origin')
-            if (not re.fullmatch(r'(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?', host)
+            if (len(request.headers.getlist('host')) != 1 or len(request.headers.getlist('origin')) > 1
+                    or not re.fullmatch(r'(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?', host)
                     or (origin is not None and origin != 'http://' + host)):
                 raise Problem(403, 'FORBIDDEN')
             if len(request.scope['query_string']) > 2048:
                 raise Problem()
             if request.url.path.startswith('/api/'):
-                tokens = request.headers.getlist('authorization')
-                subject = demo_subject(tokens[0] if len(tokens) == 1 else None)
-                if subject is None:
-                    raise Problem(401, 'UNAUTHENTICATED')
-                request.state.subject = subject
                 request.state.params = unique(request.query_params.multi_items())
+                if pilot:
+                    request.state.subject = pilot_api.identify(request, app.state.broker)
+                elif request.url.path.startswith(pilot_api.PREFIX):
+                    raise Problem(404, 'NOT_FOUND')
+                else:
+                    tokens = request.headers.getlist('authorization')
+                    request.state.subject = demo_subject(tokens[0] if len(tokens) == 1 else None)
+                    if request.state.subject is None:
+                        raise Problem(401, 'UNAUTHENTICATED')
             response = await call_next(request)
         except (Problem, workflow.ChangeError) as exc:
             response = fault(request, exc.status, exc.code)
@@ -152,11 +168,14 @@ def create_app(*, writes=False):
 
     @app.get('/')
     async def portal():
+        if pilot:
+            html = (PORTAL / 'live.html').read_text(encoding='utf-8')
+            return HTMLResponse(html.replace('<body>', '<body data-pilot="core">', 1))
         return FileResponse(PORTAL / 'live.html')
 
     @app.get('/{asset}')
     async def asset(asset: str):
-        if asset not in ('live.js', 'live.css', 'access.js', 'access.css'):
+        if asset not in ('live.js', 'live.css', 'access.js', 'access.css') and not (pilot and asset == 'pilot.js'):
             raise Problem(404, 'NOT_FOUND')
         return FileResponse(PORTAL / asset)
 
@@ -167,6 +186,16 @@ def create_app(*, writes=False):
                 # Row-share policy lock and inventory read live in this same snapshot.
                 db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
             actor = resolve(db, request.state.subject, edit=mutate and action == 'manage_access')
+            if pilot:
+                from auth.pilot import restrict
+                broker = app.state.broker
+                token = request.headers['authorization']
+                if actor is None:
+                    broker.revoke(token)
+                elif broker.subject(token) != actor.subject:
+                    raise Problem(401, 'UNAUTHENTICATED')
+                else:
+                    actor = restrict(actor)
             if actor is None:
                 raise Problem(401, 'UNAUTHENTICATED')
             request.state.revision = actor.revision
@@ -179,6 +208,8 @@ def create_app(*, writes=False):
             if not query and request.state.params:
                 raise Problem()
             yield db, actor
+            if pilot and broker.subject(token) != actor.subject:
+                raise Problem(401, 'UNAUTHENTICATED')
 
     @app.get('/api/v2/session')
     def session(request: Request):
@@ -220,6 +251,25 @@ def create_app(*, writes=False):
     def rollups(request: Request):
         return read(request, 'read', inventory.rollups)
 
+    if pilot:
+        @app.post('/api/v2/pilot/ticket')
+        @app.post('/api/v2/pilot/exchange')
+        def login(request: Request):
+            result = pilot_api.exchange(app.state.broker, body(request), issue=request.url.path.endswith('/ticket'))
+            return JSONResponse(dict(as_of=now(), **result))
+
+        @app.post('/api/v2/pilot/logout')
+        def logout(request: Request):
+            if body(request):
+                raise Problem()
+            if not app.state.broker.revoke(request.headers['authorization']):
+                raise Problem(401, 'UNAUTHENTICATED')
+            return JSONResponse(dict(as_of=now(), revoked=True))
+
+        @app.get('/api/v2/pilot/status')
+        def pilot_status(request: Request):
+            return read(request, 'read', pilot_api.status, cursors)
+
     @app.post('/api/v2/changes/preview')
     def preview(request: Request):
         with authorized(request, 'request') as (db, actor):
@@ -256,9 +306,11 @@ def main():
     import uvicorn
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=18766)
-    parser.add_argument('--enable-writes', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--enable-writes', action='store_true')
+    mode.add_argument('--pilot', choices=('soc', 'security'))
     args = parser.parse_args()
-    uvicorn.run(create_app(writes=args.enable_writes), host='127.0.0.1', port=args.port,
+    uvicorn.run(create_app(writes=args.enable_writes, pilot=args.pilot), host='127.0.0.1', port=args.port,
                 access_log=False, proxy_headers=False, ws='none')
 
 

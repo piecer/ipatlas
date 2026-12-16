@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 IMAGE = 'postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67'
 MIGRATIONS = ('db/001_init.sql', 'commands/002_assign.sql', 'db/003_history.sql',
               'db/004_observation.sql', 'db/005_read.sql', 'db/006_projections.sql',
-              'db/007_changes.sql', 'db/008_access.sql')
+              'db/007_changes.sql', 'db/008_access.sql', 'db/009_feed.sql')
 
 
 def docker(*args):
@@ -99,7 +99,8 @@ def check(config, browser):
 
 
 def demo_server(config, args):
-    flags = ['--enable-writes'] if args.enable_writes else []
+    pilot = args.mode == 'pilot'
+    flags = ['--pilot', args.subject] if pilot else (['--enable-writes'] if args.enable_writes else [])
     command = [sys.executable, '-m', 'api.live', '--port', str(args.port), *flags]
     with subprocess.Popen(command, cwd=ROOT, env=environment(config)) as server:
         try:
@@ -107,7 +108,10 @@ def demo_server(config, args):
                 try:
                     server.wait(timeout=30)
                 except subprocess.TimeoutExpired:
-                    run(config, sys.executable, '-m', 'ops.simulation')
+                    if pilot:
+                        run(config, sys.executable, '-m', 'ops.pilot', 'sync' if args.outage else 'pulse')
+                    else:
+                        run(config, sys.executable, '-m', 'ops.simulation')
             if server.returncode:
                 raise SystemExit(server.returncode)
         finally:
@@ -119,6 +123,18 @@ def demo_server(config, args):
                     server.kill()
 
 
+def pilot_profile(config, args):
+    with tempfile.TemporaryDirectory(prefix='atlas-feed-') as directory:
+        env = {**config, 'IPATLAS_PILOT_FEED': str(Path(directory) / 'source.sqlite')}
+        mode = 'init' if args.check else ('outage' if args.outage else 'demo')
+        run(env, sys.executable, '-m', 'ops.pilot', mode)
+        if not args.check:
+            return demo_server(env, args)
+        run({**env, 'IPATLAS_PILOT_TEST': 'yes'}, sys.executable, '-m', 'unittest', '-v', 'tests.test_pilot_profile')
+        if args.browser:
+            run(env, sys.executable, '-m', 'tests.pilot_browser')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='mode', required=True)
@@ -126,16 +142,27 @@ def main():
     demo.add_argument('--port', type=int, default=18766)
     demo.add_argument('--enable-writes', action='store_true')
     demo.add_argument('--integrated', action='store_true', help='Run the four-VRF file-backed synthetic profile')
+    pilot = sub.add_parser('pilot', help='S2 read-only core pilot with synthetic SSO')
+    pilot.add_argument('--port', type=int, default=18767)
+    pilot.add_argument('--subject', choices=('soc', 'security'), default='soc')
+    pilot.add_argument('--outage', action='store_true', help='Keep the pilot source offline')
+    pilot.add_argument('--check', action='store_true', help='Exercise the outage and delayed recovery, then exit')
+    pilot.add_argument('--browser', action='store_true', help='Check both SSO identities in Chromium with --check')
     sub.add_parser('check').add_argument('--browser', action='store_true')
     sub.add_parser('integrate', help='Verify the four-VRF synthetic profile').add_argument('--browser', action='store_true')
     args = parser.parse_args()
     if not __debug__ or os.environ.get('PYTHONOPTIMIZE'):
         parser.error('Do not disable Python assertions')
-    if args.mode == 'demo':
+    if args.mode == 'pilot' and (args.browser and not args.check or args.outage and args.check):
+        parser.error('use --browser only with --check, --outage only without --check')
+    serving = args.mode == 'demo' or (args.mode == 'pilot' and not args.check)
+    if serving:
         signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         with private_postgres() as config:
             install(config)
+            if args.mode == 'pilot':
+                return pilot_profile(config, args)
             if args.mode == 'integrate' or (args.mode == 'demo' and args.integrated):
                 run(config, sys.executable, '-m', 'ops.mixed')
             else:
@@ -155,7 +182,7 @@ def main():
             else:
                 demo_server(config, args)
     except KeyboardInterrupt:
-        if args.mode != 'demo':
+        if not serving:
             raise
 
 

@@ -29,6 +29,12 @@ python -m ops.local integrate --browser
 
 `check`는 기본 프로필의 회귀·계약·경합 시험이다. `integrate`는 별도 폐기용 DB에 CSV·JSONL을 반입하고 장애 중 승인 차단, 복구·재승인, 역할별 전수 대조, 1·10·50명 단기 혼합 조회와 논리 복원을 검증한다. `--browser`를 추가하면 각각 실제 Chromium 화면도 확인한다. [구현 범위·제한](docs/Implementation.md) · [포털 안내](portal/live.md) · [OpenAPI v2](contracts/openapi-v2.yaml) · [CSV](importers/README.md) · [관측](connectors/README.md) · [집계](projections/README.md) · [부하 시험](benchmark/v2.md)
 
+## S2 · 단일 VRF 읽기 시범
+
+`python -m ops.local pilot` 실행 후 [시범 포털](http://127.0.0.1:18767/)에서 **시험 SSO로 연결**한다. `core`의 `10.10.10.0/24`에 대해 조직도, 수집 공백, 기존 원장과의 차이를 확인할 수 있다. 사용자 선택과 변경 API는 열리지 않는다. 서버 시작 시 `--subject security`를 추가하면 보안팀 조회로 제한하며, `--outage`는 관측 원천의 장애 상태를 유지한다.
+
+`python -m ops.local pilot --check --browser`로 조직 개편, 장애 후 재생과 실제 두 사용자 화면을 검증한다. [S2 설명 및 한계](docs/S2-Pilot.md). 운영 계정·SSO 공급자나 실제 네트워크 장비를 연결하지 않는 합성 시험이다.
+
 ## 그룹 권한 관리
 
 `demo --integrated --enable-writes` 실행 후 상단 **체험 사용자 → 권한 관리자**로 전환한다. 일반 대역 관리자와 권한 관리자는 별개다. 그룹을 만들고 VRF·CIDR·담당 부서·기능을 지정한 뒤 사용자를 하나 이상의 그룹에 배정한다. 일반 사용자의 **내 권한**에서는 직접 소속과 상속 출처를 구분하고 기능별로 필터링할 수 있다. [정책과 검증 시나리오](docs/Group-Access.md)

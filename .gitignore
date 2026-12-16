@@ -3,6 +3,7 @@ __pycache__/
 .venv/
 .env
 *.csv
+!/importers/pilot-org.csv
 *.log
 *.dump
 node_modules/
