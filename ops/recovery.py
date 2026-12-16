@@ -61,6 +61,7 @@ TABLES = (
     'command_receipt', 'address_lifecycle', 'department_history', 'policy_history', 'import_quarantine',
     'observation_scope', 'observation_event', 'observation_quarantine', 'observation_legacy',
     'coverage_interval', 'rollup_head', 'rollup', 'change_request',
+    'access_state', 'access_user', 'access_group', 'access_member', 'access_grant', 'access_audit',
 )
 
 # The demo is small. Sort full JSON rows bytewise, preserving duplicates and

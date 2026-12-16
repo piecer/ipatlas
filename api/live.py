@@ -5,7 +5,7 @@ import json
 import logging
 import os
 import re
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -14,13 +14,15 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from psycopg import Error as DatabaseError
+from psycopg.errors import SerializationFailure
 from psycopg_pool import ConnectionPool, PoolTimeout, TooManyRequests
 from starlette.exceptions import HTTPException
 
 import workflow
-from auth import authenticate
+from auth import demo_subject
+from auth.policy import resolve
 
-from . import inventory
+from . import access, inventory
 from .inputs import Cursors, Problem
 
 PORTAL = Path(__file__).resolve().parents[1] / 'portal'
@@ -58,12 +60,16 @@ async def receive_post(request):
     return buf
 
 
-def body(request):
+def body(request, *, policy=False):
     if request.headers.get('content-type', '').partition(';')[0].lower() != 'application/json':
         raise Problem()
     try:
         data = json.loads(request.state.raw.decode(), object_pairs_hook=unique)
-        if not isinstance(data, dict) or any(type(v) not in (str, int) for v in data.values()):
+        if not isinstance(data, dict):
+            raise Problem()
+        if policy:  # The operation-specific schema also accepts booleans, nulls and lists.
+            return data
+        if any(type(v) not in (str, int) for v in data.values()):
             raise Problem()
         for value in (*data.keys(), *data.values()):
             if isinstance(value, str) and ('\x00' in value or len(value.encode()) > 4096):
@@ -118,10 +124,10 @@ def create_app(*, writes=False):
                 raise Problem()
             if request.url.path.startswith('/api/'):
                 tokens = request.headers.getlist('authorization')
-                actor = authenticate(tokens[0] if len(tokens) == 1 else None, integrated=app.state.integrated)
-                if actor is None:
+                subject = demo_subject(tokens[0] if len(tokens) == 1 else None)
+                if subject is None:
                     raise Problem(401, 'UNAUTHENTICATED')
-                request.state.actor = actor
+                request.state.subject = subject
                 request.state.params = unique(request.query_params.multi_items())
             response = await call_next(request)
         except (Problem, workflow.ChangeError) as exc:
@@ -140,6 +146,8 @@ def create_app(*, writes=False):
                                                             "frame-ancestors 'none'; base-uri 'none'; object-src 'none'"})
         if response.status_code == 401:
             response.headers['WWW-Authenticate'] = 'Bearer'
+        if hasattr(request.state, 'revision'):
+            response.headers['X-Access-Revision'] = str(request.state.revision)
         return response
 
     @app.get('/')
@@ -148,28 +156,57 @@ def create_app(*, writes=False):
 
     @app.get('/{asset}')
     async def asset(asset: str):
-        if asset not in ('live.js', 'live.css'):
+        if asset not in ('live.js', 'live.css', 'access.js', 'access.css'):
             raise Problem(404, 'NOT_FOUND')
         return FileResponse(PORTAL / asset)
 
+    @contextmanager
+    def authorized(request, action=None, *, mutate=False, query=False):
+        with pool.connection() as db:
+            if query:
+                # Row-share policy lock and inventory read live in this same snapshot.
+                db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+            actor = resolve(db, request.state.subject, edit=mutate and action == 'manage_access')
+            if actor is None:
+                raise Problem(401, 'UNAUTHENTICATED')
+            request.state.revision = actor.revision
+            if (action and action not in actor.actions) or (mutate and not writes):
+                raise Problem(403, 'FORBIDDEN')
+            if mutate and action != 'manage_access':
+                expected = request.headers.getlist('x-access-revision')
+                if expected and expected != [str(actor.revision)]:
+                    raise Problem(409, 'POLICY_STALE')
+            if not query and request.state.params:
+                raise Problem()
+            yield db, actor
+
     @app.get('/api/v2/session')
-    async def session(request: Request):
-        if request.state.params:
-            raise Problem()
-        actor = request.state.actor
-        info = {'as_of': now(), 'subject': actor.subject, 'actions': sorted(actor.actions),
-                'vrfs': sorted(actor.vrfs), 'write_enabled': writes}
-        if app.state.integrated and 'edge' in actor.vrfs:
-            info['integrated'] = True
-        return info
+    def session(request: Request):
+        with authorized(request) as (_, actor):
+            return JSONResponse(access.session(actor, writes, app.state.integrated, now()))
+
+    @app.get('/api/v2/access')
+    def directory(request: Request):
+        with authorized(request, 'manage_access') as (db, _):
+            return JSONResponse(access.catalog(db, writes))
+
+    @app.post('/api/v2/access')
+    def edit_directory(request: Request):
+        with authorized(request, 'manage_access', mutate=True) as (db, actor):
+            data = access.update(db, actor, body(request, policy=True), request.state.request_id)
+            request.state.revision = data['revision']
+            return JSONResponse(data)
 
     def read(request, action, operation, *args):
-        actor = request.state.actor
-        if action not in actor.actions:
-            raise Problem(403, 'FORBIDDEN')
-        with pool.connection() as db:
-            db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
-            return JSONResponse(operation(db, actor, request.state.params, *args))
+        # A writer can commit while the REPEATABLE READ snapshot waits for
+        # access_state. Retry the entire read once, including identity lookup.
+        for attempt in range(2):
+            try:
+                with authorized(request, action, query=True) as (db, actor):
+                    return JSONResponse(operation(db, actor, request.state.params, *args))
+            except SerializationFailure:
+                if attempt:
+                    raise
 
     @app.get('/api/v2/addresses')
     def addresses(request: Request):
@@ -183,44 +220,34 @@ def create_app(*, writes=False):
     def rollups(request: Request):
         return read(request, 'read', inventory.rollups)
 
-    def change(request, operation, *args):
-        if request.state.params:
-            raise Problem()
-        with pool.connection() as db:
-            result = operation(db, request.state.actor, *args)
-            return JSONResponse(result, 202 if operation is workflow.submit else 200)
-
-    def admit(request, action, *, mutate=False):
-        if action not in request.state.actor.actions or (mutate and not writes):
-            raise Problem(403, 'FORBIDDEN')
-
     @app.post('/api/v2/changes/preview')
     def preview(request: Request):
-        admit(request, 'request')
-        return change(request, workflow.preview, body(request))
+        with authorized(request, 'request') as (db, actor):
+            return JSONResponse(workflow.preview(db, actor, body(request)))
 
     @app.post('/api/v2/changes')
     def submit(request: Request):
-        admit(request, 'request', mutate=True)
-        keys = request.headers.getlist('idempotency-key')
-        if len(keys) != 1 or not UUID_PATTERN.fullmatch(keys[0]):
-            raise Problem()
-        return change(request, workflow.submit, body(request), keys[0])
+        with authorized(request, 'request', mutate=True) as (db, actor):
+            keys = request.headers.getlist('idempotency-key')
+            if len(keys) != 1 or not UUID_PATTERN.fullmatch(keys[0]):
+                raise Problem()
+            return JSONResponse(workflow.submit(db, actor, body(request), keys[0]), 202)
 
     @app.get('/api/v2/changes/{change_id}')
     def review(request: Request, change_id: str):
-        if not UUID_PATTERN.fullmatch(change_id):
-            raise Problem()
-        return change(request, workflow.get_change, change_id)
+        with authorized(request) as (db, actor):
+            if not UUID_PATTERN.fullmatch(change_id):
+                raise Problem()
+            return JSONResponse(workflow.get_change(db, actor, change_id))
 
     @app.post('/api/v2/changes/{change_id}/approve')
     def approve(request: Request, change_id: str):
-        admit(request, 'approve', mutate=True)
-        data = body(request)
-        if (not UUID_PATTERN.fullmatch(change_id) or data.keys() != {'diff_hash'}
-                or not isinstance(data['diff_hash'], str)):
-            raise Problem()
-        return change(request, workflow.approve, change_id, data['diff_hash'])
+        with authorized(request, 'approve', mutate=True) as (db, actor):
+            data = body(request)
+            if (not UUID_PATTERN.fullmatch(change_id) or data.keys() != {'diff_hash'}
+                    or not isinstance(data['diff_hash'], str)):
+                raise Problem()
+            return JSONResponse(workflow.approve(db, actor, change_id, data['diff_hash']))
 
     return app
 

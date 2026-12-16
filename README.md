@@ -29,6 +29,12 @@ python -m ops.local integrate --browser
 
 `check`는 기본 프로필의 회귀·계약·경합 시험이다. `integrate`는 별도 폐기용 DB에 CSV·JSONL을 반입하고 장애 중 승인 차단, 복구·재승인, 역할별 전수 대조, 1·10·50명 단기 혼합 조회와 논리 복원을 검증한다. `--browser`를 추가하면 각각 실제 Chromium 화면도 확인한다. [구현 범위·제한](docs/Implementation.md) · [포털 안내](portal/live.md) · [OpenAPI v2](contracts/openapi-v2.yaml) · [CSV](importers/README.md) · [관측](connectors/README.md) · [집계](projections/README.md) · [부하 시험](benchmark/v2.md)
 
+## 그룹 권한 관리
+
+`demo --integrated --enable-writes` 실행 후 상단 **체험 사용자 → 권한 관리자**로 전환한다. 일반 대역 관리자와 권한 관리자는 별개다. 그룹을 만들고 VRF·CIDR·담당 부서·기능을 지정한 뒤 사용자를 하나 이상의 그룹에 배정한다. 일반 사용자의 **내 권한**에서는 직접 소속과 상속 출처를 구분하고 기능별로 필터링할 수 있다. [정책과 검증 시나리오](docs/Group-Access.md)
+
+권한과 감사 이력은 해당 시연 DB에만 남는다. 종료 후 다시 실행하면 초기 상태다. 합성 사용자 전환은 실제 로그인이나 SSO가 아니며 권한 관리자도 누구나 선택할 수 있다. 실제 데이터 또는 공용 서버에서 사용하지 않는다.
+
 ## v1 고정 샘플 실행
 
 Python 3.11 이상에서 저장소를 내려받아 실행한다. 기본 포털은 표준 라이브러리만 사용한다.

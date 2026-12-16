@@ -49,7 +49,7 @@ class Fixture:
     def __call__(self, route):
         request = route.request
         url = urlsplit(request.url)
-        if url.path in ("/", "/live.css", "/live.js"):
+        if url.path in ("/", "/live.css", "/live.js", "/access.css", "/access.js"):
             asset = ASSETS / (url.path[1:] or "live.html")
             if asset.is_file():
                 return route.fulfill(path=asset)

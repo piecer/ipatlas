@@ -25,6 +25,43 @@ paths:
         '422': {$ref: '#/components/responses/InvalidInput'}
         '429': {$ref: '#/components/responses/RateLimited'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v2/access:
+    get:
+      operationId: getAccess
+      summary: 사용자·그룹·권한 및 최근 변경 이력 조회
+      description: |
+        manage_access는 보호 그룹 access-admin에 단독 소속된 access 사용자 전용이다.
+        일반 그룹은 상위 그룹의 권한을 가산 방식으로 상속한다.
+      responses:
+        '200': {$ref: '#/components/responses/Access'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    post:
+      operationId: updateAccess
+      summary: 권한 관리 변경 한 건 적용 후 최신 상태 조회
+      description: |
+        manage_access 권한과 쓰기 활성화가 필요하다. 조회한 revision이 다르면 409로 거절한다.
+        서버는 그룹 참조와 순환 여부, 최대 8단계의 상속 깊이, VRF와 부서 등록 여부를 검사한다.
+        access 사용자와 access-admin 그룹은 변경할 수 없다. 보호 그룹은 소속·상위 그룹이나 권한 부여 대상으로 선택할 수 없다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AccessMutation'}
+      responses:
+        '200': {$ref: '#/components/responses/Access'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /api/v2/addresses:
     get:
       operationId: listAddresses
@@ -159,6 +196,7 @@ paths:
       summary: 변경 신청 및 승인 대기
       description: 쓰기 활성화가 필요하다. 같은 요청자가 같은 키로 재시도할 때 본문이 다르면 충돌이다.
       parameters:
+        - {$ref: '#/components/parameters/accessRevision'}
         - name: Idempotency-Key
           in: header
           required: true
@@ -205,6 +243,7 @@ paths:
       description: 쓰기 활성화가 필요하다. 자기 승인을 금지하며 만료·권한·버전·관측 상태를 재검증한다.
       parameters:
         - {$ref: '#/components/parameters/changeId'}
+        - {$ref: '#/components/parameters/accessRevision'}
       requestBody:
         required: true
         content:
@@ -226,6 +265,11 @@ paths:
         '503': {$ref: '#/components/responses/Unavailable'}
 components:
   parameters:
+    accessRevision:
+      name: X-Access-Revision
+      in: header
+      description: 화면이 확인한 권한 정책 버전. 지정 시 현재 버전과 다르면 409로 거절한다. 인가 근거로 사용하지 않는다.
+      schema: {$ref: '#/components/schemas/AccessRevision'}
     vrf: {name: vrf, in: query, required: true, schema: {type: string}}
     changeId: {name: id, in: path, required: true, schema: {type: string, format: uuid}}
     department_code:
@@ -236,6 +280,11 @@ components:
   securitySchemes:
     bearerAuth: {type: http, scheme: bearer}
   responses:
+    Access:
+      description: 권한 설정의 현재 버전과 최근 변경 최대 20건
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/AccessState'}
     Change:
       description: 변경안과 영향 주소 수. 미리보기는 change_id가 없고 적용 전에는 audit_id가 없다.
       content:
@@ -553,6 +602,147 @@ components:
     NotFound:
       $ref: '#/components/schemas/Error'
       properties: {code: {const: NOT_FOUND}}
+    AccessReason: {type: string, minLength: 1, maxLength: 200}
+    AccessParent:
+      anyOf:
+        - {$ref: '#/components/schemas/AssignableGroupId'}
+        - {type: 'null'}
+    AccessMemberships:
+      description: 직접 소속된 일반 그룹. 소속이 없으면 빈 배열이다.
+      type: array
+      maxItems: 8
+      uniqueItems: true
+      items: {$ref: '#/components/schemas/AssignableGroupId'}
+    AccessMutation:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [op, revision, reason, id, name, parent_id]
+          properties:
+            op: {enum: [create_group, update_group]}
+            revision: {$ref: '#/components/schemas/AccessRevision'}
+            reason: {$ref: '#/components/schemas/AccessReason'}
+            id: {$ref: '#/components/schemas/AssignableGroupId'}
+            name: {$ref: '#/components/schemas/AccessName'}
+            parent_id: {$ref: '#/components/schemas/AccessParent'}
+        - type: object
+          additionalProperties: false
+          required: [op, revision, reason, id]
+          properties:
+            op: {const: delete_group}
+            revision: {$ref: '#/components/schemas/AccessRevision'}
+            reason: {$ref: '#/components/schemas/AccessReason'}
+            id: {$ref: '#/components/schemas/AssignableGroupId'}
+        - type: object
+          additionalProperties: false
+          required: [op, revision, reason, subject, name, enabled, groups]
+          properties:
+            op: {enum: [create_user, update_user]}
+            revision: {$ref: '#/components/schemas/AccessRevision'}
+            reason: {$ref: '#/components/schemas/AccessReason'}
+            subject: {$ref: '#/components/schemas/AccessId', not: {const: access}}
+            name: {$ref: '#/components/schemas/AccessName'}
+            enabled: {type: boolean}
+            groups: {$ref: '#/components/schemas/AccessMemberships'}
+        - type: object
+          additionalProperties: false
+          required: [op, revision, reason, group_id, vrf, cidr, department_code, actions]
+          properties:
+            op: {const: add_grant}
+            revision: {$ref: '#/components/schemas/AccessRevision'}
+            reason: {$ref: '#/components/schemas/AccessReason'}
+            group_id: {$ref: '#/components/schemas/AssignableGroupId'}
+            vrf: {type: string, minLength: 1}
+            cidr: {$ref: '#/components/schemas/GrantCIDR'}
+            department_code: {$ref: '#/components/schemas/GrantDepartment'}
+            actions: {$ref: '#/components/schemas/GrantActions'}
+        - type: object
+          additionalProperties: false
+          required: [op, revision, reason, id]
+          properties:
+            op: {const: revoke_grant}
+            revision: {$ref: '#/components/schemas/AccessRevision'}
+            reason: {$ref: '#/components/schemas/AccessReason'}
+            id: {type: integer, minimum: 1}
+    AccessState:
+      type: object
+      additionalProperties: false
+      required: [as_of, revision, write_enabled, groups, users, grants, vrfs, departments, audit]
+      properties:
+        as_of: {$ref: '#/components/schemas/UTC'}
+        revision: {$ref: '#/components/schemas/AccessRevision'}
+        write_enabled: {type: boolean}
+        groups:
+          type: array
+          maxItems: 64
+          items: {$ref: '#/components/schemas/AccessGroup'}
+        users:
+          type: array
+          maxItems: 128
+          items: {$ref: '#/components/schemas/AccessUser'}
+        grants:
+          type: array
+          maxItems: 128
+          items: {$ref: '#/components/schemas/AccessGrant'}
+        vrfs: {type: array, items: {type: string, minLength: 1}}
+        departments:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [code, name]
+            properties:
+              code: {type: string, minLength: 1}
+              name: {$ref: '#/components/schemas/AccessName'}
+        audit:
+          type: array
+          maxItems: 20
+          items:
+            type: object
+            additionalProperties: false
+            required: [revision, actor, op, reason, at, target]
+            properties:
+              revision: {$ref: '#/components/schemas/AccessRevision'}
+              actor: {type: string}
+              op: {type: string}
+              reason: {$ref: '#/components/schemas/AccessReason'}
+              at: {$ref: '#/components/schemas/UTC'}
+              target: {type: string}
+    AccessGroup:
+      type: object
+      additionalProperties: false
+      required: [id, name, parent_id, protected]
+      properties:
+        id: {$ref: '#/components/schemas/AccessId'}
+        name: {$ref: '#/components/schemas/AccessName'}
+        parent_id: {$ref: '#/components/schemas/AccessParent'}
+        protected: {type: boolean}
+      if: {properties: {id: {const: access-admin}}}
+      then: {properties: {protected: {const: true}, parent_id: {type: 'null'}}}
+      else: {properties: {protected: {const: false}}}
+    AccessUser:
+      type: object
+      additionalProperties: false
+      required: [subject, name, enabled, groups]
+      properties:
+        subject: {$ref: '#/components/schemas/AccessId'}
+        name: {$ref: '#/components/schemas/AccessName'}
+        enabled: {type: boolean}
+        groups: {type: array}
+      if: {properties: {subject: {const: access}}}
+      then: {properties: {enabled: {const: true}, groups: {const: [access-admin]}}}
+      else: {properties: {groups: {$ref: '#/components/schemas/AccessMemberships'}}}
+    AccessGrant:
+      type: object
+      additionalProperties: false
+      required: [id, group_id, vrf, cidr, department_code, actions]
+      properties:
+        id: {type: integer, minimum: 1}
+        group_id: {$ref: '#/components/schemas/AssignableGroupId'}
+        vrf: {type: string, minLength: 1}
+        cidr: {$ref: '#/components/schemas/GrantCIDR'}
+        department_code: {$ref: '#/components/schemas/GrantDepartment'}
+        actions: {$ref: '#/components/schemas/GrantActions'}
     Session:
       type: object
       additionalProperties: false
@@ -564,3 +754,67 @@ components:
         vrfs: {type: array, items: {type: string}}
         write_enabled: {type: boolean}
         integrated: {const: true, description: '확장 합성 대역 탐색 가능. 기본 모드 및 제한 역할에서는 생략한다.'}
+        revision: {$ref: '#/components/schemas/AccessRevision'}
+        name: {$ref: '#/components/schemas/AccessName'}
+        groups:
+          type: array
+          maxItems: 8
+          uniqueItems: true
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, name]
+            properties:
+              id: {$ref: '#/components/schemas/AccessId'}
+              name: {$ref: '#/components/schemas/AccessName'}
+        grants:
+          type: array
+          maxItems: 128
+          items:
+            type: object
+            additionalProperties: false
+            required: [group_id, group_name, vrf, cidr, department_code, actions]
+            properties:
+              group_id: {$ref: '#/components/schemas/AssignableGroupId'}
+              group_name: {$ref: '#/components/schemas/AccessName'}
+              vrf: {type: string, minLength: 1}
+              cidr: {$ref: '#/components/schemas/GrantCIDR'}
+              department_code: {$ref: '#/components/schemas/GrantDepartment'}
+              actions: {$ref: '#/components/schemas/GrantActions'}
+      if: {properties: {subject: {const: access}}}
+      then:
+        properties:
+          groups:
+            minItems: 1
+            maxItems: 1
+            items: {properties: {id: {const: access-admin}}}
+          grants: {maxItems: 0}
+      else:
+        properties:
+          groups:
+            items: {properties: {id: {$ref: '#/components/schemas/AssignableGroupId'}}}
+    AccessRevision: {type: integer, minimum: 1, maximum: 9007199254740991}
+    AccessName: {type: string, minLength: 1, maxLength: 60}
+    AccessId:
+      type: string
+      pattern: '^[a-z][a-z0-9_-]{0,31}$'
+      not: {pattern: '\n'}  # 일부 정규식 엔진에서 $는 마지막 개행 앞에도 일치한다.
+    AssignableGroupId:
+      $ref: '#/components/schemas/AccessId'
+      not: {const: access-admin}
+    GrantCIDR:
+      type: string
+      format: ipv4-cidr
+      pattern: '^10\.10\.[0-9]{1,3}\.[0-9]{1,3}/(1[6-9]|2[0-9]|3[0-2])$'
+      description: 10.10.0.0/16 안에서 네트워크 경계에 정렬된 IPv4 /16~32
+    GrantDepartment:
+      type: [string, 'null']
+      minLength: 1
+      description: null이면 모든 부서에 적용한다.
+    GrantActions:
+      type: array
+      description: read는 필수이며 통계 조회를 포함한다. 관리 권한은 부여할 수 없다.
+      minItems: 1
+      uniqueItems: true
+      items: {type: string, enum: [read, history, request, approve]}
+      contains: {const: read}

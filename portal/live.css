@@ -44,6 +44,15 @@ h1 { padding-left: 20px; border-left: 1px solid #47627a; font-weight: 500; }
 #review:hover { background: #285276; }
 .demo { padding: 3px 9px; border-radius: 4px; font-size: 12px; background: #184d51; color: #a6f4e1; }
 .toolbar { padding: 19px 0 12px; }
+.account select { max-width: min(40vw, 240px); }
+#my-access { margin-top: 14px; color: var(--dim); font-size: 13px; overflow-wrap: anywhere; }
+#my-access summary { font-weight: 600; color: var(--blue); }
+#my-access[open] { padding: 12px 15px; background: white; border: 1px solid var(--line); border-radius: 10px; }
+#my-access .head { margin: 12px 0; }
+#access-rules { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,300px),1fr)); gap: 8px; }
+#access-rules article { padding: 10px; background: var(--pale); border-radius: 7px; }
+#access-rules button { color: var(--blue); display: block; margin: 6px 0; white-space: normal; overflow-wrap: anywhere; }
+#access-rules b { color: var(--ink); }
 #find { width: min(410px, 38%); flex-wrap: nowrap; gap: 6px; }
 #query { flex: 1; font-size: 15px; }
 #find button { padding-inline: 21px; }

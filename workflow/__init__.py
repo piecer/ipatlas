@@ -111,6 +111,12 @@ def approve(db, actor, change_id, diff_hash):
             current = snapshot(db, actor, "approve", payload, original)
             at = current.at
             require(at < change["expires_at"], 409, "APPROVAL_EXPIRED")
+            requester = actor.lookup(db, change['requester'])
+            require(requester is not None, 409, 'REQUESTER_REVOKED')
+            try:
+                authorize(requester, 'request', payload, current.block, set(original) | current.departments)
+            except ChangeError as exc:
+                raise ChangeError(409, 'REQUESTER_REVOKED') from exc
             proposed = plan(db, change["requester"], payload, current)
             require(proposed["diff_hash"] == diff_hash, 409, "DIFF_MISMATCH")
             audit_id = apply(db, change, actor, current)

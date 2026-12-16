@@ -1,4 +1,6 @@
 // Local synthetic demo only. The API, not the controls, enforces access.
+import {mountAccess} from './access.js';
+
 const $ = id => document.getElementById(id);
 const allocation = {ASSIGNED: '할당', RESERVED: '예약', BLOCKED: '할당 제외', FREE: '미할당'};
 const activity = {SEEN: '관측', QUIET: '미관측', UNKNOWN: '판정 불가'};
@@ -10,16 +12,23 @@ const reasons = {
   POLICY_SEEN: '예약·제외 주소에서 관측 · 정책과 작업 일정을 확인하세요.',
 };
 const labels = {
-  401: '인증이 필요합니다. 역할을 다시 선택하세요.', 403: '이 기능을 사용할 권한이 없습니다.',
+  401: '사용자를 확인할 수 없습니다. 활성 사용자를 다시 선택하세요.', 403: '이 기능을 사용할 권한이 없습니다.',
   404: '조회할 수 없는 대상입니다.', 409: '정보가 변경됐거나 충돌했습니다. 새로고침 후 다시 확인하세요.',
   422: '입력한 값과 범위를 확인하세요.', 429: '요청이 많습니다. 잠시 후 다시 시도하세요.',
   503: '서비스를 사용할 수 없습니다. 잠시 후 다시 시도하세요.',
   HISTORY_INCOMPLETE: '이력 불완전 · 해당 시점의 상태를 확인할 수 없습니다.',
+  POLICY_STALE: '다른 변경이 먼저 저장됐습니다. 최신 권한을 다시 불러오세요.',
+  POLICY_LIMIT: '정책의 등록 한도에 도달했습니다.',
+  GROUP_IN_USE: '하위 그룹·소속 사용자·직접 권한이 남아 있는 그룹은 삭제할 수 없습니다.',
+  ALREADY_EXISTS: '동일한 ID 또는 권한이 이미 등록되어 있습니다.',
+  NO_CHANGE: '기존 설정과 같습니다. 변경할 항목을 확인하세요.',
+  REQUESTER_REVOKED: '신청자의 현재 권한으로는 적용할 수 없습니다. 새로 신청하세요.',
 };
 const noFilter = {department_code: '', allocation: '', activity: ''};
 const initial = {vrf: 'core', cidr: '10.10.10.0/24', ip: '10.10.10.2', mode: 'allocation', as_of: '', group_by: '', ...noFilter};
 const state = {...initial};
 let session, actor = 'manager', rows = [];
+let unmountAccess, reconnectAfterPublish = false;
 const channels = new Map();
 const kstOffset = 9 * 3600 * 1000;
 const localTime = iso => new Date(Date.parse(iso) + kstOffset).toISOString().slice(0, 19);
@@ -50,13 +59,62 @@ function inside(ip, cidr) {
     octet(ip) < octet(net.ip) + 2 ** (32 - net.bits);
 }
 
+const rights = {read: '조회 · 통계', history: '이력', request: '신청', approve: '승인'};
+const numericIP = ip => ip.split('.').reduce((n, part) => n * 256 + Number(part), 0);
+function intersects(left, right) {
+  const a = network(left), b = network(right);
+  if (!a || !b) return false;
+  const size = 2 ** (32 - Math.min(a.bits, b.bits));
+  return Math.floor(numericIP(a.ip) / size) === Math.floor(numericIP(b.ip) / size);
+}
+
+function permits(action, row) {
+  if (!session?.grants) return allowed(action);
+  return session.grants.some(g => g.vrf === state.vrf && g.actions.includes(action) &&
+    intersects(g.cidr, row ? `${row.ip}/32` : state.cidr) &&
+    (!row || g.department_code === null || g.department_code === row.department_code));
+}
+
+function initialBlock(vrf, current) {
+  const rules = session?.grants?.filter(g => g.vrf === vrf && g.actions.includes('read'));
+  if (!rules?.length || rules.some(g => intersects(g.cidr, current))) return current;
+  const net = network(rules[0].cidr);
+  return net.bits < 24 ? rules[0].cidr : prefix(net.ip) + '0/24';
+}
+
+function myAccess() {
+  const el = $('my-access');
+  el.hidden = !session?.grants;
+  if (el.hidden) return;
+  const groups = session.groups.map(g => g.name).join(', ') || '소속 없음';
+  $('access-summary').textContent = `내 권한 · ${session.name} (${session.subject})  /  ${groups}  /  VRF ${session.vrfs.length}개`;
+  const filter = $('permission-filter').value;
+  const list = $('access-rules');
+  list.replaceChildren();
+  for (const g of session.grants) {
+    if (filter && !g.actions.includes(filter)) continue;
+    const source = session.groups.some(group => group.id === g.group_id) ? '소속' : '상속';
+    const card = node('article'), jump = node('button', `${g.vrf} · ${g.cidr}`);
+    jump.onclick = () => {
+      el.open = false;
+      navigate({...initial, vrf: g.vrf, cidr: g.cidr, ip: '', department_code: g.department_code ?? '',
+        group_by: network(g.cidr).bits < 24 ? 'block' : ''});
+    };
+    card.append(node('b', `${source} · ${g.group_name} (${g.group_id})`), jump,
+      node('p', `${g.department_code ?? '모든 부서'}  /  ${Object.keys(rights).filter(k => g.actions.includes(k)).map(k => rights[k]).join(' · ')}`));
+    list.append(card);
+  }
+  if (!list.childElementCount) list.append(node('p', '해당하는 권한이 없습니다.'));
+}
+$('permission-filter').onchange = myAccess;
+
 function save(push = false) {
   const query = '?' + new URLSearchParams(present(state));
   if (query !== location.search) history[push ? 'pushState' : 'replaceState'](null, '', query);
 }
 
 function restore() {
-  if (!session) return;
+  if (!allowed('read') || !session.vrfs.length) return;
   const params = new URLSearchParams(location.search);
   Object.assign(state, initial);
   for (const key of Object.keys(initial)) {
@@ -64,8 +122,9 @@ function restore() {
   }
   if (!session.vrfs.includes(state.vrf)) state.vrf = session.vrfs.includes('core') ? 'core' : session.vrfs[0];
   if (state.mode !== 'activity') state.mode = 'allocation';
-  if (!allowed('history')) state.as_of = '';
   if (!params.has('cidr') && validIP(state.ip)) state.cidr = prefix(state.ip) + '0/24';
+  if (!params.has('cidr') && !params.has('ip')) state.cidr = initialBlock(state.vrf, state.cidr);
+  if (!permits('history')) state.as_of = '';
   if (!validIP(state.ip) || !inside(state.ip, state.cidr)) state.ip = '';
   const net = network(state.cidr);
   if (!net || (state.as_of && !validTime(state.as_of)) ||
@@ -87,7 +146,7 @@ function showControls() {
   $('department').value = state.department_code;
   $('allocation').value = state.allocation;
   $('activity').value = state.activity;
-  $('time-filter').hidden = !allowed('history') || Boolean(state.group_by);
+  $('time-filter').hidden = !permits('history') || Boolean(state.group_by);
   $('activity').parentElement.hidden = $('allocation').parentElement.hidden = Boolean(state.group_by);
   $('up').hidden = Boolean(state.group_by);
   $('up').textContent = state.as_of ? '현재 /16 통계' : '/16 통계';
@@ -122,6 +181,22 @@ function cancel(channel) {
   channels.delete(channel);
 }
 
+// A directory edit may affect a different team. Keep the open form only when
+// the server confirms the same identity, capabilities and exact grant sources.
+async function samePermissions(owner, rev, previous) {
+  try {
+    const reply = await fetch('/api/v2/session', {headers: {Authorization: 'Bearer demo-' + actor},
+      signal: owner.signal, cache: 'no-store', redirect: 'error'});
+    if (!reply.ok) return false;
+    const current = await reply.json();
+    return String(current.revision) === rev && Array.isArray(current.grants) &&
+      ['subject', 'actions', 'vrfs', 'write_enabled', 'groups', 'grants'].every(key =>
+        JSON.stringify(previous[key]) === JSON.stringify(current[key]));
+  } catch {
+    return false;
+  }
+}
+
 // Retire superseded reads, including replies whose body has not settled yet.
 async function api(channel, path, params, done, onError, payload, key) {
   cancel(channel);
@@ -129,8 +204,10 @@ async function api(channel, path, params, done, onError, payload, key) {
   channels.set(channel, owner);
   const timeout = setTimeout(() => owner.abort(), 20000);
   let error = '응답을 확인하지 못했습니다. 연결 상태를 확인하고 다시 시도하세요.';
+  let code;
   try {
     const headers = {Authorization: 'Bearer demo-' + actor};
+    if (channel === 'publish' && session?.revision) headers['X-Access-Revision'] = String(session.revision);
     const options = {headers, signal: owner.signal, cache: 'no-store', redirect: 'error'};
     if (payload) {
       headers['Content-Type'] = 'application/json';
@@ -142,7 +219,20 @@ async function api(channel, path, params, done, onError, payload, key) {
     const response = await fetch(url, options);
     const body = await response.json();
     if (channels.get(channel) !== owner) return;
+    const rev = response.headers.get('X-Access-Revision');
+    if (session && channel !== 'access' && (response.status === 401 || (rev && rev !== String(session.revision)))) {
+      const previous = session;
+      const keep = response.status !== 401 && $('change').open && await samePermissions(owner, rev, previous);
+      if (channels.get(channel) !== owner) return;
+      if (!keep || session !== previous) {
+        if (publishing) reconnectAfterPublish = true;
+        else connect(true);
+        return;
+      }
+      session.revision = Number(rev);
+    }
     if (!response.ok) {
+      code = body.code;
       error = (Object.hasOwn(labels, body.code) ? labels[body.code] : labels[response.status] || error) +
         ` (${body.code} · 요청 ${body.request_id})`;
       throw new Error('API error');
@@ -150,7 +240,7 @@ async function api(channel, path, params, done, onError, payload, key) {
     requireData(validTime(body.as_of));
     done(body);
   } catch {
-    if (channels.get(channel) === owner) onError(error);
+    if (channels.get(channel) === owner) onError(error, code);
   } finally {
     clearTimeout(timeout);
     if (channels.get(channel) === owner) channels.delete(channel);
@@ -234,8 +324,8 @@ function select(ip, focus = false, push = true) {
   $('evidence').replaceChildren(...(row ? evidence(row) : []));
   $('to-detail').hidden = $('back').hidden = !row;
   $('to-detail').textContent = `${state.ip} · 상세 보기 ↓`;
-  $('history').hidden = !row || !allowed('history');
-  $('request').hidden = !row || !allowed('request') || Boolean(state.as_of);
+  $('history').hidden = !row || !permits('history', row);
+  $('request').hidden = !row || !permits('request', row) || Boolean(state.as_of);
 }
 
 function summary(field, names) {
@@ -325,8 +415,21 @@ function load() {
   });
 }
 
-function connect() {
+function connect(reset = false) {
+  if (reset) history.replaceState(null, '', location.pathname);
   lastId = '';
+  unmountAccess?.();
+  unmountAccess = null;
+  $('access-console').replaceChildren();
+  $('access-console').hidden = $('my-access').hidden = true;
+  $('my-access').open = false;
+  $('permission-filter').value = '';
+  $('access-summary').replaceChildren();
+  $('access-rules').replaceChildren();
+  $('targets').replaceChildren();
+  document.querySelector('h1').textContent = '주소 탐색';
+  document.querySelector('.toolbar').hidden = false;
+  $('find').inert = true;
   dismissChange();
   $('review').hidden = $('request').hidden = true;
   for (const channel of channels.keys()) cancel(channel);
@@ -344,8 +447,23 @@ function connect() {
   $('message').textContent = '접근 범위를 확인하고 있습니다.';
   $('access').textContent = '';
   api('session', 'session', null, data => {
-    requireData(data.actions.includes('read') && data.vrfs.length);
+    requireData(data.subject === actor && Array.isArray(data.actions) && Array.isArray(data.vrfs));
     session = data;
+    if (allowed('manage_access')) {
+      document.querySelector('h1').textContent = '권한 관리';
+      document.querySelector('.toolbar').hidden = true;
+      $('message').textContent = '';
+      $('access').textContent = data.write_enabled ? '정책 편집' : '읽기 전용';
+      $('access-console').hidden = false;
+      unmountAccess = mountAccess($('access-console'), api, switchUser);
+      return;
+    }
+    myAccess();
+    if (!allowed('read') || !data.vrfs.length) {
+      $('message').textContent = '조회 권한이 없습니다. 권한 관리자에게 그룹 소속을 확인하세요.';
+      return;
+    }
+    $('find').inert = false;
     $('review').hidden = !allowed('approve') && !allowed('request');
     $('vrf').replaceChildren(...data.vrfs.map(vrf => new Option(vrf, vrf)));
     $('vrf').disabled = false;
@@ -354,14 +472,25 @@ function connect() {
   }, error => { $('message').textContent = error; });
 }
 
+function switchUser(subject) {
+  if (publishing || !/^[a-z][a-z0-9_-]{0,31}$/.test(subject)) return;
+  actor = subject;
+  $('actor').querySelector('[data-custom]')?.remove();
+  if (![...$('actor').options].some(opt => opt.value === actor)) {
+    const option = new Option(actor, actor);
+    option.dataset.custom = 'true';
+    $('actor').add(option);
+  }
+  $('actor').value = actor;
+  connect(true);
+}
 $('actor').value = actor;
-$('actor').onchange = () => {
-  actor = $('actor').value;
-  history.replaceState(null, '', location.pathname);
-  connect();
-};
+$('actor').onchange = () => switchUser($('actor').value);
 window.addEventListener('popstate', () => publishing ? save() : restore());
-$('vrf').onchange = () => navigate({vrf: $('vrf').value, ...noFilter});
+$('vrf').onchange = () => {
+  const vrf = $('vrf').value, cidr = initialBlock(vrf, state.cidr);
+  navigate({vrf, cidr, as_of: '', ...noFilter});
+};
 for (const [field, labels] of Object.entries({allocation, activity})) {
   for (const [code, label] of Object.entries(labels)) $(field).add(new Option(label, code));
   $('by-' + field).onclick = () => {
@@ -472,7 +601,7 @@ function clearBlocks() {
 }
 
 function syncBlocks() {
-  if (session.integrated !== true || !['manager', 'approver'].includes(actor) || state.group_by || state.as_of) {
+  if (session.integrated !== true || state.group_by || state.as_of) {
     return clearBlocks();
   }
   if (blockVrf === state.vrf) {
@@ -632,7 +761,12 @@ function openChange(isRequest) {
   $('lookup-form').hidden = isRequest;
   if (isRequest) {
     selected = rows.find(row => row.ip === state.ip);
-    if (!selected || state.as_of || !allowed('request')) return;
+    if (!selected || state.as_of || !permits('request', selected)) return;
+    const grants = session.grants?.filter(g => g.vrf === state.vrf && g.actions.includes('request') &&
+      intersects(g.cidr, `${selected.ip}/32`)) || [];
+    const codes = grants.some(g => g.department_code === null) ? ['IDC','SEC','DEV','NET','BIZ','LAB','QA'] :
+      [...new Set(grants.map(g => g.department_code))];
+    $('targets').replaceChildren(...codes.map(code => new Option(code, code)));
     $('target').textContent = `${selected.vrf} · ${selected.ip} · ${allocation[selected.allocation]} · ` +
       department(selected.department, selected.department_code);
     $('delegate').value = state.cidr;
@@ -742,7 +876,14 @@ async function publish(approve) {
       $('change-error').textContent = '';
       $('draft').hidden = true;
       preview = review = null;
-    }, error => {
+    }, (error, code) => {
+      if (code === 'POLICY_STALE') {
+        clearDiff();
+        $('editor').disabled = false;
+        $('change-error').textContent = approve ? '권한 정책이 변경됐습니다. 요청을 다시 조회하세요.' :
+          '권한 정책이 변경됐습니다. 입력 내용을 확인한 뒤 다시 미리보기 하세요.';
+        return;
+      }
       $('change-error').textContent = error + (approve ? ' 요청을 다시 조회하세요.' : ' 같은 키와 내용으로 재시도할 수 있습니다.');
       if (!approve) {
         $('submit-change').textContent = '같은 요청 재시도';
@@ -753,12 +894,14 @@ async function publish(approve) {
   } finally {
     publishing = false;
     $('lookup').disabled = $('change-id').disabled = $('close').disabled = false;
+    if (reconnectAfterPublish) {
+      reconnectAfterPublish = false;
+      connect(true);
+      $('search-error').textContent = '권한이 변경되어 화면을 갱신했습니다. 변경 내역을 다시 확인하세요.';
+    }
   }
 }
 $('submit-change').onclick = () => publish(false);
 $('approve').onclick = () => publish(true);
-$('refresh').onclick = () => {
-  clearBlocks();
-  session ? load() : connect();
-};
+$('refresh').onclick = () => connect();
 connect();

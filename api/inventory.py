@@ -1,9 +1,11 @@
 """Point-in-time, scope-filtered reads. One repeatable-read transaction per request."""
 from datetime import UTC, datetime, timedelta
-from ipaddress import IPv4Network, collapse_addresses
+from ipaddress import IPv4Network
 
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
+from auth.scopes import partition
 from .inputs import AddressQuery, Problem, check_keys, host, network, timestamp
 
 
@@ -11,22 +13,22 @@ def utc(instant):
     return instant.astimezone(UTC).isoformat().replace('+00:00', 'Z')
 
 
-def scope(actor, vrf, requested=None):
-    if vrf not in actor.vrfs:
-        raise Problem(404, 'NOT_FOUND')
-    allowed = list(collapse_addresses(actor.networks(vrf)))
-    if requested:
-        allowed = [max(net, requested, key=lambda n: n.prefixlen) for net in allowed
-                   if net.overlaps(requested)]
+def scope(actor, vrf, requested=None, action='read'):
+    allowed = partition([(g.cidr, g.department_code) for g in actor.matching(vrf, action)], requested)
     if not allowed:
         raise Problem(404, 'NOT_FOUND')
-    departments = actor.departments(vrf)
-    return allowed, sorted(departments) if departments is not None else None
+    return allowed
+
+
+def parameters(parts):
+    # Parallel arrays preserve the per-network department set, including unrestricted NULL.
+    return dict(nets=[net for net, _ in parts],
+                departments=[None if codes is None else Jsonb(sorted(codes)) for _, codes in parts])
 
 
 def public(row, departments):
     item = {k: utc(v) if isinstance(v, datetime) else v for k, v in row.items()
-            if k not in ('id', 'history_complete')}
+            if k not in ('id', 'history_complete', 'allowed_codes')}
     item['ip'] = str(row['ip'])
     if item['matched_prefix'] is not None:
         item['matched_prefix'] = str(item['matched_prefix'])
@@ -41,11 +43,11 @@ def public(row, departments):
 # Preserve the correlated range scan. Flattening this lateral query lets PG
 # evaluate evidence over an entire VRF before applying the IP range as a join filter.
 ADDRESS_SQL = """
-SELECT r.* FROM unnest(%(nets)s::cidr[]) AS n(cidr)
+SELECT r.*, n.codes AS allowed_codes FROM unnest(%(nets)s::cidr[], %(departments)s::jsonb[]) AS n(cidr, codes)
 CROSS JOIN LATERAL (
     SELECT * FROM ipam.inventory_at(%(vrf)s, n.cidr, %(instant)s) OFFSET 0
 ) AS r
-WHERE (%(departments)s::text[] IS NULL OR r.department_code = ANY(%(departments)s::text[]))
+WHERE (n.codes IS NULL OR n.codes ? r.department_code)
   AND ((NOT r.history_complete AND %(include_gap)s) OR
        (r.history_complete
         AND (%(code)s::text IS NULL OR coalesce(r.department_code, '-') = %(code)s)
@@ -75,8 +77,8 @@ def addresses(db, actor, params, cursors):
     q = AddressQuery.parse(params)
     if q.as_of and 'history' not in actor.actions:
         raise Problem(403, 'FORBIDDEN')
-    nets, departments = scope(actor, q.vrf, q.network)
-    binding = (actor.subject, actor.actions, nets, departments)
+    parts = scope(actor, q.vrf, q.network, 'history' if q.as_of else 'read')
+    binding = (actor.subject, actor.revision, parts)
     now, = db.execute('SELECT transaction_timestamp()').fetchone()
     if q.as_of and q.as_of > now:
         raise Problem()
@@ -84,8 +86,8 @@ def addresses(db, actor, params, cursors):
     paged = q.network.num_addresses > q.limit
     sql = PAGE_SQL if paged else ADDRESS_SQL + ' ORDER BY r.ip LIMIT %(limit)s'
     with db.cursor(row_factory=dict_row) as cur:
-        rows = cur.execute(sql, dict(nets=nets, vrf=q.vrf, instant=instant, departments=departments,
-                           include_gap=q.single and departments is None, after=after, code=q.department_code,
+        rows = cur.execute(sql, dict(**parameters(parts), vrf=q.vrf, instant=instant,
+                           include_gap=q.single and parts[0][1] is None, after=after, code=q.department_code,
                            allocation=q.allocation, activity=q.activity, limit=q.limit + 1)).fetchall()
     revision = None
     if paged:
@@ -97,7 +99,7 @@ def addresses(db, actor, params, cursors):
         raise Problem(404, 'NOT_FOUND')
     if q.single and not rows[0]['history_complete']:
         raise Problem(409, 'HISTORY_INCOMPLETE')
-    items = [public(r, departments) for r in rows[:q.limit]]
+    items = [public(r, r['allowed_codes']) for r in rows[:q.limit]]
     cursor = None
     if len(rows) > q.limit:
         cursor = cursors.issue(binding, q, revision, instant, items[-1]['ip'])
@@ -142,7 +144,7 @@ def history(db, actor, params):
     vrf, ip = params['vrf'], host(params['ip'])
     start, end = timestamp(params['from']), timestamp(params['to'])
     net = IPv4Network(ip)
-    _, departments = scope(actor, vrf, net)
+    (_, departments), = scope(actor, vrf, net, 'history')
     now, = db.execute('SELECT transaction_timestamp()').fetchone()
     if not start < end <= now or end - start > timedelta(days=366):
         raise Problem()
@@ -168,27 +170,29 @@ def history(db, actor, params):
 
 
 ROLLUPS = """
-WITH visible AS (
+WITH ranges AS (
+    SELECT * FROM unnest(%(nets)s::cidr[], %(departments)s::jsonb[]) AS n(cidr, codes)
+), visible AS (
     SELECT block, managing_department_code, using_department_code, department_code,
-           allocation, activity, count FROM ipam.rollup
-    WHERE generation=%(generation)s AND vrf=%(vrf)s AND block <<= ANY(%(full)s::cidr[])
+           allocation, activity, count, n.codes FROM ipam.rollup
+    JOIN ranges n ON masklen(n.cidr) <= 24 AND block <<= n.cidr
+    WHERE generation=%(generation)s AND vrf=%(vrf)s
     UNION ALL
     SELECT block, managing_department_code, using_department_code, department_code,
            allocation, activity, bit_count(substring(members
                FROM (host(n.cidr)::inet - host(block)::inet)::int + 1
-               FOR 1 << (32 - masklen(n.cidr))))
-    FROM ipam.rollup JOIN unnest(%(partial)s::cidr[]) n(cidr) ON block >>= n.cidr
+               FOR 1 << (32 - masklen(n.cidr)))), n.codes
+    FROM ipam.rollup JOIN ranges n ON masklen(n.cidr) > 24 AND block >>= n.cidr
     WHERE generation=%(generation)s AND vrf=%(vrf)s
 ), scoped AS (
     SELECT CASE %(group)s::text
       WHEN 'block' THEN block::text
-      WHEN 'managing' THEN CASE WHEN %(departments)s::text[] IS NULL
-           OR managing_department_code = ANY(%(departments)s::text[]) THEN managing_department_code END
-      WHEN 'using' THEN using_department_code
+      WHEN 'managing' THEN CASE WHEN codes IS NULL OR codes ? managing_department_code THEN managing_department_code END
+      WHEN 'using' THEN CASE WHEN codes IS NULL OR codes ? using_department_code THEN using_department_code END
       WHEN 'department' THEN department_code END AS key,
       allocation, activity, count
     FROM visible WHERE count > 0
-      AND (%(departments)s::text[] IS NULL OR department_code = ANY(%(departments)s::text[]))
+      AND (codes IS NULL OR codes ? department_code)
       AND (%(code)s::text IS NULL OR coalesce(department_code, '-') = %(code)s)
 )
 SELECT key, allocation, activity, sum(count)::bigint AS count FROM scoped
@@ -202,14 +206,13 @@ def rollups(db, actor, params):
     group = params.get('group_by', 'department')
     if group not in ('department', 'managing', 'using', 'total', 'block'):
         raise Problem()
-    nets, departments = scope(actor, vrf, network(params['cidr'], 24) if 'cidr' in params else None)
+    parts = scope(actor, vrf, network(params['cidr'], 24) if 'cidr' in params else None)
     head = db.execute('SELECT generation, as_of, transaction_timestamp() FROM ipam.rollup_head').fetchone()
     if not head:
         raise Problem(503, 'ROLLUP_NOT_READY')
     generation, instant, now = head
     with db.cursor(row_factory=dict_row) as cur:
-        rows = cur.execute(ROLLUPS, dict(vrf=vrf, generation=generation, departments=departments,
-                           full=[n for n in nets if n.prefixlen <= 24], partial=[n for n in nets if n.prefixlen > 24],
+        rows = cur.execute(ROLLUPS, dict(vrf=vrf, generation=generation, **parameters(parts),
                            code=params.get('department_code'), group=group)).fetchall()
     if len(rows) > 4096:
         raise Problem(429, 'RANGE_TOO_DENSE')

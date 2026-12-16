@@ -1,47 +1,97 @@
-"""Fixed synthetic identities for the explicitly enabled local v2 demo only."""
+"""Immutable authorization snapshots. Demo claims identify a subject, not a role."""
 
-from dataclasses import dataclass, replace
+import re
+from dataclasses import dataclass, field
 from ipaddress import IPv4Address, IPv4Network
-from types import MappingProxyType
 
-__all__ = ("Principal", "authenticate")
+IDENTIFIER = re.compile('[a-z][a-z0-9_-]{0,31}')
+ADMIN_GROUP = 'access-admin'
+INVENTORY = '10.10.0.0/16'
+DATA_ACTIONS = frozenset(('read', 'history', 'request', 'approve'))
+
+
+@dataclass(frozen=True, slots=True)
+class Group:
+    id: str
+    name: str
+    parent_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Grant:
+    group_id: str
+    group_name: str
+    vrf: str
+    cidr: str
+    department_code: str | None
+    actions: frozenset[str]
+
+
+def ancestors(groups, direct):
+    """All sources, once each, including direct groups. Reject corrupt hierarchies."""
+    result = set()
+    for current in direct:
+        seen = set()
+        while current is not None:
+            if current in seen or current not in groups or len(seen) >= 8:
+                raise ValueError('invalid group hierarchy')
+            seen.add(current)
+            current = groups[current].parent_id
+        result.update(seen)
+    return result
 
 
 @dataclass(frozen=True, slots=True)
 class Principal:
-    """A single demo grant, identical in each explicitly listed VRF."""
+    """Summaries are for discovery. Authorization uses complete matching rules."""
 
     subject: str
-    actions: frozenset[str]
-    vrfs: tuple[str, ...]
-    _cidr: str
-    _department_codes: frozenset[str] | None
+    name: str
+    groups: tuple[Group, ...]
+    grants: tuple[Grant, ...]
+    revision: int
+    actions: frozenset[str] = field(init=False)
+    vrfs: tuple[str, ...] = field(init=False)
 
-    def networks(self, vrf: str) -> tuple[IPv4Network, ...]:
-        # Never share a mutable IPv4Network between callers.
-        if type(vrf) is not str or vrf not in self.vrfs:
+    def __post_init__(self):
+        actions = frozenset(action for grant in self.grants for action in grant.actions)
+        if any(g.id == ADMIN_GROUP for g in self.groups):
+            actions = frozenset({'manage_access'})
+        object.__setattr__(self, 'actions', actions)
+        object.__setattr__(self, 'vrfs', tuple(sorted({g.vrf for g in self.grants})))
+
+    def matching(self, vrf, action):
+        if type(vrf) is not str or type(action) is not str:
             return ()
-        return (IPv4Network(self._cidr),)
+        return tuple(g for g in self.grants if g.vrf == vrf and action in g.actions)
+
+    @staticmethod
+    def lookup(db, subject):
+        """Resolve another party to a pending change in the same locked policy."""
+        from .policy import resolve
+        return resolve(db, subject)
+
+    def networks(self, vrf: str, action='read') -> tuple[IPv4Network, ...]:
+        # Never share a mutable IPv4Network between callers.
+        return tuple(IPv4Network(net) for net in sorted({g.cidr for g in self.matching(vrf, action)}))
 
     def departments(self, vrf: str) -> frozenset[str] | None:
-        """None includes unassigned addresses; an empty set grants nothing."""
-        if type(vrf) is not str or vrf not in self.vrfs:
+        """Legacy single-network summary; never combine departments across networks."""
+        if len(self.networks(vrf)) != 1:
             return frozenset()
-        return self._department_codes
+        codes = frozenset(g.department_code for g in self.matching(vrf, 'read'))
+        return None if None in codes else codes
 
     def allows(self, action: str, vrf: str, ip: str | IPv4Address,
                department_code: str | None) -> bool:
         """Check the effective department from the ledger, not a search filter."""
-        if type(action) is not str or action not in self.actions:
-            return False
+
         if department_code is not None and (
             type(department_code) is not str or not department_code
             or not department_code.isprintable() or department_code != department_code.strip()
         ):
             return False
-        departments = self.departments(vrf)
-        if departments is not None and department_code not in departments:
-            return False
+
         if type(ip) is str:
             try:
                 ip = IPv4Address(ip)
@@ -49,30 +99,19 @@ class Principal:
                 return False
         elif type(ip) is not IPv4Address:  # Do not accept an IPv4Interface as a host.
             return False
-        return any(ip in network for network in self.networks(vrf))
+        return any((g.department_code is None or g.department_code == department_code)
+                   and ip in IPv4Network(g.cidr) for g in self.matching(vrf, action))
 
 
-_READ_HISTORY = frozenset({"read", "history"})
-_INVENTORY = "10.10.0.0/16"
-_CLAIMS = MappingProxyType({
-    "Bearer demo-manager": Principal(
-        "manager", _READ_HISTORY | {"request", "approve"}, ("core", "lab"), _INVENTORY, None
-    ),
-    "Bearer demo-approver": Principal(
-        "approver", _READ_HISTORY | {"approve"}, ("core", "lab"), _INVENTORY, None
-    ),
-    "Bearer demo-security": Principal(
-        "security", _READ_HISTORY, ("core",), "10.10.10.0/24", frozenset({"SEC"})
-    ),
-    "Bearer demo-soc": Principal("soc", _READ_HISTORY, ("core",), _INVENTORY, None),
-    "Bearer demo-viewer": Principal(
-        "viewer", frozenset({"read"}), ("lab",), "10.10.10.128/25", None
-    ),
-})
+def demo_subject(header):
+    if type(header) is str and header.startswith('Bearer demo-'):
+        subject = header[len('Bearer demo-'):]
+        if IDENTIFIER.fullmatch(subject):
+            return subject
+    return None
 
 
 def authenticate(authorization: str | None, *, integrated=False) -> Principal | None:
-    principal = _CLAIMS.get(authorization) if type(authorization) is str else None
-    if integrated is True and principal and principal.subject in ('manager', 'approver'):
-        return replace(principal, vrfs=(*principal.vrfs, 'edge', 'dr'))
-    return principal
+    """Offline seed reference for stdlib checks only. The API always resolves from PostgreSQL."""
+    from .defaults import reference
+    return reference(demo_subject(authorization), integrated is True)

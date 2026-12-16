@@ -9,6 +9,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from benchmark.generate import chunks
+from auth.policy import seed_grants
 from connectors.ingest import ingest_file
 from importers.ledger import import_csv
 from projections.worker import refresh
@@ -140,6 +141,7 @@ def populate(db):
     now, = db.execute('SELECT clock_timestamp()').fetchone()
     start, pivot = now - timedelta(days=120), now - timedelta(days=10)
     _departments(db, start, pivot)
+    seed_grants(db, ('edge', 'dr'))
     imported = _enroll(db, start)
     db.execute("""INSERT INTO ipam.allocation(address_id,state,department_code,purpose,valid_from,valid_to)
                   SELECT id,'ASSIGNED','DEV','반납 이전 사용',%s,%s FROM ipam.address

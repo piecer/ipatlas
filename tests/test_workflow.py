@@ -18,7 +18,10 @@ class Actor:
     network: str = "192.0.2.0/24"
     codes: frozenset | None = None
 
-    def networks(self, vrf):
+    def lookup(self, db, subject):
+        return Actor(subject, self.vrf)
+
+    def networks(self, vrf, action):
         return [IPv4Network(self.network)] if vrf == self.vrf else []
 
     def departments(self, vrf):

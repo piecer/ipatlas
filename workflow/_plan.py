@@ -61,13 +61,13 @@ def validate(payload):
 def authorize(actor, action, payload, block, original=()):
     require(action in actor.actions, 403, "FORBIDDEN")
     vrf = payload["vrf"]
-    networks = tuple(actor.networks(vrf))
+    networks = tuple(actor.networks(vrf, action))
     require(all(any(ip in network for network in networks) for ip in block), 404, "NOT_FOUND")
     codes = set(original)
     if "department_code" in payload:
         codes.add(payload["department_code"])
     for code in codes:
-        require(actor.allows(action, vrf, block.network_address, code), 404, "NOT_FOUND")
+        require(all(actor.allows(action, vrf, ip, code) for ip in block), 404, "NOT_FOUND")
 
 
 @dataclass
@@ -113,9 +113,10 @@ def snapshot(db, actor, action, payload, original=()):
             ORDER BY valid_from LIMIT 1
         """, (payload["vrf"], block, at)).fetchone()
         if prefix and prefix[1] <= at:
-            require(actor.allows(action, payload["vrf"], block.network_address, prefix[0]),
-                    404, "NOT_FOUND")
             departments.add(prefix[0])
+        # The receipt records all original departments, not a per-IP mapping.
+        # Require the same full-block coverage on preview as on review and replay.
+        authorize(actor, action, payload, block, departments)
     return Snapshot(at, block, rows, departments, prefix)
 
 

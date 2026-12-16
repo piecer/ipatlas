@@ -5,6 +5,7 @@ from datetime import datetime
 import psycopg
 
 from api.sample import AS_OF, NETWORK, PREFIXES, snapshot
+from auth.policy import seed_access
 
 CODES = {'망운영팀': 'NET', 'IDC운영팀': 'IDC', '기업망팀': 'BIZ', '보안팀': 'SEC',
          '개발팀': 'DEV', '플랫폼개발팀': 'LAB', '인프라검증팀': 'QA'}
@@ -54,6 +55,7 @@ def seed(db):
                               SELECT %s,source,%s,%s,scope_id,evidence_type FROM ipam.observation_scope
                               WHERE scope_id=%s''', (aid, vrf + ':' + ip, datetime.fromisoformat(row['last_seen']) + shift,
                                                      vrf + row['source']))
+    seed_access(db)
     db.execute('ANALYZE ipam.address')
     db.execute('ANALYZE ipam.observation_event')
 

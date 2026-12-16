@@ -6,6 +6,7 @@
   <meta name="referrer" content="no-referrer">
   <title>주소 탐색 · IPAtlas</title>
   <link rel="stylesheet" href="/live.css">
+  <link rel="stylesheet" href="/access.css">
   <script type="module" src="/live.js"></script>
 </head>
 <body>
@@ -20,11 +21,12 @@
       <button id="review" hidden>요청 확인 · 승인</button>
       <div class="account">
         <span class="demo">합성 데이터</span><span id="access"></span>
-        <label>체험 역할
+        <label>체험 사용자
           <select id="actor" autocomplete="off">
             <option value="manager">대역 관리자</option><option value="approver">승인자</option>
             <option value="security">보안팀</option><option value="soc">SOC 분석가</option>
             <option value="viewer">열람자</option>
+            <option value="access">권한 관리자</option>
           </select>
         </label>
       </div>
@@ -32,6 +34,20 @@
   </header>
   <main id="main" class="wrap">
     <noscript>주소를 조회하려면 JavaScript를 켜세요.</noscript>
+    <section id="access-console" hidden aria-label="그룹 및 사용자 권한 관리"></section>
+    <details id="my-access" hidden>
+      <summary id="access-summary"></summary>
+      <div class="head">
+        <label>권한별 보기
+          <select id="permission-filter">
+            <option value="">모든 기능</option><option value="read">조회 · 통계</option>
+            <option value="history">이력</option><option value="request">신청</option><option value="approve">승인</option>
+          </select>
+        </label>
+        <small>소속 그룹과 상위 그룹의 허용 범위입니다. 대역을 누르면 해당 VRF로 이동합니다.</small>
+      </div>
+      <div id="access-rules"></div>
+    </details>
     <div class="toolbar">
       <label>VRF <select id="vrf" aria-label="VRF" disabled></select></label>
       <form id="find" role="search">
@@ -135,10 +151,7 @@
         </label>
         <label>위임 대역 <input id="delegate" required maxlength="18" placeholder="선택 IP를 포함한 /24~32"></label>
         <label>대상 부서 코드 <input id="target-department" list="targets" required maxlength="40" placeholder="예: DEV"></label>
-        <datalist id="targets">
-          <option>IDC</option><option>SEC</option><option>DEV</option><option>NET</option>
-          <option>BIZ</option><option>LAB</option><option>QA</option>
-        </datalist>
+        <datalist id="targets"></datalist>
         <label>용도 <input id="purpose" required maxlength="200"></label>
         <label>예약 종료 (KST) <input id="valid-to" type="datetime-local" required step="1"></label>
         <label>사유 <textarea id="reason" required maxlength="500" rows="2"></textarea></label>
