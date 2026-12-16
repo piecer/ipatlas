@@ -75,10 +75,33 @@ ORDER BY h.ip LIMIT %(limit)s
 """
 
 
+def _restrictions(db, actor, vrf, rows, instant):
+    # As in workflow.snapshot, request authority must cover both departments.
+    # No dependencies, policy kinds or identities are sent to the browser.
+    targets = {r['id']: str(r['ip']) for r in rows if all(
+        actor.allows('request', vrf, r['ip'], r[column])
+        for column in ('department_code', 'managing_department_code'))}
+    if not targets:
+        return []
+    flags = db.execute('''SELECT id,
+        EXISTS (SELECT FROM ipam.release_blocker WHERE address_id=t.id),
+        EXISTS (SELECT FROM ipam.allocation WHERE address_id=t.id AND valid_from > %s)
+        FROM unnest(%s::bigint[]) t(id)''', (instant, list(targets)))
+    return [{'ip': targets[aid], 'protected': protected, 'scheduled': scheduled}
+            for aid, protected, scheduled in flags]
+
+
 def addresses(db, actor, params, cursors):
     params = dict(params)
     token = params.pop('cursor', None)
+    review = params.pop('review', None)
     q = AddressQuery.parse(params)
+    if review is not None:
+        if (review != 'true' or q.as_of or token is not None or q.network.prefixlen < 24
+                or q.limit < q.network.num_addresses):
+            raise Problem()
+        if 'request' not in actor.actions:
+            raise Problem(403, 'FORBIDDEN')
     if q.as_of and 'history' not in actor.actions:
         raise Problem(403, 'FORBIDDEN')
     parts = scope(actor, q.vrf, q.network, 'history' if q.as_of else 'read')
@@ -107,7 +130,10 @@ def addresses(db, actor, params, cursors):
     cursor = None
     if len(rows) > q.limit:
         cursor = cursors.issue(binding, q, revision, instant, items[-1]['ip'])
-    return dict(as_of=utc(instant), vrf=q.vrf, items=items, next_cursor=cursor)
+    page = dict(as_of=utc(instant), vrf=q.vrf, items=items, next_cursor=cursor)
+    if review is not None:
+        page['restrictions'] = _restrictions(db, actor, q.vrf, rows, instant)
+    return page
 
 
 # Include changes in ownership, names, quality and evidence. Inclusive observations
@@ -211,30 +237,43 @@ WITH visible AS (
 )
 """
 
-_GROUPS = """
-, scoped AS (
-    SELECT CASE %(group)s::text
+# A block drill-down must compare the same masked key as its parent group.
+_GROUP_KEY = """CASE %(group)s::text
       WHEN 'block' THEN block::text
       WHEN 'managing' THEN CASE WHEN codes IS NULL OR codes ? managing_department_code THEN managing_department_code END
       WHEN 'using' THEN CASE WHEN codes IS NULL OR codes ? using_department_code THEN using_department_code END
-      WHEN 'department' THEN department_code END AS key,
+      WHEN 'department' THEN department_code END"""
+_GROUP_QUERY = """
+, scoped AS (
+    SELECT {key} AS key,
       allocation, activity, count
     FROM visible WHERE count > 0
       AND (codes IS NULL OR codes ? department_code)
-      AND (%(code)s::text IS NULL OR coalesce(department_code, '-') = %(code)s)
+      AND {predicate}
 )
 SELECT key, allocation, activity, sum(count)::bigint AS count FROM scoped
 GROUP BY key, allocation, activity ORDER BY key, allocation, activity LIMIT 4097
 """
+_GROUPS = _GROUP_QUERY.format(
+    key=_GROUP_KEY, predicate="(%(code)s::text IS NULL OR coalesce(department_code, '-') = %(code)s)")
 ROLLUPS = _BLOCKS + _GROUPS
 REGION_ROLLUPS = _REGIONS + _GROUPS
+_FILTERED_BLOCKS = _BLOCKS + _GROUP_QUERY.format(
+    key='block::text', predicate=f"{_GROUP_KEY} IS NOT DISTINCT FROM NULLIF(%(code)s::text, '-')")
+_DEPARTMENT_ROLES = ('department', 'managing', 'using')
 
 
 def rollups(db, actor, params):
-    check_keys(params, ('vrf',), ('cidr', 'group_by', 'department_code'))
+    check_keys(params, ('vrf',), ('cidr', 'group_by', 'department_code', 'names', 'filter_role'))
     vrf = params['vrf']
     group = params.get('group_by', 'department')
-    if group not in ('department', 'managing', 'using', 'total', 'block'):
+    filter_role = params.get('filter_role')
+    if group not in (*_DEPARTMENT_ROLES, 'total', 'block'):
+        raise Problem()
+    if 'names' in params and (params['names'] != 'true' or group not in _DEPARTMENT_ROLES):
+        raise Problem()
+    if filter_role is not None and (group != 'block' or 'department_code' not in params
+                                    or filter_role not in _DEPARTMENT_ROLES):
         raise Problem()
     parts = scope(actor, vrf, network(params['cidr'], 24) if 'cidr' in params else None)
     head = db.execute('SELECT generation, as_of, transaction_timestamp() FROM ipam.rollup_head').fetchone()
@@ -243,11 +282,23 @@ def rollups(db, actor, params):
     generation, instant, now = head
     # A partial grant always needs the original member masks; never round up.
     regional = group != 'block' and all(net.prefixlen <= 16 for net, _ in parts)
+    sql = REGION_ROLLUPS if regional else ROLLUPS
+    if filter_role is not None:
+        sql = _FILTERED_BLOCKS
     with db.cursor(row_factory=dict_row) as cur:
         values = dict(vrf=vrf, generation=generation, **parameters(parts),
-                      code=params.get('department_code'), group=group)
-        rows = cur.execute(REGION_ROLLUPS if regional else ROLLUPS, values).fetchall()
-    if len(rows) > 4096:
-        raise Problem(429, 'RANGE_TOO_DENSE')
-    return dict(as_of=utc(instant), generation=generation, lag_seconds=max(0, (now - instant).total_seconds()),
-                vrf=vrf, group_by=group, groups=rows, total=sum(r['count'] for r in rows))
+                      code=params.get('department_code'), group=filter_role or group)
+        rows = cur.execute(sql, values).fetchall()
+        if len(rows) > 4096:
+            raise Problem(429, 'RANGE_TOO_DENSE')
+        result = dict(as_of=utc(instant), generation=generation, lag_seconds=max(0, (now - instant).total_seconds()),
+                      vrf=vrf, group_by=group, groups=rows, total=sum(r['count'] for r in rows))
+        if 'names' in params:
+            # Only masked output keys; history intervals cannot overlap for a code.
+            codes = sorted({r['key'] for r in rows if r['key'] is not None})
+            result['department_names'] = cur.execute("""
+                SELECT code, name FROM ipam.department_history
+                WHERE code = ANY(%s::text[]) AND tstzrange(valid_from, valid_to, '[)') @> %s
+                ORDER BY code
+            """, (codes, instant)).fetchall()
+        return result

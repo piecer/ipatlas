@@ -212,7 +212,8 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None):
 
     @app.get('/{asset}')
     async def asset(asset: str):
-        assets = ('live.js', 'live.css', 'access.js', 'access.css', 'operations.js', 'operations.css')
+        assets = ('live.js', 'live.css', 'access.js', 'access.css', 'operations.js', 'operations.css',
+                  'planning.js', 'planning.css', 'metrics.js', 'inspection.js')
         if asset not in assets and not (pilot and asset == 'pilot.js'):
             raise Problem(404, 'NOT_FOUND')
         return FileResponse(PORTAL / asset)

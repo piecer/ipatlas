@@ -1,0 +1,131 @@
+// A single department, up to one /16 of block counts and one live /24 at a time.
+import {aggregate} from './metrics.js';
+
+const fields = {department: 'department_code', managing: 'managing_department_code', using: 'using_department_code'};
+const reasons = {
+  assignedQuiet: ['미사용 검토', 'ASSIGNED', 'QUIET', '30일 미관측입니다. 실제 업무 사용 여부와 보호 대상, 예약, 의존성을 확인한 뒤 반납을 검토하세요.'],
+  freeQuiet: ['미할당 · 미관측', 'FREE', 'QUIET', '신규 배정 전에 예정 구간과 보호 정책을 확인하세요. 미관측만으로 가용 주소가 되지 않습니다.'],
+  assignedUnknown: ['할당 · 판정 불가', 'ASSIGNED', 'UNKNOWN', '수집 공백을 먼저 확인하세요. 미사용으로 판정하지 않습니다.'],
+  freeSeen: ['미할당 · 관측', 'FREE', 'SEEN', '이전 할당 시점과 관측 출처를 확인하세요. 사용처를 확인하기 전에는 배정하지 마세요.'],
+  freeUnknown: ['미할당 · 판정 불가', 'FREE', 'UNKNOWN', '수집이 불완전합니다. 사용 여부를 먼저 확인하세요.'],
+  assignedSeen: ['할당 · 관측', 'ASSIGNED', 'SEEN', '사용 증거가 현재 할당 기간에 속하는지 확인하세요.'],
+  RESERVED: ['예약', 'RESERVED', '', '예약 기간과 사용 계획을 확인하세요.'],
+  BLOCKED: ['제외 · 유예 포함', 'BLOCKED', '', '반납 유예는 확정 승인 전까지 계속 제외됩니다.'],
+};
+const $ = id => document.getElementById(id);
+const fmt = n => n.toLocaleString('ko-KR');
+
+function evidence(row, flags, stamp) {
+  const notes = [];
+  if (row.release_hold) notes.push('유예 · ' + stamp(row.release_hold.eligible_at) + '부터 재검증');
+  if (!flags) notes.push('보호 정보 미확인');
+  if (flags?.protected) notes.push('보호·의존성 차단');
+  if (row.future_reserved) notes.push('향후 예약');
+  else if (flags?.scheduled) notes.push('예정 구간 있음');
+  if (!row.covered) notes.push('수집 불완전');
+  if (row.reason === 'PREVIOUS_ALLOCATION') notes.push('이전 할당 중 관측');
+  else if (row.activity === 'SEEN') notes.push('최근 관측');
+  return notes.join(' · ') || '담당자 확인 필요';
+}
+
+function renderAddresses(context, data, query, key, basis, snapshotCount) {
+  const {validateRow, inside, node, stamp, inspect} = context;
+  if (data.vrf !== query.vrf || data.next_cursor !== null || !Array.isArray(data.items) || data.items.length > 256) {
+    throw new Error('Incomplete block');
+  }
+  const unique = new Set(), flags = new Map();
+  for (const row of data.items) {
+    validateRow(row, query.vrf);
+    if (!inside(row.ip, query.cidr) || unique.has(row.ip) || row.allocation !== query.allocation ||
+        (query.activity && query.activity !== row.activity) || !Object.hasOwn(row, fields[basis])) {
+      throw new Error('Invalid review address');
+    }
+    unique.add(row.ip);
+  }
+  if (query.review) {
+    if (!Array.isArray(data.restrictions) || data.restrictions.length > unique.size) throw new Error('Invalid flags');
+    for (const entry of data.restrictions) {
+      if (!unique.has(entry.ip) || flags.has(entry.ip) || typeof entry.protected !== 'boolean' ||
+          typeof entry.scheduled !== 'boolean') throw new Error('Invalid restriction');
+      flags.set(entry.ip, entry);
+    }
+  }
+  // The address API filters effective departments, not managing or using roles.
+  // Match the public, already masked code on the complete authorized block.
+  const rows = data.items.filter(row => row[fields[basis]] === key);
+  const table = node('table'), head = table.createTHead().insertRow(), body = table.createTBody();
+  table.setAttribute('aria-label', '검토 IP와 근거');
+  for (const title of ['IP 상세', '용도', '유효 시작 · KST', '마지막 관측 · KST', '확인 사항']) {
+    const th = node('th', title);
+    th.scope = 'col';
+    head.append(th);
+  }
+  const date = value => value ? stamp(value).slice(0, 10) : '기록 없음';
+  for (const row of rows) {
+    const tr = body.insertRow(), button = node('button', row.ip, 'mono'), flag = flags.get(row.ip);
+    button.onclick = () => { if (button.isConnected) inspect(row.ip); };
+    tr.insertCell().append(button);
+    tr.append(node('td', row.purpose || '—'), node('td', date(row.valid_from)), node('td', date(row.last_seen)),
+      node('td', evidence(row, flag, stamp), flag?.protected || flag?.scheduled || row.future_reserved ? 'denied' : ''));
+  }
+  $('plan-live-time').textContent = `현재 원장 ${stamp(data.as_of)} · ${rows.length}개` +
+    (snapshotCount !== rows.length ? ` · 집계 ${snapshotCount}개와 다릅니다. 최신 이력을 확인하세요.` : ' · IP를 누르면 상세로 이동합니다.');
+  $('plan-addresses').replaceChildren(rows.length ? table : node('p', '현재 조건에 맞는 주소가 없습니다.'));
+  $('plan-addresses').scrollTop = 0;
+}
+
+export function openInspection(context, {vrf, basis, range, key, label, snapshot, group}) {
+  const {api, cancel, stamp, session} = context;
+  const dialog = $('inspection-template').content.firstElementChild.cloneNode(true);
+  $('planning').append(dialog);
+  const reason = $('plan-reason'), blocks = $('plan-block'), status = $('plan-live-time');
+  function close() {
+    if (!dialog.isConnected) return;
+    cancel('plan-blocks');
+    cancel('plan-ips');
+    dialog.close();
+    dialog.remove();
+  }
+  $('close-inspect').onclick = close;
+  dialog.oncancel = event => { event.preventDefault(); close(); };
+  $('inspection-title').textContent = `${vrf} / ${label} · 주소 검토`;
+  status.textContent = '조건별 대역을 확인하고 있습니다.';
+  dialog.showModal();
+  const fail = message => { status.textContent = message; };
+  api('plan-blocks', 'rollups', {vrf, cidr: range, group_by: 'block', filter_role: basis, department_code: key ?? '-'}, data => {
+    const {keys, groups, totals} = aggregate(data, vrf, 'block');
+    const latest = data.generation !== snapshot.generation;
+    if (keys.some(cidr => !cidr.startsWith(range.split('.').slice(0, 2).join('.') + '.')) ||
+        data.generation < snapshot.generation || (!latest && (data.as_of !== snapshot.as_of ||
+          Object.keys(group).some(field => group[field] !== totals[field])))) throw new Error('Inconsistent rollup');
+    $('plan-snapshot').textContent = `${range} · ${stamp(data.as_of)} · 세대 ${data.generation}` +
+      (latest ? ' · 비교표 이후 새 집계입니다. 이 창은 새 집계 기준입니다.' : '') +
+      (data.lag_seconds > 300 ? ' · 집계 지연 5분 초과' : '');
+    if (!totals.total) return fail('새 집계에 이 부서의 주소가 없습니다. 비교표를 새로고침하세요.');
+    for (const [field, [title]] of Object.entries(reasons)) {
+      if (totals[field]) reason.add(new Option(`${title} · ${fmt(totals[field])}개`, field));
+    }
+    function read() {
+      const cidr = blocks.value, field = reason.value, [, allocation, activity] = reasons[field];
+      const query = {vrf, cidr, allocation, ...(activity ? {activity} : {})};
+      if (basis === 'department') query.department_code = key ?? '-';
+      if (session.actions.includes('request')) query.review = 'true';
+      $('plan-addresses').replaceChildren();
+      status.textContent = '현재 원장을 확인하고 있습니다.';
+      api('plan-ips', 'addresses', query,
+        page => renderAddresses(context, page, query, key, basis, groups.get(cidr)[field]), fail);
+    }
+    function choose() {
+      const field = reason.value, count = cidr => groups.get(cidr)[field];
+      const options = keys.filter(count).sort((a, b) => count(b) - count(a));
+      blocks.replaceChildren(...options.map(cidr => new Option(`${cidr} · ${fmt(count(cidr))}개`, cidr)));
+      $('review-rule').textContent = reasons[field][3];
+      read();
+    }
+    $('inspection-controls').hidden = false;
+    reason.onchange = choose;
+    blocks.onchange = read;
+    choose();
+  }, fail);
+  return close;
+}

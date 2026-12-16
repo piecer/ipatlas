@@ -133,6 +133,8 @@ def main():
             subprocess.run([sys.executable, 'tests/integrated_portal.py'], timeout=90, check=True)
             subprocess.run([sys.executable, 'tests/integrated_portal.py', '--base-url', base],
                            timeout=90, check=True)
+            subprocess.run([sys.executable, 'tests/planning_browser.py', '--base-url', base],
+                           timeout=90, check=True)
         for users in (1, 10, 50):
             for updating in (False, True):
                 record = asyncio.run(measure(urlsplit(base).port, users, updating=updating))

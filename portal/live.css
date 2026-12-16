@@ -84,11 +84,16 @@ body[data-pilot] .account label { display: none; }
 .switch { border: 1px solid var(--line); background: #edf3f8; border-radius: 8px; gap: 0; padding: 3px; }
 .switch button { min-height: 30px; color: var(--dim); border: 0; background: transparent; font-size: 13px; padding: 4px 10px; border-radius: 5px; }
 .switch [aria-pressed=true] { background: white; color: var(--blue); box-shadow: 0 1px 5px #12355524; }
-#summary { margin: 14px 0 10px; justify-content: space-between; }
-.legend { gap: 12px; font-size: 13px; }
+#summary { margin: 14px 0 10px; display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,350px),1fr)); gap: 10px 24px; }
+.legend { gap: 6px 12px; font-size: 13px; }
 .legend span { display: inline-flex; gap: 5px; color: var(--dim); align-items: center; }
 .legend b { color: var(--ink); }
 .legend i { width: 12px; height: 12px; border: 1px solid var(--edge); border-radius: 3px; background: var(--fill); }
+.map-bar { display: flex; width: 100%; gap: 2px; background: var(--pale); height: 8px; }
+.map-bar i { width: 0; height: 100%; border: none; border-radius: 2px; background: var(--edge); }
+.scope-actions { display: flex; grid-column: 1 / -1; flex-wrap: wrap; gap: 4px 10px; align-items: center; background: var(--pale); border-radius: 7px; padding: 4px 10px; }
+.scope-actions button { min-height: 32px; padding: 4px; border: 0; font-size: 13px; color: #984900; background: transparent; }
+#scope-plan { margin-left: auto; color: var(--blue); }
 .ASSIGNED { --fill: #d6e8ff; --fg: #123f7c; --edge: #98bdf2; }
 .RESERVED { --fill: #ffe5ae; --fg: #794314; --edge: #f3bf63; }
 .BLOCKED { --fill: #42546a; --fg: white; --edge: #42546a; }

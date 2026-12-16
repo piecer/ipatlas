@@ -1,6 +1,8 @@
 // Local synthetic demo only. The API, not the controls, enforces access.
 import {mountAccess} from './access.js';
 import {mountOperations} from './operations.js';
+import {mountPlanning} from './planning.js';
+import {aggregate} from './metrics.js';
 
 const $ = id => document.getElementById(id);
 const allocation = {ASSIGNED: '할당', RESERVED: '예약', BLOCKED: '할당 제외', FREE: '미할당'};
@@ -33,7 +35,8 @@ const labels = {
   NOT_FREE: '사용 중이거나 예약·유예 중인 주소입니다.',
 };
 const noFilter = {department_code: '', allocation: '', activity: ''};
-const initial = {vrf: 'core', cidr: '10.10.10.0/24', ip: '10.10.10.2', mode: 'allocation', as_of: '', group_by: '', ...noFilter};
+const mapView = {view: '', basis: '', range: ''};
+const initial = {vrf: 'core', cidr: '10.10.10.0/24', ip: '10.10.10.2', mode: 'allocation', as_of: '', group_by: '', ...noFilter, ...mapView};
 const state = {...initial};
 let session, actor = 'manager', rows = [];
 const pilotMode = document.body.dataset.pilot === 'core';
@@ -41,6 +44,7 @@ let pilot;
 const credentials = () => pilotMode ? pilot.headers() : {Authorization: 'Bearer demo-' + actor};
 let unmountAccess, reconnectAfterPublish = false;
 let unmountOperations, refreshingExports, jobs = {};
+let unmountPlanning;
 const channels = new Map();
 const kstOffset = 9 * 3600 * 1000;
 const localTime = iso => new Date(Date.parse(iso) + kstOffset).toISOString().slice(0, 19);
@@ -87,6 +91,13 @@ function permits(action, row) {
     (!row || g.department_code === null || g.department_code === row.department_code));
 }
 
+// A per-address override can belong to a department other than the owner
+// of the containing network. A masked manager needs an unrestricted grant.
+function canRequest(row) {
+  return row && !state.as_of && permits('request', row) &&
+    permits('request', {ip: row.ip, department_code: row.managing_department_code});
+}
+
 function initialBlock(vrf, current) {
   const rules = session?.grants?.filter(g => g.vrf === vrf && g.actions.includes('read'));
   if (!rules?.length || rules.some(g => intersects(g.cidr, current))) return current;
@@ -121,7 +132,8 @@ function myAccess() {
 $('permission-filter').onchange = myAccess;
 
 function save(push = false) {
-  const query = '?' + new URLSearchParams(present(state));
+  const {vrf, view, basis, range} = state;
+  const query = '?' + new URLSearchParams(present(view ? {vrf, view, basis, range} : state));
   if (pilotMode) return pilot.save(query, push, session);
   if (query !== location.search) history[push ? 'pushState' : 'replaceState'](null, '', query);
 }
@@ -134,6 +146,12 @@ function restore() {
     if (params.has(key)) state[key] = params.get(key);
   }
   if (!session.vrfs.includes(state.vrf)) state.vrf = session.vrfs.includes('core') ? 'core' : session.vrfs[0];
+  if (state.view === 'plan') {
+    const {vrf, view, basis, range} = state;
+    Object.assign(state, initial, {vrf, view, basis, range});
+    return load();
+  }
+  Object.assign(state, mapView);
   if (state.mode !== 'activity') state.mode = 'allocation';
   if (!params.has('cidr') && validIP(state.ip)) state.cidr = prefix(state.ip) + '0/24';
   if (!params.has('cidr') && !params.has('ip')) state.cidr = initialBlock(state.vrf, state.cidr);
@@ -155,6 +173,19 @@ function restore() {
 
 function showControls() {
   $('vrf').value = state.vrf;
+  const plan = state.view === 'plan';
+  $('show-plan').setAttribute('aria-pressed', String(plan));
+  $('show-map').setAttribute('aria-pressed', String(!plan));
+  document.querySelector('h1').textContent = plan ? '부서별 자원 계획' : '주소 탐색';
+  document.title = document.querySelector('h1').textContent + ' · IPAtlas';
+  $('plan-scope').hidden = $('plan-basis').hidden = $('plan-time').hidden = !plan;
+  $('find').hidden = plan;
+  if (plan) {
+    $('up').hidden = $('filters').hidden = true;
+    $('find').reset();
+    $('filters').reset();
+    return;
+  }
   $('query').value = state.cidr;
   $('department').value = state.department_code;
   $('allocation').value = state.allocation;
@@ -323,7 +354,8 @@ function evidence(row) {
   if (row.reason) parts.push(node('p', reasons[row.reason], 'notice'));
   parts.push(node('h4', '담당 및 할당'), facts([
     ['담당 부서', department(row.department, row.department_code)],
-    ['관리 부서', department(row.managing_department_name, row.managing_department_code)],
+    ['관리 부서', row.matched_prefix && !row.managing_department_code ? '비공개' :
+      department(row.managing_department_name, row.managing_department_code)],
     ['사용 부서', department(row.using_department_name, row.using_department_code)],
     ['지정 기준', row.origin === 'override' ? '개별 지정' : row.origin === 'prefix' ? '대역 상속' : '미지정'],
     ['적용 대역', row.matched_prefix ?? '없음'], ['용도', row.purpose ?? '미등록'],
@@ -379,7 +411,7 @@ function select(ip, focus = false, push = true) {
   $('to-detail').hidden = $('back').hidden = !row;
   $('to-detail').textContent = `${state.ip} · 상세 보기 ↓`;
   $('history').hidden = !row || !permits('history', row);
-  $('request').hidden = !row || !permits('request', row) || Boolean(state.as_of);
+  $('request').hidden = !canRequest(row);
   if (!pilotMode && (allowed('audit') || (allowed('export') && !unmountOperations))) {
     clearOperations();
     unmountOperations = mountOperations($('operations'), {session, state: {...state}, api, download, stamp, jobs});
@@ -387,12 +419,38 @@ function select(ip, focus = false, push = true) {
 }
 
 function summary(field, names) {
-  const group = node('div', '', 'legend');
+  const group = node('div', '', 'legend'), bar = node('div', '', 'map-bar');
+  bar.setAttribute('role', 'img');
   for (const [code, label] of Object.entries(names)) {
-    const item = node('span');
-    item.append(node('i', '', code), label, node('b', rows.filter(row => row[field] === code).length));
+    const item = node('span'), count = rows.filter(row => row[field] === code).length;
+    item.append(node('i', '', code), label, node('b', count));
     group.append(item);
+    if (count) {
+      const segment = node('i', '', code);
+      segment.style.flexGrow = count;
+      bar.append(segment);
+    }
   }
+  bar.setAttribute('aria-label', [...group.children].map(item => item.textContent).join(', '));
+  group.prepend(bar);
+  return group;
+}
+
+function mapActions() {
+  const group = node('div', '', 'scope-actions');
+  const quiet = rows.filter(r => r.allocation === 'ASSIGNED' && r.activity === 'QUIET').length;
+  const review = node('button', `할당 중 미관측 ${quiet}개` + (quiet ? '만 보기' : ''));
+  review.id = 'scope-review';
+  review.disabled = !quiet;
+  if (state.allocation === 'ASSIGNED' && state.activity === 'QUIET') {
+    review.disabled = false;
+    review.textContent = '할당·관측 필터 해제';
+    review.onclick = () => navigate({allocation: '', activity: ''});
+  } else review.onclick = () => navigate({allocation: 'ASSIGNED', activity: 'QUIET'});
+  const plan = node('button', '현재 VRF 부서별 계획 →');
+  plan.id = 'scope-plan';
+  plan.onclick = () => { $('show-plan').focus(); $('show-plan').click(); };
+  group.append(node('small', '조회 결과 · 최근 30일'), review, plan);
   return group;
 }
 
@@ -437,13 +495,15 @@ function render(data) {
   $('next').textContent = `미할당 관측 ${count}개 · 다음 위치 →`;
   const codes = new Map(rows.filter(row => row.department_code).map(row => [row.department_code, row.department]));
   $('codes').replaceChildren(new Option('미지정', '-'), ...Array.from(codes, ([code, name]) => new Option(name || code, code)));
-  $('summary').replaceChildren(summary('allocation', allocation), summary('activity', activity));
+  $('summary').replaceChildren(summary('allocation', allocation), summary('activity', activity), mapActions());
   $('workspace').hidden = false;
   $('message').textContent = rows.length ? '' : '조회 결과가 없습니다. 대역이나 필터를 확인하세요.';
   select(items.has(state.ip) ? state.ip : rows[0]?.ip, false, false);
 }
 
 function clearMap() {
+  unmountPlanning?.();
+  unmountPlanning = null;
   clearOperations();
   clearHistory();
   cancel('stats');
@@ -463,6 +523,15 @@ function load() {
   cancel('map');
   clearMap();
   showControls();
+  if (state.view === 'plan') {
+    clearBlocks();
+    unmountPlanning = mountPlanning({state, session, api, cancel, navigate, save, stamp, node, inside, validateRow,
+      inspect: ip => {
+        navigate({...initial, vrf: state.vrf, cidr: `${ip}/32`, ip});
+        $('query').focus();
+      }});
+    return;
+  }
   syncBlocks();
   if (state.group_by) return loadStats();
   $('message').textContent = '주소를 불러오고 있습니다.';
@@ -488,6 +557,10 @@ function clearSession() {
   $('access-rules').replaceChildren();
   $('targets').replaceChildren();
   document.querySelector('h1').textContent = '주소 탐색';
+  document.title = '주소 탐색 · IPAtlas';
+  $('views').hidden = $('plan-scope').hidden = $('plan-basis').hidden = $('plan-time').hidden = true;
+  $('plan-range').replaceChildren();
+  $('find').hidden = false;
   document.querySelector('.toolbar').hidden = false;
   $('find').inert = true;
   dismissChange();
@@ -541,6 +614,7 @@ function connect(reset = false) {
       return;
     }
     $('find').inert = false;
+    $('views').hidden = false;
     $('review').hidden = !allowed('approve') && !allowed('request');
     $('vrf').replaceChildren(...data.vrfs.map(vrf => new Option(vrf, vrf)));
     $('vrf').disabled = false;
@@ -567,6 +641,14 @@ function switchUser(subject) {
 }
 $('actor').value = actor;
 $('actor').onchange = () => switchUser($('actor').value);
+$('show-plan').onclick = () => {
+  if (state.view !== 'plan') navigate({view: 'plan', basis: 'department', range: ''});
+};
+$('show-map').onclick = () => {
+  if (state.view !== 'plan') return;
+  const cidr = initialBlock(state.vrf, state.cidr);
+  navigate({...mapView, cidr, group_by: network(cidr).bits < 24 ? state.group_by || 'block' : ''});
+};
 window.addEventListener('popstate', () => {
   if (pilotMode && !session) {
     history.replaceState(null, '', location.pathname);
@@ -577,6 +659,7 @@ window.addEventListener('popstate', () => {
 });
 $('vrf').onchange = () => {
   const vrf = $('vrf').value, cidr = initialBlock(vrf, state.cidr);
+  if (state.view === 'plan') return navigate({...initial, view: 'plan', basis: state.basis, vrf, cidr});
   navigate({vrf, cidr, as_of: '', ...noFilter});
 };
 for (const [field, labels] of Object.entries({allocation, activity})) {
@@ -627,16 +710,11 @@ function openStats(cidr) {
 $('up').onclick = () => openStats(state.cidr.split('.').slice(0, 2).join('.') + '.0.0/16');
 $('group-by').onchange = () => navigate({group_by: $('group-by').value});
 
-function counts() {
-  return {total: 0, ASSIGNED: 0, RESERVED: 0, BLOCKED: 0, FREE: 0, SEEN: 0, QUIET: 0, UNKNOWN: 0,
-    assignedSeen: 0, assignedUnknown: 0};
-}
-
 function statsRow(key, totals, footer = false) {
   const tr = node('tr'), th = node('th');
   th.scope = 'row';
   const group = state.group_by;
-  const label = key ?? (group === 'total' ? '전체' : '미지정');
+  const label = key ?? (group === 'total' ? '전체' : group === 'department' ? '미지정' : '미지정·비공개');
   if (!footer && ['block', 'department'].includes(group)) {
     const link = node('button', label);
     link.onclick = () => {
@@ -647,35 +725,11 @@ function statsRow(key, totals, footer = false) {
   } else th.textContent = footer ? '합계' : label;
   tr.append(th);
   const usable = totals.total - totals.BLOCKED;
-  tr.append(...Object.values(totals).map(n => node('td', n.toLocaleString('ko-KR'))),
+  const fields = ['total', 'ASSIGNED', 'RESERVED', 'BLOCKED', 'FREE', 'SEEN', 'QUIET', 'UNKNOWN',
+    'assignedSeen', 'assignedUnknown'];
+  tr.append(...fields.map(field => node('td', totals[field].toLocaleString('ko-KR'))),
     node('td', usable ? (100 * totals.ASSIGNED / usable).toFixed(1) + '%' : '—'));
   return tr;
-}
-
-function aggregate(data, groupBy) {
-  requireData(data.vrf === state.vrf && data.group_by === groupBy && integer(data.total) &&
-    integer(data.generation) && data.generation > 0 && Number.isFinite(data.lag_seconds) && data.lag_seconds >= 0 &&
-    Array.isArray(data.groups) && data.groups.length <= 4096);
-  const totals = counts(), groups = new Map(), buckets = new Set();
-  for (const {key, allocation: a, activity: b, count} of data.groups) {
-    requireData(integer(count) && count > 0 && Object.hasOwn(allocation, a) && Object.hasOwn(activity, b));
-    if (groupBy === 'block') {
-      const bucket = `${key}:${a}:${b}`;
-      requireData(network(key)?.bits === 24 && !buckets.has(bucket));
-      buckets.add(bucket);
-    }
-    if (!groups.has(key)) groups.set(key, counts());
-    for (const group of [totals, groups.get(key)]) {
-      group.total += count;
-      group[a] += count;
-      group[b] += count;
-      if (a === 'ASSIGNED' && b === 'SEEN') group.assignedSeen += count;
-      if (a === 'ASSIGNED' && b === 'UNKNOWN') group.assignedUnknown += count;
-    }
-  }
-  requireData(totals.total === data.total);
-  const keys = [...groups.keys()].sort((a, b) => String(a).localeCompare(String(b), 'ko', {numeric: true}));
-  return {keys, groups, totals};
 }
 
 // Keep the native selector (and keyboard focus) across map reads within one VRF.
@@ -699,9 +753,8 @@ function syncBlocks() {
   clearBlocks();
   blockVrf = state.vrf;
   api('blocks', 'rollups', {vrf: blockVrf, cidr: '10.10.0.0/16', group_by: 'block'}, data => {
-    const {keys, groups} = aggregate(data, 'block');
-    requireData(keys.length && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z$/.test(data.as_of) &&
-      new Date(data.as_of).toISOString().slice(0, 19) === data.as_of.slice(0, 19));
+    const {keys, groups} = aggregate(data, state.vrf, 'block');
+    requireData(keys.length);
     const options = keys.map(key => {
       const count = groups.get(key).total;
       requireData(key.startsWith('10.10.') && count <= 256);
@@ -719,7 +772,7 @@ $('block').onchange = () => {
 };
 
 function renderStats(data) {
-  const {keys, groups, totals} = aggregate(data, state.group_by);
+  const {keys, groups, totals} = aggregate(data, state.vrf, state.group_by);
   $('rollups').tBodies[0].replaceChildren(...keys.map(key => statsRow(key, groups.get(key))));
   $('rollups').tFoot.replaceChildren(statsRow(null, totals, true));
   $('rollups').hidden = !groups.size;
@@ -857,8 +910,9 @@ function openChange(isRequest) {
   $('draft').hidden = !isRequest;
   $('lookup-form').hidden = isRequest;
   if (isRequest) {
-    selected = rows.find(row => row.ip === state.ip);
-    if (!selected || state.as_of || !permits('request', selected)) return;
+    const row = rows.find(item => item.ip === state.ip);
+    if (!canRequest(row)) return;
+    selected = row;
     const grants = session.grants?.filter(g => g.vrf === state.vrf && g.actions.includes('request') &&
       intersects(g.cidr, `${selected.ip}/32`)) || [];
     const codes = grants.some(g => g.department_code === null) ? ['IDC','SEC','DEV','NET','BIZ','LAB','QA'] :
@@ -932,7 +986,7 @@ $('draft').oninput = event => {
 };
 $('draft').onsubmit = event => {
   event.preventDefault();
-  if (publishing || !selected || !allowed('request')) return;
+  if (publishing || !canRequest(selected)) return;
   clearDiff();
   const {vrf, ip, address_version, policy_version} = selected;
   const action = $('action').value;
