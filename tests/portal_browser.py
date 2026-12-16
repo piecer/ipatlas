@@ -1,0 +1,475 @@
+"""Chromium checks: private route fixtures by default, real v2 demo with --base-url."""
+
+import argparse
+import os
+import re
+from ipaddress import ip_address, ip_network
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qsl, urlsplit
+from uuid import UUID
+
+from playwright.sync_api import expect, sync_playwright
+
+ASSETS = Path(__file__).resolve().parents[1] / "portal"
+NOW = "2026-12-15T23:00:00Z"
+SUBNET = "10.10.10.0/24"
+
+
+def address(vrf, index):
+    assigned = index in (2, 3)
+    code = "LAB" if vrf == "lab" else {2: "SEC", 3: "DEV"}.get(index, "IDC")
+    name = {"LAB": "연구소", "SEC": "보안팀", "DEV": "개발팀", "IDC": "운영팀"}[code]
+    seen = index in (2, 4, 5)
+    gap = index == 112
+    return {
+        "vrf": vrf, "ip": f"10.10.10.{index}", "address_version": 7, "policy_version": 2,
+        "managing_department_code": "IDC", "managing_department_name": "운영팀",
+        "using_department_code": code if assigned else None,
+        "using_department_name": name if assigned else None,
+        "department_code": code, "department": name,
+        "origin": "override" if assigned else "prefix", "matched_prefix": SUBNET,
+        "allocation": "ASSIGNED" if assigned else "FREE",
+        "purpose": "<img src=x>" if assigned else None,
+        "valid_from": "2026-12-01T00:00:00Z" if assigned else None, "valid_to": None,
+        "last_seen": "2026-12-15T13:12:00Z" if seen else None,
+        "source": "IPFIX" if seen else None, "covered": not gap,
+        "activity": "SEEN" if seen else "UNKNOWN" if gap else "QUIET",
+        "coverage_reason": "SOURCE_DOWN" if gap else None,
+        "reason": {3: "ASSIGNED_QUIET", 4: "UNALLOCATED_SEEN", 5: "PREVIOUS_ALLOCATION",
+                   112: "COVERAGE_GAP"}.get(index),
+        "seen_during_assignment": assigned and seen, "future_reserved": False,
+    }
+
+
+class Fixture:
+    change: dict[str, Any] | None = None
+    retry_key = None
+
+    def __call__(self, route):
+        request = route.request
+        url = urlsplit(request.url)
+        if url.path in ("/", "/live.css", "/live.js", "/access.css", "/access.js"):
+            asset = ASSETS / (url.path[1:] or "live.html")
+            if asset.is_file():
+                return route.fulfill(path=asset)
+            return route.fulfill(status=404, body="Missing asset")
+        assert url.path.startswith("/api/v2/"), url
+        role = request.headers["authorization"].removeprefix("Bearer demo-")
+        args = dict(parse_qsl(url.query))
+        vrf = args.get("vrf")
+
+        def reply(http=200, **fields):
+            route.fulfill(status=http, json={"as_of": NOW, **fields})
+
+        if url.path == "/api/v2/session":
+            actions = ["read"]
+            if role != "viewer":
+                actions.append("history")
+            if role in ("approver", "manager"):
+                actions.append("approve")
+            if role == "manager":
+                actions.append("request")
+            vrfs = {"viewer": ["lab"], "soc": ["core"], "security": ["core"]}
+            return reply(subject=role, actions=actions,
+                         vrfs=vrfs.get(role, ["core", "lab"]), write_enabled=True)
+        if url.path == "/api/v2/addresses":
+            assert vrf in ("core", "lab")
+            network = ip_network(args.get("cidr", args.get("ip")))
+            rows = [address(vrf, i) for i in reversed(range(256)) if i != 1]
+            rows = [r for r in rows if ip_address(r["ip"]) in network]
+            if self.change and self.change["status"] == "APPLIED":
+                for row in rows:
+                    if row["ip"] == self.change["payload"]["ip"]:
+                        row.update(allocation="ASSIGNED", purpose=self.change["payload"]["purpose"],
+                                   using_department_code="DEV", department_code="DEV", address_version=8)
+            if role == "viewer":
+                assert vrf == "lab" and "as_of" not in args
+                rows = [r for r in rows if ip_address(r["ip"]) in ip_network("10.10.10.128/25")]
+            if role == "security":
+                rows = [r for r in rows if r["department_code"] == "SEC"]
+            for key in ("allocation", "activity", "department_code"):
+                if key in args:
+                    rows = [r for r in rows if r[key] == args[key]]
+            if "ip" in args and not rows:
+                return reply(404, code="NOT_FOUND", request_id="a8553060-3c8f-4525-921b-f90170f00131")
+            if args.get("as_of"):
+                assert args["as_of"] == "2026-12-14T23:00:00Z"
+            return reply(vrf=vrf, items=rows, next_cursor=None, as_of=args.get("as_of", NOW))
+        if url.path == "/api/v2/history":
+            assert role == "manager" and args["ip"] == "10.10.10.2"
+            split = "2026-12-14T23:00:00Z"
+            return reply(vrf=vrf, ip=args["ip"], items=[
+                {"from": args["from"], "to": split, "item": None, "code": "HISTORY_INCOMPLETE"},
+                {"from": split, "to": args["to"], "item": address(vrf, 2), "code": None},
+            ])
+        if url.path == "/api/v2/rollups":
+            assert vrf == "core" and args.get("cidr") == "10.10.0.0/16"
+            group = args["group_by"]
+            keys = [SUBNET, SUBNET] if group == "block" else ["SEC", None]
+            records: list[dict[str, Any]] = [
+                {"key": keys[0], "allocation": "ASSIGNED", "activity": "SEEN", "count": 1},
+                {"key": keys[1], "allocation": "FREE", "activity": "UNKNOWN", "count": 8},
+            ]
+            if args.get("department_code") == "SEC":
+                records = records[:1]
+            return reply(vrf=vrf, generation=32, lag_seconds=312.1, group_by=group,
+                         total=sum(r["count"] for r in records), groups=records)
+        if url.path.startswith("/api/v2/changes"):
+            path = url.path.removeprefix("/api/v2/changes")
+            change_id = "617157b7-3c5c-4e79-970e-f01fa711071f"
+            if path in ("/preview", ""):
+                assert role == "manager" and request.method == "POST"
+                payload = request.post_data_json
+                assert payload["vrf"] == "core" and payload["policy_version"] == 2
+                delegation = payload["action"] == "DELEGATE"
+                if delegation:
+                    assert payload["cidr"] == SUBNET
+                    assert not {"address_version", "ip", "purpose"}.intersection(payload)
+                else:
+                    assert payload["address_version"] == 7
+                if payload["action"] == "RELEASE":
+                    assert "department_code" not in payload and "purpose" not in payload
+                if payload["action"] == "RESERVE":
+                    assert payload["valid_to"] == "2026-12-16T14:00:00Z"
+                result = {"change_id": None, "status": "PREVIEW", "diff_hash": "a" * 64,
+                          "payload": payload, "affected_count": 126 if delegation else 1,
+                          "requester": role, "expires_at": None, "audit_id": None}
+                if path:
+                    return reply(**result)
+                key = UUID(request.headers["idempotency-key"])
+                if not self.retry_key:
+                    self.retry_key = key
+                    return reply(503, code="UNAVAILABLE", request_id=change_id)
+                assert self.retry_key == key
+                self.change = {**result, "change_id": change_id, "status": "PENDING",
+                               "expires_at": "2026-12-15T23:30:00Z"}
+                return reply(202, **self.change)
+            assert self.change
+            if path == f"/{change_id}/approve":
+                assert role == "approver" and request.method == "POST"
+                assert request.post_data_json == {"diff_hash": self.change["diff_hash"]}
+                self.change.update(status="APPLIED", audit_id=814)
+                return reply(**self.change)
+            assert path == f"/{change_id}" and request.method == "GET"
+            return reply(**self.change)
+        raise AssertionError(request.url)
+
+
+def cell(page, n):
+    return page.locator("#map button").nth(n)
+
+
+def check_map(page, fixture):
+    expect(page.get_by_role("group", name="IP 주소 선택")).to_be_visible()
+    expect(page.locator("#map button")).to_have_count(256)
+    expect(page.locator("#ip")).to_have_text("10.10.10.2")
+    assert cell(page, 2).evaluate("el => getComputedStyle(el).backgroundColor") != \
+        cell(page, 4).evaluate("el => getComputedStyle(el).backgroundColor")
+    assert cell(page, 2).bounding_box()['height'] >= 28
+    assert page.locator('#details').bounding_box()['x'] > page.locator('#map').bounding_box()['x']
+    expect(page.locator("#details")).to_contain_text("SEC")
+    expect(page.locator("#details")).to_contain_text("관리 부서")
+    expect(page.locator("#details")).to_contain_text("사용 부서")
+    expect(page.locator("#as-of")).to_contain_text("KST")
+    expect(cell(page, 2)).to_have_accessible_name(re.compile(r"10\.10\.10\.2 .+"))
+    if fixture:
+        expect(page.locator("#as-of")).to_contain_text("2026-12-16 08:00:00")
+        expect(page.locator("#scope-count")).to_contain_text("255")
+        expect(cell(page, 1)).to_be_disabled()
+        assert "미할당" not in cell(page, 1).get_attribute("aria-label")
+        expect(page.locator("#details")).to_contain_text("<img src=x>")
+        expect(page.locator("#details img")).to_have_count(0)
+    cell(page, 2).focus()
+    page.keyboard.press("ArrowRight")
+    expect(cell(page, 3)).to_be_focused()
+    expect(page.locator("#details")).to_contain_text("DEV")
+    page.keyboard.press("ArrowDown")
+    expect(cell(page, 19)).to_be_focused()
+    cell(page, 4).click()
+    expect(page.locator("#details")).to_contain_text("미할당 관측")
+    cell(page, 112).click()
+    expect(page.locator("#details")).to_contain_text("판정 불가")
+    if fixture:
+        expect(page.locator("#details")).to_contain_text("SOURCE_DOWN")
+        cell(page, 5).click()
+        expect(page.locator("#details")).to_contain_text("반납 이전")
+        cell(page, 3).click()
+        expect(page.locator("#details")).to_contain_text("미관측")
+    cell(page, 2).click()
+
+
+def search(page, query):
+    field = page.get_by_role("searchbox")
+    field.fill(query)
+    field.press("Enter")
+
+
+def check_navigation(page, fixture):
+    vrf = page.get_by_label("VRF", exact=True)
+    expect(vrf).to_have_value("core")
+    vrf.select_option("lab")
+    expect(page.locator("#vrf-name")).to_contain_text("lab")
+    expect(page.locator("#ip")).to_have_text("10.10.10.2")
+    if fixture:
+        expect(page.locator("#details")).to_contain_text("LAB")
+    page.go_back()
+    expect(page.locator("#details")).to_contain_text("SEC")
+    search(page, "10.10.10.128/25")
+    expect(page.locator("#scope")).to_have_text("10.10.10.128/25")
+    expect(cell(page, 2)).to_be_disabled()
+    expect(cell(page, 128)).to_be_enabled()
+    search(page, "10.10.10.1/24")
+    expect(page.locator("#search-error")).to_contain_text("CIDR")
+    expect(cell(page, 128)).to_be_enabled()
+    with page.expect_request(re.compile(r"/addresses\?.*\bip=")):
+        search(page, "10.10.10.3")
+    expect(page.locator("#ip")).to_have_text("10.10.10.3")
+    page.get_by_role("button", name="관측 기준").click()
+    if fixture:
+        expect(cell(page, 3)).to_have_class("QUIET")
+    page.locator("#department").fill("SEC")
+    page.locator("#allocation").select_option("ASSIGNED")
+    if fixture:
+        page.locator("#activity").select_option("SEEN")
+    with page.expect_request(re.compile(r"/addresses\?.*department_code=SEC")):
+        page.get_by_role("button", name="필터 적용").click()
+    expect(page.locator("#ip")).to_have_text("10.10.10.2")
+    expect(cell(page, 3)).to_be_disabled()
+    shared = dict(parse_qsl(urlsplit(page.url).query))
+    assert shared["ip"] == "10.10.10.2" and shared["department_code"] == "SEC"
+    assert shared["mode"] == "activity" and "demo-" not in page.url
+    page.reload()
+    expect(page.locator("#department")).to_have_value("SEC")
+    expect(cell(page, 3)).to_be_disabled()
+    expect(page.locator("#details")).to_contain_text("SEC")
+    page.get_by_role("button", name="필터 초기화").click()
+    expect(cell(page, 3)).to_be_enabled()
+    if fixture:
+        page.locator("#department").fill("QA")
+        page.get_by_role("button", name="필터 적용").click()
+        expect(page.locator("#message")).to_contain_text("조회 결과가 없")
+        expect(page.locator("#map button:enabled")).to_have_count(0)
+        page.get_by_role("button", name="필터 초기화").click()
+        expect(cell(page, 2)).to_be_enabled()
+    page.locator("#actor").select_option("viewer")
+    expect(vrf).to_have_value("lab")
+    expect(cell(page, 2)).to_be_disabled()
+    expect(cell(page, 128)).to_be_enabled()
+    expect(page.locator("#details")).not_to_contain_text("SEC")
+    search(page, "2")
+    expect(page.locator("#message")).to_contain_text("NOT_FOUND")
+    expect(page.locator("#map button")).to_have_count(0)
+    page.locator("#actor").select_option("manager")
+    expect(vrf).to_have_value("core")
+    expect(page.locator("#ip")).to_have_text("10.10.10.2")
+
+
+def check_history(page, fixture):
+    expect(page.locator("#ip")).to_have_text("10.10.10.2")
+    with page.expect_response(re.compile(r"/history\?")) as event:
+        page.get_by_role("button", name="이력 보기").click()
+    assert event.value.ok, event.value.status
+    expect(page.locator("#timeline")).to_contain_text("KST")
+    if fixture:
+        expect(page.locator("#timeline")).to_contain_text("이력 불완전")
+        expect(page.locator("#timeline")).to_contain_text("2026-12-15 08:00:00")
+        page.get_by_role("button", name="이 시점으로 조회").click()
+        expect(page.locator("#as-of")).to_contain_text("2026-12-15 08:00:00")
+        expect(page.locator("#request")).to_be_hidden()
+        expect(page.locator("#ip")).to_have_text("10.10.10.2")
+        page.reload()
+        expect(page.locator("#as-of")).to_contain_text("2026-12-15 08:00:00")
+        page.get_by_role("button", name="현재로 복귀").click()
+        expect(page.locator("#as-of")).to_contain_text("2026-12-16 08:00:00")
+    cell(page, 3).click()
+    expect(page.locator("#timeline")).to_be_empty()
+    page.locator("#actor").select_option("viewer")
+    expect(page.locator("#vrf-name")).to_contain_text("lab")
+    expect(page.get_by_role("button", name="이력 보기")).to_have_count(0)
+    expect(page.locator("#as-of-input")).to_be_hidden()
+    page.locator("#actor").select_option("manager")
+    expect(page.locator("#vrf-name")).to_contain_text("core")
+
+
+def check_stats(page, fixture):
+    expect(page.locator("#ip")).to_have_text("10.10.10.2")
+    with page.expect_request(re.compile(r"/rollups\?.*group_by=block")):
+        search(page, "10.10.0.0/16")
+    expect(page.locator("#generation")).to_contain_text("세대")
+    expect(page.locator("#generation")).to_contain_text("KST")
+    expect(page.locator("#rollups")).to_contain_text(SUBNET)
+    expect(page.locator("#workspace")).to_be_hidden()
+    if fixture:
+        expect(page.locator("#generation")).to_contain_text("5분 초과")
+        expect(page.locator("#rollups tfoot td").first).to_have_text("9")
+        expect(page.locator("#rollups tbody tr")).to_have_count(1)
+    page.locator("#group-by").select_option("department")
+    expect(page.locator("#rollups tbody")).to_contain_text("SEC")
+    if fixture:
+        expect(page.locator("#rollups tbody")).to_contain_text("미지정")
+        page.reload()
+        expect(page.locator("#group-by")).to_have_value("department")
+        with page.expect_request(re.compile(r"/rollups\?.*department_code=SEC")):
+            page.get_by_role("button", name="SEC", exact=True).click()
+    else:
+        page.locator("#group-by").select_option("block")
+    page.get_by_role("button", name=SUBNET, exact=True).click()
+    expect(page.locator("#scope")).to_have_text(SUBNET)
+    if fixture:
+        expect(page.locator("#details")).to_contain_text("SEC")
+        expect(cell(page, 3)).to_be_disabled()
+        page.locator("#clear-filters").click()
+        expect(cell(page, 3)).to_be_enabled()
+
+
+def check_changes(page, fixture, write_ip, delegation):
+    def draft(action):
+        page.locator("#request").click()
+        page.locator("#action").select_option(action)
+        if action != "RELEASE":
+            page.locator("#target-department").fill("DEV")
+        if action in ("ASSIGN", "RESERVE"):
+            page.locator("#purpose").fill("IPAtlas 브라우저 검증")
+        if action == "RESERVE":
+            page.locator("#valid-to").fill("2026-12-16T23:00:00")
+        page.locator("#reason").fill("합성 데이터 승인 경로 검증")
+        page.locator("#ticket").fill("IPAM-2412")
+        page.locator("#preview").click()
+        expect(page.locator("#diff")).to_contain_text("126개" if action == "DELEGATE" else "1개")
+
+    if fixture or delegation:
+        draft("DELEGATE")
+        page.locator("#reason").fill("사유 변경 시 새 미리보기 필요")
+        expect(page.locator("#submit-change")).to_be_hidden()
+        page.keyboard.press("Escape")
+    if fixture:
+        draft("RELEASE")
+        page.keyboard.press("Escape")
+        cell(page, 7).click()
+        draft("RESERVE")
+        page.keyboard.press("Escape")
+        write_ip = "10.10.10.6"
+    if not write_ip:
+        return
+    search(page, write_ip)
+    expect(page.locator("#ip")).to_have_text(write_ip)
+    draft("ASSIGN")
+    page.locator("#submit-change").click()
+    if fixture:
+        expect(page.locator("#change-error")).to_contain_text("UNAVAILABLE")
+        page.locator("#submit-change").click()
+    expect(page.locator("#diff")).to_contain_text("승인 대기")
+    expect(page.locator("#approve")).to_be_hidden()
+    key = page.locator("#receipt").inner_text()
+    UUID(key)
+    assert key not in page.url
+    page.keyboard.press("Escape")
+    page.locator("#actor").select_option("approver")
+    expect(page.locator("#request")).to_be_hidden()
+    page.locator("#review").click()
+    expect(page.locator("#change-id")).to_have_value("")
+    page.locator("#change-id").fill(key)
+    with page.expect_request(re.compile(f"/changes/{key}$")):
+        page.locator("#lookup").click()
+    expect(page.locator("#diff")).to_contain_text("IPAM-2412")
+    expect(page.locator("#diff")).to_contain_text(write_ip)
+    page.locator("#approve").click()
+    expect(page.locator("#diff")).to_contain_text("적용 완료")
+    expect(page.locator("#diff")).to_contain_text("감사 번호")
+    expect(page.locator("#approve")).to_be_hidden()
+    page.keyboard.press("Escape")
+    search(page, write_ip)
+    expect(page.locator("#details")).to_contain_text("IPAtlas 브라우저 검증")
+
+
+def check_mobile(page, fixture):
+    expect(page.locator("#map button")).to_have_count(256)
+    expect(page.locator("#map tr")).to_have_count(16)
+    for row in page.locator("#map tr").all():
+        assert row.locator("button").count() == 16
+    page.set_viewport_size({"width": 360, "height": 780})
+    search(page, "112")
+    expect(page.locator("#ip")).to_have_text("10.10.10.112")
+    expect(page.locator("#details")).to_contain_text("판정 불가")
+    page.locator("#to-detail").click()
+    expect(page.locator("#details")).to_be_focused()
+    page.locator("#back").click()
+    expect(cell(page, 112)).to_be_focused()
+    page.keyboard.press("Home")
+    expect(cell(page, 0)).to_be_focused()
+    if fixture:
+        page.keyboard.press("ArrowRight")
+        expect(cell(page, 2)).to_be_focused()
+    page.keyboard.press("End")
+    expect(cell(page, 255)).to_be_focused()
+    expect(page.locator("#map button[tabindex='0']")).to_have_count(1)
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.set_viewport_size({"width": 1366, "height": 930})
+    cell(page, 2).click()
+
+
+def check_isolation(page, fixture):
+    expect(page.locator("#details")).to_contain_text("SEC")
+    page.locator("#actor").select_option("security")
+    expect(cell(page, 3)).to_be_disabled()
+    expect(cell(page, 2)).to_be_enabled()
+    expect(page.locator("#request")).to_be_hidden()
+    expect(page.locator("#review")).to_be_hidden()
+    assert "DEV" not in page.locator("#main").text_content()
+    assert "demo-" not in page.url
+    if fixture:
+        page.route("**/addresses?*", lambda route: route.fulfill(json={
+            "as_of": NOW, "vrf": "core", "items": [address("lab", 3)], "next_cursor": None,
+        }), times=1)
+        page.locator("#refresh").click()
+        expect(page.locator("#message")).to_contain_text("응답을 확인하지 못했습니다")
+        expect(page.locator("#details")).not_to_contain_text("SEC")
+        expect(page.locator("#map button")).to_have_count(0)
+        page.locator("#refresh").click()
+        expect(cell(page, 2)).to_be_enabled()
+    page.locator("#actor").select_option("manager")
+    expect(cell(page, 3)).to_be_enabled()
+    expect(page.locator("#ip")).to_have_text("10.10.10.2")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("url", nargs="?")
+    parser.add_argument("--base-url")
+    parser.add_argument("--only", choices=["map", "navigation", "history", "stats", "mobile", "isolation", "changes"])
+    parser.add_argument("--write-ip", help="Apply one approved assignment on a disposable core demo")
+    parser.add_argument("--preview-delegation", action="store_true")
+    args = parser.parse_args()
+    base = args.base_url or args.url or os.getenv("IPATLAS_BASE_URL")
+    if args.write_ip and (not args.base_url or ip_address(args.write_ip) not in ip_network(SUBNET)):
+        parser.error("--write-ip requires --base-url and a disposable 10.10.10.0/24 demo address")
+    if args.only == "changes" and base and not (args.write_ip or args.preview_delegation):
+        parser.error("Specify --preview-delegation or --write-ip with a real demo")
+    if base and urlsplit(base).hostname not in ("127.0.0.1", "localhost", "::1"):
+        parser.error("Use the local synthetic v2 demo only")
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=os.getenv("IPATLAS_CHROMIUM"))
+        page = browser.new_page(viewport={"width": 1366, "height": 930}, timezone_id="UTC")
+        page.set_default_timeout(8000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        if not base:
+            page.route("**/*", Fixture())
+        try:
+            page.goto((base or "http://127.0.0.1").rstrip("/") + "/")
+            for name, check in [("map", check_map), ("navigation", check_navigation),
+                                ("history", check_history), ("stats", check_stats), ("mobile", check_mobile),
+                                ("isolation", check_isolation)]:
+                if not args.only or args.only == name:
+                    check(page, not base)
+            if args.only in (None, "changes") and (not base or args.preview_delegation or args.write_ip):
+                check_changes(page, not base, args.write_ip, args.preview_delegation)
+            assert not errors, errors
+            print("PASS", "real v2" if base else "route fixtures", "Chromium", browser.version)
+        finally:
+            browser.close()
+
+
+if __name__ == "__main__":
+    main()

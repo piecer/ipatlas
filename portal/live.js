@@ -1,0 +1,907 @@
+// Local synthetic demo only. The API, not the controls, enforces access.
+import {mountAccess} from './access.js';
+
+const $ = id => document.getElementById(id);
+const allocation = {ASSIGNED: '할당', RESERVED: '예약', BLOCKED: '할당 제외', FREE: '미할당'};
+const activity = {SEEN: '관측', QUIET: '미관측', UNKNOWN: '판정 불가'};
+const reasons = {
+  UNALLOCATED_SEEN: '미할당 관측 · 발생 당시 할당 이력과 출처를 확인하세요.',
+  ASSIGNED_QUIET: '할당 후 최근 30일 미관측 · 예외와 실제 사용 여부를 확인하세요. 자동 회수 대상이 아닙니다.',
+  COVERAGE_GAP: '수집 공백 · 장애나 범위 누락으로 판정을 보류합니다.',
+  PREVIOUS_ALLOCATION: '이전 할당에서 관측 · 반납 이전 기록을 현재 부서의 사용으로 해석하지 마세요.',
+  POLICY_SEEN: '예약·제외 주소에서 관측 · 정책과 작업 일정을 확인하세요.',
+};
+const labels = {
+  401: '사용자를 확인할 수 없습니다. 활성 사용자를 다시 선택하세요.', 403: '이 기능을 사용할 권한이 없습니다.',
+  404: '조회할 수 없는 대상입니다.', 409: '정보가 변경됐거나 충돌했습니다. 새로고침 후 다시 확인하세요.',
+  422: '입력한 값과 범위를 확인하세요.', 429: '요청이 많습니다. 잠시 후 다시 시도하세요.',
+  503: '서비스를 사용할 수 없습니다. 잠시 후 다시 시도하세요.',
+  HISTORY_INCOMPLETE: '이력 불완전 · 해당 시점의 상태를 확인할 수 없습니다.',
+  POLICY_STALE: '다른 변경이 먼저 저장됐습니다. 최신 권한을 다시 불러오세요.',
+  POLICY_LIMIT: '정책의 등록 한도에 도달했습니다.',
+  GROUP_IN_USE: '하위 그룹·소속 사용자·직접 권한이 남아 있는 그룹은 삭제할 수 없습니다.',
+  ALREADY_EXISTS: '동일한 ID 또는 권한이 이미 등록되어 있습니다.',
+  NO_CHANGE: '기존 설정과 같습니다. 변경할 항목을 확인하세요.',
+  REQUESTER_REVOKED: '신청자의 현재 권한으로는 적용할 수 없습니다. 새로 신청하세요.',
+};
+const noFilter = {department_code: '', allocation: '', activity: ''};
+const initial = {vrf: 'core', cidr: '10.10.10.0/24', ip: '10.10.10.2', mode: 'allocation', as_of: '', group_by: '', ...noFilter};
+const state = {...initial};
+let session, actor = 'manager', rows = [];
+let unmountAccess, reconnectAfterPublish = false;
+const channels = new Map();
+const kstOffset = 9 * 3600 * 1000;
+const localTime = iso => new Date(Date.parse(iso) + kstOffset).toISOString().slice(0, 19);
+const stamp = iso => iso ? localTime(iso).replace('T', ' ') + ' KST' : '기록 없음';
+const integer = n => Number.isSafeInteger(n) && n >= 0;
+const validTime = value => typeof value === 'string' && value.endsWith('Z') && Number.isFinite(Date.parse(value));
+const prefix = cidr => cidr.slice(0, cidr.lastIndexOf('.') + 1);
+const octet = ip => Number(ip.split('.').at(-1));
+const validIP = ip => typeof ip === 'string' && ip.split('.').length === 4 &&
+  ip.split('.').every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) < 256);
+const flagged = row => row.allocation === 'FREE' && row.activity === 'SEEN';
+const allowed = action => Boolean(session?.actions.includes(action));
+const isoTime = local => new Date(local + '+09:00').toISOString().replace('.000Z', 'Z');
+const day = 86400000;
+const present = obj => Object.fromEntries(Object.entries(obj).filter(([, value]) => value !== ''));
+
+function network(value) {
+  const [ip, size, ...rest] = value.split('/');
+  if (rest.length || !validIP(ip) || !/^(1[6-9]|2\d|3[0-2])$/.test(size)) return null;
+  const [, , third, fourth] = ip.split('.').map(Number);
+  if ((third * 256 + fourth) % (2 ** (32 - Number(size)))) return null;
+  return {ip, bits: Number(size)};
+}
+
+function inside(ip, cidr) {
+  const net = network(cidr);
+  return net && net.bits >= 24 && ip.startsWith(prefix(cidr)) && octet(ip) >= octet(net.ip) &&
+    octet(ip) < octet(net.ip) + 2 ** (32 - net.bits);
+}
+
+const rights = {read: '조회 · 통계', history: '이력', request: '신청', approve: '승인'};
+const numericIP = ip => ip.split('.').reduce((n, part) => n * 256 + Number(part), 0);
+function intersects(left, right) {
+  const a = network(left), b = network(right);
+  if (!a || !b) return false;
+  const size = 2 ** (32 - Math.min(a.bits, b.bits));
+  return Math.floor(numericIP(a.ip) / size) === Math.floor(numericIP(b.ip) / size);
+}
+
+function permits(action, row) {
+  if (!session?.grants) return allowed(action);
+  return session.grants.some(g => g.vrf === state.vrf && g.actions.includes(action) &&
+    intersects(g.cidr, row ? `${row.ip}/32` : state.cidr) &&
+    (!row || g.department_code === null || g.department_code === row.department_code));
+}
+
+function initialBlock(vrf, current) {
+  const rules = session?.grants?.filter(g => g.vrf === vrf && g.actions.includes('read'));
+  if (!rules?.length || rules.some(g => intersects(g.cidr, current))) return current;
+  const net = network(rules[0].cidr);
+  return net.bits < 24 ? rules[0].cidr : prefix(net.ip) + '0/24';
+}
+
+function myAccess() {
+  const el = $('my-access');
+  el.hidden = !session?.grants;
+  if (el.hidden) return;
+  const groups = session.groups.map(g => g.name).join(', ') || '소속 없음';
+  $('access-summary').textContent = `내 권한 · ${session.name} (${session.subject})  /  ${groups}  /  VRF ${session.vrfs.length}개`;
+  const filter = $('permission-filter').value;
+  const list = $('access-rules');
+  list.replaceChildren();
+  for (const g of session.grants) {
+    if (filter && !g.actions.includes(filter)) continue;
+    const source = session.groups.some(group => group.id === g.group_id) ? '소속' : '상속';
+    const card = node('article'), jump = node('button', `${g.vrf} · ${g.cidr}`);
+    jump.onclick = () => {
+      el.open = false;
+      navigate({...initial, vrf: g.vrf, cidr: g.cidr, ip: '', department_code: g.department_code ?? '',
+        group_by: network(g.cidr).bits < 24 ? 'block' : ''});
+    };
+    card.append(node('b', `${source} · ${g.group_name} (${g.group_id})`), jump,
+      node('p', `${g.department_code ?? '모든 부서'}  /  ${Object.keys(rights).filter(k => g.actions.includes(k)).map(k => rights[k]).join(' · ')}`));
+    list.append(card);
+  }
+  if (!list.childElementCount) list.append(node('p', '해당하는 권한이 없습니다.'));
+}
+$('permission-filter').onchange = myAccess;
+
+function save(push = false) {
+  const query = '?' + new URLSearchParams(present(state));
+  if (query !== location.search) history[push ? 'pushState' : 'replaceState'](null, '', query);
+}
+
+function restore() {
+  if (!allowed('read') || !session.vrfs.length) return;
+  const params = new URLSearchParams(location.search);
+  Object.assign(state, initial);
+  for (const key of Object.keys(initial)) {
+    if (params.has(key)) state[key] = params.get(key);
+  }
+  if (!session.vrfs.includes(state.vrf)) state.vrf = session.vrfs.includes('core') ? 'core' : session.vrfs[0];
+  if (state.mode !== 'activity') state.mode = 'allocation';
+  if (!params.has('cidr') && validIP(state.ip)) state.cidr = prefix(state.ip) + '0/24';
+  if (!params.has('cidr') && !params.has('ip')) state.cidr = initialBlock(state.vrf, state.cidr);
+  if (!permits('history')) state.as_of = '';
+  if (!validIP(state.ip) || !inside(state.ip, state.cidr)) state.ip = '';
+  const net = network(state.cidr);
+  if (!net || (state.as_of && !validTime(state.as_of)) ||
+      (state.activity && !Object.hasOwn(activity, state.activity)) ||
+      (state.allocation && !Object.hasOwn(allocation, state.allocation)) || state.department_code.length > 40) {
+    Object.assign(state, initial, {vrf: state.vrf});
+    $('search-error').textContent = '지원하지 않는 URL입니다. 기본 대역을 표시합니다.';
+  }
+  if (network(state.cidr).bits < 24) {
+    if (![...$('group-by').options].some(o => o.value === state.group_by)) state.group_by = 'block';
+    Object.assign(state, {ip: '', as_of: '', allocation: '', activity: ''});
+  } else state.group_by = '';
+  load();
+}
+
+function showControls() {
+  $('vrf').value = state.vrf;
+  $('query').value = state.cidr;
+  $('department').value = state.department_code;
+  $('allocation').value = state.allocation;
+  $('activity').value = state.activity;
+  $('time-filter').hidden = !permits('history') || Boolean(state.group_by);
+  $('activity').parentElement.hidden = $('allocation').parentElement.hidden = Boolean(state.group_by);
+  $('up').hidden = Boolean(state.group_by);
+  $('up').textContent = state.as_of ? '현재 /16 통계' : '/16 통계';
+  $('as-of-input').value = state.as_of ? localTime(state.as_of) : '';
+  $('now').hidden = !state.as_of;
+  $('filters').hidden = false;
+  for (const field of ['allocation', 'activity']) {
+    $('by-' + field).setAttribute('aria-pressed', String(state.mode === field));
+  }
+}
+
+function navigate(values) {
+  $('search-error').textContent = '';
+  Object.assign(state, values);
+  save(true);
+  load();
+}
+
+function node(tag, text = '', style = '') {
+  const element = document.createElement(tag);
+  element.textContent = text;
+  if (style) element.className = style;
+  return element;
+}
+
+function requireData(ok) {
+  if (!ok) throw new Error('Invalid response');
+}
+
+function cancel(channel) {
+  channels.get(channel)?.abort();
+  channels.delete(channel);
+}
+
+// A directory edit may affect a different team. Keep the open form only when
+// the server confirms the same identity, capabilities and exact grant sources.
+async function samePermissions(owner, rev, previous) {
+  try {
+    const reply = await fetch('/api/v2/session', {headers: {Authorization: 'Bearer demo-' + actor},
+      signal: owner.signal, cache: 'no-store', redirect: 'error'});
+    if (!reply.ok) return false;
+    const current = await reply.json();
+    return String(current.revision) === rev && Array.isArray(current.grants) &&
+      ['subject', 'actions', 'vrfs', 'write_enabled', 'groups', 'grants'].every(key =>
+        JSON.stringify(previous[key]) === JSON.stringify(current[key]));
+  } catch {
+    return false;
+  }
+}
+
+// Retire superseded reads, including replies whose body has not settled yet.
+async function api(channel, path, params, done, onError, payload, key) {
+  cancel(channel);
+  const owner = new AbortController();
+  channels.set(channel, owner);
+  const timeout = setTimeout(() => owner.abort(), 20000);
+  let error = '응답을 확인하지 못했습니다. 연결 상태를 확인하고 다시 시도하세요.';
+  let code;
+  try {
+    const headers = {Authorization: 'Bearer demo-' + actor};
+    if (channel === 'publish' && session?.revision) headers['X-Access-Revision'] = String(session.revision);
+    const options = {headers, signal: owner.signal, cache: 'no-store', redirect: 'error'};
+    if (payload) {
+      headers['Content-Type'] = 'application/json';
+      if (key) headers['Idempotency-Key'] = key;
+      options.method = 'POST';
+      options.body = JSON.stringify(payload);
+    }
+    const url = '/api/v2/' + path + (params ? '?' + new URLSearchParams(params) : '');
+    const response = await fetch(url, options);
+    const body = await response.json();
+    if (channels.get(channel) !== owner) return;
+    const rev = response.headers.get('X-Access-Revision');
+    if (session && channel !== 'access' && (response.status === 401 || (rev && rev !== String(session.revision)))) {
+      const previous = session;
+      const keep = response.status !== 401 && $('change').open && await samePermissions(owner, rev, previous);
+      if (channels.get(channel) !== owner) return;
+      if (!keep || session !== previous) {
+        if (publishing) reconnectAfterPublish = true;
+        else connect(true);
+        return;
+      }
+      session.revision = Number(rev);
+    }
+    if (!response.ok) {
+      code = body.code;
+      error = (Object.hasOwn(labels, body.code) ? labels[body.code] : labels[response.status] || error) +
+        ` (${body.code} · 요청 ${body.request_id})`;
+      throw new Error('API error');
+    }
+    requireData(validTime(body.as_of));
+    done(body);
+  } catch {
+    if (channels.get(channel) === owner) onError(error, code);
+  } finally {
+    clearTimeout(timeout);
+    if (channels.get(channel) === owner) channels.delete(channel);
+  }
+}
+
+function validateRow(row, vrf) {
+  requireData(row.vrf === vrf && validIP(row.ip) && integer(row.address_version) && integer(row.policy_version) &&
+    Object.hasOwn(allocation, row.allocation) && Object.hasOwn(activity, row.activity) &&
+    [row.covered, row.seen_during_assignment, row.future_reserved].every(v => typeof v === 'boolean') &&
+    [row.valid_from, row.valid_to, row.last_seen].every(v => v === null || validTime(v)) &&
+    (row.reason === null || Object.hasOwn(reasons, row.reason)));
+}
+
+function facts(entries) {
+  const list = node('dl');
+  for (const [name, value] of entries) list.append(node('dt', name), node('dd', value));
+  return list;
+}
+
+const department = (name, code) => !code ? '미지정' : name ? `${name} · ${code}` : code;
+function evidence(row) {
+  const tags = node('div', '', 'tags');
+  tags.append(node('span', allocation[row.allocation], row.allocation), node('span', activity[row.activity], row.activity));
+  const parts = [tags];
+  if (row.reason) parts.push(node('p', reasons[row.reason], 'notice'));
+  parts.push(node('h4', '담당 및 할당'), facts([
+    ['담당 부서', department(row.department, row.department_code)],
+    ['관리 부서', department(row.managing_department_name, row.managing_department_code)],
+    ['사용 부서', department(row.using_department_name, row.using_department_code)],
+    ['지정 기준', row.origin === 'override' ? '개별 지정' : row.origin === 'prefix' ? '대역 상속' : '미지정'],
+    ['적용 대역', row.matched_prefix ?? '없음'], ['용도', row.purpose ?? '미등록'],
+    ['유효 시작', stamp(row.valid_from)], ['유효 종료', row.valid_to ? stamp(row.valid_to) : '—'],
+    ['향후 예약', row.future_reserved ? '있음' : '없음'],
+  ]), node('h4', '관측 근거 · 최근 30일'), facts([
+    ['마지막 관측', stamp(row.last_seen)], ['출처', row.source ?? '기록 없음'],
+    ['수집 범위', row.covered ? '충족' : '불완전' + (row.coverage_reason ? ' · ' + row.coverage_reason : '')],
+    ['현재 할당 중 관측', row.allocation !== 'ASSIGNED' ? '해당 없음' : row.seen_during_assignment ? '있음' : '없음'],
+  ]));
+  return parts;
+}
+
+function clearHistory() {
+  cancel('history');
+  $('timeline').replaceChildren();
+  $('history').hidden = true;
+}
+
+const narrow = matchMedia('(max-width: 759px)');
+const sector = index => Math.floor(index % 16 / 4);
+const cells = () => $('map').querySelectorAll('button');
+function showSector(value) {
+  $('columns').hidden = !narrow.matches;
+  $('slice').value = String(value);
+  cells().forEach((button, index) => {
+    button.parentElement.hidden = narrow.matches && sector(index) !== value;
+  });
+}
+narrow.onchange = () => showSector(state.ip ? sector(octet(state.ip)) : 0);
+$('slice').onchange = () => {
+  const value = Number($('slice').value);
+  const first = rows.find(row => sector(octet(row.ip)) === value);
+  if (first) select(first.ip);
+  else showSector(value);
+};
+
+function select(ip, focus = false, push = true) {
+  clearHistory();
+  const row = rows.find(r => r.ip === ip);
+  state.ip = row?.ip || '';
+  save(push);
+  showSector(row ? sector(octet(row.ip)) : 0);
+  for (const button of $('map').querySelectorAll('button:enabled')) {
+    const chosen = button.dataset.ip === state.ip;
+    button.tabIndex = chosen ? 0 : -1;
+    button.setAttribute('aria-pressed', String(chosen));
+    if (chosen && focus) button.focus();
+  }
+  $('ip').textContent = state.ip || '선택한 주소 없음';
+  $('vrf-name').textContent = 'VRF · ' + state.vrf;
+  $('evidence').replaceChildren(...(row ? evidence(row) : []));
+  $('to-detail').hidden = $('back').hidden = !row;
+  $('to-detail').textContent = `${state.ip} · 상세 보기 ↓`;
+  $('history').hidden = !row || !permits('history', row);
+  $('request').hidden = !row || !permits('request', row) || Boolean(state.as_of);
+}
+
+function summary(field, names) {
+  const group = node('div', '', 'legend');
+  for (const [code, label] of Object.entries(names)) {
+    const item = node('span');
+    item.append(node('i', '', code), label, node('b', rows.filter(row => row[field] === code).length));
+    group.append(item);
+  }
+  return group;
+}
+
+function render(data) {
+  requireData(data.vrf === state.vrf && data.next_cursor === null && Array.isArray(data.items) && data.items.length <= 256);
+  const items = new Map();
+  for (const row of data.items) {
+    validateRow(row, state.vrf);
+    requireData(inside(row.ip, state.cidr) && !items.has(row.ip));
+    for (const key of Object.keys(noFilter)) {
+      requireData(!state[key] || state[key] === (row[key] ?? '-'));
+    }
+    items.set(row.ip, row);
+  }
+  const grid = node('table');
+  grid.setAttribute('aria-label', state.cidr + ' · IP 끝자리');
+  let line;
+  rows = [];
+  for (let i = 0; i < 256; i++) {
+    if (i % 16 === 0) line = grid.insertRow();
+    const ip = prefix(state.cidr) + i, row = items.get(ip);
+    const button = node('button', i, row ? row[state.mode] : 'empty');
+    button.disabled = !row;
+    button.dataset.ip = ip;
+    button.title = row ? [ip, allocation[row.allocation], activity[row.activity], row.department ?? '미지정'].join(' · ')
+      : ip + ' · 조회 결과 없음';
+    button.setAttribute('aria-label', button.title);
+    if (row) {
+      rows.push(row);
+      if (flagged(row)) button.dataset.flag = 'true';
+    }
+    line.insertCell().append(button);
+  }
+  $('map').replaceChildren(grid);
+  $('scope').textContent = state.cidr;
+  $('scope-count').textContent = `조회된 주소 ${rows.length}개`;
+  $('as-of').textContent = (state.as_of ? '과거 조회 · ' : '') + stamp(data.as_of) + ' 기준';
+  $('from').value = localTime(new Date(Date.parse(data.as_of) - 30 * day).toISOString());
+  $('to').value = localTime(data.as_of);
+  const count = rows.filter(flagged).length;
+  $('next').hidden = !count;
+  $('next').textContent = `미할당 관측 ${count}개 · 다음 위치 →`;
+  const codes = new Map(rows.filter(row => row.department_code).map(row => [row.department_code, row.department]));
+  $('codes').replaceChildren(new Option('미지정', '-'), ...Array.from(codes, ([code, name]) => new Option(name || code, code)));
+  $('summary').replaceChildren(summary('allocation', allocation), summary('activity', activity));
+  $('workspace').hidden = false;
+  $('message').textContent = rows.length ? '' : '조회 결과가 없습니다. 대역이나 필터를 확인하세요.';
+  select(items.has(state.ip) ? state.ip : rows[0]?.ip, false, false);
+}
+
+function clearMap() {
+  clearHistory();
+  cancel('stats');
+  $('stats').hidden = $('rollups').hidden = true;
+  $('rollups').tBodies[0].replaceChildren();
+  $('rollups').tFoot.replaceChildren();
+  $('generation').replaceChildren();
+  $('stats-title').replaceChildren();
+  rows = [];
+  $('workspace').hidden = true;
+  for (const id of ['map', 'summary', 'ip', 'evidence', 'as-of', 'scope-count', 'vrf-name', 'scope', 'codes', 'next', 'to-detail']) $(id).replaceChildren();
+}
+
+function load() {
+  if ($('change').open && !publishing) dismissChange();
+  cancel('find');
+  cancel('map');
+  clearMap();
+  showControls();
+  syncBlocks();
+  if (state.group_by) return loadStats();
+  $('message').textContent = '주소를 불러오고 있습니다.';
+  const {vrf, cidr, department_code, allocation, activity, as_of} = state;
+  api('map', 'addresses', present({vrf, cidr, department_code, allocation, activity, as_of, limit: 500}), render, error => {
+    clearBlocks();
+    clearMap();
+    $('message').textContent = error;
+  });
+}
+
+function connect(reset = false) {
+  if (reset) history.replaceState(null, '', location.pathname);
+  lastId = '';
+  unmountAccess?.();
+  unmountAccess = null;
+  $('access-console').replaceChildren();
+  $('access-console').hidden = $('my-access').hidden = true;
+  $('my-access').open = false;
+  $('permission-filter').value = '';
+  $('access-summary').replaceChildren();
+  $('access-rules').replaceChildren();
+  $('targets').replaceChildren();
+  document.querySelector('h1').textContent = '주소 탐색';
+  document.querySelector('.toolbar').hidden = false;
+  $('find').inert = true;
+  dismissChange();
+  $('review').hidden = $('request').hidden = true;
+  for (const channel of channels.keys()) cancel(channel);
+  clearBlocks();
+  clearMap();
+  session = null;
+  $('vrf').replaceChildren();
+  $('vrf').disabled = true;
+  $('filters').hidden = true;
+  $('up').hidden = true;
+  $('filters').reset();
+  $('find').reset();
+  $('history').reset();
+  $('search-error').textContent = '';
+  $('message').textContent = '접근 범위를 확인하고 있습니다.';
+  $('access').textContent = '';
+  api('session', 'session', null, data => {
+    requireData(data.subject === actor && Array.isArray(data.actions) && Array.isArray(data.vrfs));
+    session = data;
+    if (allowed('manage_access')) {
+      document.querySelector('h1').textContent = '권한 관리';
+      document.querySelector('.toolbar').hidden = true;
+      $('message').textContent = '';
+      $('access').textContent = data.write_enabled ? '정책 편집' : '읽기 전용';
+      $('access-console').hidden = false;
+      unmountAccess = mountAccess($('access-console'), api, switchUser);
+      return;
+    }
+    myAccess();
+    if (!allowed('read') || !data.vrfs.length) {
+      $('message').textContent = '조회 권한이 없습니다. 권한 관리자에게 그룹 소속을 확인하세요.';
+      return;
+    }
+    $('find').inert = false;
+    $('review').hidden = !allowed('approve') && !allowed('request');
+    $('vrf').replaceChildren(...data.vrfs.map(vrf => new Option(vrf, vrf)));
+    $('vrf').disabled = false;
+    $('access').textContent = data.write_enabled && (allowed('request') || allowed('approve')) ? '변경 허용' : '읽기 전용';
+    restore();
+  }, error => { $('message').textContent = error; });
+}
+
+function switchUser(subject) {
+  if (publishing || !/^[a-z][a-z0-9_-]{0,31}$/.test(subject)) return;
+  actor = subject;
+  $('actor').querySelector('[data-custom]')?.remove();
+  if (![...$('actor').options].some(opt => opt.value === actor)) {
+    const option = new Option(actor, actor);
+    option.dataset.custom = 'true';
+    $('actor').add(option);
+  }
+  $('actor').value = actor;
+  connect(true);
+}
+$('actor').value = actor;
+$('actor').onchange = () => switchUser($('actor').value);
+window.addEventListener('popstate', () => publishing ? save() : restore());
+$('vrf').onchange = () => {
+  const vrf = $('vrf').value, cidr = initialBlock(vrf, state.cidr);
+  navigate({vrf, cidr, as_of: '', ...noFilter});
+};
+for (const [field, labels] of Object.entries({allocation, activity})) {
+  for (const [code, label] of Object.entries(labels)) $(field).add(new Option(label, code));
+  $('by-' + field).onclick = () => {
+    state.mode = field;
+    save(true);
+    for (const key of ['allocation', 'activity']) $('by-' + key).setAttribute('aria-pressed', String(key === field));
+    const buttons = cells();
+    for (const row of rows) buttons[octet(row.ip)].className = row[field];
+  };
+}
+$('filters').onsubmit = event => {
+  event.preventDefault();
+  const local = $('as-of-input').value;
+  const as_of = local && allowed('history') ? isoTime(local) : '';
+  navigate({department_code: $('department').value.trim(), allocation: $('allocation').value,
+    activity: $('activity').value, as_of});
+};
+$('clear-filters').onclick = () => navigate(noFilter);
+$('now').onclick = () => navigate({as_of: ''});
+$('find').onsubmit = event => {
+  event.preventDefault();
+  if (!session) return;
+  const value = $('query').value.trim();
+  const net = network(value);
+  if (net?.bits >= 24) return navigate({cidr: value, ip: inside(state.ip, value) ? state.ip : '', group_by: ''});
+  if (net) return openStats(value);
+  const ip = /^\d+$/.test(value) ? prefix(state.cidr) + value : value;
+  if (!validIP(ip)) {
+    $('search-error').textContent = 'IPv4, 끝자리(0~255) 또는 정렬된 CIDR(/16~23 통계, /24~32 지도)을 입력하세요.';
+    return;
+  }
+  cancel('map');
+  clearMap();
+  $('search-error').textContent = '';
+  $('message').textContent = '주소를 확인하고 있습니다.';
+  api('find', 'addresses', present({vrf: state.vrf, ip, as_of: state.as_of}), data => {
+    requireData(data.vrf === state.vrf && data.items.length === 1 && data.items[0].ip === ip);
+    validateRow(data.items[0], state.vrf);
+    navigate({ip, cidr: prefix(ip) + '0/24', group_by: '', ...noFilter});
+  }, error => { clearBlocks(); $('message').textContent = error; });
+};
+
+function openStats(cidr) {
+  navigate({cidr, group_by: 'block', ip: '', as_of: '', allocation: '', activity: ''});
+}
+$('up').onclick = () => openStats(state.cidr.split('.').slice(0, 2).join('.') + '.0.0/16');
+$('group-by').onchange = () => navigate({group_by: $('group-by').value});
+
+function counts() {
+  return {total: 0, ASSIGNED: 0, RESERVED: 0, BLOCKED: 0, FREE: 0, SEEN: 0, QUIET: 0, UNKNOWN: 0,
+    assignedSeen: 0, assignedUnknown: 0};
+}
+
+function statsRow(key, totals, footer = false) {
+  const tr = node('tr'), th = node('th');
+  th.scope = 'row';
+  const group = state.group_by;
+  const label = key ?? (group === 'total' ? '전체' : '미지정');
+  if (!footer && ['block', 'department'].includes(group)) {
+    const link = node('button', label);
+    link.onclick = () => {
+      if (group === 'department') navigate({department_code: key ?? '-', group_by: 'block'});
+      else navigate({cidr: key, ip: '', group_by: ''});
+    };
+    th.append(link);
+  } else th.textContent = footer ? '합계' : label;
+  tr.append(th);
+  const usable = totals.total - totals.BLOCKED;
+  tr.append(...Object.values(totals).map(n => node('td', n.toLocaleString('ko-KR'))),
+    node('td', usable ? (100 * totals.ASSIGNED / usable).toFixed(1) + '%' : '—'));
+  return tr;
+}
+
+function aggregate(data, groupBy) {
+  requireData(data.vrf === state.vrf && data.group_by === groupBy && integer(data.total) &&
+    integer(data.generation) && data.generation > 0 && Number.isFinite(data.lag_seconds) && data.lag_seconds >= 0 &&
+    Array.isArray(data.groups) && data.groups.length <= 4096);
+  const totals = counts(), groups = new Map(), buckets = new Set();
+  for (const {key, allocation: a, activity: b, count} of data.groups) {
+    requireData(integer(count) && count > 0 && Object.hasOwn(allocation, a) && Object.hasOwn(activity, b));
+    if (groupBy === 'block') {
+      const bucket = `${key}:${a}:${b}`;
+      requireData(network(key)?.bits === 24 && !buckets.has(bucket));
+      buckets.add(bucket);
+    }
+    if (!groups.has(key)) groups.set(key, counts());
+    for (const group of [totals, groups.get(key)]) {
+      group.total += count;
+      group[a] += count;
+      group[b] += count;
+      if (a === 'ASSIGNED' && b === 'SEEN') group.assignedSeen += count;
+      if (a === 'ASSIGNED' && b === 'UNKNOWN') group.assignedUnknown += count;
+    }
+  }
+  requireData(totals.total === data.total);
+  const keys = [...groups.keys()].sort((a, b) => String(a).localeCompare(String(b), 'ko', {numeric: true}));
+  return {keys, groups, totals};
+}
+
+// Keep the native selector (and keyboard focus) across map reads within one VRF.
+let blockVrf;
+function clearBlocks() {
+  cancel('blocks');
+  blockVrf = null;
+  $('blocks').hidden = true;
+  $('block').replaceChildren();
+  $('block-info').replaceChildren();
+}
+
+function syncBlocks() {
+  if (session.integrated !== true || state.group_by || state.as_of) {
+    return clearBlocks();
+  }
+  if (blockVrf === state.vrf) {
+    $('block').value = state.cidr;
+    return;
+  }
+  clearBlocks();
+  blockVrf = state.vrf;
+  api('blocks', 'rollups', {vrf: blockVrf, cidr: '10.10.0.0/16', group_by: 'block'}, data => {
+    const {keys, groups} = aggregate(data, 'block');
+    requireData(keys.length && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z$/.test(data.as_of) &&
+      new Date(data.as_of).toISOString().slice(0, 19) === data.as_of.slice(0, 19));
+    const options = keys.map(key => {
+      const count = groups.get(key).total;
+      requireData(key.startsWith('10.10.') && count <= 256);
+      return new Option(`${key} · 관리 ${count}개`, key);
+    });
+    $('block').replaceChildren(...options);
+    $('block').value = state.cidr;
+    $('block-info').textContent = `필터 적용 전 · ${stamp(data.as_of)} 기준 · 세대 ${data.generation}` +
+      (data.lag_seconds > 300 ? ' · 집계 지연 5분 초과' : '');
+    $('blocks').hidden = false;
+  }, clearBlocks);
+}
+$('block').onchange = () => {
+  if ($('block').value && blockVrf === state.vrf) navigate({cidr: $('block').value, ip: '', group_by: ''});
+};
+
+function renderStats(data) {
+  const {keys, groups, totals} = aggregate(data, state.group_by);
+  $('rollups').tBodies[0].replaceChildren(...keys.map(key => statsRow(key, groups.get(key))));
+  $('rollups').tFoot.replaceChildren(statsRow(null, totals, true));
+  $('rollups').hidden = !groups.size;
+  const late = data.lag_seconds > 300;
+  $('generation').className = late ? 'notice' : '';
+  $('generation').textContent = `${stamp(data.as_of)} 기준 · 세대 ${data.generation} · 지연 ${Math.ceil(data.lag_seconds)}초` +
+    (late ? ' · 5분 초과: 최신 상태는 주소 지도에서 확인하세요.' : '');
+  $('message').textContent = groups.size ? '' : '조회 결과가 없습니다. 대역과 필터를 확인하세요.';
+}
+
+function loadStats() {
+  const {vrf, cidr, department_code, group_by} = state;
+  save();
+  $('stats').hidden = false;
+  $('stats-title').textContent = `${vrf} · ${cidr} 통계`;
+  $('group-by').value = group_by;
+  $('column').textContent = $('group-by').selectedOptions[0].textContent;
+  $('message').textContent = '집계를 확인하고 있습니다.';
+  api('stats', 'rollups', present({vrf, cidr, group_by, department_code}), renderStats,
+    error => { $('message').textContent = error; });
+}
+
+function showHistory(data) {
+  requireData(data.ip === state.ip && data.vrf === state.vrf && Array.isArray(data.items));
+  const content = document.createDocumentFragment();
+  content.append(node('p', `${stamp(data.as_of)} 기준 · ${data.items.length}개 구간`));
+  for (const {from, to, item, code} of data.items) {
+    requireData(validTime(from) && validTime(to));
+    const heading = `${stamp(from)} ~ ${stamp(to)}`;
+    if (!item) {
+      requireData(code === 'HISTORY_INCOMPLETE');
+      content.append(node('p', `${heading} · ${labels[code]}`, 'notice'));
+      continue;
+    }
+    validateRow(item, state.vrf);
+    requireData(item.ip === state.ip);
+    const section = node('details');
+    const toggle = node('summary', `${heading} · ${item.department ?? '미지정'} · ${allocation[item.allocation]} · ${activity[item.activity]}`);
+    section.append(toggle);
+    section.ontoggle = () => section.replaceChildren(toggle, ...(section.open ? evidence(item) : []));
+    const link = node('button', '이 시점으로 조회');
+    link.onclick = () => navigate({...noFilter, as_of: from});
+    content.append(section, link);
+  }
+  $('timeline').replaceChildren(content);
+  $('timeline').focus();
+}
+
+$('history').onsubmit = event => {
+  event.preventDefault();
+  if (!state.ip || !allowed('history')) return;
+  const from = isoTime($('from').value), to = isoTime($('to').value);
+  const span = Date.parse(to) - Date.parse(from);
+  cancel('history');
+  if (span <= 0 || span > 366 * day) {
+    $('timeline').textContent = '시작 이후 366일 이내의 종료 시각을 입력하세요.';
+    return;
+  }
+  $('timeline').textContent = '이력을 불러오고 있습니다.';
+  api('history', 'history', {vrf: state.vrf, ip: state.ip, from, to}, showHistory,
+    error => { $('timeline').textContent = error; });
+};
+$('next').onclick = () => {
+  const candidates = rows.filter(flagged);
+  const next = candidates.find(r => octet(r.ip) > octet(state.ip)) || candidates[0];
+  select(next.ip, true);
+};
+$('to-detail').onclick = () => $('details').focus();
+$('back').onclick = () => select(state.ip, true);
+
+$('map').addEventListener('click', event => {
+  if (event.target.matches('button:enabled')) select(event.target.dataset.ip);
+});
+$('map').addEventListener('keydown', event => {
+  if (event.key === 'Home' || event.key === 'End') {
+    event.preventDefault();
+    return select(rows.at(event.key === 'Home' ? 0 : -1).ip, true);
+  }
+  const delta = {ArrowLeft: -1, ArrowRight: 1, ArrowUp: -16, ArrowDown: 16};
+  if (!Object.hasOwn(delta, event.key)) return;
+  event.preventDefault();
+  const jump = delta[event.key];
+  const buttons = cells();
+  for (let i = octet(event.target.dataset.ip) + jump; i >= 0 && i < 256; i += jump) {
+    const target = buttons[i];
+    if (!target.disabled) return select(target.dataset.ip, true);
+  }
+});
+// Bind the dialog to one immutable selection, then to the server's reviewed change ID.
+const actions = {ASSIGN: '할당', RESERVE: '예약', RELEASE: '반납', DELEGATE: '대역 위임'};
+const statuses = {PREVIEW: '미리보기', PENDING: '승인 대기', APPLIED: '적용 완료'};
+const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+let selected, preview, review, lastId = '', publishing = false;
+
+function clearDiff() {
+  cancel('change');
+  preview = review = null;
+  $('diff').replaceChildren();
+  $('change-error').textContent = '';
+  $('submit-change').hidden = $('approve').hidden = true;
+  $('submit-change').textContent = '승인 요청';
+}
+
+function dismissChange() {
+  if (publishing) return;
+  $('change').close();
+  clearDiff();
+  $('draft').reset();
+  $('lookup-form').reset();
+  $('editor').disabled = false;
+  $('target').textContent = '';
+  selected = null;
+}
+
+function actionFields() {
+  const action = $('action').value;
+  const active = {delegate: action === 'DELEGATE', 'target-department': action !== 'RELEASE',
+    purpose: ['ASSIGN', 'RESERVE'].includes(action), 'valid-to': action === 'RESERVE'};
+  for (const [id, enabled] of Object.entries(active)) {
+    $(id).disabled = $(id).parentElement.hidden = !enabled;
+  }
+}
+
+function openChange(isRequest) {
+  dismissChange();
+  $('draft').hidden = !isRequest;
+  $('lookup-form').hidden = isRequest;
+  if (isRequest) {
+    selected = rows.find(row => row.ip === state.ip);
+    if (!selected || state.as_of || !permits('request', selected)) return;
+    const grants = session.grants?.filter(g => g.vrf === state.vrf && g.actions.includes('request') &&
+      intersects(g.cidr, `${selected.ip}/32`)) || [];
+    const codes = grants.some(g => g.department_code === null) ? ['IDC','SEC','DEV','NET','BIZ','LAB','QA'] :
+      [...new Set(grants.map(g => g.department_code))];
+    $('targets').replaceChildren(...codes.map(code => new Option(code, code)));
+    $('target').textContent = `${selected.vrf} · ${selected.ip} · ${allocation[selected.allocation]} · ` +
+      department(selected.department, selected.department_code);
+    $('delegate').value = state.cidr;
+    $('action').value = selected.allocation === 'ASSIGNED' ? 'RELEASE' : 'ASSIGN';
+    actionFields();
+  } else $('change-id').value = lastId;
+  $('change-title').textContent = isRequest ? '변경 미리보기' : '요청 확인 · 승인';
+  $('change').showModal();
+  $(isRequest ? 'action' : 'change-id').focus();
+}
+
+function showChange(result) {
+  const p = result.payload;
+  requireData(Object.hasOwn(actions, p.action) && Object.hasOwn(statuses, result.status) &&
+    integer(result.affected_count) && typeof result.diff_hash === 'string' && result.diff_hash.length &&
+    (result.status === 'PREVIEW' || uuid.test(result.change_id)));
+  const parts = [node('h3', `${statuses[result.status]} · 영향 ${result.affected_count}개`),
+    node('p', `${stamp(result.as_of)} 기준`), facts([
+      ['작업', actions[p.action]], ['대상', `${p.vrf} · ${p.cidr || p.ip}`],
+      ['대상 부서', p.department_code ?? '—'], ['용도', p.purpose ?? '—'],
+      ['예약 종료', p.valid_to ? stamp(p.valid_to) : '—'], ['정책 버전', p.policy_version],
+      ['주소 버전', p.address_version ?? '—'], ['사유', p.reason], ['티켓', p.ticket],
+      ['요청자', result.requester], ['승인 만료', result.expires_at ? stamp(result.expires_at) : '—'],
+      ['차이 해시', result.diff_hash],
+    ])];
+  if (result.change_id) {
+    const receipt = node('code', result.change_id);
+    receipt.id = 'receipt';
+    parts.push(node('strong', '요청 ID '), receipt);
+    lastId = result.change_id;
+  }
+  if (p.action === 'DELEGATE') parts.push(node('p', '더 긴 대역과 개별 지정은 유지합니다. 영향 수는 조회 필터와 무관합니다.'));
+  if (result.status === 'APPLIED') parts.push(node('p', `감사 번호 ${result.audit_id}`));
+  else if (!session.write_enabled) parts.push(node('p', '읽기 전용입니다. 요청과 승인은 비활성 상태입니다.'));
+  else if (result.status === 'PENDING') {
+    if (result.requester === session.subject) parts.push(node('p', '본인 승인 불가 · 요청 ID를 복사해 다른 승인자에게 전달하세요.'));
+    else if (Date.parse(result.expires_at) <= Date.parse(result.as_of)) parts.push(node('p', '승인 기한이 지났습니다.'));
+    else if (allowed('approve') && review === result && validTime(result.expires_at)) $('approve').hidden = false;
+  }
+  $('diff').replaceChildren(...parts);
+  $('diff').focus();
+}
+
+function changeError(error) {
+  $('diff').replaceChildren();
+  $('change-error').textContent = error;
+}
+
+$('request').onclick = () => openChange(true);
+$('review').onclick = () => openChange(false);
+$('close').onclick = dismissChange;
+$('change').oncancel = event => { event.preventDefault(); dismissChange(); };
+$('draft').oninput = () => { clearDiff(); actionFields(); };
+$('draft').onsubmit = event => {
+  event.preventDefault();
+  if (publishing || !selected || !allowed('request')) return;
+  clearDiff();
+  const {vrf, ip, address_version, policy_version} = selected;
+  const action = $('action').value;
+  const payload = {action, vrf, policy_version, reason: $('reason').value.trim(), ticket: $('ticket').value.trim()};
+  if (action === 'DELEGATE') {
+    payload.cidr = $('delegate').value.trim();
+    if (!inside(ip, payload.cidr)) return changeError('선택한 IP를 포함하는 정렬된 /24~32 대역을 입력하세요.');
+  } else Object.assign(payload, {ip, address_version});
+  if (action !== 'RELEASE') payload.department_code = $('target-department').value.trim();
+  if (['ASSIGN', 'RESERVE'].includes(action)) payload.purpose = $('purpose').value.trim();
+  if (action === 'RESERVE') payload.valid_to = isoTime($('valid-to').value);
+  if (Object.values(payload).includes('')) return changeError('빈 항목을 확인하세요.');
+  $('diff').textContent = '영향을 확인하고 있습니다.';
+  api('change', 'changes/preview', null, result => {
+    requireData(result.status === 'PREVIEW');
+    showChange(result);
+    preview = {payload, key: crypto.randomUUID()};
+    $('submit-change').hidden = !session.write_enabled;
+  }, changeError, payload);
+};
+$('lookup-form').oninput = clearDiff;
+$('lookup-form').onsubmit = event => {
+  event.preventDefault();
+  if (publishing) return;
+  clearDiff();
+  const id = $('change-id').value.trim();
+  if (!uuid.test(id)) return changeError('요청 ID 형식을 확인하세요.');
+  $('diff').textContent = '요청을 확인하고 있습니다.';
+  api('change', 'changes/' + id, null, result => {
+    requireData(result.change_id === id && result.status !== 'PREVIEW');
+    review = result;
+    showChange(result);
+  }, changeError);
+};
+
+async function publish(approve) {
+  if (publishing || !session.write_enabled) return;
+  if (approve ? !review || !allowed('approve') || $('approve').hidden : !preview || !allowed('request')) return;
+  const path = approve ? `changes/${review.change_id}/approve` : 'changes';
+  const body = approve ? {diff_hash: review.diff_hash} : preview.payload;
+  publishing = true;
+  $('submit-change').hidden = $('approve').hidden = true;
+  $('lookup').disabled = $('change-id').disabled = $('editor').disabled = $('close').disabled = true;
+  $('change-error').textContent = '처리 중입니다. 창을 닫지 마세요.';
+  let applied = false;
+  try {
+    await api('publish', path, null, result => {
+      requireData(approve ? result.status === 'APPLIED' && result.change_id === review.change_id : result.status !== 'PREVIEW');
+      showChange(result);
+      applied = result.status === 'APPLIED';
+      $('change-error').textContent = '';
+      $('draft').hidden = true;
+      preview = review = null;
+    }, (error, code) => {
+      if (code === 'POLICY_STALE') {
+        clearDiff();
+        $('editor').disabled = false;
+        $('change-error').textContent = approve ? '권한 정책이 변경됐습니다. 요청을 다시 조회하세요.' :
+          '권한 정책이 변경됐습니다. 입력 내용을 확인한 뒤 다시 미리보기 하세요.';
+        return;
+      }
+      $('change-error').textContent = error + (approve ? ' 요청을 다시 조회하세요.' : ' 같은 키와 내용으로 재시도할 수 있습니다.');
+      if (!approve) {
+        $('submit-change').textContent = '같은 요청 재시도';
+        $('submit-change').hidden = false;
+      }
+    }, body, approve ? undefined : preview.key);
+    if (applied) load();
+  } finally {
+    publishing = false;
+    $('lookup').disabled = $('change-id').disabled = $('close').disabled = false;
+    if (reconnectAfterPublish) {
+      reconnectAfterPublish = false;
+      connect(true);
+      $('search-error').textContent = '권한이 변경되어 화면을 갱신했습니다. 변경 내역을 다시 확인하세요.';
+    }
+  }
+}
+$('submit-change').onclick = () => publish(false);
+$('approve').onclick = () => publish(true);
+$('refresh').onclick = () => connect();
+connect();

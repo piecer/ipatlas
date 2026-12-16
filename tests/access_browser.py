@@ -1,0 +1,238 @@
+"""Real browser and API against a disposable seeded PostgreSQL service."""
+import os
+from uuid import uuid4
+
+from playwright.sync_api import expect, sync_playwright
+
+from ops.http_test import serve
+
+
+def draft_conflicts(browser, base):
+    """Keep legitimate input through unrelated edits. Never retry a mutation on its own."""
+    editor = browser.new_page()
+    manager = browser.new_page()
+    for page in [editor, manager]:
+        page.goto(base)
+        expect(page.locator('#ip')).to_have_text('10.10.10.2')
+    editor.locator('#actor').select_option('access')
+    editor.locator('#acl-users').click()
+    editor.locator('[data-user=viewer]').click()
+    editor.locator('#acl-edit-user').click()
+    editor.locator('#acl-name').fill('새 표시 이름')
+    editor.locator('#acl-memberships [value=analysts]').check()
+    editor.locator('#acl-reason').fill('소속 추가 검토')
+    source = manager.request.get(base + '/api/v2/addresses', headers={'Authorization': 'Bearer demo-manager'},
+                                 params={'vrf': 'core', 'cidr': '10.10.10.0/24',
+                                         'allocation': 'FREE', 'activity': 'QUIET'})
+    ip = next(r['ip'] for r in source.json()['items'] if not r['future_reserved'])
+    manager.locator(f'#map button[data-ip="{ip}"]').click()
+    manager.locator('#request').click()
+    for field, value in [('target-department', 'DEV'), ('reason', '신청 사유'), ('ticket', 'CR-71'), ('purpose', '신청 목적')]:
+        manager.locator('#' + field).fill(value)
+    url = base + '/api/v2/access'
+    headers = {'Authorization': 'Bearer demo-access'}
+
+    def unrelated():
+        revision = editor.request.get(url, headers=headers).json()['revision']
+        result = editor.request.post(url, headers=headers, data=dict(op='create_group', id='other-' + uuid4().hex[:8],
+            parent_id=None, name='다른 부서', reason='별도 편집', revision=revision))
+        assert result.ok
+        return result.json()['revision']
+
+    revision = unrelated()
+    with editor.expect_response(lambda r: r.url == url and r.request.method == 'POST') as conflict:
+        editor.locator('#acl-save').click()
+    assert conflict.value.status == 409 and conflict.value.json()['code'] == 'POLICY_STALE'
+    expect(editor.locator('#acl-status')).to_contain_text('POLICY_STALE')
+    editor.locator('#acl-reload').click()
+    expect(editor.locator('#acl-edit-user')).to_be_visible()
+    with manager.expect_response('**/changes/preview') as preview:
+        manager.locator('#preview').click()
+    assert preview.value.ok
+    expect(manager.locator('#submit-change:not([hidden]), #change:not([open])')).to_have_count(1)
+    restored = editor.locator('#acl-restore').is_visible()
+    preserved = manager.locator('#change').is_visible() and manager.locator('#ticket').input_value() == 'CR-71'
+    assert restored and preserved, f'policy draft restored={restored}, address draft preserved={preserved}'
+    editor.locator('#acl-restore').click()
+    expect(editor.locator('#acl-name')).to_have_value('새 표시 이름')
+    expect(editor.locator('#acl-memberships [value=analysts]')).to_be_checked()
+    expect(editor.locator('#acl-reason')).to_have_value('소속 추가 검토')
+    editor.locator('#acl-cancel').click()
+    assert editor.request.get(url, headers=headers).json()['revision'] == revision
+    expect(manager.locator('#submit-change')).to_be_visible()
+    unrelated()
+    with manager.expect_response('**/changes') as stale:
+        manager.locator('#submit-change').click()
+    assert stale.value.status == 409
+    expect(manager.locator('#change-error')).to_contain_text('다시 미리보기')
+    expect(manager.locator('#ticket')).to_have_value('CR-71')
+    expect(manager.locator('#preview')).to_be_enabled()
+    expect(manager.locator('#submit-change')).to_be_hidden()
+    # A real loss of authority is different from an unrelated directory edit.
+    directory = editor.request.get(url, headers=headers).json()
+    current = next(u for u in directory['users'] if u['subject'] == 'manager')
+
+    def change_manager(groups):
+        revision = editor.request.get(url, headers=headers).json()['revision']
+        result = editor.request.post(url, headers=headers, data={**current, 'op': 'update_user',
+            'groups': groups, 'reason': '권한 축소', 'revision': revision})
+        assert result.ok
+
+    change_manager(['observers'])
+    try:
+        with manager.expect_response('**/changes/preview') as denied:
+            manager.locator('#preview').click()
+        assert denied.value.status == 403
+        expect(manager.locator('#vrf option')).to_have_text(['lab'])
+        expect(manager.locator('#request')).to_be_hidden()
+        expect(manager.locator('#change')).to_be_hidden()
+        expect(manager.locator('#ticket')).to_have_value('')
+    finally:
+        change_manager(current['groups'])
+    editor.locator('#actor').select_option('viewer')
+    expect(editor.locator('#access-console')).to_be_empty()
+    for page in [editor, manager]:
+        page.close()
+
+
+def policy_journey(admin, url, headers):
+    """Create a branch, inherit another VRF, switch subject and revoke a rule on the actual server."""
+    suffix = uuid4().hex[:8]
+    group, subject = 'desk-' + suffix, 'operator-' + suffix
+
+    def save(op):
+        admin.locator('#acl-reason').fill('포털 통합 시험')
+        with admin.expect_response(lambda r: r.url == url and r.request.method == 'POST') as submitted:
+            admin.locator('#acl-save').click()
+        response = submitted.value
+        assert response.ok, response.text()[:150]
+        data = response.json()
+        assert data['audit'][0]['op'] == op
+        expect(admin.locator('#acl-dialog')).to_have_count(0)
+        return data
+
+    admin.locator('#acl-reload').click()
+    admin.locator('[data-group="observers"]').click()
+    admin.locator('#acl-create-group').click()
+    admin.locator('#acl-id').fill(group)
+    admin.locator('#acl-name').fill('권한 시험팀')
+    expect(admin.locator('#acl-parent')).to_have_value('observers')
+    save('create_group')
+    admin.locator('#acl-add-grant').click()
+    admin.locator('#acl-grant-vrf').select_option('core')
+    admin.locator('#acl-cidr').fill('10.10.10.0/24')
+    admin.locator('#acl-department').select_option('SEC')
+    admin.locator('#acl-actions [value=history]').check()
+    result = save('add_grant')
+    grant, = [g for g in result['grants'] if g['group_id'] == group]
+    admin.locator('#acl-users').click()
+    admin.locator('#acl-create-user').click()
+    admin.locator('#acl-id').fill(subject)
+    admin.locator('#acl-name').fill('조회 담당')
+    admin.locator(f'#acl-memberships [value="{group}"]').check()
+    save('create_user')
+    admin.locator('#acl-action').select_option('history')
+    expect(admin.locator('#acl-rights [data-grant]')).to_have_count(1)
+    admin.locator('#acl-action').select_option('')
+    admin.locator('#acl-vrf').select_option('lab')
+    expect(admin.locator('#acl-rights')).to_contain_text('상속')
+    admin.locator('#acl-switch').click()
+    expect(admin.locator('#actor')).to_have_value(subject)
+    expect(admin.locator('#map button:enabled')).to_have_count(1)
+    expect(admin.locator('#history')).to_be_visible()
+    expect(admin.locator('#access-console')).to_be_empty()
+    admin.locator('#vrf').select_option('lab')
+    expect(admin.locator('#map button:enabled')).to_have_count(128)
+    expect(admin.locator('#history')).to_be_hidden()
+    expect(admin.locator('#time-filter')).to_be_hidden()
+    admin.locator('#actor').select_option('access')
+    admin.locator(f'[data-group="{group}"]').click()
+    admin.locator(f'[data-grant="{grant["id"]}"] button').click()
+    admin.once('dialog', lambda d: d.accept())
+    save('revoke_grant')
+    state = admin.request.get(url, headers=headers).json()
+    assert not any(g['id'] == grant['id'] for g in state['grants'])
+    admin.locator('#acl-users').click()
+    admin.locator(f'[data-user="{subject}"]').click()
+    admin.locator('#acl-switch').click()
+    expect(admin.locator('#vrf option')).to_have_text(['lab'])
+    expect(admin.locator('#map button:enabled')).to_have_count(128)
+
+
+def exercise(browser, base):
+    errors = []
+    person = browser.new_page(viewport={'width': 1366, 'height': 920})
+    admin = browser.new_page(viewport={'width': 360, 'height': 780})
+    for page in [person, admin]:
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        page.goto(base)
+        expect(page.locator('#ip')).to_have_text('10.10.10.2')
+        expect(page.locator('#my-access')).to_be_visible()
+    person.locator('#my-access summary').click()
+    expect(person.locator('#my-access')).to_contain_text('네트워크 운영')
+    expect(person.locator('#my-access')).to_contain_text('상속')
+    person.locator('#permission-filter').select_option('history')
+    expect(person.locator('#access-rules')).not_to_contain_text('신청')
+    person.locator('#permission-filter').select_option('request')
+    expect(person.locator('#access-rules')).not_to_contain_text('네트워크 운영')
+    person.locator('#actor').select_option('viewer')
+    expect(person.locator('#map button:enabled')).to_have_count(128)
+    expect(person.locator('#history')).to_be_hidden()
+    expect(person.locator('#my-access')).not_to_contain_text('네트워크 운영')
+    admin.locator('#actor').select_option('access')
+    expect(admin.locator('#access-console')).to_contain_text('네트워크 운영')
+    expect(admin.locator('#workspace')).to_be_hidden()
+    expect(admin.locator('#map button')).to_have_count(0)
+    assert admin.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    url = base + '/api/v2/access'
+    headers = {'Authorization': 'Bearer demo-access'}
+    directory = admin.request.get(url, headers=headers).json()
+    viewer = next(u for u in directory['users'] if u['subject'] == 'viewer')
+
+    def update(groups):
+        revision = admin.request.get(url, headers=headers).json()['revision']
+        result = admin.request.post(url, headers=headers, data={**viewer, 'op': 'update_user',
+            'groups': groups, 'reason': '브라우저 격리', 'revision': revision})
+        assert result.ok, result.text()[:150]
+
+    try:
+        update(['security-team'])
+        person.locator('#refresh').click()
+        expect(person.locator('#vrf option')).to_have_text(['core'])
+        expect(person.locator('#map button:enabled')).to_have_count(1)
+        expect(person.locator('#ip')).to_have_text('10.10.10.2')
+        expect(person.locator('#history')).to_be_visible()
+        expect(person.locator('#request')).to_be_hidden()
+        update([])
+        person.locator('#refresh').click()
+        expect(person.locator('#message')).to_contain_text('조회 권한')
+        expect(person.locator('#workspace')).to_be_hidden()
+        expect(person.locator('#vrf option')).to_have_count(0)
+        expect(person.locator('#access-console')).to_be_empty()
+    finally:
+        update(viewer['groups'])
+    policy_journey(admin, url, headers)
+    admin.locator('#actor').select_option('security')
+    expect(admin.locator('#map button:enabled')).to_have_count(1)
+    expect(admin.locator('#access-console')).to_be_empty()
+    expect(admin.locator('#main')).not_to_contain_text('네트워크 운영')
+    assert not errors, errors
+    person.close()
+    admin.close()
+
+
+def main():
+    if os.getenv('IPAM_DISPOSABLE') != 'yes':
+        raise SystemExit('disposable DB required')
+    with serve(writes=True) as base, sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=os.getenv('IPATLAS_CHROMIUM'))
+        try:
+            draft_conflicts(browser, base)
+            exercise(browser, base)
+            print('PASS access management and isolated sessions', browser.version)
+        finally:
+            browser.close()
+
+
+if __name__ == '__main__':
+    main()

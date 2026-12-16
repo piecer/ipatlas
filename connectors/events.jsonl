@@ -1,0 +1,2 @@
+{"vrf":"ingest-demo","ip":"192.0.2.5","observed_at":"2026-03-02T00:00:00Z","source":"flow-example","event_id":"sample-2"}
+{"vrf":"ingest-demo","ip":"192.0.2.5","observed_at":"2026-03-01T00:00:00Z","source":"flow-example","event_id":"sample-1"}

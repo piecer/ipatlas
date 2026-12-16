@@ -1,0 +1,131 @@
+"""Request and approve IPAM changes inside a caller-owned transaction."""
+
+import json
+import re
+from uuid import UUID
+
+from ._apply import apply, lock_sources
+from ._plan import ChangeError, authorize, plan, require, snapshot, stamp, validate
+
+
+def _uuid(value):
+    require(isinstance(value, str) and len(value) == 36)
+    try:
+        parsed = UUID(value)
+    except ValueError:
+        raise ChangeError(422, "INVALID_INPUT") from None
+    require(str(parsed) == value.lower())
+    return parsed
+
+
+def _record(cursor):
+    row = cursor.fetchone()
+    return dict(zip((col.name for col in cursor.description), row)) if row else None
+
+
+def _result(change):
+    return {
+        "as_of": stamp(change["approved_at"] or change["requested_at"]),
+        "change_id": str(change["change_id"]),
+        "expires_at": stamp(change["expires_at"]),
+        "status": "APPLIED" if change["audit_id"] is not None else "PENDING",
+        "payload": change["payload"],
+        "requester": change["requester"],
+        "diff_hash": change["diff_hash"],
+        "affected_count": change["affected_count"],
+        "audit_id": change["audit_id"],
+    }
+
+
+def preview(db, actor, payload):
+    current = snapshot(db, actor, "request", payload)
+    return plan(db, actor.subject, payload, current)
+
+
+def submit(db, actor, payload, key):
+    key = _uuid(key)
+    authorize(actor, "request", payload, validate(payload))
+    # Serialize only concurrent submissions of the same key. In READ COMMITTED
+    # the following SELECT sees the winner even if approval already ran.
+    db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+               (json.dumps([actor.subject, str(key)]),))
+    previous = _record(db.execute("""
+        SELECT * FROM ipam.change_request WHERE requester = %s AND request_key = %s
+    """, (actor.subject, key)))
+    if previous:
+        snapshot(db, actor, "request", previous["payload"], previous["original_departments"])
+        if previous["payload"] != payload:
+            snapshot(db, actor, "request", payload)
+            raise ChangeError(409, "IDEMPOTENCY_CONFLICT")
+        return _result(previous)
+
+    current = snapshot(db, actor, "request", payload)
+    proposed = plan(db, actor.subject, payload, current)
+    return _result(_record(db.execute("""
+        INSERT INTO ipam.change_request(requester, request_key, payload, original_departments,
+                                        diff_hash, affected_count, requested_at, expires_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s,
+                least(%s + interval '15 minutes', %s::timestamptz)) RETURNING *
+    """, (actor.subject, key, json.dumps(payload), list(current.departments), proposed["diff_hash"],
+          proposed["affected_count"], current.at, current.at, payload.get("valid_to")))))
+
+
+def get_change(db, actor, change_id):
+    require(actor.actions.intersection({"request", "approve"}), 403, "FORBIDDEN")
+    change = _record(db.execute("SELECT * FROM ipam.change_request WHERE change_id = %s",
+                                (_uuid(change_id),)))
+    require(change, 404, "NOT_FOUND")
+    action = "request" if actor.subject == change["requester"] else "approve"
+    require(action in actor.actions, 404, "NOT_FOUND")
+    snapshot(db, actor, action, change["payload"], change["original_departments"])
+    return _result(change)
+
+
+def approve(db, actor, change_id, diff_hash):
+    from psycopg.errors import ExclusionViolation, UniqueViolation
+
+    require("approve" in actor.actions, 403, "FORBIDDEN")
+    require(isinstance(diff_hash, str) and re.fullmatch("[0-9a-f]{64}", diff_hash))
+    # A transaction snapshot taken before the locks cannot see a collector
+    # that commits while we wait. Autocommit would release the request lock.
+    require(not db.autocommit and db.execute('SHOW transaction_isolation').fetchone() == ('read committed',),
+            503, 'UNSAFE_TRANSACTION')
+    change = _record(db.execute("""
+        SELECT * FROM ipam.change_request WHERE change_id = %s FOR UPDATE
+    """, (_uuid(change_id),)))
+    require(change, 404, "NOT_FOUND")
+    payload = change["payload"]
+    original = change["original_departments"]
+    authorize(actor, "approve", payload, validate(payload), original)
+    if change["audit_id"] is not None or change["requester"] == actor.subject or change["diff_hash"] != diff_hash:
+        snapshot(db, actor, "approve", payload, original)
+        require(change["requester"] != actor.subject, 403, "SELF_APPROVAL")
+        require(change["diff_hash"] == diff_hash, 409, "DIFF_MISMATCH")
+        return _result(change)
+
+    # The SELECT above is already in the caller's transaction. A savepoint
+    # keeps late failure atomic even if the caller handles the domain error.
+    try:
+        with db.transaction():
+            lock_sources(db, payload)
+            current = snapshot(db, actor, "approve", payload, original)
+            at = current.at
+            require(at < change["expires_at"], 409, "APPROVAL_EXPIRED")
+            requester = actor.lookup(db, change['requester'])
+            require(requester is not None, 409, 'REQUESTER_REVOKED')
+            try:
+                authorize(requester, 'request', payload, current.block, set(original) | current.departments)
+            except ChangeError as exc:
+                raise ChangeError(409, 'REQUESTER_REVOKED') from exc
+            proposed = plan(db, change["requester"], payload, current)
+            require(proposed["diff_hash"] == diff_hash, 409, "DIFF_MISMATCH")
+            audit_id = apply(db, change, actor, current)
+            applied = _record(db.execute("""
+                UPDATE ipam.change_request SET approver = %s, approved_at = %s, audit_id = %s
+                WHERE change_id = %s AND audit_id IS NULL AND expires_at > clock_timestamp()
+                RETURNING *
+            """, (actor.subject, at, audit_id, change["change_id"])))
+            require(applied, 409, "APPROVAL_EXPIRED")
+            return _result(applied)
+    except (ExclusionViolation, UniqueViolation) as exc:
+        raise ChangeError(409, "VERSION_CONFLICT") from exc

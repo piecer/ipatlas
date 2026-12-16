@@ -1,10 +1,41 @@
-# IPAtlas 0.1.0 · 2천만 IPv4 주소 관리 프로젝트
+# IPAtlas · VRF별 IPv4 주소 관리
 
-기준일 2026-12-16 · 설계 및 첫 실행본 · 합성 데이터 전용
+IPAtlas는 관리 부서·사용 부서·할당 이력과 관측 근거를 구분한다. v2는 PostgreSQL을 요청마다 조회하고, 승인된 변경과 감사·발행 대기를 한 트랜잭션으로 기록한다. **합성 데이터·로컬 시험용**이며 실제 사내 SSO나 운영 수집기에는 연결하지 않는다.
 
-IPAtlas provides large-scale IPv4 address inventory, VRF-aware ownership, usage evidence, and hierarchical visualizations. This initial prototype includes reproducible PostgreSQL tests at 20 million addresses.
+## v2 바로 실행
 
-## 바로 실행
+Linux/WSL, Python 3.11 이상, 로컬 Docker Engine, `psql`과 `createdb`가 필요하다. 저장소 루트에서 실행한다.
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m ops.local demo --integrated --enable-writes
+```
+
+[v2 포털](http://127.0.0.1:18766/) · `--integrated`는 4개 VRF에 9,364개 합성 주소를 적재한다. 생략하면 기존 2개 VRF·512주소로 실행한다. `--enable-writes`를 빼면 조회와 미리보기만 가능하다. `--port`로 바꿀 수 있다. 실행할 때마다 네트워크를 끈 PostgreSQL 17 컨테이너를 새로 만들며 **Ctrl+C로 종료하면 그 DB도 삭제**한다. 화면의 체험 역할은 누구나 바꿀 수 있는 시험용 클레임이다. 외부 공개·실제 데이터 반입 금지.
+
+1. `core`의 `.2`와 `lab`의 `.2`를 비교한다. `core`의 `.4`는 미할당 관측, `.112`는 수집 공백이다. 역할을 보안팀으로 바꾸면 보안팀 주소만 보인다.
+2. 대역 관리자로 `core`에서 `.8`을 검색하고 변경 미리보기 → 할당 → `DEV`와 용도·사유·티켓 입력 → 승인 요청 순으로 진행한다. 요청 ID를 복사한다.
+3. 승인자 역할로 전환하고 요청 확인 · 승인에서 ID를 조회한다. 승인 후 `.8`의 사용 부서와 이력을 확인한다. 단건·지도는 바로 갱신되고 `/16` 통계는 다음 집계 세대에서 바뀐다.
+4. 통합 모드에서는 `edge` → `10.10.11.0/24`를 선택한다. `.3`의 반납 이전 관측, `.4`의 예약 중 관측, `.5`의 미할당 관측, `.9`의 미래 예약과 `.112`의 수집 공백을 비교한다. `10.10.19.0/24`에서는 37개만 관리 대상이다.
+
+```bash
+python -m pip install -r requirements-test.txt
+python -m playwright install chromium --only-shell
+python -m ops.local check --browser
+python -m ops.local integrate --browser
+```
+
+`check`는 기본 프로필의 회귀·계약·경합 시험이다. `integrate`는 별도 폐기용 DB에 CSV·JSONL을 반입하고 장애 중 승인 차단, 복구·재승인, 역할별 전수 대조, 1·10·50명 단기 혼합 조회와 논리 복원을 검증한다. `--browser`를 추가하면 각각 실제 Chromium 화면도 확인한다. [구현 범위·제한](docs/Implementation.md) · [포털 안내](portal/live.md) · [OpenAPI v2](contracts/openapi-v2.yaml) · [CSV](importers/README.md) · [관측](connectors/README.md) · [집계](projections/README.md) · [부하 시험](benchmark/v2.md)
+
+## 그룹 권한 관리
+
+`demo --integrated --enable-writes` 실행 후 상단 **체험 사용자 → 권한 관리자**로 전환한다. 일반 대역 관리자와 권한 관리자는 별개다. 그룹을 만들고 VRF·CIDR·담당 부서·기능을 지정한 뒤 사용자를 하나 이상의 그룹에 배정한다. 일반 사용자의 **내 권한**에서는 직접 소속과 상속 출처를 구분하고 기능별로 필터링할 수 있다. [정책과 검증 시나리오](docs/Group-Access.md)
+
+권한과 감사 이력은 해당 시연 DB에만 남는다. 종료 후 다시 실행하면 초기 상태다. 합성 사용자 전환은 실제 로그인이나 SSO가 아니며 권한 관리자도 누구나 선택할 수 있다. 실제 데이터 또는 공용 서버에서 사용하지 않는다.
+
+## v1 고정 샘플 실행
 
 Python 3.11 이상에서 저장소를 내려받아 실행한다. 기본 포털은 표준 라이브러리만 사용한다.
 
@@ -34,7 +65,7 @@ python -m api.server
 | [관측 모듈](observation/README.md) · [포털](portal/README.md) | 공통 상태 판정과 화면 시나리오 |
 | [혼합 데이터 시험](benchmark/README.md) | 4개 VRF CSV, 초기 적재와 부하 시험 계획 |
 
-## 선택 검증
+## v1 선택 검증
 
 아래 명령은 Linux나 WSL 기준이다. 별도의 개발용 PostgreSQL 17, psql, createdb, btree_gist 설치 권한과 libpq 환경변수를 준비한다. 새 DB 명칭을 사용하고, 다른 용도로 쓰는 DB에서는 실행하지 않는다. 테스트 스크립트는 데이터를 남긴다.
 

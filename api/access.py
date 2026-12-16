@@ -1,0 +1,192 @@
+"""Bounded group directory and one-operation policy edits under the access_state lock."""
+from ipaddress import IPv4Network
+
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from auth import ADMIN_GROUP, DATA_ACTIONS, IDENTIFIER, INVENTORY, Group, ancestors
+from .inputs import Problem, network
+from .inventory import utc
+
+FIELDS = {
+    'create_group': {'id', 'name', 'parent_id'}, 'update_group': {'id', 'name', 'parent_id'},
+    'delete_group': {'id'},
+    'create_user': {'subject', 'name', 'enabled', 'groups'},
+    'update_user': {'subject', 'name', 'enabled', 'groups'},
+    'add_grant': {'group_id', 'vrf', 'cidr', 'department_code', 'actions'},
+    'revoke_grant': {'id'},
+}
+
+
+def session(actor, writes, integrated, timestamp):
+    info = dict(as_of=timestamp, subject=actor.subject, name=actor.name, revision=actor.revision,
+                actions=sorted(actor.actions), vrfs=list(actor.vrfs), write_enabled=writes,
+                groups=[dict(id=g.id, name=g.name) for g in actor.groups],
+                grants=[dict(group_id=g.group_id, group_name=g.group_name, vrf=g.vrf, cidr=g.cidr,
+                             department_code=g.department_code, actions=sorted(g.actions)) for g in actor.grants])
+    if integrated and ('edge' in actor.vrfs or 'dr' in actor.vrfs):
+        info['integrated'] = True
+    return info
+
+
+def catalog(db, writes):
+    with db.cursor(row_factory=dict_row) as cur:
+        result = cur.execute('SELECT revision, clock_timestamp() AS as_of FROM ipam.access_state').fetchone()
+        result['as_of'] = utc(result['as_of'])
+        result['write_enabled'] = writes
+        result['groups'] = cur.execute('''SELECT id,name,parent_id,id=%s AS protected
+                                         FROM ipam.access_group ORDER BY id LIMIT 65''', (ADMIN_GROUP,)).fetchall()
+        result['users'] = cur.execute('''SELECT subject, name, enabled,
+               ARRAY(SELECT group_id FROM ipam.access_member WHERE subject=u.subject ORDER BY group_id) AS groups
+               FROM ipam.access_user u ORDER BY subject LIMIT 129''').fetchall()
+        result['grants'] = cur.execute('''SELECT id,group_id,vrf,cidr::text,department_code,actions
+                                       FROM ipam.access_grant ORDER BY id LIMIT 129''').fetchall()
+        result['vrfs'] = [v['vrf'] for v in cur.execute('SELECT vrf FROM ipam.vrf ORDER BY vrf LIMIT 129')]
+        result['departments'] = cur.execute('SELECT code,name FROM ipam.department ORDER BY code LIMIT 257').fetchall()
+        result['audit'] = cur.execute('''SELECT revision,actor,op,reason,at,target
+                                      FROM ipam.access_audit ORDER BY revision DESC LIMIT 20''').fetchall()
+        for event in result['audit']:
+            event['at'] = utc(event['at'])
+    for key, limit in [('groups', 64), ('users', 128), ('grants', 128), ('vrfs', 128), ('departments', 256)]:
+        if len(result[key]) > limit:
+            raise Problem(409, 'POLICY_LIMIT')
+    return result
+
+
+def _check(ok):
+    if not ok:
+        raise Problem()
+
+
+def _text(value, length):
+    _check(type(value) is str and 0 < len(value) <= length and value.strip() == value and value.isprintable())
+
+
+def _identifier(value):
+    _check(type(value) is str and IDENTIFIER.fullmatch(value))
+
+
+def _list(value, limit):
+    _check(type(value) is list and len(value) <= limit and all(type(x) is str for x in value)
+           and len(value) == len(set(value)))
+
+
+def _lookup(rows, key, value):
+    return next((r for r in rows if r[key] == value), None)
+
+
+def _expect(rows, key, value, create, limit):
+    if create and len(rows) >= limit:
+        raise Problem(409, 'POLICY_LIMIT')
+    exists = _lookup(rows, key, value) is not None
+    if create and exists:
+        raise Problem(409, 'ALREADY_EXISTS')
+    if not create and not exists:
+        raise Problem(404, 'NOT_FOUND')
+
+
+def _group(db, data, op, p):
+    gid = p['id']
+    _identifier(gid)
+    if gid == ADMIN_GROUP or p.get('parent_id') == ADMIN_GROUP:
+        raise Problem(403, 'PROTECTED_GROUP')
+    _expect(data['groups'], 'id', gid, op == 'create_group', 64)
+    if op == 'delete_group':
+        if (any(g['parent_id'] == gid for g in data['groups']) or any(gid in u['groups'] for u in data['users'])
+                or any(g['group_id'] == gid for g in data['grants'])):
+            raise Problem(409, 'GROUP_IN_USE')
+        db.execute('DELETE FROM ipam.access_group WHERE id=%s', (gid,))
+    else:
+        _text(p['name'], 60)
+        parent = p['parent_id']
+        if parent is not None:
+            _identifier(parent)
+        groups = {g['id']: Group(g['id'], g['name'], g['parent_id']) for g in data['groups']}
+        groups[gid] = Group(gid, p['name'], parent)
+        try:
+            ancestors(groups, groups)  # Include descendants of a moved subtree.
+        except ValueError as exc:
+            raise Problem() from exc
+        if op == 'create_group':
+            db.execute('INSERT INTO ipam.access_group(id,name,parent_id) VALUES (%s,%s,%s)', (gid, p['name'], parent))
+        else:
+            db.execute('UPDATE ipam.access_group SET name=%s,parent_id=%s WHERE id=%s', (p['name'], parent, gid))
+    return 'groups', 'id', gid
+
+
+def _user(db, data, op, p):
+    subject = p['subject']
+    _identifier(subject)
+    _text(p['name'], 60)
+    _check(type(p['enabled']) is bool)
+    _list(p['groups'], 8)
+    if subject == 'access' or ADMIN_GROUP in p['groups']:
+        raise Problem(403, 'PROTECTED_GROUP')
+    _check(set(p['groups']) <= {g['id'] for g in data['groups']})
+    create = op == 'create_user'
+    _expect(data['users'], 'subject', subject, create, 128)
+    if create:
+        db.execute('INSERT INTO ipam.access_user(subject,name,enabled) VALUES (%s,%s,%s)',
+                   (subject, p['name'], p['enabled']))
+    else:
+        db.execute('UPDATE ipam.access_user SET name=%s,enabled=%s WHERE subject=%s',
+                   (p['name'], p['enabled'], subject))
+        db.execute('DELETE FROM ipam.access_member WHERE subject=%s', (subject,))
+    db.execute('INSERT INTO ipam.access_member SELECT %s,unnest(%s::text[])', (subject, p['groups']))
+    return 'users', 'subject', subject
+
+
+def _grant(db, data, op, p):
+    if op == 'revoke_grant':
+        gid = p['id']
+        _check(type(gid) is int and 1 <= gid <= 2**53 - 1)
+        _expect(data['grants'], 'id', gid, False, 128)
+        db.execute('DELETE FROM ipam.access_grant WHERE id=%s', (gid,))
+    else:
+        group, vrf, code = p['group_id'], p['vrf'], p['department_code']
+        _identifier(group)
+        if group == ADMIN_GROUP:
+            raise Problem(403, 'PROTECTED_GROUP')
+        _check(_lookup(data['groups'], 'id', group) and vrf in data['vrfs'])
+        _check(code is None or _lookup(data['departments'], 'code', code))
+        _check(type(p['cidr']) is str and network(p['cidr']).subnet_of(IPv4Network(INVENTORY)))
+        _list(p['actions'], 4)
+        _check('read' in p['actions'] and set(p['actions']) <= DATA_ACTIONS)
+        if len(data['grants']) >= 128:
+            raise Problem(409, 'POLICY_LIMIT')
+        result = db.execute('''INSERT INTO ipam.access_grant(group_id,vrf,cidr,department_code,actions)
+                            VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id''',
+                            (group, vrf, p['cidr'], code, sorted(p['actions']))).fetchone()
+        if not result:
+            raise Problem(409, 'ALREADY_EXISTS')
+        gid, = result
+    return 'grants', 'id', gid
+
+
+def update(db, actor, payload, request_id):
+    """Called after exclusive resolution. Any failed write, including audit, aborts the edit."""
+    op = payload.get('op')
+    _check(type(op) is str and op in FIELDS and payload.keys() == FIELDS[op] | {'op', 'revision', 'reason'})
+    _text(payload['reason'], 200)
+    _check(type(payload['revision']) is int and 1 <= payload['revision'] <= 2**53 - 1)
+    if payload['revision'] != actor.revision:
+        raise Problem(409, 'POLICY_STALE')
+    data = catalog(db, True)
+    apply = {'group': _group, 'user': _user, 'grant': _grant}[op.split('_')[1]]
+    table, key, target = apply(db, data, op, payload)
+    before = _lookup(data[table], key, target)
+    after = _lookup(catalog(db, True)[table], key, target)
+    if before == after:
+        raise Problem(409, 'NO_CHANGE')
+    changed = db.execute('UPDATE ipam.access_state SET revision=revision+1 WHERE revision=%s RETURNING revision',
+                         (actor.revision,)).fetchone()
+    if not changed:
+        raise Problem(409, 'POLICY_STALE')
+    receipt = db.execute('''INSERT INTO ipam.access_audit
+            (revision,request_id,actor,op,target,reason,before_data,after_data)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING revision''',
+            (changed[0], request_id, actor.subject, op, str(target), payload['reason'],
+             Jsonb(before) if before else None, Jsonb(after) if after else None)).fetchone()
+    if receipt != changed:
+        raise Problem(503, 'AUDIT_UNAVAILABLE')
+    return catalog(db, True)

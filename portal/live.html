@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>주소 탐색 · IPAtlas</title>
+  <link rel="stylesheet" href="/live.css">
+  <link rel="stylesheet" href="/access.css">
+  <script type="module" src="/live.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">본문으로 이동</a>
+  <header>
+    <div class="wrap bar">
+      <strong class="brand"><svg width="27" height="27" viewBox="0 0 30 30" fill="currentColor" aria-hidden="true">
+        <rect width="13" height="13" rx="3"/><rect y="17" width="13" height="13" rx="3"/>
+        <rect x="17" y="17" width="13" height="13" rx="3"/><circle cx="23.5" cy="6.5" r="6.5" fill="#16a588"/>
+      </svg>IPAtlas</strong>
+      <h1>주소 탐색</h1>
+      <button id="review" hidden>요청 확인 · 승인</button>
+      <div class="account">
+        <span class="demo">합성 데이터</span><span id="access"></span>
+        <label>체험 사용자
+          <select id="actor" autocomplete="off">
+            <option value="manager">대역 관리자</option><option value="approver">승인자</option>
+            <option value="security">보안팀</option><option value="soc">SOC 분석가</option>
+            <option value="viewer">열람자</option>
+            <option value="access">권한 관리자</option>
+          </select>
+        </label>
+      </div>
+    </div>
+  </header>
+  <main id="main" class="wrap">
+    <noscript>주소를 조회하려면 JavaScript를 켜세요.</noscript>
+    <section id="access-console" hidden aria-label="그룹 및 사용자 권한 관리"></section>
+    <details id="my-access" hidden>
+      <summary id="access-summary"></summary>
+      <div class="head">
+        <label>권한별 보기
+          <select id="permission-filter">
+            <option value="">모든 기능</option><option value="read">조회 · 통계</option>
+            <option value="history">이력</option><option value="request">신청</option><option value="approve">승인</option>
+          </select>
+        </label>
+        <small>소속 그룹과 상위 그룹의 허용 범위입니다. 대역을 누르면 해당 VRF로 이동합니다.</small>
+      </div>
+      <div id="access-rules"></div>
+    </details>
+    <div class="toolbar">
+      <label>VRF <select id="vrf" aria-label="VRF" disabled></select></label>
+      <form id="find" role="search">
+        <input id="query" type="search" aria-label="IP, 끝자리 또는 CIDR" placeholder="IP, 끝자리 또는 CIDR" required maxlength="18" autocomplete="off">
+        <button class="primary">조회</button>
+      </form>
+      <button id="up" hidden>/16 통계</button>
+      <div class="updated"><span id="as-of"></span><button id="refresh">새로고침</button></div>
+    </div>
+    <p id="search-error" role="alert"></p>
+    <div id="blocks" hidden>
+      <label>관리 대역 /24 <select id="block" aria-describedby="block-info" autocomplete="off"></select></label>
+      <small id="block-info"></small>
+    </div>
+    <form id="filters" class="filters" hidden>
+      <label>담당 부서 <input id="department" list="codes" placeholder="전체 · 코드" maxlength="40" size="10" autocomplete="off"></label>
+      <datalist id="codes"></datalist>
+      <label>할당 <select id="allocation"><option value="">전체</option></select></label>
+      <label>관측 <select id="activity"><option value="">전체</option></select></label>
+      <label id="time-filter">기준 시각 (KST) <input id="as-of-input" type="datetime-local" step="1"></label>
+      <button>필터 적용</button>
+      <button type="button" id="clear-filters">필터 초기화</button>
+      <button type="button" id="now" hidden>현재로 복귀</button>
+    </form>
+    <p role="status" id="message">접근 범위를 확인하고 있습니다.</p>
+    <section class="panel" id="stats" hidden aria-labelledby="stats-title">
+      <div class="head">
+        <h2 id="stats-title"></h2>
+        <label>집계 단위
+          <select id="group-by">
+            <option value="block">/24 대역</option><option value="department">담당 부서</option>
+            <option value="managing">관리 부서</option><option value="using">사용 부서</option>
+            <option value="total">전체</option>
+          </select>
+        </label>
+      </div>
+      <p id="generation"></p>
+      <p id="stats-help">현재 집계에서 권한이 있는 주소만 셉니다. 담당 부서 → 대역 → 주소 순으로 이동합니다.</p>
+      <div class="scroll" role="region" aria-label="대역 및 부서 통계" tabindex="0">
+        <table id="rollups" aria-labelledby="stats-title" hidden>
+          <thead><tr><th id="column" scope="col"></th><th scope="col">전체</th>
+            <th scope="col">할당</th><th scope="col">예약</th><th scope="col">제외</th><th scope="col">미할당</th>
+            <th scope="col">관측</th><th scope="col">미관측</th><th scope="col">판정 불가</th>
+            <th scope="col">할당 중 관측</th><th scope="col">할당 중 판정 불가</th><th scope="col">할당률</th></tr></thead>
+          <tbody></tbody><tfoot></tfoot>
+        </table>
+      </div>
+      <small>할당률 = 할당 ÷ (전체 − 제외). 할당 중 관측은 최근 30일 기준이며 현 사용 부서의 활동을 뜻하지 않습니다.</small>
+    </section>
+    <div id="workspace" hidden>
+      <section class="panel atlas" aria-labelledby="map-title">
+        <div class="head">
+          <h2 id="map-title" aria-label="주소 지도"><strong class="mono" id="scope"></strong></h2>
+          <span id="scope-count"></span>
+          <div role="group" aria-label="지도 색상 기준" class="switch">
+            <button id="by-allocation" aria-pressed="true">할당 기준</button>
+            <button id="by-activity" aria-pressed="false">관측 기준</button>
+          </div>
+        </div>
+        <div id="summary"></div>
+        <label id="columns" hidden>표시할 열
+          <select id="slice">
+            <option value="0">1~4열</option><option value="1">5~8열</option>
+            <option value="2">9~12열</option><option value="3">13~16열</option>
+          </select>
+        </label>
+        <div class="scroll"><div id="map" role="group" aria-label="IP 주소 선택" aria-describedby="help"></div></div>
+        <div id="help" class="head">
+          <span>끝자리 · 방향키로 이동 · 비활성 칸은 조회 결과에 없음</span>
+          <button id="next" hidden></button>
+        </div>
+        <button id="to-detail" class="mobile">선택한 주소 상세 보기 ↓</button>
+      </section>
+      <aside id="details" class="panel" aria-label="선택 IP 상세" tabindex="-1">
+        <div class="head"><h2>주소 상세</h2><span id="vrf-name"></span></div>
+        <h3 id="ip" class="mono" aria-live="polite"></h3>
+        <button id="request" hidden>변경 미리보기</button>
+        <div id="evidence"></div>
+        <button id="back" class="mobile">지도로 돌아가기 ↑</button>
+        <form id="history" hidden>
+          <h4>상태 이력 · KST</h4>
+          <label>시작 <input id="from" type="datetime-local" required step="1"></label>
+          <label>종료 <input id="to" type="datetime-local" required step="1"></label>
+          <button>이력 보기</button>
+          <small>최대 366일 · 시작 포함, 종료 제외</small>
+        </form>
+        <div id="timeline" role="region" aria-label="조회한 이력" tabindex="-1"></div>
+      </aside>
+    </div>
+  </main>
+  <dialog id="change" aria-labelledby="change-title">
+    <div class="head"><h2 id="change-title"></h2><button id="close">닫기</button></div>
+    <form id="draft" autocomplete="off" hidden>
+      <p id="target"></p>
+      <fieldset id="editor">
+        <label>작업
+          <select id="action">
+            <option value="ASSIGN">할당</option><option value="RESERVE">예약</option>
+            <option value="RELEASE">반납</option><option value="DELEGATE">대역 위임</option>
+          </select>
+        </label>
+        <label>위임 대역 <input id="delegate" required maxlength="18" placeholder="선택 IP를 포함한 /24~32"></label>
+        <label>대상 부서 코드 <input id="target-department" list="targets" required maxlength="40" placeholder="예: DEV"></label>
+        <datalist id="targets"></datalist>
+        <label>용도 <input id="purpose" required maxlength="200"></label>
+        <label>예약 종료 (KST) <input id="valid-to" type="datetime-local" required step="1"></label>
+        <label>사유 <textarea id="reason" required maxlength="500" rows="2"></textarea></label>
+        <label>티켓 <input id="ticket" required maxlength="100" placeholder="예: IPAM-1234"></label>
+        <button id="preview">영향 미리보기</button>
+      </fieldset>
+    </form>
+    <form id="lookup-form" autocomplete="off" hidden>
+      <label>요청 ID <input id="change-id" required maxlength="36" placeholder="승인 대기 중인 요청 UUID"></label>
+      <button id="lookup">요청 조회</button>
+    </form>
+    <div id="diff" tabindex="-1"></div>
+    <p id="change-error" role="alert"></p>
+    <button id="submit-change" class="primary" hidden>승인 요청</button>
+    <button id="approve" class="primary" hidden>승인하고 적용</button>
+  </dialog>
+</body>
+</html>
