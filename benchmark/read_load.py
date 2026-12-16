@@ -41,7 +41,7 @@ def summarize(latencies_ms, failures, elapsed):
     return result
 
 
-def valid(kind, body):
+def valid(kind, body, *, dense_size=None):
     """Smoke checks on the demo scope, not a replacement for schema validation."""
     try:
         if body['vrf'] != 'core' or not body['as_of'].endswith('Z'):
@@ -52,6 +52,11 @@ def valid(kind, body):
             if not isinstance(items, list) or len(items) > 256 or body['next_cursor'] is not None:
                 return False
             ips = {r['ip'] for r in items if r['vrf'] == 'core'}
+            if dense_size is not None and ((kind == 'map' and ips != MAP_IPS)
+                    or any(row['covered'] is not True or row['activity'] not in ('SEEN', 'QUIET')
+                           or row['allocation'] not in ('FREE', 'ASSIGNED', 'RESERVED', 'BLOCKED')
+                           for row in items)):
+                return False
             return (len(items) == len(ips) and '10.10.10.2' in ips and ips <= MAP_IPS
                     and (kind == 'map' or len(items) == 1))
 
@@ -61,19 +66,38 @@ def valid(kind, body):
                 or not isfinite(body['lag_seconds']) or body['lag_seconds'] < 0):
             return False
         total = 0
+        blocks = Counter()
+        keys = set()
         for group in groups:
             key, count = group['key'], group['count']
             if (type(count) is not int or count < 1 or (kind == 'block' and key not in BLOCKS)
                     or (kind == 'total' and key is not None)
                     or (kind == 'department' and key is not None and not isinstance(key, str))):
                 return False
+            if dense_size is not None:
+                signature = (key, group['allocation'], group['activity'])
+                if (signature in keys or group['activity'] not in ('SEEN', 'QUIET') or
+                        group['allocation'] not in ('FREE', 'ASSIGNED', 'RESERVED', 'BLOCKED')):
+                    return False
+                keys.add(signature)
+                if kind == 'block':
+                    blocks[key] += count
             total += count
+        if dense_size is not None:
+            if body['lag_seconds'] > 300 or body['generation'] < 1:
+                return False
+            if kind == 'block':
+                if blocks != {f'10.10.{i // 256}.0/24': min(256, dense_size - i)
+                              for i in range(0, min(dense_size, 65536), 256)}:
+                    return False
+            elif total != dense_size:
+                return False
         return 0 < total == body['total']
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
         return False
 
 
-async def request(port, kind):
+async def request(port, kind, *, dense_size=None):
     reader, writer = await asyncio.open_connection('127.0.0.1', port, limit=16384)
     try:
         writer.write((f'GET {READS[kind][1]} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n'
@@ -92,7 +116,7 @@ async def request(port, kind):
         size, = [int(line.split(b':', 1)[1]) for line in lines if line.startswith(b'content-length:')]
         if not 0 < size <= 1_048_576:
             return 'invalid_response'
-        if not valid(kind, json.loads(await reader.readexactly(size))):
+        if not valid(kind, json.loads(await reader.readexactly(size)), dense_size=dense_size):
             return 'invalid_response'
     finally:
         writer.close()

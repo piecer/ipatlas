@@ -175,22 +175,44 @@ def history(db, actor, params):
     return dict(as_of=utc(now), vrf=vrf, ip=str(ip), items=items)
 
 
-ROLLUPS = """
+_BLOCKS = """
 WITH ranges AS (
     SELECT * FROM unnest(%(nets)s::cidr[], %(departments)s::jsonb[]) AS n(cidr, codes)
 ), visible AS (
     SELECT block, managing_department_code, using_department_code, department_code,
-           allocation, activity, count, n.codes FROM ipam.rollup
-    JOIN ranges n ON masklen(n.cidr) <= 24 AND block <<= n.cidr
-    WHERE generation=%(generation)s AND vrf=%(vrf)s
-    UNION ALL
-    SELECT block, managing_department_code, using_department_code, department_code,
-           allocation, activity, bit_count(substring(members
+           allocation, activity, CASE WHEN masklen(n.cidr) <= 24 THEN count
+           ELSE bit_count(substring(members
                FROM (host(n.cidr)::inet - host(block)::inet)::int + 1
-               FOR 1 << (32 - masklen(n.cidr)))), n.codes
-    FROM ipam.rollup JOIN ranges n ON masklen(n.cidr) > 24 AND block >>= n.cidr
-    WHERE generation=%(generation)s AND vrf=%(vrf)s
-), scoped AS (
+               FOR 1 << (32 - masklen(n.cidr)))) END AS count, n.codes
+    FROM ranges n CROSS JOIN LATERAL (
+        -- Every stored block is a /24. The two endpoints therefore give an
+        -- exact btree range even for grants covering only part of a block.
+        SELECT * FROM ipam.rollup
+        WHERE generation=%(generation)s AND vrf=%(vrf)s
+          AND block BETWEEN network(set_masklen(n.cidr::inet, 24))
+                        AND network(set_masklen(broadcast(n.cidr), 24))
+        OFFSET 0
+    ) r
+)
+"""
+
+_REGIONS = """
+WITH visible AS (
+    SELECT NULL::cidr AS block, managing_department_code, using_department_code, department_code,
+           allocation, activity, count, n.codes
+    FROM unnest(%(nets)s::cidr[], %(departments)s::jsonb[]) AS n(cidr, codes)
+    CROSS JOIN LATERAL (
+        SELECT * FROM ipam.rollup_region
+        WHERE generation=%(generation)s AND vrf=%(vrf)s
+          AND region BETWEEN network(set_masklen(n.cidr::inet, 16))
+                         AND network(set_masklen(broadcast(n.cidr), 16))
+        OFFSET 0
+    ) r
+)
+"""
+
+_GROUPS = """
+, scoped AS (
     SELECT CASE %(group)s::text
       WHEN 'block' THEN block::text
       WHEN 'managing' THEN CASE WHEN codes IS NULL OR codes ? managing_department_code THEN managing_department_code END
@@ -204,6 +226,8 @@ WITH ranges AS (
 SELECT key, allocation, activity, sum(count)::bigint AS count FROM scoped
 GROUP BY key, allocation, activity ORDER BY key, allocation, activity LIMIT 4097
 """
+ROLLUPS = _BLOCKS + _GROUPS
+REGION_ROLLUPS = _REGIONS + _GROUPS
 
 
 def rollups(db, actor, params):
@@ -217,9 +241,12 @@ def rollups(db, actor, params):
     if not head:
         raise Problem(503, 'ROLLUP_NOT_READY')
     generation, instant, now = head
+    # A partial grant always needs the original member masks; never round up.
+    regional = group != 'block' and all(net.prefixlen <= 16 for net, _ in parts)
     with db.cursor(row_factory=dict_row) as cur:
-        rows = cur.execute(ROLLUPS, dict(vrf=vrf, generation=generation, **parameters(parts),
-                           code=params.get('department_code'), group=group)).fetchall()
+        values = dict(vrf=vrf, generation=generation, **parameters(parts),
+                      code=params.get('department_code'), group=group)
+        rows = cur.execute(REGION_ROLLUPS if regional else ROLLUPS, values).fetchall()
     if len(rows) > 4096:
         raise Problem(429, 'RANGE_TOO_DENSE')
     return dict(as_of=utc(instant), generation=generation, lag_seconds=max(0, (now - instant).total_seconds()),

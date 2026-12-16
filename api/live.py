@@ -103,15 +103,18 @@ def export_worker(pool, stop, wake):
                 wake.wait(1)
 
 
-def create_app(*, writes=False, pilot=None):
+def create_app(*, writes=False, pilot=None, shared_cursors=None):
     if os.environ.get('IPAM_DISPOSABLE') != 'yes':
         raise RuntimeError('Only isolated IPAtlas demo databases are supported')
     if pilot is not None and (writes or pilot not in ('soc', 'security')):
         raise ValueError('The core pilot only supports read-only synthetic analysts')
-    pool = ConnectionPool(open=False, min_size=1, max_size=16, max_waiting=48, timeout=4,
-                          kwargs={'connect_timeout': 3, 'options': '-c timezone=UTC -c statement_timeout=5000 '
+    # Keep JIT out of interactive reads. A parameterized /32 can be estimated
+    # at thousands of rows, making compilation dwarf the actual index lookup.
+    pool = ConnectionPool(open=False, min_size=1, max_size=8 if shared_cursors is not None else 16,
+                          max_waiting=48, timeout=4,
+                          kwargs={'connect_timeout': 3, 'options': '-c jit=off -c timezone=UTC -c statement_timeout=5000 '
                                   '-c lock_timeout=3000 -c idle_in_transaction_session_timeout=10000'})
-    cursors = Cursors()
+    cursors = Cursors() if shared_cursors is None else shared_cursors
 
     @asynccontextmanager
     async def lifespan(app):
@@ -371,7 +374,11 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--enable-writes', action='store_true')
     mode.add_argument('--pilot', choices=('soc', 'security'))
+    mode.add_argument('--read-workers', type=int, choices=range(1, 9), default=1)
     args = parser.parse_args()
+    if args.read_workers > 1:
+        from .readers import serve_forever
+        return serve_forever(args.port, args.read_workers)
     uvicorn.run(create_app(writes=args.enable_writes, pilot=args.pilot), host='127.0.0.1', port=args.port,
                 access_log=False, proxy_headers=False, ws='none')
 

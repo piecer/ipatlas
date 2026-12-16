@@ -29,6 +29,18 @@ python -m ops.local integrate --browser
 
 `check`는 기본 프로필의 회귀·계약·경합 시험이다. `integrate`는 별도 폐기용 DB에 CSV·JSONL을 반입하고 장애 중 승인 차단, 복구·재승인, 역할별 전수 대조, 1·10·50명 단기 혼합 조회와 논리 복원을 검증한다. `--browser`를 추가하면 각각 실제 Chromium 화면도 확인한다. [구현 범위·제한](docs/Implementation.md) · [포털 안내](portal/live.md) · [OpenAPI v2](contracts/openapi-v2.yaml) · [CSV](importers/README.md) · [관측](connectors/README.md) · [집계](projections/README.md) · [부하 시험](benchmark/v2.md)
 
+## S4 · 고할당 원장과 복구 훈련
+
+`requirements-test.txt` 설치 후 위의 `check`로 PostgreSQL 이미지를 준비한다. 아래 명령은 각각 별도 로컬 폐기용 DB를 사용한다. 운영 DB 주소를 입력받지 않는다.
+
+```bash
+python -m ops.s4 --rows 100000 --workers 2 --peak 25
+python -m ops.failover
+python -m ops.pitr
+```
+
+`python -m ops.local demo --integrated --read-workers 8`은 동일 포털의 병렬 읽기 전용 모드다. 쓰기와 S2 시범 인증은 병렬 모드에서 제공하지 않는다. [2천만 건 실행 조건, 결과와 출시 판정](docs/S4-Validation.md)
+
 ## S3 · 승인과 반납, 감사 및 CSV 내보내기
 
 위 쓰기 허용 데모에서 `core`의 `10.10.10.3`을 반납하면 승인 직후에는 **반납 유예**로 표시된다. 24시간이 지나도 자동으로 미할당이 되지 않는다. 재검증 후 반납 확정을 별도로 승인하거나, 이전 상태를 복원하는 보상 변경을 승인한다. `10.10.10.7`은 보호 대상이라 반납할 수 없다.
