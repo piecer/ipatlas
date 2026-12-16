@@ -10,7 +10,7 @@ def seed_grants(db, vrfs):
                         [(g.group_id, g.vrf, g.cidr, g.department_code, sorted(g.actions)) for g in grants(vrfs)])
 
 
-def seed_access(db):
+def seed_access(db, *, vrfs=('core', 'lab')):
     with db.cursor() as cur:
         cur.executemany('INSERT INTO ipam.access_group VALUES (%s,%s,%s)',
                         [(g.id, g.name, g.parent_id) for g in GROUPS])
@@ -18,7 +18,7 @@ def seed_access(db):
                         [(subject, name) for subject, name, _ in USERS])
         cur.executemany('INSERT INTO ipam.access_member VALUES (%s,%s)',
                         [(subject, gid) for subject, _, gid in USERS])
-    seed_grants(db, ('core', 'lab'))
+    seed_grants(db, vrfs)
 
 
 def resolve(db, subject, *, edit=False):

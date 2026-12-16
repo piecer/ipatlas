@@ -1,0 +1,8 @@
+code,name,parent_code
+NET,망운영팀,
+IDC,IDC운영팀,NET
+BIZ,기업망팀,NET
+SEC,정보보안팀,NET
+DEV,개발팀,
+LAB,플랫폼개발팀,DEV
+QA,인프라검증팀,DEV

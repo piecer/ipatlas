@@ -21,6 +21,7 @@
       <button id="review" hidden>요청 확인 · 승인</button>
       <div class="account">
         <span class="demo">합성 데이터</span><span id="access"></span>
+        <button id="pilot-logout" type="button" hidden>로그아웃</button>
         <label>체험 사용자
           <select id="actor" autocomplete="off">
             <option value="manager">대역 관리자</option><option value="approver">승인자</option>
@@ -34,6 +35,12 @@
   </header>
   <main id="main" class="wrap">
     <noscript>주소를 조회하려면 JavaScript를 켜세요.</noscript>
+    <section id="pilot-entry" class="panel" hidden aria-labelledby="pilot-heading">
+      <h2 id="pilot-heading">core 읽기 전용 시범 환경</h2>
+      <p>조직도와 관측 자료를 연결한 합성 원장입니다. 시험 SSO는 서버가 지정한 사용자로만 연결됩니다. 운영 계정은 사용하지 않습니다.</p>
+      <button id="pilot-login" class="primary" type="button" disabled>시험 SSO로 연결</button>
+    </section>
+    <details id="pilot-status" hidden></details>
     <section id="access-console" hidden aria-label="그룹 및 사용자 권한 관리"></section>
     <details id="my-access" hidden>
       <summary id="access-summary"></summary>

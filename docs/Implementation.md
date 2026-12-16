@@ -1,5 +1,7 @@
 # IPAtlas v2 통합 구현 범위
 
+`ops.local pilot`은 [S2 단일 VRF 읽기 시험](S2-Pilot.md) 전용이다. 아래 `demo`의 사용자 전환과 쓰기 설정은 이 프로필에 적용되지 않는다. 전체 마이그레이션 순서는 `ops/local.py`의 `MIGRATIONS`를 따른다.
+
 ## 합성 통합 시나리오 인수 기준
 
 1. 원본 512주소는 기본 모드에서 보존하고 별도 모드에서만 `edge`, `dr`와 여러 `/24`를 추가한다. 소형 CSV 이관기의 사전 검사·반영·재검사와 JSONL 반입기를 사용한다.
@@ -32,7 +34,7 @@
 
 - [실행 명령](../README.md) · [계약](../contracts/openapi-v2.yaml) · [시연 절차](../portal/live.md). 브라우저는 별도 빌드 없는 ES 모듈을 사용한다. 서버는 `127.0.0.1`에만 바인딩하며 `IPAM_DISPOSABLE=yes`와 합성 DB 표식을 모두 요구한다. Docker 데몬은 로컬이어야 하며 Unix 소켓 경로를 공유할 수 있어야 한다. DB 포트는 공개하지 않는다.
 - `python -m ops.local demo`는 매번 새 DB에 `ops/local.py`의 `MIGRATIONS` 순서로 설치한다. v1 테이블에 v2 이력을 임의로 채우지 않는다. `ops.seed`는 `core`, `lab`의 합성 레코드만 시연용으로 만들고, 관측의 경과 시간을 실행 시각에 맞춘다. 이후 약 30초마다 별도 프로세스 `ops.simulation`이 **합성** IPFIX·ARP의 무이벤트 구간만 추가하고 집계를 갱신한다. 지점 수집 공백은 유지하며 300초보다 긴 중단은 자동 복구하지 않는다. 실제 반입에는 이 시뮬레이터를 쓰지 않는다.
-- 독립 DB 시험은 폐기용 빈 PostgreSQL 16 이상에서 `001 → commands/002 → 003 → 004 → 005 → 006 → 007 → 008` 순으로 적용한다. [이관](../importers/README.md), [파일 재생](../connectors/README.md), [집계](../projections/README.md)는 각각 독립적으로 사용할 수 있다. `python -m projections.worker`는 단발 실행이다. `check --browser`는 별도 DB에서 작동하며 사용자가 열어 둔 데모를 변경하지 않는다.
+- 독립 DB 시험은 폐기용 빈 PostgreSQL 16 이상에서 `001 → commands/002 → 003 → 004 → 005 → 006 → 007 → 008 → 009` 순으로 적용한다. [이관](../importers/README.md), [파일 재생](../connectors/README.md), [집계](../projections/README.md)는 각각 독립적으로 사용할 수 있다. `python -m projections.worker`는 단발 실행이다. `check --browser`는 별도 DB에서 작동하며 사용자가 열어 둔 데모를 변경하지 않는다.
 
 ## API·안전 정책
 

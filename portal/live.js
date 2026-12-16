@@ -28,6 +28,9 @@ const noFilter = {department_code: '', allocation: '', activity: ''};
 const initial = {vrf: 'core', cidr: '10.10.10.0/24', ip: '10.10.10.2', mode: 'allocation', as_of: '', group_by: '', ...noFilter};
 const state = {...initial};
 let session, actor = 'manager', rows = [];
+const pilotMode = document.body.dataset.pilot === 'core';
+let pilot;
+const credentials = () => pilotMode ? pilot.headers() : {Authorization: 'Bearer demo-' + actor};
 let unmountAccess, reconnectAfterPublish = false;
 const channels = new Map();
 const kstOffset = 9 * 3600 * 1000;
@@ -110,12 +113,13 @@ $('permission-filter').onchange = myAccess;
 
 function save(push = false) {
   const query = '?' + new URLSearchParams(present(state));
+  if (pilotMode) return pilot.save(query, push, session);
   if (query !== location.search) history[push ? 'pushState' : 'replaceState'](null, '', query);
 }
 
 function restore() {
   if (!allowed('read') || !session.vrfs.length) return;
-  const params = new URLSearchParams(location.search);
+  const params = new URLSearchParams(pilotMode ? pilot.restore(session) : location.search);
   Object.assign(state, initial);
   for (const key of Object.keys(initial)) {
     if (params.has(key)) state[key] = params.get(key);
@@ -185,7 +189,7 @@ function cancel(channel) {
 // the server confirms the same identity, capabilities and exact grant sources.
 async function samePermissions(owner, rev, previous) {
   try {
-    const reply = await fetch('/api/v2/session', {headers: {Authorization: 'Bearer demo-' + actor},
+    const reply = await fetch('/api/v2/session', {headers: credentials(),
       signal: owner.signal, cache: 'no-store', redirect: 'error'});
     if (!reply.ok) return false;
     const current = await reply.json();
@@ -206,7 +210,7 @@ async function api(channel, path, params, done, onError, payload, key) {
   let error = '응답을 확인하지 못했습니다. 연결 상태를 확인하고 다시 시도하세요.';
   let code;
   try {
-    const headers = {Authorization: 'Bearer demo-' + actor};
+    const headers = credentials();
     if (channel === 'publish' && session?.revision) headers['X-Access-Revision'] = String(session.revision);
     const options = {headers, signal: owner.signal, cache: 'no-store', redirect: 'error'};
     if (payload) {
@@ -220,6 +224,10 @@ async function api(channel, path, params, done, onError, payload, key) {
     const body = await response.json();
     if (channels.get(channel) !== owner) return;
     const rev = response.headers.get('X-Access-Revision');
+    if (pilotMode && response.status === 401) {
+      pilot.end('세션이 만료되었거나 접근이 중단됐습니다. 다시 연결하세요.');
+      return;
+    }
     if (session && channel !== 'access' && (response.status === 401 || (rev && rev !== String(session.revision)))) {
       const previous = session;
       const keep = response.status !== 401 && $('change').open && await samePermissions(owner, rev, previous);
@@ -415,8 +423,8 @@ function load() {
   });
 }
 
-function connect(reset = false) {
-  if (reset) history.replaceState(null, '', location.pathname);
+function clearSession() {
+  pilot?.empty();
   lastId = '';
   unmountAccess?.();
   unmountAccess = null;
@@ -446,7 +454,17 @@ function connect(reset = false) {
   $('search-error').textContent = '';
   $('message').textContent = '접근 범위를 확인하고 있습니다.';
   $('access').textContent = '';
+}
+
+function connect(reset = false) {
+  if (reset) history.replaceState(null, '', location.pathname);
+  clearSession();
   api('session', 'session', null, data => {
+    if (pilotMode) {
+      requireData(['soc', 'security'].includes(data.subject) && data.write_enabled === false &&
+        data.vrfs.every(v => v === 'core') && data.actions.every(a => ['read', 'history'].includes(a)));
+      actor = data.subject;
+    }
     requireData(data.subject === actor && Array.isArray(data.actions) && Array.isArray(data.vrfs));
     session = data;
     if (allowed('manage_access')) {
@@ -468,12 +486,13 @@ function connect(reset = false) {
     $('vrf').replaceChildren(...data.vrfs.map(vrf => new Option(vrf, vrf)));
     $('vrf').disabled = false;
     $('access').textContent = data.write_enabled && (allowed('request') || allowed('approve')) ? '변경 허용' : '읽기 전용';
+    pilot?.status();
     restore();
   }, error => { $('message').textContent = error; });
 }
 
 function switchUser(subject) {
-  if (publishing || !/^[a-z][a-z0-9_-]{0,31}$/.test(subject)) return;
+  if (pilotMode || publishing || !/^[a-z][a-z0-9_-]{0,31}$/.test(subject)) return;
   actor = subject;
   $('actor').querySelector('[data-custom]')?.remove();
   if (![...$('actor').options].some(opt => opt.value === actor)) {
@@ -486,7 +505,14 @@ function switchUser(subject) {
 }
 $('actor').value = actor;
 $('actor').onchange = () => switchUser($('actor').value);
-window.addEventListener('popstate', () => publishing ? save() : restore());
+window.addEventListener('popstate', () => {
+  if (pilotMode && !session) {
+    history.replaceState(null, '', location.pathname);
+    return;
+  }
+  if (publishing) save();
+  else restore();
+});
 $('vrf').onchange = () => {
   const vrf = $('vrf').value, cidr = initialBlock(vrf, state.cidr);
   navigate({vrf, cidr, as_of: '', ...noFilter});
@@ -904,4 +930,11 @@ async function publish(approve) {
 $('submit-change').onclick = () => publish(false);
 $('approve').onclick = () => publish(true);
 $('refresh').onclick = () => connect();
-connect();
+if (pilotMode) {
+  $('actor').disabled = true;
+  document.querySelector('.toolbar').hidden = true;
+  import('./pilot.js').then(({startPilot}) => {
+    pilot = startPilot({api, connect, reset: clearSession, node, stamp,
+      jump: ip => navigate({...initial, ip})});
+  }).catch(() => { $('message').textContent = '시험 SSO 화면을 열 수 없습니다. 페이지를 다시 여세요.'; });
+} else connect();

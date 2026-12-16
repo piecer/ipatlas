@@ -3,11 +3,122 @@ info:
   title: IPAtlas 주소 원장 API
   version: 2.0.0
   description: |
-    모든 요청은 Authorization: Bearer <토큰>으로 인증한다. 브라우저에서 보낸 사용자·그룹은 신뢰하지 않는다.
+    시범 모드의 합성 티켓 발급과 교환을 제외하고 Authorization: Bearer 로 인증한다. 브라우저에서 보낸 사용자·그룹은 신뢰하지 않는다.
     모든 응답의 as_of는 UTC 기준 시각이다. 예시는 합성 데이터이며 실제 권한이나 변경을 부여하지 않는다.
 security:
   - bearerAuth: []
 paths:
+  /api/v2/pilot/ticket:
+    post:
+      operationId: issuePilotTicket
+      summary: 로컬 시험 SSO 전용 · 서버에서 선택한 합성 사용자에게 60초 티켓 발급
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [nonce]
+              properties:
+                nonce: {$ref: '#/components/schemas/PilotNonce'}
+      responses:
+        '200':
+          description: 같은 출처에서 한 번만 교환할 수 있는 합성 티켓
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [as_of, ticket]
+                properties:
+                  as_of: {$ref: '#/components/schemas/UTC'}
+                  ticket: {$ref: '#/components/schemas/PilotTicket'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v2/pilot/exchange:
+    post:
+      operationId: exchangePilotTicket
+      summary: 합성 티켓과 발급 시의 nonce를 읽기 세션으로 교환
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [nonce, ticket]
+              properties:
+                nonce: {$ref: '#/components/schemas/PilotNonce'}
+                ticket: {$ref: '#/components/schemas/PilotTicket'}
+      responses:
+        '200':
+          description: 15분 유효한 합성 읽기 세션. URL이나 브라우저 저장소에 기록하지 않는다.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [as_of, session, expires_in]
+                properties:
+                  as_of: {$ref: '#/components/schemas/UTC'}
+                  session: {type: string, minLength: 32, maxLength: 256}
+                  expires_in: {const: 900}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v2/pilot/logout:
+    post:
+      operationId: logoutPilot
+      summary: 읽기 세션 종료
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false}
+      responses:
+        '200':
+          description: 세션 폐기 완료
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [as_of, revoked]
+                properties:
+                  as_of: {$ref: '#/components/schemas/UTC'}
+                  revoked: {const: true}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v2/pilot/status:
+    get:
+      operationId: getPilotStatus
+      summary: 허용된 현재 주소의 조직과 수집 공백. 원장 차이는 대역 전체 권한자만 조회한다.
+      responses:
+        '200':
+          description: 시범 대역의 현재 권한 기준 대조 결과
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PilotStatus'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /api/v2/session:
     get:
       operationId: getSession
@@ -602,6 +713,60 @@ components:
     NotFound:
       $ref: '#/components/schemas/Error'
       properties: {code: {const: NOT_FOUND}}
+    PilotNonce: {type: string, minLength: 64, maxLength: 64, pattern: '^[0-9a-f]{64}$'}
+    PilotTicket: {type: string, minLength: 32, maxLength: 2048}
+    PilotCount: {type: integer, minimum: 0, maximum: 256}
+    PilotStatus:
+      type: object
+      additionalProperties: false
+      required: [as_of, vrf, cidr, visible, uncovered, departments, comparison]
+      properties:
+        as_of: {$ref: '#/components/schemas/UTC'}
+        vrf: {const: core}
+        cidr: {const: '10.10.10.0/24'}
+        visible: {$ref: '#/components/schemas/PilotCount'}
+        uncovered: {$ref: '#/components/schemas/PilotCount'}
+        departments:
+          type: array
+          maxItems: 256
+          items:
+            type: object
+            required: [code, name, parent_code]
+            additionalProperties: false
+            properties:
+              code: {type: string, minLength: 1, maxLength: 64}
+              name: {type: string, minLength: 1, maxLength: 256}
+              parent_code: {type: [string, 'null'], maxLength: 64}
+        comparison:
+          oneOf:
+            - {type: 'null'}
+            - type: object
+              additionalProperties: false
+              required: [source_rows, ledger_rows, matched, rejected, quarantine, issues, differences]
+              properties:
+                source_rows: {type: integer, minimum: 1, maximum: 512}
+                ledger_rows: {$ref: '#/components/schemas/PilotCount'}
+                matched: {$ref: '#/components/schemas/PilotCount'}
+                rejected: {type: integer, minimum: 0, maximum: 512}
+                quarantine:
+                  type: object
+                  propertyNames: {enum: [INVALID_IP, OUT_OF_SCOPE, DUPLICATE_KEY, INVALID_ALLOCATION, MISSING_DEPARTMENT, UNKNOWN_DEPARTMENT]}
+                  additionalProperties: {type: integer, minimum: 1, maximum: 512}
+                issues:
+                  type: array
+                  maxItems: 256
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [ip, reason]
+                    properties:
+                      ip: {type: string, format: ipv4, pattern: '^10\.10\.10\.'}
+                      reason: {$ref: '#/components/schemas/PilotDifference'}
+                differences:
+                  type: object
+                  propertyNames: {$ref: '#/components/schemas/PilotDifference'}
+                  additionalProperties: {type: integer, minimum: 1, maximum: 256}
+    PilotDifference: {enum: [ALLOCATION, DEPARTMENT, ALLOCATION_AND_DEPARTMENT, ONLY_SOURCE, ONLY_LEDGER]}
     AccessReason: {type: string, minLength: 1, maxLength: 200}
     AccessParent:
       anyOf:

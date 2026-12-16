@@ -24,3 +24,5 @@ jobs:
         run: python -m ops.local check --browser
       - name: Synthetic ingestion, incident replay, scoped totals and logical restore
         run: python -m ops.local integrate --browser
+      - name: Read-only single VRF, directory, source replay and synthetic SSO
+        run: python -m ops.local pilot --check --browser

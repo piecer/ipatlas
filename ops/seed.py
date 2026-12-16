@@ -11,7 +11,7 @@ CODES = {'망운영팀': 'NET', 'IDC운영팀': 'IDC', '기업망팀': 'BIZ', '�
          '개발팀': 'DEV', '플랫폼개발팀': 'LAB', '인프라검증팀': 'QA'}
 
 
-def seed(db):
+def seed(db, *, pilot=False):
     if os.getenv('IPAM_DISPOSABLE') != 'yes':
         raise SystemExit('IPAM_DISPOSABLE=yes required for synthetic data')
     if db.execute('SELECT EXISTS(SELECT FROM ipam.vrf) OR EXISTS(SELECT FROM ipam.department)').fetchone()[0]:
@@ -19,6 +19,8 @@ def seed(db):
     db.execute('CREATE SCHEMA ipam_demo')
     db.execute('CREATE TABLE ipam_demo.v2_marker (synthetic boolean PRIMARY KEY CHECK (synthetic))')
     db.execute('INSERT INTO ipam_demo.v2_marker VALUES (true)')
+    if pilot:
+        db.execute('CREATE TABLE ipam_demo.read_pilot AS SELECT synthetic FROM ipam_demo.v2_marker')
     now, = db.execute('SELECT now()').fetchone()
     shift = now - datetime.fromisoformat(AS_OF)
     for name, code in CODES.items():
@@ -26,12 +28,18 @@ def seed(db):
     db.execute("""INSERT INTO ipam.department_history(code,name,valid_from)
                   SELECT code,name,'2020-01-01Z' FROM ipam.department""")
     for vrf, rows in snapshot().items():
+        if pilot and vrf != 'core':
+            continue
         db.execute('INSERT INTO ipam.vrf VALUES (%s)', (vrf,))
         db.execute("INSERT INTO ipam.policy_history(vrf,version,valid_from) VALUES (%s,1,'2020-01-01Z')", (vrf,))
         for network, name in PREFIXES[vrf].items():
             db.execute("""INSERT INTO ipam.prefix(vrf,network,department_code,valid_from)
                           VALUES (%s,%s,%s,'2020-01-01Z')""", (vrf, network, CODES[name]))
-        for source, evidence in (('IPFIX', 'FLOW_SRC'), ('ARP', 'ARP')):
+        if pilot:
+            db.execute('''INSERT INTO ipam.observation_scope
+                          (scope_id,source,vrf,network,freshness_seconds,evidence_type)
+                          VALUES ('pilot:core','PILOT-IPFIX','core',%s,300,'FLOW_SRC')''', (NETWORK,))
+        for source, evidence in (() if pilot else (('IPFIX', 'FLOW_SRC'), ('ARP', 'ARP'))):
             db.execute('''INSERT INTO ipam.observation_scope
                           (scope_id,source,vrf,network,freshness_seconds,evidence_type)
                           VALUES (%s,%s,%s,%s,300,%s)''', (vrf + source, source, vrf, NETWORK, evidence))
@@ -49,13 +57,13 @@ def seed(db):
                 db.execute("""INSERT INTO ipam.allocation(address_id,state,department_code,purpose,valid_from)
                               VALUES (%s,%s,%s,%s,'2020-01-01Z')""",
                            (aid, row['allocation'], override, row['purpose']))
-            if row['last_seen']:
+            if not pilot and row['last_seen']:
                 db.execute('''INSERT INTO ipam.observation_event
                               (address_id,source,event_id,observed_at,scope_id,evidence_type)
                               SELECT %s,source,%s,%s,scope_id,evidence_type FROM ipam.observation_scope
                               WHERE scope_id=%s''', (aid, vrf + ':' + ip, datetime.fromisoformat(row['last_seen']) + shift,
                                                      vrf + row['source']))
-    seed_access(db)
+    seed_access(db, vrfs=('core',) if pilot else ('core', 'lab'))
     db.execute('ANALYZE ipam.address')
     db.execute('ANALYZE ipam.observation_event')
 
