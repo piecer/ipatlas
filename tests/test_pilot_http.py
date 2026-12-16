@@ -95,9 +95,10 @@ class PilotHTTP(unittest.TestCase):
         for path in ('addresses?vrf=lab&cidr=10.10.10.0/24', 'rollups?vrf=lab',
                      'addresses?vrf=core&ip=10.10.10.1', 'addresses?vrf=core&ip=10.10.11.2'):
             self.call(path, authorization=auth, status=404)
-        for path in ('access', 'changes', 'changes/preview'):
+        for path in ('access', 'changes', 'changes/preview', 'exports'):
             self.call(path, authorization=auth, data={}, status=403)
-        self.call('access', authorization=auth, status=403)
+        for path in ('access', 'audit?vrf=core&ip=10.10.10.2', 'export-audit?vrf=core'):
+            self.call(path, authorization=auth, status=403)
         self.call('pilot/logout', data={}, authorization=auth)
         self.call('session', authorization=auth, status=401)
 

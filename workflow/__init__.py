@@ -5,7 +5,7 @@ import re
 from uuid import UUID
 
 from ._apply import apply, lock_sources
-from ._plan import ChangeError, authorize, plan, require, snapshot, stamp, validate
+from ._plan import ChangeError, approval_boundary, authorize, plan, require, snapshot, stamp, validate
 
 
 def _uuid(value):
@@ -67,7 +67,7 @@ def submit(db, actor, payload, key):
         VALUES (%s, %s, %s, %s, %s, %s, %s,
                 least(%s + interval '15 minutes', %s::timestamptz)) RETURNING *
     """, (actor.subject, key, json.dumps(payload), list(current.departments), proposed["diff_hash"],
-          proposed["affected_count"], current.at, current.at, payload.get("valid_to")))))
+          proposed["affected_count"], current.at, current.at, approval_boundary(payload, current)))))
 
 
 def get_change(db, actor, change_id):
@@ -122,9 +122,10 @@ def approve(db, actor, change_id, diff_hash):
             audit_id = apply(db, change, actor, current)
             applied = _record(db.execute("""
                 UPDATE ipam.change_request SET approver = %s, approved_at = %s, audit_id = %s
-                WHERE change_id = %s AND audit_id IS NULL AND expires_at > clock_timestamp()
+                WHERE change_id = %s AND audit_id IS NULL
+                  AND least(expires_at, %s::timestamptz) > clock_timestamp()
                 RETURNING *
-            """, (actor.subject, at, audit_id, change["change_id"])))
+            """, (actor.subject, at, audit_id, change["change_id"], approval_boundary(payload, current))))
             require(applied, 409, "APPROVAL_EXPIRED")
             return _result(applied)
     except (ExclusionViolation, UniqueViolation) as exc:

@@ -7,7 +7,7 @@ from ipaddress import IPv4Address, IPv4Network
 IDENTIFIER = re.compile('[a-z][a-z0-9_-]{0,31}')
 ADMIN_GROUP = 'access-admin'
 INVENTORY = '10.10.0.0/16'
-DATA_ACTIONS = frozenset(('read', 'history', 'request', 'approve'))
+DATA_ACTIONS = frozenset(('read', 'history', 'request', 'approve', 'audit', 'export'))
 
 
 @dataclass(frozen=True, slots=True)

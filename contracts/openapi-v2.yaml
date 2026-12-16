@@ -4,7 +4,7 @@ info:
   version: 2.0.0
   description: |
     시범 모드의 합성 티켓 발급과 교환을 제외하고 Authorization: Bearer 로 인증한다. 브라우저에서 보낸 사용자·그룹은 신뢰하지 않는다.
-    모든 응답의 as_of는 UTC 기준 시각이다. 예시는 합성 데이터이며 실제 권한이나 변경을 부여하지 않는다.
+    모든 JSON 응답의 as_of는 UTC 기준 시각이다. 예시는 합성 데이터이며 실제 권한이나 변경을 부여하지 않는다.
 security:
   - bearerAuth: []
 paths:
@@ -374,8 +374,116 @@ paths:
         '422': {$ref: '#/components/responses/InvalidInput'}
         '429': {$ref: '#/components/responses/RateLimited'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v2/exports:
+    post:
+      operationId: requestExport
+      summary: 주소 대역과 필터를 지정해 CSV 내보내기 신청
+      parameters:
+        - {$ref: '#/components/parameters/accessRevision'}
+        - {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ExportRequest'}
+      responses:
+        '202': {$ref: '#/components/responses/ExportReceipt'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v2/exports/{id}:
+    get:
+      operationId: getExport
+      summary: 내보내기 작업 상태 조회
+      parameters:
+        - {$ref: '#/components/parameters/exportId'}
+      responses:
+        '200': {$ref: '#/components/responses/ExportReceipt'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v2/exports/{id}/download:
+    post:
+      operationId: downloadExport
+      summary: 내보내기 결과 다운로드
+      parameters:
+        - {$ref: '#/components/parameters/accessRevision'}
+        - {$ref: '#/components/parameters/exportId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false}
+      responses:
+        '200':
+          description: UTF-8 주소 목록 CSV 파일. 최대 256행(헤더 제외), 65,536바이트.
+          content:
+            text/csv:
+              schema: {type: string, format: binary}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v2/audit:
+    get:
+      operationId: listAddressAudit
+      summary: 단일 주소의 변경 감사 기록 조회
+      parameters:
+        - {$ref: '#/components/parameters/vrf'}
+        - {name: ip, in: query, required: true, schema: {type: string, format: ipv4}}
+        - {$ref: '#/components/parameters/before'}
+      responses:
+        '200':
+          description: audit_id 내림차순으로 최대 50건. 다음 페이지가 없으면 next_before는 null이다.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AuditPage'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v2/export-audit:
+    get:
+      operationId: listExportAudit
+      summary: VRF별 내보내기 감사 기록 조회
+      parameters:
+        - {$ref: '#/components/parameters/vrf'}
+        - {$ref: '#/components/parameters/before'}
+      responses:
+        '200':
+          description: id 내림차순으로 최대 50건. 다음 페이지가 없으면 next_before는 null이다.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ExportAuditPage'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
 components:
   parameters:
+    before:
+      name: before
+      in: query
+      description: 이전 페이지의 next_before를 지정하면 이 값보다 작은 감사 기록 ID만 반환한다.
+      schema: {type: integer, minimum: 1}
+    exportId: {name: id, in: path, required: true, schema: {type: string, format: uuid}}
     accessRevision:
       name: X-Access-Revision
       in: header
@@ -391,6 +499,11 @@ components:
   securitySchemes:
     bearerAuth: {type: http, scheme: bearer}
   responses:
+    ExportReceipt:
+      description: 내보내기 상태와 만료 시각, 행 수 및 파일 해시
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ExportReceipt'}
     Access:
       description: 권한 설정의 현재 버전과 최근 변경 최대 20건
       content:
@@ -570,6 +683,8 @@ components:
     Address:
       type: object
       additionalProperties: false
+      if: {required: [release_hold]}
+      then: {properties: {allocation: {const: BLOCKED}}}
       required: [vrf, ip, address_version, policy_version, managing_department_code, managing_department_name,
                  using_department_code, using_department_name, department_code, department, origin, matched_prefix,
                  allocation, purpose, valid_from, valid_to, last_seen, source, covered, activity, coverage_reason,
@@ -599,6 +714,13 @@ components:
         reason: {enum: [COVERAGE_GAP, PREVIOUS_ALLOCATION, UNALLOCATED_SEEN, ASSIGNED_QUIET, POLICY_SEEN, null]}
         seen_during_assignment: {type: boolean, description: 현재 할당 구간 내 관측 여부}
         future_reserved: {type: boolean, description: 미래 예약 존재 여부}
+        release_hold:
+          type: object
+          additionalProperties: false
+          required: [release_id, eligible_at]
+          properties:
+            release_id: {type: string, format: uuid}
+            eligible_at: {$ref: '#/components/schemas/UTC'}
     History:
       type: object
       additionalProperties: false
@@ -657,7 +779,7 @@ components:
       additionalProperties: false
       required: [action, vrf, ip, address_version, policy_version, reason, ticket]
       properties:
-        action: {type: string, enum: [ASSIGN, RELEASE, RESERVE]}
+        action: {type: string, enum: [ASSIGN, RELEASE, RESERVE, FINALIZE, COMPENSATE]}
         vrf: {type: string}
         ip: {type: string, format: ipv4}
         address_version: {type: integer}
@@ -666,12 +788,23 @@ components:
         ticket: {type: string}
         department_code: {type: string}
         purpose: {type: string}
+        valid_from: {$ref: '#/components/schemas/UTC'}
         valid_to: {$ref: '#/components/schemas/UTC'}
+        checks: {const: ASSET_DNS_SECURITY}
+        release_id: {type: string, format: uuid}
       allOf:
         - if: {properties: {action: {enum: [ASSIGN, RESERVE]}}}
           then: {required: [department_code, purpose]}
+          else: {properties: {department_code: false, purpose: false, valid_to: false}}
         - if: {properties: {action: {const: RESERVE}}}
           then: {required: [valid_to]}
+          else: {properties: {valid_from: false}}
+        - if: {properties: {action: {enum: [RELEASE, FINALIZE]}}}
+          then: {required: [checks]}
+          else: {properties: {checks: false}}
+        - if: {properties: {action: {enum: [FINALIZE, COMPENSATE]}}}
+          then: {required: [release_id]}
+          else: {properties: {release_id: false}}
     Delegation:
       type: object
       additionalProperties: false
@@ -702,6 +835,95 @@ components:
         requester: {type: string}
         expires_at: {$ref: '#/components/schemas/NullableUTC'}
         audit_id: {type: [integer, 'null']}
+    ExportRequest:
+      type: object
+      additionalProperties: false
+      required: [vrf, cidr, reason]
+      properties:
+        vrf: {type: string, minLength: 1}
+        cidr: {type: string, format: ipv4-cidr, pattern: '/(2[4-9]|3[0-2])$'}
+        reason: {type: string, minLength: 1, maxLength: 200}
+        department_code: {type: string, minLength: 1}
+        allocation: {$ref: '#/components/schemas/Allocation'}
+        activity: {$ref: '#/components/schemas/Activity'}
+    ExportReceipt:
+      type: object
+      additionalProperties: false
+      required: [as_of, job_id, status, expires_at, row_count, sha256]
+      if: {properties: {status: {const: READY}}}
+      then: {properties: {row_count: {type: integer}, sha256: {type: string}}}
+      else: {properties: {row_count: {type: 'null'}, sha256: {type: 'null'}}}
+      properties:
+        as_of: {$ref: '#/components/schemas/UTC'}
+        job_id: {type: string, format: uuid}
+        status: {enum: [QUEUED, READY, FAILED, EXPIRED]}
+        expires_at: {$ref: '#/components/schemas/UTC'}
+        row_count: {type: [integer, 'null'], minimum: 0, maximum: 256}
+        sha256: {type: [string, 'null'], maxLength: 64, pattern: '^[0-9a-f]{64}$'}
+    AuditPage:
+      type: object
+      additionalProperties: false
+      required: [as_of, vrf, ip, items, next_before]
+      properties:
+        as_of: {$ref: '#/components/schemas/UTC'}
+        vrf: {type: string}
+        ip: {type: string, format: ipv4}
+        items:
+          type: array
+          maxItems: 50
+          items: {$ref: '#/components/schemas/AuditItem'}
+        next_before: {type: [integer, 'null'], minimum: 1}
+    AuditItem:
+      type: object
+      additionalProperties: false
+      required: [audit_id, change_id, action, requester, approver, requested_at, approved_at, ticket, reason,
+                 version, policy_version, before, after, before_department, after_department, published_at, release_id]
+      properties:
+        audit_id: {type: integer}
+        change_id: {type: string, format: uuid}
+        action: {enum: [ASSIGN, RESERVE, RELEASE, FINALIZE, COMPENSATE]}
+        requester: {type: string}
+        approver: {type: string}
+        requested_at: {$ref: '#/components/schemas/UTC'}
+        approved_at: {$ref: '#/components/schemas/UTC'}
+        ticket: {type: string}
+        reason: {type: string}
+        version: {type: integer}
+        policy_version: {type: integer}
+        before: {$ref: '#/components/schemas/Allocation'}
+        after: {$ref: '#/components/schemas/Allocation'}
+        before_department: {type: [string, 'null']}
+        after_department: {type: [string, 'null']}
+        published_at: {$ref: '#/components/schemas/NullableUTC'}
+        release_id: {type: [string, 'null'], format: uuid}
+    ExportAuditPage:
+      type: object
+      additionalProperties: false
+      required: [as_of, vrf, items, next_before]
+      properties:
+        as_of: {$ref: '#/components/schemas/UTC'}
+        vrf: {type: string}
+        items:
+          type: array
+          maxItems: 50
+          items: {$ref: '#/components/schemas/ExportAuditItem'}
+        next_before: {type: [integer, 'null'], minimum: 1}
+    ExportAuditItem:
+      type: object
+      additionalProperties: false
+      required: [id, job_id, actor, action, at, cidr, reason, row_count]
+      if: {properties: {action: {enum: [READY, DOWNLOADED]}}}
+      then: {properties: {row_count: {type: integer}}}
+      else: {properties: {row_count: {type: 'null'}}}
+      properties:
+        id: {type: integer}
+        job_id: {type: string, format: uuid}
+        actor: {type: string}
+        action: {enum: [REQUESTED, READY, FAILED, DOWNLOADED]}
+        at: {$ref: '#/components/schemas/UTC'}
+        cidr: {type: string, format: ipv4-cidr}
+        reason: {type: string}
+        row_count: {type: [integer, 'null'], minimum: 0, maximum: 256}
     Error:
       type: object
       additionalProperties: false
@@ -981,5 +1203,5 @@ components:
       description: read는 필수이며 통계 조회를 포함한다. 관리 권한은 부여할 수 없다.
       minItems: 1
       uniqueItems: true
-      items: {type: string, enum: [read, history, request, approve]}
+      items: {type: string, enum: [read, history, request, approve, audit, export]}
       contains: {const: read}

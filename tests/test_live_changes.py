@@ -89,11 +89,12 @@ class LiveChanges(Client):
                 JOIN ipam.address s ON s.id=a.address_id JOIN ipam.outbox o ON o.audit_id=a.id
                 WHERE s.vrf='core' AND s.ip=%s''', (row['ip'],)).fetchone())
         release = {**params, 'action': 'RELEASE', 'address_version': 1, 'policy_version': row['policy_version'],
-                   'reason': '반납 시험', 'ticket': 'CR-56'}
+                   'reason': '반납 시험', 'ticket': 'CR-56', 'checks': 'ASSET_DNS_SECURITY'}
         result = self.call('changes', body=release, headers={'Idempotency-Key': str(uuid4())}, status=202)
         self.assertEqual('APPLIED', approve(result)['status'])
         end = datetime.now(UTC)
         timeline = self.call('history', {**params, 'from': (end - timedelta(days=1)).isoformat(),
                                          'to': end.isoformat()})['items']
         self.assertIn('ASSIGNED', [item['item']['allocation'] for item in timeline])
-        self.assertNotEqual('ASSIGNED', timeline[-1]['item']['allocation'])
+        self.assertEqual('BLOCKED', timeline[-1]['item']['allocation'])
+        self.assertEqual(result['change_id'], timeline[-1]['item']['release_hold']['release_id'])

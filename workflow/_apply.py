@@ -21,7 +21,7 @@ def lock_sources(db, payload):
     db.execute("""
         LOCK TABLE ipam.address_lifecycle, ipam.department, ipam.department_history,
                    ipam.last_observation, ipam.observation_legacy,
-                   ipam.observation_scope, ipam.coverage_interval IN SHARE MODE
+                   ipam.observation_scope, ipam.coverage_interval, ipam.release_blocker IN SHARE MODE
     """)
 
 
@@ -66,7 +66,7 @@ def _delegate(db, body, at, block):
     return None, vrf, before, after
 
 
-def _address(db, body, at, row):
+def _address(db, body, at, row, change_id):
     address_id = row["id"]
     version = row["address_version"]
     updated = db.execute("""
@@ -84,31 +84,48 @@ def _address(db, body, at, row):
         "valid_from": row["valid_from"],
         "valid_to": row["valid_to"],
     }
-    if body["action"] == "RELEASE":
+    if body['action'] in ('FINALIZE', 'COMPENSATE'):
+        closed = db.execute('''UPDATE ipam.allocation SET valid_to=%s
+                               WHERE address_id=%s AND state='BLOCKED' AND valid_from=%s AND valid_to IS NULL''',
+                            (at, address_id, row['valid_from']))
+        require(closed.rowcount == 1, 409, 'HOLD_MISMATCH')
+        if body['action'] == 'FINALIZE':
+            after = dict(allocation='FREE', department_code=row['managing_department_code'], purpose=None,
+                         valid_from=None, valid_to=None, checks=body['checks'])
+        else:
+            previous = row['previous']
+            override = previous['department_code'] if previous['origin'] == 'override' else None
+            _insert(db, '''INSERT INTO ipam.allocation(address_id,state,department_code,purpose,valid_from,valid_to)
+                           VALUES (%s,%s,%s,%s,%s,%s)''',
+                    (address_id, previous['allocation'], override, previous['purpose'] or '', at, previous['valid_to']))
+            after = dict(previous, valid_from=stamp(at))
+        after['release_id'] = body['release_id']
+    elif body['action'] == 'RELEASE':
         closed = db.execute("""
             UPDATE ipam.allocation SET valid_to = %s
             WHERE address_id = %s AND state IN ('ASSIGNED', 'RESERVED')
               AND valid_from < %s AND (valid_to IS NULL OR valid_to > %s)
         """, (at, address_id, at, at))
         require(closed.rowcount == 1, 409, "NOT_RELEASABLE")
-        after = {
-            "allocation": "FREE",
-            "department_code": row["managing_department_code"],
-            "purpose": None,
-            "valid_from": None,
-            "valid_to": None,
-        }
+        _insert(db, '''INSERT INTO ipam.allocation(address_id, state, department_code, purpose, valid_from)
+                       VALUES (%s, 'BLOCKED', %s, '반납 유예', %s)''', (address_id, row['department_code'], at))
+        eligible, = _insert(db, '''INSERT INTO ipam.release_hold(release_id,address_id,released_at,eligible_at)
+                                   VALUES (%s,%s,%s,%s + interval '24 hours') RETURNING eligible_at''',
+                            (change_id, address_id, at, at)).fetchone()
+        after = dict(allocation='BLOCKED', department_code=row['department_code'], purpose='반납 유예',
+                     valid_from=stamp(at), valid_to=None, eligible_at=stamp(eligible),
+                     release_id=str(change_id), checks=body['checks'])
     else:
         state = "ASSIGNED" if body["action"] == "ASSIGN" else "RESERVED"
         _insert(db, """
             INSERT INTO ipam.allocation(address_id, state, department_code, purpose, valid_from, valid_to)
             VALUES (%s, %s, %s, %s, %s, %s)
-        """, (address_id, state, body["department_code"], body["purpose"], at, body.get("valid_to")))
+        """, (address_id, state, body["department_code"], body["purpose"], body.get('valid_from', at), body.get("valid_to")))
         after = {
             "allocation": state,
             "department_code": body["department_code"],
             "purpose": body["purpose"],
-            "valid_from": stamp(at),
+            "valid_from": body.get('valid_from', stamp(at)),
             "valid_to": body.get("valid_to"),
         }
     after.update(version=version + 1, ip=row["ip"])
@@ -121,7 +138,7 @@ def apply(db, change, actor, current):
     if body["action"] == "DELEGATE":
         address_id, policy_vrf, before, after = _delegate(db, body, at, block)
     else:
-        address_id, policy_vrf, before, after = _address(db, body, at, rows[0])
+        address_id, policy_vrf, before, after = _address(db, body, at, rows[0], change['change_id'])
     trace = str(change["change_id"])
     after.update(requester=change["requester"], requested_at=stamp(change["requested_at"]),
                  approver=actor.subject, ticket=body["ticket"], vrf=body["vrf"],
@@ -142,7 +159,7 @@ def apply(db, change, actor, current):
         "version": after["version"],
         "vrf": body["vrf"],
         "affected_cidr": str(block),
-        "effective_at": stamp(at),
+        "effective_at": body.get('valid_from', stamp(at)),
         "recorded_at": stamp(recorded),
         "trace_id": trace,
     }

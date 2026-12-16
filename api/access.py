@@ -150,7 +150,7 @@ def _grant(db, data, op, p):
         _check(_lookup(data['groups'], 'id', group) and vrf in data['vrfs'])
         _check(code is None or _lookup(data['departments'], 'code', code))
         _check(type(p['cidr']) is str and network(p['cidr']).subnet_of(IPv4Network(INVENTORY)))
-        _list(p['actions'], 4)
+        _list(p['actions'], len(DATA_ACTIONS))
         _check('read' in p['actions'] and set(p['actions']) <= DATA_ACTIONS)
         if len(data['grants']) >= 128:
             raise Problem(409, 'POLICY_LIMIT')

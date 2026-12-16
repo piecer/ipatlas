@@ -27,7 +27,7 @@ def require(condition, status=422, code="INVALID_INPUT"):
 def validate(payload):
     require(isinstance(payload, dict))
     op = payload.get("action")
-    require(op in ("ASSIGN", "RELEASE", "RESERVE", "DELEGATE"))
+    require(op in ("ASSIGN", "RELEASE", "RESERVE", "DELEGATE", "FINALIZE", "COMPENSATE"))
     fields = {"action", "vrf", "policy_version", "reason", "ticket"}
     if op == "DELEGATE":
         fields.update(("cidr", "department_code"))
@@ -37,6 +37,13 @@ def validate(payload):
             fields.update(("department_code", "purpose"))
             if op == "RESERVE" or "valid_to" in payload:
                 fields.add("valid_to")
+        if op == 'RESERVE' and 'valid_from' in payload:
+            fields.add('valid_from')
+        if op in ('FINALIZE', 'COMPENSATE'):
+            fields.add('release_id')
+        if op in ('RELEASE', 'FINALIZE'):
+            fields.add('checks')
+            require(payload.get('checks') == 'ASSET_DNS_SECURITY')
     require(payload.keys() == fields)
     for field, value in payload.items():
         if field.endswith("_version"):
@@ -45,10 +52,14 @@ def validate(payload):
             require(isinstance(value, str) and len(value) <= 4096 and value.strip()
                     and "\x00" not in value and not any(0xd800 <= ord(c) <= 0xdfff for c in value))
     try:
-        if "valid_to" in payload:
+        if 'release_id' in payload:
+            require(re.fullmatch('[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', payload['release_id']))
+        for key in ('valid_from', 'valid_to'):
+            if key not in payload:
+                continue
             require(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z",
-                                 payload["valid_to"]))
-            datetime.fromisoformat(payload["valid_to"])
+                                 payload[key]))
+            datetime.fromisoformat(payload[key])
         if op != "DELEGATE":
             return IPv4Network(IPv4Address(payload["ip"]))
         block = IPv4Network(payload["cidr"])
@@ -104,6 +115,16 @@ def snapshot(db, actor, action, payload, original=()):
         row["valid_from"] = stamp(row["valid_from"])
         row["valid_to"] = stamp(row["valid_to"])
     require(all(r["history_complete"] for r in rows), 409, "HISTORY_INCOMPLETE")
+    if 'release_id' in payload:
+        # Scope the original change to this address before consulting any of
+        # its values, including on review and post-approval receipt replay.
+        linked = db.execute('''SELECT c.original_departments FROM ipam.release_hold h
+                               JOIN ipam.change_request c ON c.change_id=h.release_id
+                               WHERE h.address_id=%s AND h.release_id=%s''',
+                            (rows[0]['id'], payload['release_id'])).fetchone()
+        if linked:
+            departments.update(linked[0])
+            authorize(actor, action, payload, block, departments)
     # LPM may hide the exact delegation behind more-specific children.
     prefix = None
     if payload["action"] == "DELEGATE":
@@ -120,17 +141,64 @@ def snapshot(db, actor, action, payload, original=()):
     return Snapshot(at, block, rows, departments, prefix)
 
 
+def _check_hold(db, body, row, at):
+    require(row['allocation'] == 'BLOCKED' and row['valid_to'] is None, 409, 'HOLD_MISMATCH')
+    hold = db.execute('''SELECT h.eligible_at, a.before_data,
+                                (c.payload->>'policy_version')::bigint
+                         FROM ipam.release_hold h JOIN ipam.change_request c ON c.change_id=h.release_id
+                         JOIN ipam.audit a ON a.id=c.audit_id AND a.address_id=h.address_id
+                         WHERE h.release_id=%s AND h.address_id=%s AND h.released_at=%s
+                           AND c.payload->>'action'='RELEASE' AND a.version=%s''',
+                      (body['release_id'], row['id'], row['valid_from'], row['address_version'])).fetchone()
+    require(hold, 409, 'HOLD_MISMATCH')
+    eligible, previous, policy = hold
+    require(previous['department_code'] == row['department_code'], 409, 'HOLD_MISMATCH')
+    if body['action'] == 'FINALIZE':
+        require(at >= eligible, 409, 'RELEASE_GRACE')
+    else:
+        # A compensation restores only the exact prior assignment. Never
+        # transpose an inherited owner onto a later policy or extend its term.
+        require(policy == row['policy_version'] and previous['allocation'] in ('ASSIGNED', 'RESERVED'),
+                409, 'HOLD_MISMATCH')
+        # A scheduled more-specific prefix can become effective without
+        # another policy write. The hold itself pins the former owner.
+        if previous['origin'] != 'override':
+            require(previous['department_code'] == row['managing_department_code'], 409, 'HOLD_MISMATCH')
+        require(not previous['valid_to'] or datetime.fromisoformat(previous['valid_to']) > at,
+                409, 'ORIGINAL_EXPIRED')
+    row['previous'] = previous
+    row['eligible_at'] = stamp(eligible)
+
+
+def approval_boundary(payload, current):
+    """Effective-time boundary for a validated change, besides the 15-minute cap."""
+    if payload['action'] == 'COMPENSATE':
+        return current.rows[0]['previous']['valid_to']
+    if payload['action'] == 'RELEASE':
+        return current.rows[0]['valid_to']
+    return payload.get('valid_from', payload.get('valid_to'))
+
+
 def _check_address(db, body, row, at):
     require(row["address_version"] == body["address_version"], 409, "VERSION_CONFLICT")
     if "valid_to" in body:
         require(datetime.fromisoformat(body["valid_to"]) > at)
-    if body["action"] == "RELEASE":
-        require(row["allocation"] in ("ASSIGNED", "RESERVED"), 409, "NOT_RELEASABLE")
+    if 'valid_from' in body:
+        require(at < datetime.fromisoformat(body['valid_from']) < datetime.fromisoformat(body['valid_to']))
+    if body['action'] in ('RELEASE', 'FINALIZE', 'COMPENSATE'):
+        if body['action'] == 'RELEASE':
+            require(row['allocation'] in ('ASSIGNED', 'RESERVED'), 409, 'NOT_RELEASABLE')
+        else:
+            _check_hold(db, body, row, at)
+        require(db.execute('SELECT FROM ipam.allocation WHERE address_id=%s AND valid_from > %s LIMIT 1',
+                           (row['id'], at)).fetchone() is None, 409, 'NOT_RELEASABLE')
     else:
         require(row["allocation"] == "FREE" and row["future_reserved"] is False, 409, "NOT_FREE")
         require(db.execute("""
             SELECT FROM ipam.allocation WHERE address_id = %s AND valid_from > %s LIMIT 1
         """, (row["id"], at)).fetchone() is None, 409, "NOT_FREE")
+    require(db.execute('SELECT 1 FROM ipam.release_blocker WHERE address_id=%s LIMIT 1',
+                       (row['id'],)).fetchone() is None, 409, 'DEPENDENCY_BLOCKED')
     require(row["activity"] != "SEEN", 409, "RECENT_EVIDENCE")
     require(row["covered"] is True and row["activity"] == "QUIET", 409, "COVERAGE_GAP")
 

@@ -16,6 +16,7 @@ TABLES = (
     'observation_scope', 'observation_event', 'observation_quarantine', 'observation_legacy',
     'coverage_interval', 'feed_checkpoint', 'rollup_head', 'rollup', 'change_request',
     'access_state', 'access_user', 'access_group', 'access_member', 'access_grant', 'access_audit',
+    'release_hold', 'release_blocker', 'export_job', 'export_audit',
 )
 CID = 'a' * 64
 HOST = '/private/ipa-example/pg'

@@ -8,11 +8,12 @@ import re
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event, Thread
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from psycopg import Error as DatabaseError
 from psycopg.errors import SerializationFailure
 from psycopg_pool import ConnectionPool, PoolTimeout, TooManyRequests
@@ -22,7 +23,7 @@ import workflow
 from auth import demo_subject
 from auth.policy import resolve
 
-from . import access, inventory, pilot as pilot_api
+from . import access, audits, exports, inventory, pilot as pilot_api
 from .inputs import Cursors, Problem
 
 PORTAL = Path(__file__).resolve().parents[1] / 'portal'
@@ -79,6 +80,29 @@ def body(request, *, policy=False):
         raise Problem() from exc
 
 
+def request_key(request):
+    keys = request.headers.getlist('idempotency-key')
+    if len(keys) != 1 or not UUID_PATTERN.fullmatch(keys[0]):
+        raise Problem()
+    return keys[0]
+
+
+def export_worker(pool, stop, wake):
+    # The database is the queue. A missed notification or a restart cannot
+    # strand a committed job. Hold no connection while idle or backing off.
+    while not stop.is_set():
+        wake.clear()
+        try:
+            with pool.connection() as db:
+                processed = exports.run_one(db)
+        except Exception as exc:
+            LOG.warning('export worker retry: %s', type(exc).__name__)
+            stop.wait(1)
+        else:
+            if not processed:
+                wake.wait(1)
+
+
 def create_app(*, writes=False, pilot=None):
     if os.environ.get('IPAM_DISPOSABLE') != 'yes':
         raise RuntimeError('Only isolated IPAtlas demo databases are supported')
@@ -92,6 +116,8 @@ def create_app(*, writes=False, pilot=None):
     @asynccontextmanager
     async def lifespan(app):
         app.state.broker = None
+        stop, wake = Event(), Event()
+        worker = None
         try:
             pool.open(wait=True, timeout=10)
             with pool.connection() as db:
@@ -104,8 +130,16 @@ def create_app(*, writes=False, pilot=None):
                 if pilot:
                     from auth.pilot import Broker
                     app.state.broker = Broker(pilot)
+            if writes:
+                app.state.export_wake = wake
+                worker = Thread(target=export_worker, args=(pool, stop, wake), name='ipatlas-exports')
+                worker.start()
             yield
         finally:
+            if worker is not None and worker.ident is not None:
+                stop.set()
+                wake.set()
+                await asyncio.to_thread(worker.join)
             if app.state.broker is not None:
                 app.state.broker.close()
             pool.close()
@@ -175,7 +209,8 @@ def create_app(*, writes=False, pilot=None):
 
     @app.get('/{asset}')
     async def asset(asset: str):
-        if asset not in ('live.js', 'live.css', 'access.js', 'access.css') and not (pilot and asset == 'pilot.js'):
+        assets = ('live.js', 'live.css', 'access.js', 'access.css', 'operations.js', 'operations.css')
+        if asset not in assets and not (pilot and asset == 'pilot.js'):
             raise Problem(404, 'NOT_FOUND')
         return FileResponse(PORTAL / asset)
 
@@ -251,6 +286,36 @@ def create_app(*, writes=False, pilot=None):
     def rollups(request: Request):
         return read(request, 'read', inventory.rollups)
 
+    @app.get('/api/v2/audit')
+    def address_audit(request: Request):
+        return read(request, 'audit', audits.address)
+
+    @app.get('/api/v2/export-audit')
+    def export_audit(request: Request):
+        return read(request, 'audit', audits.exports)
+
+    @app.post('/api/v2/exports')
+    def submit_export(request: Request):
+        with authorized(request, 'export', mutate=True) as (db, actor):
+            result = exports.submit(db, actor, body(request), request_key(request), request.state.request_id)
+        app.state.export_wake.set()
+        return JSONResponse(result, 202)
+
+    @app.get('/api/v2/exports/{job_id}')
+    def export_status(request: Request, job_id: str):
+        with authorized(request, 'export') as (db, actor):
+            return JSONResponse(exports.status(db, actor, job_id))
+
+    @app.post('/api/v2/exports/{job_id}/download')
+    def download(request: Request, job_id: str):
+        with authorized(request, 'export', mutate=True) as (db, actor):
+            if body(request):
+                raise Problem()
+            content = exports.download(db, actor, job_id, request.state.request_id)
+        # Do not release any bytes until the download audit commits.
+        return Response(content, media_type='text/csv', headers={
+            'Content-Disposition': f'attachment; filename="ipatlas-{job_id.lower()}.csv"'})
+
     if pilot:
         @app.post('/api/v2/pilot/ticket')
         @app.post('/api/v2/pilot/exchange')
@@ -278,10 +343,7 @@ def create_app(*, writes=False, pilot=None):
     @app.post('/api/v2/changes')
     def submit(request: Request):
         with authorized(request, 'request', mutate=True) as (db, actor):
-            keys = request.headers.getlist('idempotency-key')
-            if len(keys) != 1 or not UUID_PATTERN.fullmatch(keys[0]):
-                raise Problem()
-            return JSONResponse(workflow.submit(db, actor, body(request), keys[0]), 202)
+            return JSONResponse(workflow.submit(db, actor, body(request), request_key(request)), 202)
 
     @app.get('/api/v2/changes/{change_id}')
     def review(request: Request, change_id: str):

@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 IMAGE = 'postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67'
 MIGRATIONS = ('db/001_init.sql', 'commands/002_assign.sql', 'db/003_history.sql',
               'db/004_observation.sql', 'db/005_read.sql', 'db/006_projections.sql',
-              'db/007_changes.sql', 'db/008_access.sql', 'db/009_feed.sql')
+              'db/007_changes.sql', 'db/008_access.sql', 'db/009_feed.sql', 'db/010_lifecycle.sql',
+              'db/011_exports.sql')
 
 
 def docker(*args):
@@ -95,7 +96,9 @@ def check(config, browser):
         run(config, python, 'tests/portal_browser.py')
         run(config, python, '-m', 'ops.browser_test')
         run(config, python, 'tests/access_console.py')
+        run(config, python, 'tests/operations_console.py')
         run(config, python, '-m', 'tests.access_browser')
+        run(config, python, '-m', 'tests.s3_browser')
 
 
 def demo_server(config, args):
@@ -174,8 +177,12 @@ def main():
                 run({**config, 'IPATLAS_MIXED_TEST': 'yes'}, sys.executable, '-m', 'unittest',
                     'tests.test_synthetic', '-v')
                 run(config, sys.executable, '-m', 'ops.exercise', *(['--browser'] if args.browser else []))
+                run({**config, 'IPATLAS_LIVE_TEST': 'yes'}, sys.executable, '-m', 'unittest',
+                    'tests.test_s3_http', '-v')
+                run(config, sys.executable, '-m', 'ops.simulation')
                 if args.browser:
                     run(config, sys.executable, '-m', 'tests.access_browser')
+                    run(config, sys.executable, '-m', 'tests.s3_browser')
                 from ops.recovery import verify_restore
 
                 print(json.dumps({'restore': verify_restore(config)}, sort_keys=True))

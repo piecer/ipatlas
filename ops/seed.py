@@ -51,6 +51,8 @@ def seed(db, *, pilot=False):
                       VALUES (%s,'BRANCH',%s,'10.10.10.112/28')""", (vrf + 'BRANCH', vrf))
         for ip, row in rows.items():
             aid, = db.execute('INSERT INTO ipam.address(vrf,ip) VALUES (%s,%s) RETURNING id', (vrf, ip)).fetchone()
+            if not pilot and vrf == 'core' and ip == '10.10.10.7':
+                db.execute("INSERT INTO ipam.release_blocker VALUES (%s,'VIP')", (aid,))
             db.execute("INSERT INTO ipam.address_lifecycle(address_id,valid_from) VALUES (%s,'2020-01-01Z')", (aid,))
             if row['allocation'] != 'FREE':
                 override = CODES[row['department']] if row['owner_origin'] == 'override' else None

@@ -1,0 +1,158 @@
+"""S3 approval, audit and export checks on local HTTP with the real DB and worker."""
+import csv
+import hashlib
+import io
+import unittest
+from http.client import HTTPConnection
+from time import monotonic, sleep
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from .test_live_read import Client, LIVE, CORE
+
+
+@unittest.skipUnless(LIVE, 'requires isolated seeded v2 server')
+class S3HTTP(Client):
+    def start(self, writes=True):
+        from ops.http_test import serve
+        self.url = self.enterContext(serve(writes=writes))
+
+    def test_hold_compensate_and_audit(self):
+        self.start()
+        point = dict(vrf='core', ip='10.10.10.14')
+        self.call('audit', point, status=403)
+        self.call('audit', dict(point, extra='x'), role='auditor', status=422)
+        self.call('export-audit', {'vrf': 'core'}, status=403)
+        release = dict(point, action='RELEASE', checks='ASSET_DNS_SECURITY', address_version=0,
+                       policy_version=1, ticket='S3-HTTP', reason='반납 시험')
+        blocked = self.call('changes/preview', body=dict(release, ip='10.10.10.7'), status=409)
+        self.assertEqual('DEPENDENCY_BLOCKED', blocked['code'])
+
+        def apply(payload):
+            preview = self.call('changes/preview', body=payload)
+            pending = self.call('changes', body=payload, headers={'Idempotency-Key': str(uuid4())}, status=202)
+            self.assertEqual(preview['diff_hash'], pending['diff_hash'])
+            return self.call('changes/' + pending['change_id'] + '/approve', role='approver',
+                             route='changes/{id}/approve', body={'diff_hash': pending['diff_hash']})
+
+        receipt = apply(release)
+        held = self.call('addresses', point)['items'][0]
+        self.assertEqual('BLOCKED', held['allocation'])
+        self.assertEqual(receipt['change_id'], held['release_hold']['release_id'])
+        follow = dict(release, action='FINALIZE', address_version=1, release_id=receipt['change_id'])
+        self.assertEqual('RELEASE_GRACE', self.call('changes/preview', body=follow, status=409)['code'])
+        del follow['checks']
+        restored = apply(dict(follow, action='COMPENSATE'))
+        item = self.call('addresses', point)['items'][0]
+        self.assertEqual(('ASSIGNED', 2), (item['allocation'], item['address_version']))
+        self.assertNotIn('release_hold', item)
+        records = self.call('audit', point, role='auditor')['items']
+        self.assertEqual([restored['audit_id'], receipt['audit_id']], [x['audit_id'] for x in records[:2]])
+        self.assertEqual(['COMPENSATE', 'RELEASE'], [x['action'] for x in records[:2]])
+
+    def test_read_only_cannot_create_or_download(self):
+        self.start(writes=False)
+        self.call('exports', body=dict(CORE, reason='불가'), headers={'Idempotency-Key': str(uuid4())}, status=403)
+        self.call('exports/' + str(uuid4()) + '/download', body={}, route='exports/{id}/download', status=403)
+
+    def ready(self, path, role='manager'):
+        deadline = monotonic() + 8
+        while True:
+            job = self.call(path, role=role, route='exports/{id}')
+            if job['status'] == 'READY':
+                return job
+            self.assertEqual('QUEUED', job['status'])
+            self.assertLess(monotonic(), deadline, job)
+            sleep(0.05)
+
+    def test_inherited_grant_and_revocation_do_not_mix_with_wider_read(self):
+        self.start()
+        parent = 'export-' + uuid4().hex[:8]
+        desk, user = parent + '-desk', parent + '-user'
+
+        def edit(op, **fields):
+            revision = self.call('access', role='access')['revision']
+            return self.call('access', role='access', body=dict(op=op, revision=revision, reason='범위 검증', **fields))
+
+        edit('create_group', id=parent, name=parent, parent_id=None)
+        edit('create_group', id=desk, name=desk, parent_id=parent)
+        edit('create_user', subject=user, name=user, groups=[desk, 'analysts'], enabled=True)
+        policy = edit('add_grant', group_id=parent, vrf='core', cidr='10.10.10.0/25',
+                      department_code='SEC', actions=['read', 'audit', 'export'])
+        grant, = [g for g in policy['grants'] if g['group_id'] == parent]
+        self.assertEqual(256, len(self.call('addresses', CORE, role=user)['items']))
+        self.call('audit', {'vrf': 'core', 'ip': '10.10.10.2'}, role=user, status=404)  # IDC manager outside grant
+        self.assertEqual([], self.call('export-audit', {'vrf': 'core'}, role=user)['items'])
+        headers = {'Idempotency-Key': str(uuid4())}
+        payload = dict(CORE, reason='최소 반출')
+        job = self.call('exports', body=payload, headers=headers, role=user, status=202)
+        path = 'exports/' + job['job_id']
+        self.assertEqual(1, self.ready(path, user)['row_count'])
+        self.call(path, route='exports/{id}', status=404)
+        edit('revoke_grant', id=grant['id'])
+        self.call(path + '/download', route='exports/{id}/download', role=user, status=403, body={})
+        self.call('exports', body=payload, headers=headers, role=user, status=403)
+        self.assertEqual(256, len(self.call('addresses', CORE, role=user)['items']))
+
+    def test_export_and_download_audit(self):
+        self.start()
+        headers = {'Idempotency-Key': str(uuid4())}
+        data = dict(CORE, reason='월말 점검', activity='QUIET')
+        self.call('exports', body=data, status=422)
+        self.call('exports', body=data, headers=headers, role='auditor', status=403)
+        self.call('exports', body=data, headers={**headers, 'X-Access-Revision': '0'}, status=409)
+        self.call('exports', body=dict(data, cidr='10.10.0.0/16'), headers=headers, status=422)
+        accepted = self.call('exports', body=data, headers=headers, status=202)
+        job_id = accepted['job_id']
+        self.assertEqual(job_id, self.call('exports', body=data, headers=headers, status=202)['job_id'])
+        self.call('exports', body=dict(data, reason='별건'), headers=headers, status=409)
+        path = 'exports/' + job_id
+        self.call(path, route='exports/{id}', role='soc', status=403)
+        self.call(path, {'vrf': 'core'}, route='exports/{id}', status=422)
+        result = self.ready(path)
+        self.call(path + '/download', body={'bypass': 1}, route='exports/{id}/download', status=422)
+        self.call(path + '/download', body={}, role='approver', route='exports/{id}/download', status=403)
+        conn = HTTPConnection(urlsplit(self.url).netloc, timeout=6)
+        self.addCleanup(conn.close)
+        conn.request('POST', '/api/v2/' + path + '/download', b'{}',
+                     {'Authorization': 'Bearer demo-manager', 'Content-Type': 'application/json'})
+        with conn.getresponse() as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers.get_content_type(), 'text/csv')
+            self.assertEqual(response.headers['Cache-Control'], 'no-store')
+            self.assertEqual(response.headers['Content-Disposition'], f'attachment; filename="ipatlas-{job_id}.csv"')
+            raw = response.read()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), result['sha256'])
+        rows = list(csv.DictReader(io.StringIO(raw.decode('utf-8-sig'))))
+        self.assertEqual(len(rows), result['row_count'])
+        expected = self.call('addresses', dict(CORE, activity='QUIET'))['items']
+        self.assertEqual([r['ip'] for r in expected], [r['ip'] for r in rows])
+        events = self.call('export-audit', {'vrf': 'core'}, role='auditor')['items']
+        self.assertEqual(['DOWNLOADED', 'READY', 'REQUESTED'], [e['action'] for e in events if e['job_id'] == job_id])
+
+    def test_startup_resumes_persisted_jobs_only_in_write_mode(self):
+        import psycopg
+        from api import exports
+        from auth.policy import resolve
+        from ops.http_test import serve
+
+        with psycopg.connect() as worker:
+            worker.execute('SELECT revision FROM ipam.access_state FOR SHARE')
+            with psycopg.connect() as db:
+                job = exports.submit(db, resolve(db, 'manager'), dict(CORE, reason='재기동 시험'),
+                                     str(uuid4()), str(uuid4()))
+            # This worker transaction predates a job committed by another session.
+            self.assertTrue(exports.run_one(worker))
+            with self.subTest('capture after claim'):
+                self.assertEqual((True,), worker.execute('''SELECT generated_at>=requested_at FROM ipam.export_job
+                    WHERE job_id=%s AND status='READY' ''', (job['job_id'],)).fetchone())
+            worker.rollback()  # Simulate a crash before committing the artifact.
+        path = 'exports/' + job['job_id']
+        with serve(writes=False) as self.url:
+            self.assertEqual('QUEUED', self.call(path, route='exports/{id}')['status'])
+        with serve(writes=True) as self.url:
+            self.assertEqual(256, self.ready(path)['row_count'])
+        with serve(writes=True) as self.url:
+            self.assertEqual('READY', self.call(path, route='exports/{id}')['status'])
+            events = self.call('export-audit', {'vrf': 'core'}, role='auditor')['items']
+            self.assertEqual(['READY', 'REQUESTED'], [r['action'] for r in events if r['job_id'] == job['job_id']])

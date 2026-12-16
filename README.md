@@ -29,6 +29,12 @@ python -m ops.local integrate --browser
 
 `check`는 기본 프로필의 회귀·계약·경합 시험이다. `integrate`는 별도 폐기용 DB에 CSV·JSONL을 반입하고 장애 중 승인 차단, 복구·재승인, 역할별 전수 대조, 1·10·50명 단기 혼합 조회와 논리 복원을 검증한다. `--browser`를 추가하면 각각 실제 Chromium 화면도 확인한다. [구현 범위·제한](docs/Implementation.md) · [포털 안내](portal/live.md) · [OpenAPI v2](contracts/openapi-v2.yaml) · [CSV](importers/README.md) · [관측](connectors/README.md) · [집계](projections/README.md) · [부하 시험](benchmark/v2.md)
 
+## S3 · 승인과 반납, 감사 및 CSV 내보내기
+
+위 쓰기 허용 데모에서 `core`의 `10.10.10.3`을 반납하면 승인 직후에는 **반납 유예**로 표시된다. 24시간이 지나도 자동으로 미할당이 되지 않는다. 재검증 후 반납 확정을 별도로 승인하거나, 이전 상태를 복원하는 보상 변경을 승인한다. `10.10.10.7`은 보호 대상이라 반납할 수 없다.
+
+대역 관리자는 현재 지도 필터로 CSV를 요청하고, 감사자는 적용 이력과 파일 반출 기록을 확인한다. 실제 외부 의존성 검사가 아닌 합성 보호 목록과 신청자 확인을 사용한다. [S3 절차와 제한](docs/S3-Changes.md)
+
 ## S2 · 단일 VRF 읽기 시범
 
 `python -m ops.local pilot` 실행 후 [시범 포털](http://127.0.0.1:18767/)에서 **시험 SSO로 연결**한다. `core`의 `10.10.10.0/24`에 대해 조직도, 수집 공백, 기존 원장과의 차이를 확인할 수 있다. 사용자 선택과 변경 API는 열리지 않는다. 서버 시작 시 `--subject security`를 추가하면 보안팀 조회로 제한하며, `--outage`는 관측 원천의 장애 상태를 유지한다.
