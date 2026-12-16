@@ -1,0 +1,216 @@
+"""Load one local, operator-bound observation file into PostgreSQL."""
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import re
+import sys
+from datetime import datetime
+from ipaddress import IPv4Address, IPv4Network
+from pathlib import Path
+from typing import NamedTuple
+
+from observation import _text, _time
+
+MAX_BYTES = 8 * 1024 * 1024
+MAX_LINES = 10_000
+MAX_LINE = 4096
+
+
+class Scope(NamedTuple):
+    scope_id: str
+    source: str
+    vrf: str
+    evidence_type: str
+    network: IPv4Network
+    received_at: datetime
+
+
+class Rejected(ValueError):
+    """A row error, as opposed to a file/transaction failure."""
+
+    def __init__(self, reason: str, related_scope=None, earliest=None):
+        super().__init__(reason)
+        self.related_scope = related_scope
+        self.earliest = earliest
+
+
+def _unique(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("repeated key")
+    return result
+
+
+def _decode(raw: bytes) -> dict:
+    if len(raw) > MAX_LINE:
+        raise Rejected("LINE_TOO_LONG")
+    try:
+        row = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+        if not isinstance(row, dict):
+            raise TypeError("object required")
+        for field, value in row.items():
+            if field == "schema_version":
+                if type(value) is not int or value != 1:
+                    raise ValueError("invalid schema version")
+                continue
+            if "\x00" in _text(value, field) or len(value.encode()) > 256:
+                raise ValueError("invalid text")
+        return row
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise Rejected("INVALID_ROW") from exc
+
+
+def _event(db, scope: Scope, row: dict):
+    fields = {"vrf", "source", "event_id", "ip", "observed_at"}
+    if row.keys() - {"evidence_type", "schema_version", "scope_id"} != fields:
+        raise Rejected("INVALID_ROW")
+    if (row["vrf"] != scope.vrf or row["source"] != scope.source
+            or row.get("scope_id", scope.scope_id) != scope.scope_id
+            or row.get("evidence_type", scope.evidence_type) != scope.evidence_type):
+        raise Rejected("OUT_OF_SCOPE")
+    try:
+        ip = IPv4Address(row["ip"])
+        observed = _time(row["observed_at"])
+    except ValueError as exc:
+        raise Rejected("INVALID_ROW") from exc
+    if observed > scope.received_at:
+        raise Rejected("FUTURE")
+    if ip not in scope.network:
+        raise Rejected("OUT_OF_SCOPE")
+    addr = db.execute(
+        "SELECT id FROM ipam.address WHERE vrf=%s AND ip=%s", (scope.vrf, ip)
+    ).fetchone()
+    if not addr:
+        raise Rejected("UNKNOWN_ADDRESS")
+    inserted = db.execute(
+        """INSERT INTO ipam.observation_event
+           (address_id,source,event_id,observed_at,scope_id,evidence_type,received_at)
+           VALUES (%s,%s,%s,%s,%s,%s,%s)
+           ON CONFLICT (source,event_id) DO NOTHING RETURNING address_id""",
+        (addr[0], scope.source, row["event_id"], observed, scope.scope_id,
+         scope.evidence_type, scope.received_at),
+    ).fetchone()
+    if inserted:
+        return "accepted"
+    # New statement: READ COMMITTED can now see the concurrent key owner.
+    old = db.execute(
+        """SELECT address_id, observed_at, scope_id, evidence_type
+           FROM ipam.observation_event WHERE source=%s AND event_id=%s""",
+        (scope.source, row["event_id"]),
+    ).fetchone()
+    if not old:
+        raise RuntimeError("MISSING_KEY_OWNER")
+    if old != (addr[0], observed, scope.scope_id, scope.evidence_type):
+        raise Rejected("KEY_CONFLICT", old[2], min(observed, old[1]))
+    return "duplicate"
+
+
+def _coverage(db, scope: Scope, row: dict):
+    fields = {"start_at", "end_at", "completed_at", "quality", "reason"}
+    if row.keys() != fields:
+        raise Rejected("INVALID_ROW")
+    try:
+        start, end, done = (_time(row[key]) for key in ("start_at", "end_at", "completed_at"))
+    except ValueError as exc:
+        raise Rejected("INVALID_ROW") from exc
+    if not start <= end <= done:
+        raise Rejected("INVALID_INTERVAL")
+    if done > scope.received_at:
+        raise Rejected("FUTURE")
+    quality, reason = row["quality"], row["reason"]
+    if (quality not in {"COMPLETE", "OUTAGE", "SAMPLED", "DELAYED", "INVALID"}
+            or (quality == "COMPLETE") != (reason == "OK")
+            or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", reason)):
+        raise Rejected("INVALID_QUALITY")
+    inserted = db.execute(
+        """INSERT INTO ipam.coverage_interval
+           (scope_id,start_at,end_at,completed_at,quality,reason,received_at)
+           VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING scope_id""",
+        (scope.scope_id, start, end, done, quality, reason, scope.received_at),
+    ).fetchone()
+    return "accepted" if inserted else "duplicate"
+
+
+def _quarantine(db, scope: Scope, error: Rejected, number: int, raw: bytes):
+    # A damaged row may belong anywhere in the current evidence window. Keep
+    # the original alert timestamp on retry. Do not persist the raw line.
+    fingerprint = hashlib.sha256(raw).digest()
+    scopes = {scope.scope_id}
+    if error.related_scope is not None:
+        scopes.add(error.related_scope)
+    for affected in sorted(scopes):
+        db.execute(
+            """WITH fault AS (
+                   INSERT INTO ipam.observation_quarantine
+                       (scope_id,reason,fingerprint,line_no,received_at)
+                   VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING
+                   RETURNING scope_id,reason,received_at
+               )
+               INSERT INTO ipam.coverage_interval
+                   (scope_id,start_at,end_at,completed_at,quality,reason,received_at)
+               SELECT scope_id, least(received_at - interval '720 hours', %s::timestamptz),
+                      received_at, received_at, 'INVALID', reason, received_at
+               FROM fault ON CONFLICT DO NOTHING""",
+            (affected, str(error), fingerprint, number, scope.received_at, error.earliest),
+        )
+
+
+def ingest_file(db, path, *, scope_id: str, kind: str = "events") -> dict[str, int]:
+    """Atomic file or savepoint. Use a READ COMMITTED tuple-row connection."""
+    handler = {"events": _event, "coverage": _coverage}.get(kind)
+    if handler is None:
+        raise ValueError("INVALID_KIND")
+    with Path(path).open("rb") as stream:
+        data = stream.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES or data.count(b"\n") + int(not data.endswith(b"\n")) > MAX_LINES:
+        raise ValueError("FILE_TOO_LARGE")
+    counts = {"accepted": 0, "duplicate": 0, "quarantined": 0}
+    with db.transaction():
+        # Acquire before scope/quality locks, including when the first row is
+        # quarantined. Approval takes SHARE here before locking its target.
+        db.execute("LOCK TABLE ipam.observation_event IN ROW EXCLUSIVE MODE")
+        registered = db.execute(
+            """SELECT scope_id,source,vrf,evidence_type,network,clock_timestamp()
+               FROM ipam.observation_scope WHERE scope_id=%s FOR SHARE""",
+            (scope_id,),
+        ).fetchone()
+        if not registered:
+            raise ValueError("UNKNOWN_SCOPE")
+        scope = Scope(*registered)
+        for number, line in enumerate(io.BytesIO(data), 1):
+            raw = line.removesuffix(b"\n").removesuffix(b"\r")
+            try:
+                status = handler(db, scope, _decode(raw))
+            except Rejected as error:
+                _quarantine(db, scope, error, number, raw)
+                status = "quarantined"
+            counts[status] += 1
+    return counts
+
+
+def main() -> int:
+    import psycopg
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scope", required=True)
+    parser.add_argument("--kind", choices=("events", "coverage"), default="events")
+    parser.add_argument("path", type=Path)
+    args = parser.parse_args()
+    if os.getenv("IPAM_DISPOSABLE") != "yes":
+        parser.error("IPAM_DISPOSABLE=yes required for synthetic imports")
+    try:
+        with psycopg.connect() as db:
+            result = ingest_file(db, args.path, scope_id=args.scope, kind=args.kind)
+    except (OSError, ValueError, RuntimeError, psycopg.Error) as exc:
+        code = str(exc) if str(exc) in {"FILE_TOO_LARGE", "UNKNOWN_SCOPE"} else "IMPORT_FAILED"
+        print(code, file=sys.stderr)
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return 2 if result["quarantined"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

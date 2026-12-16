@@ -1,0 +1,1 @@
+"""Local, explicitly scoped evidence connectors."""
