@@ -40,6 +40,7 @@ const initial = {vrf: 'core', cidr: '10.10.10.0/24', ip: '10.10.10.2', mode: 'al
 const state = {...initial};
 let session, actor = 'manager', rows = [];
 const pilotMode = document.body.dataset.pilot === 'core';
+const rehearsal = document.body.dataset.rehearsal === 'lab';
 let pilot;
 const credentials = () => pilotMode ? pilot.headers() : {Authorization: 'Bearer demo-' + actor};
 let unmountAccess, reconnectAfterPublish = false;
@@ -94,6 +95,8 @@ function permits(action, row) {
 // A per-address override can belong to a department other than the owner
 // of the containing network. A masked manager needs an unrestricted grant.
 function canRequest(row) {
+  if (rehearsal && (!session?.write_enabled || row?.allocation !== 'FREE' ||
+      row.activity !== 'QUIET' || row.future_reserved)) return false;
   return row && !state.as_of && permits('request', row) &&
     permits('request', {ip: row.ip, department_code: row.managing_department_code});
 }
@@ -619,6 +622,10 @@ function connect(reset = false) {
     $('vrf').replaceChildren(...data.vrfs.map(vrf => new Option(vrf, vrf)));
     $('vrf').disabled = false;
     $('access').textContent = data.write_enabled && (allowed('request') || allowed('approve')) ? '변경 허용' : '읽기 전용';
+    if (rehearsal) {
+      $('access').textContent = data.write_enabled ? '전환 훈련 · lab 10.10.10.128/28 제한 할당' : '전환 훈련 · 읽기 전용';
+      $('review').hidden = !data.write_enabled;
+    }
     pilot?.status();
     restore();
   }, (error, code) => {
@@ -924,6 +931,9 @@ function openChange(isRequest) {
     for (const op of ['COMPENSATE', 'FINALIZE']) {
       const option = $('action').querySelector(`[value="${op}"]`);
       option.disabled = option.hidden = !selected.release_hold;
+    }
+    if (rehearsal) {
+      for (const option of $('action').options) option.disabled = option.hidden = option.value !== 'ASSIGN';
     }
     $('action').value = selected.release_hold ? 'FINALIZE' :
       ['ASSIGNED', 'RESERVED'].includes(selected.allocation) ? 'RELEASE' : 'ASSIGN';

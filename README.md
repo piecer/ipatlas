@@ -31,6 +31,10 @@ python -m ops.local integrate --browser
 
 `check`는 기본 프로필의 회귀·계약·경합 시험이다. `integrate`는 별도 폐기용 DB에 CSV·JSONL을 반입하고 장애 중 승인 차단, 복구·재승인, 역할별 전수 대조, 1·10·50명 단기 혼합 조회와 논리 복원을 검증한다. `--browser`를 추가하면 각각 실제 Chromium 화면도 확인한다. [구현 범위·제한](docs/Implementation.md) · [포털 안내](portal/live.md) · [OpenAPI v2](contracts/openapi-v2.yaml) · [CSV](importers/README.md) · [관측](connectors/README.md) · [집계](projections/README.md) · [부하 시험](benchmark/v2.md)
 
+## S5 준비 · 단일 대역 전환과 복귀 훈련
+
+`python -m ops.s5 --browser`는 신규 격리 DB 한 곳에서 합성 `lab`의 `10.10.10.128/28`만 임시로 할당 승인하고 기존 원장으로 역반영한다. `--browser`를 생략하면 HTTP만 사용한다. [실행 순서와 판정](docs/S5-Rehearsal.md) · S4 현장 피크 장기 시험과 운영 인수 전에는 실제 쓰기로 전환하지 않는다.
+
 ## S4 · 고할당 원장과 복구 훈련
 
 `requirements-test.txt` 설치 후 위의 `check`로 PostgreSQL 이미지를 준비한다. 아래 명령은 각각 별도 로컬 폐기용 DB를 사용한다. 운영 DB 주소를 입력받지 않는다.

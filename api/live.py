@@ -128,12 +128,15 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None):
                     raise RuntimeError('Missing IPAtlas v2 demo marker')
                 app.state.integrated, = db.execute("SELECT to_regclass('ipam_demo.mixed') IS NOT NULL").fetchone()
                 restricted, = db.execute("SELECT to_regclass('ipam_demo.read_pilot') IS NOT NULL").fetchone()
+                (app.state.cutover,), = db.execute("SELECT to_regclass('ipam_demo.cutover') IS NOT NULL").fetchall()
+                if app.state.cutover and (pilot or shared_cursors is not None):
+                    raise RuntimeError('The isolated handover requires its own application')
                 if restricted and not pilot:
                     raise RuntimeError('The pilot database requires pilot mode')
                 if pilot:
                     from auth.pilot import Broker
                     app.state.broker = Broker(pilot)
-            if writes:
+            if writes and not app.state.cutover:
                 app.state.export_wake = wake
                 worker = Thread(target=export_worker, args=(pool, stop, wake), name='ipatlas-exports')
                 worker.start()
@@ -205,9 +208,10 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None):
 
     @app.get('/')
     async def portal():
-        if pilot:
+        if pilot or app.state.cutover:
             html = (PORTAL / 'live.html').read_text(encoding='utf-8')
-            return HTMLResponse(html.replace('<body>', '<body data-pilot="core">', 1))
+            mode = 'data-pilot="core"' if pilot else 'data-rehearsal="lab"'
+            return HTMLResponse(html.replace('<body>', f'<body {mode}>', 1))
         return FileResponse(PORTAL / 'live.html')
 
     @app.get('/{asset}')
@@ -240,6 +244,13 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None):
             request.state.revision = actor.revision
             if (action and action not in actor.actions) or (mutate and not writes):
                 raise Problem(403, 'FORBIDDEN')
+            request.state.write_enabled = writes
+            if app.state.cutover and not query:
+                # The fence is held through commit, including idempotent retries.
+                active = db.execute('SELECT phase FROM ipam_demo.cutover FOR SHARE').fetchall() == [('ATLAS',)]
+                request.state.write_enabled = writes and active and bool(actor.actions & {'request', 'approve'})
+                if (mutate or action == 'request') and (not active or action not in ('request', 'approve')):
+                    raise Problem(403, 'FORBIDDEN')
             if mutate and action != 'manage_access':
                 expected = request.headers.getlist('x-access-revision')
                 if expected and expected != [str(actor.revision)]:
@@ -253,12 +264,12 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None):
     @app.get('/api/v2/session')
     def session(request: Request):
         with authorized(request) as (_, actor):
-            return JSONResponse(access.session(actor, writes, app.state.integrated, now()))
+            return JSONResponse(access.session(actor, request.state.write_enabled, app.state.integrated, now()))
 
     @app.get('/api/v2/access')
     def directory(request: Request):
         with authorized(request, 'manage_access') as (db, _):
-            return JSONResponse(access.catalog(db, writes))
+            return JSONResponse(access.catalog(db, request.state.write_enabled))
 
     @app.post('/api/v2/access')
     def edit_directory(request: Request):
@@ -339,15 +350,21 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None):
         def pilot_status(request: Request):
             return read(request, 'read', pilot_api.status, cursors)
 
+    def change_payload(request):
+        payload = body(request)
+        if app.state.cutover and (payload.get('action') != 'ASSIGN' or 'valid_from' in payload or 'valid_to' in payload):
+            raise Problem(403, 'FORBIDDEN')
+        return payload
+
     @app.post('/api/v2/changes/preview')
     def preview(request: Request):
         with authorized(request, 'request') as (db, actor):
-            return JSONResponse(workflow.preview(db, actor, body(request)))
+            return JSONResponse(workflow.preview(db, actor, change_payload(request)))
 
     @app.post('/api/v2/changes')
     def submit(request: Request):
         with authorized(request, 'request', mutate=True) as (db, actor):
-            return JSONResponse(workflow.submit(db, actor, body(request), request_key(request)), 202)
+            return JSONResponse(workflow.submit(db, actor, change_payload(request), request_key(request)), 202)
 
     @app.get('/api/v2/changes/{change_id}')
     def review(request: Request, change_id: str):
