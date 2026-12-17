@@ -5,7 +5,7 @@ import re
 from playwright.sync_api import expect, sync_playwright
 
 
-def exercise(base):
+def exercise(base, *, after_approval=False):
     if not __debug__ or os.getenv('IPAM_DISPOSABLE') != 'yes' or not re.fullmatch(r'http://127\.0\.0\.1:\d{1,5}', base):
         raise RuntimeError('requires the local synthetic server')
     with sync_playwright() as pw:
@@ -75,16 +75,27 @@ def exercise(base):
             expect(root.locator('#dash-total')).to_have_text('2,341')
             expect(demand).to_have_value('4')
             root.locator('[data-block="10.10.11.0/24"]').click()
-            expect(root.locator('#dash-live')).to_contain_text('현재 원장')
+            expect(root.locator('#dash-selected')).to_have_text('10.10.11.0/24')
+            expect(root.locator('[data-host="7"]')).to_have_attribute('data-state', 'check')
             expect(root.locator('[data-host="9"]')).to_have_attribute('data-state', 'held')
-            expect(root.locator('[data-host="8"]')).to_have_attribute('data-state', 'check')
+            # The incident replay assigns .8 to DEV, splitting the original .7–.8 pair.
+            target = root.locator('[data-host="8"]')
+            expect(target).to_have_attribute('data-state', 'assignedQuiet' if after_approval else 'check')
+            expect(root.locator('#dash-live')).to_contain_text('현재 원장')
+            demand.fill('2')
+            if after_approval:
+                expect(target).to_have_accessible_name(re.compile(r'10\.10\.11\.8 .*DEV$'))
+                expect(root.locator('[data-match]')).to_have_count(0)
+                expect(root.locator('#dash-proposal')).to_contain_text('연속 2개 검토 구간 없음')
+            else:
+                expect(root.locator('[data-match]')).to_have_text(['7', '8'])
             demand.fill('1')
-            expect(root.locator('[data-match]')).to_have_count(1)
+            expect(root.locator('[data-match]')).to_have_text(['7'])
             expect(root.locator('[data-host="9"]')).not_to_have_attribute('data-match', 'true')
-            root.locator('[data-host="8"]').focus()
+            target.focus()
             page.keyboard.press('ArrowRight')
             expect(root.locator('[data-host="9"]')).to_be_focused()
-            root.locator('[data-host="8"]').click()
+            target.click()
             expect(page.locator('#ip')).to_have_text('10.10.11.8')
             page.go_back()
             expect(root).to_be_visible()
