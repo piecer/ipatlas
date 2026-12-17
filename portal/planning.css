@@ -1,6 +1,6 @@
 /* Workspace navigation shares the current account, permissions and VRF. */
 .bar:has(#views:not([hidden])) h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-#views { display: flex; align-items: center; gap: 4px; }
+#views { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 #views button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; border: 0; background: transparent; color: #bfd5e8; padding: 9px 14px; }
 #views svg { stroke: currentColor; fill: none; stroke-width: 1.7; width: 18px; height: 18px; }
 #views button:hover { background: #214361; color: white; }
@@ -141,6 +141,10 @@
   #plan-free { flex: 1 1 auto; margin: 0; }
   #plan-free .plan-legend { display: flex; flex-wrap: wrap; justify-content: space-between; }
   .plan-layout { grid-template-columns: minmax(0,1fr); }
+}
+@media(max-width: 480px) {
+  #views:has(#show-followup:not([hidden])) button { font-size: 13px; white-space: normal; word-break: keep-all; }
+  #views:has(#show-followup:not([hidden])) svg { display: none; }
 }
 @media(max-width: 920px) {
   #plan-summary { grid-template-columns: minmax(0,1fr); }

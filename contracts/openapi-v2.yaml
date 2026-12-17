@@ -301,6 +301,24 @@ paths:
         '422': {$ref: '#/components/responses/InvalidInput'}
         '429': {$ref: '#/components/responses/RateLimited'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v2/followup:
+    get:
+      operationId: getCutoverFollowup
+      summary: 단일 합성 대역 전환 후 24시간·7일 및 현재 상태 비교
+      description: 쿼리 입력 없음. 해당 대역 전체에 부서 제한 없는 조회·이력 권한 필요. 다음 대역을 개방하지 않는다.
+      responses:
+        '200':
+          description: 현재까지 알려진 이력으로 재구성한 기준점과 현재 원장·발행 비교
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Followup'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /api/v2/changes/preview:
     post:
       operationId: previewChange
@@ -981,6 +999,85 @@ components:
     NotFound:
       $ref: '#/components/schemas/Error'
       properties: {code: {const: NOT_FOUND}}
+    FollowupCount: {type: integer, minimum: 0, maximum: 16}
+    FollowupDepartment:
+      type: object
+      additionalProperties: false
+      required: [code, name, total, assigned, reserved, blocked, free, assigned_seen, assigned_quiet, assigned_unknown, free_seen, uncovered]
+      properties:
+        code: {type: [string, 'null'], minLength: 1, maxLength: 64}
+        name: {type: [string, 'null'], minLength: 1, maxLength: 256}
+        total: {type: integer, minimum: 1, maximum: 16}
+        assigned: {$ref: '#/components/schemas/FollowupCount'}
+        reserved: {$ref: '#/components/schemas/FollowupCount'}
+        blocked: {$ref: '#/components/schemas/FollowupCount'}
+        free: {$ref: '#/components/schemas/FollowupCount'}
+        assigned_seen: {$ref: '#/components/schemas/FollowupCount'}
+        assigned_quiet: {$ref: '#/components/schemas/FollowupCount'}
+        assigned_unknown: {$ref: '#/components/schemas/FollowupCount'}
+        free_seen: {$ref: '#/components/schemas/FollowupCount'}
+        uncovered: {$ref: '#/components/schemas/FollowupCount'}
+    FollowupPoint:
+      type: object
+      additionalProperties: false
+      required: [key, at, snapshot]
+      properties:
+        key: {enum: [baseline, day, week, current]}
+        at: {$ref: '#/components/schemas/UTC'}
+        snapshot:
+          type: [object, 'null']
+          additionalProperties: false
+          required: [departments, feedback]
+          properties:
+            departments:
+              type: array
+              minItems: 1
+              maxItems: 16
+              items: {$ref: '#/components/schemas/FollowupDepartment'}
+            feedback:
+              type: [object, 'null']
+              additionalProperties: false
+              required: [inquiries, misjudgments, open]
+              properties:
+                inquiries: {type: integer, minimum: 0, maximum: 64}
+                misjudgments: {type: integer, minimum: 0, maximum: 64}
+                open: {type: integer, minimum: 0, maximum: 64}
+    Followup:
+      type: object
+      additionalProperties: false
+      required: [as_of, profile, vrf, cidr, phase, started_at, decision, production_ready, publication, checkpoints]
+      properties:
+        as_of: {$ref: '#/components/schemas/UTC'}
+        profile: {enum: [synthetic-history, rehearsal]}
+        vrf: {const: lab}
+        cidr: {const: '10.10.10.128/28'}
+        phase: {enum: [SIMULATED, ATLAS, STOPPED, REPLAYED, RETURNED]}
+        started_at: {$ref: '#/components/schemas/UTC'}
+        decision: {const: HOLD}
+        production_ready: {const: false}
+        publication:
+          type: object
+          additionalProperties: false
+          required: [generation, as_of, lag_seconds, matches]
+          properties:
+            generation: {type: integer, minimum: 1, maximum: 9007199254740991}
+            as_of: {$ref: '#/components/schemas/UTC'}
+            lag_seconds: {type: number, minimum: 0}
+            matches: {type: boolean}
+        checkpoints:
+          type: array
+          minItems: 4
+          maxItems: 4
+          prefixItems:
+            - {properties: {key: {const: baseline}, snapshot: {type: object}}}
+            - {properties: {key: {const: day}}}
+            - {properties: {key: {const: week}}}
+            - {properties: {key: {const: current}, snapshot: {type: object}}}
+          allOf:
+            - items: {$ref: '#/components/schemas/FollowupPoint'}
+      if: {properties: {profile: {const: synthetic-history}}}
+      then: {properties: {phase: {const: SIMULATED}}}
+      else: {properties: {phase: {not: {const: SIMULATED}}}}
     PilotNonce: {type: string, minLength: 64, maxLength: 64, pattern: '^[0-9a-f]{64}$'}
     PilotTicket: {type: string, minLength: 32, maxLength: 2048}
     PilotCount: {type: integer, minimum: 0, maximum: 256}
@@ -1187,6 +1284,7 @@ components:
         vrfs: {type: array, items: {type: string}}
         write_enabled: {type: boolean}
         integrated: {const: true, description: '확장 합성 대역 탐색 가능. 기본 모드 및 제한 역할에서는 생략한다.'}
+        followup: {const: true, description: '단일 합성 대역의 전환 후 점검 권한 보유. 미지원·권한 밖은 생략한다.'}
         revision: {$ref: '#/components/schemas/AccessRevision'}
         name: {$ref: '#/components/schemas/AccessName'}
         groups:

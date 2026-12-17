@@ -74,6 +74,15 @@ def exercise(base: str) -> dict:
             expect(manager.locator('#request')).to_be_hidden()
             expect(manager.locator('#evidence')).to_contain_text('DEV')
             expect(manager.locator('#evidence')).to_contain_text('S5 browser')
+            expect(manager.locator('#show-followup')).to_be_visible(timeout=1500)
+            with manager.expect_response(base + '/api/v2/followup') as review:
+                manager.locator('#show-followup').click()
+            report = review.value.json()
+            assert report['phase'] == 'ATLAS' and not report['publication']['matches']
+            assert all(p['snapshot'] is None for p in report['checkpoints'][1:3])
+            expect(manager.locator('#followup-verdict')).to_contain_text('보류')
+            expect(manager.locator('#followup')).to_contain_text('24시간')
+            expect(manager.locator('#followup')).to_contain_text('7일')
             assert not errors, 'Uncaught browser error during S5'
             return result
         finally:

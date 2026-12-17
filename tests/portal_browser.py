@@ -50,7 +50,7 @@ class Fixture:
         request = route.request
         url = urlsplit(request.url)
         if url.path in ("/", "/live.css", "/live.js", "/access.css", "/access.js", "/operations.css", "/operations.js",
-                        "/planning.css", "/planning.js", "/metrics.js", "/inspection.js"):
+                        "/planning.css", "/planning.js", "/metrics.js", "/inspection.js", "/followup.css", "/followup.js"):
             asset = ASSETS / (url.path[1:] or "live.html")
             if asset.is_file():
                 return route.fulfill(path=asset)
