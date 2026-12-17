@@ -1,0 +1,87 @@
+"""Dashboard totals and spatial evidence against the published, authorized inventory."""
+import unittest
+from itertools import groupby
+from unittest.mock import patch
+
+from tests.test_live_read import CORE, LIVE, Client
+
+AREA = {'vrf': 'core', 'cidr': '10.10.0.0/16'}
+
+
+@unittest.skipUnless(LIVE, 'requires isolated seeded v2 server')
+class Dashboard(Client):
+    @classmethod
+    def setUpClass(cls):
+        from ops.http_test import serve
+        cls.url = cls.enterClassContext(serve())
+
+    def test_same_generation_two_axes_and_visible_sequence(self):
+        report = self.call('dashboard', AREA)
+        self.assertEqual(report['total'], 256)
+        for field, axis in [('blocks', 'block'), ('departments', 'department')]:
+            query = {**AREA, 'group_by': axis}
+            if axis == 'department':
+                query['names'] = 'true'
+            rollup = self.call('rollups', query)
+            for key in ('as_of', 'generation', 'vrf', 'total'):
+                self.assertEqual(report[key], rollup[key])
+            self.assertEqual(report[field], rollup['groups'])
+        self.assertEqual(report['department_names'], rollup['department_names'])
+        items = self.call('addresses', CORE)['items']
+        runs = groupby(items, lambda item: item['allocation'] == 'FREE' and item['activity'] == 'QUIET')
+        longest = max(len(list(group)) for quiet, group in runs if quiet)
+        self.assertEqual([{'block': CORE['cidr'], 'longest': longest}], report['spans'])
+
+    def test_scoped_before_counting_or_naming(self):
+        restricted = self.call('dashboard', AREA, role='security')
+        self.assertEqual(1, restricted['total'])
+        self.assertEqual(['SEC'], [r['code'] for r in restricted['department_names']])
+        self.assertNotIn('IDC', str(restricted))
+        self.assertEqual([], restricted['spans'])
+        lab = self.call('dashboard', {**AREA, 'vrf': 'lab'}, role='viewer')
+        self.assertEqual(128, lab['total'])
+        self.assertEqual(128, sum(row['count'] for row in lab['blocks']))
+        self.call('dashboard', AREA, role='viewer', status=404)
+        self.call('dashboard', AREA, role=None, status=401)
+        self.call('dashboard', AREA, role='access', status=403)
+
+    def test_closed_scope(self):
+        for query in [CORE, {'vrf': 'core'}, {**AREA, 'cidr': '10.10.1.0/16'},
+                      {**AREA, 'group_by': 'using'}, {**AREA, 'department_code': 'DEV'}]:
+            self.call('dashboard', query, status=422)
+        self.call('dashboard', {**AREA, 'vrf': 'other'}, status=404)
+
+    def test_incomplete_spatial_view_does_not_mean_zero_capacity(self):
+        with patch('api.dashboard.spans', return_value=[]):
+            self.call('dashboard', AREA, status=503)
+
+    def test_longest_quiet_run_must_fit_in_a_full_24_even_for_partial_grants(self):
+        from api.inventory import rollups
+
+        def quiet_only(db, actor, params):
+            result = rollups(db, actor, params)
+            key = CORE['cidr'] if params['group_by'] == 'block' else None
+            row = {'key': key, 'allocation': 'FREE', 'activity': 'QUIET', 'count': count}
+            return {**result, 'total': count, 'groups': [row], 'department_names': []}
+
+        with patch('api.dashboard.rollups', side_effect=quiet_only):
+            for count, longest, status in [(256, 256, 200), (256, 1, 503), (256, 255, 503),
+                                           (255, 128, 200), (255, 127, 503), (128, 1, 200)]:
+                spans = [{'block': CORE['cidr'], 'longest': longest}]
+                with self.subTest(count=count, longest=longest), patch('api.dashboard.spans', return_value=spans):
+                    result = self.call('dashboard', AREA, status=status)
+                    if status == 200:
+                        self.assertEqual(result['spans'], spans)
+
+    def test_inconsistent_axes_are_not_combined(self):
+        from api.inventory import rollups
+
+        def swap(db, actor, params):
+            result = rollups(db, actor, params)
+            if params['group_by'] == 'department':
+                row = next(r for r in result['groups'] if r['activity'] == 'UNKNOWN')
+                row['activity'] = 'QUIET'
+            return result
+
+        with patch('api.dashboard.rollups', side_effect=swap):
+            self.call('dashboard', AREA, status=503)

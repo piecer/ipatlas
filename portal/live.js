@@ -2,6 +2,7 @@
 import {mountAccess} from './access.js';
 import {mountOperations} from './operations.js';
 import {mountPlanning} from './planning.js';
+import {mountDashboard} from './dashboard.js';
 import {renderFollowup} from './followup.js';
 import {aggregate} from './metrics.js';
 
@@ -49,7 +50,7 @@ let pilot;
 const credentials = () => pilotMode ? pilot.headers() : {Authorization: 'Bearer demo-' + actor};
 let unmountAccess, reconnectAfterPublish = false;
 let unmountOperations, refreshingExports, jobs = {};
-let unmountPlanning;
+let unmountPlanning, unmountDashboard;
 const channels = new Map();
 const kstOffset = 9 * 3600 * 1000;
 const localTime = iso => new Date(Date.parse(iso) + kstOffset).toISOString().slice(0, 19);
@@ -160,7 +161,7 @@ function restore() {
     save();
     return load();
   }
-  if (state.view === 'plan') {
+  if (state.view === 'plan' || (!pilotMode && state.view === 'dashboard')) {
     const {vrf, view, basis, range} = state;
     Object.assign(state, initial, {vrf, view, basis, range});
     return load();
@@ -187,16 +188,18 @@ function restore() {
 
 function showControls() {
   $('vrf').value = state.vrf;
-  const plan = state.view === 'plan', followup = state.view === 'followup';
+  const plan = state.view === 'plan', followup = state.view === 'followup', dashboard = state.view === 'dashboard';
   $('vrf').disabled = followup;
+  $('show-dashboard').setAttribute('aria-pressed', String(dashboard));
+  $('dash-scope').hidden = !dashboard;
   $('show-plan').setAttribute('aria-pressed', String(plan));
   $('show-followup').setAttribute('aria-pressed', String(followup));
-  $('show-map').setAttribute('aria-pressed', String(!plan && !followup));
-  document.querySelector('h1').textContent = followup ? '전환 후 점검' : plan ? '부서별 자원 계획' : '주소 탐색';
+  $('show-map').setAttribute('aria-pressed', String(!state.view));
+  document.querySelector('h1').textContent = dashboard ? 'IP 할당 대시보드' : followup ? '전환 후 점검' : plan ? '부서별 자원 계획' : '주소 탐색';
   document.title = document.querySelector('h1').textContent + ' · IPAtlas';
   $('plan-scope').hidden = $('plan-basis').hidden = $('plan-time').hidden = !plan;
-  $('find').hidden = plan || followup;
-  if (plan || followup) {
+  $('find').hidden = Boolean(state.view);
+  if (state.view) {
     $('up').hidden = $('filters').hidden = true;
     $('find').reset();
     $('filters').reset();
@@ -518,6 +521,8 @@ function render(data) {
 }
 
 function clearMap() {
+  unmountDashboard?.();
+  unmountDashboard = null;
   cancel('followup');
   $('followup').hidden = true;
   $('followup').replaceChildren();
@@ -542,6 +547,16 @@ function load() {
   cancel('map');
   clearMap();
   showControls();
+  if (state.view === 'dashboard') {
+    clearBlocks();
+    const openMap = (cidr, allocation = '', activity = '', ip = '') => {
+      navigate({...initial, vrf: state.vrf, cidr, allocation, activity, ip});
+      $('query').focus();
+    };
+    unmountDashboard = mountDashboard({state, session, api, cancel, navigate, save, stamp, node, inside, validateRow,
+      openMap, inspect: ip => openMap(`${ip}/32`, '', '', ip)});
+    return;
+  }
   if (state.view === 'followup') {
     clearBlocks();
     const root = $('followup');
@@ -598,7 +613,7 @@ function clearSession() {
   document.querySelector('h1').textContent = '주소 탐색';
   document.title = '주소 탐색 · IPAtlas';
   $('views').hidden = $('plan-scope').hidden = $('plan-basis').hidden = $('plan-time').hidden = true;
-  $('show-followup').hidden = true;
+  $('show-followup').hidden = $('show-dashboard').hidden = $('dash-scope').hidden = true;
   $('plan-range').replaceChildren();
   $('find').hidden = false;
   document.querySelector('.toolbar').hidden = false;
@@ -655,6 +670,7 @@ function connect(reset = false) {
     }
     $('find').inert = false;
     $('views').hidden = false;
+    $('show-dashboard').hidden = pilotMode;
     $('show-followup').hidden = data.followup !== true;
     $('review').hidden = !allowed('approve') && !allowed('request');
     $('vrf').replaceChildren(...data.vrfs.map(vrf => new Option(vrf, vrf)));
@@ -686,6 +702,9 @@ function switchUser(subject) {
 }
 $('actor').value = actor;
 $('actor').onchange = () => switchUser($('actor').value);
+$('show-dashboard').onclick = () => {
+  if (!pilotMode && state.view !== 'dashboard') navigate({view: 'dashboard', basis: '', range: state.range});
+};
 $('show-plan').onclick = () => {
   if (state.view !== 'plan') navigate({view: 'plan', basis: 'department', range: ''});
 };
@@ -707,6 +726,7 @@ window.addEventListener('popstate', () => {
 });
 $('vrf').onchange = () => {
   const vrf = $('vrf').value, cidr = initialBlock(vrf, state.cidr);
+  if (state.view === 'dashboard') return navigate({...initial, view: 'dashboard', vrf, cidr, ip: ''});
   if (state.view === 'plan') return navigate({...initial, view: 'plan', basis: state.basis, vrf, cidr});
   navigate({vrf, cidr, as_of: '', ...noFilter});
 };

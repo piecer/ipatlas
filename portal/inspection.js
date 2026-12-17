@@ -28,16 +28,15 @@ function evidence(row, flags, stamp) {
   return notes.join(' · ') || '담당자 확인 필요';
 }
 
-function renderAddresses(context, data, query, key, basis, snapshotCount) {
-  const {validateRow, inside, node, stamp, inspect} = context;
+export function reviewBlock({validateRow, inside}, data, query) {
   if (data.vrf !== query.vrf || data.next_cursor !== null || !Array.isArray(data.items) || data.items.length > 256) {
     throw new Error('Incomplete block');
   }
   const unique = new Set(), flags = new Map();
   for (const row of data.items) {
     validateRow(row, query.vrf);
-    if (!inside(row.ip, query.cidr) || unique.has(row.ip) || row.allocation !== query.allocation ||
-        (query.activity && query.activity !== row.activity) || !Object.hasOwn(row, fields[basis])) {
+    if (!inside(row.ip, query.cidr) || unique.has(row.ip) || (query.allocation && row.allocation !== query.allocation) ||
+        (query.activity && query.activity !== row.activity)) {
       throw new Error('Invalid review address');
     }
     unique.add(row.ip);
@@ -50,6 +49,13 @@ function renderAddresses(context, data, query, key, basis, snapshotCount) {
       flags.set(entry.ip, entry);
     }
   }
+  return flags;
+}
+
+function renderAddresses(context, data, query, key, basis, snapshotCount) {
+  const {node, stamp, inspect} = context;
+  const flags = reviewBlock(context, data, query);
+  if (data.items.some(row => !Object.hasOwn(row, fields[basis]))) throw new Error('Missing department');
   // The address API filters effective departments, not managing or using roles.
   // Match the public, already masked code on the complete authorized block.
   const rows = data.items.filter(row => row[fields[basis]] === key);
@@ -77,7 +83,7 @@ function renderAddresses(context, data, query, key, basis, snapshotCount) {
 export function openInspection(context, {vrf, basis, range, key, label, snapshot, group}) {
   const {api, cancel, stamp, session} = context;
   const dialog = $('inspection-template').content.firstElementChild.cloneNode(true);
-  $('planning').append(dialog);
+  (context.root ?? $('planning')).append(dialog);
   const reason = $('plan-reason'), blocks = $('plan-block'), status = $('plan-live-time');
   function close() {
     if (!dialog.isConnected) return;

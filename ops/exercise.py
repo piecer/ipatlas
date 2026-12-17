@@ -135,7 +135,9 @@ def main():
                            timeout=90, check=True)
             subprocess.run([sys.executable, 'tests/planning_browser.py', '--base-url', base],
                            timeout=90, check=True)
+            from tests.dashboard_browser import exercise as dashboard
             from tests.followup_browser import exercise
+            dashboard(base)
             exercise(base)
         for users in (1, 10, 50):
             for updating in (False, True):

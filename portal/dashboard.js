@@ -1,0 +1,365 @@
+// Published counts and one current /24. No client-side enumeration of a /16.
+import {candidateRuns, dashboardModel} from './metrics.js';
+import {openInspection, reviewBlock} from './inspection.js';
+
+const $ = id => document.getElementById(id);
+const fmt = n => n.toLocaleString('ko-KR');
+const pct = (n, d) => d ? (100 * n / d).toFixed(1) + '%' : '—';
+const used = g => g.ASSIGNED + g.RESERVED;
+const occupancy = g => pct(used(g), g.total - g.BLOCKED);
+const region = cidr => cidr.split('.').slice(0, 2).join('.') + '.0.0/16';
+const host = row => Number(row.ip.split('.').at(-1));
+const inventory = {ASSIGNED: '할당', RESERVED: '예약', FREE: '미할당', BLOCKED: '제외'};
+const observed = {assignedSeen: '관측', assignedQuiet: '미관측', assignedUnknown: '판정 불가'};
+const signals = {
+  freeQuiet: ['신규 배정 검토', '미할당 · 미관측', 'FREE', 'QUIET'],
+  assignedQuiet: ['수거 검토', '할당 · 30일 미관측', 'ASSIGNED', 'QUIET'],
+  freeSeen: ['사용처 조사', '미할당 · 관측', 'FREE', 'SEEN'],
+  UNKNOWN: ['수집 공백', '사용 판정 불가', '', 'UNKNOWN'],
+};
+const states = {assignedSeen: '할당·관측', assignedQuiet: '할당·미관측', check: '배정 검토',
+  freeSeen: '미할당·관측', UNKNOWN: '판정 불가', held: '예약·보호', BLOCKED: '제외', unverified: '미확인'};
+
+function bar(node, group, labels) {
+  const track = node('span', '', 'dash-track');
+  track.setAttribute('aria-hidden', 'true');
+  for (const key of Object.keys(labels)) {
+    if (!group[key]) continue;
+    const mark = node('i');
+    mark.dataset.tone = key;
+    mark.style.flexGrow = group[key];
+    track.append(mark);
+  }
+  return track;
+}
+
+function legend(node, target, labels, group) {
+  for (const [key, label] of Object.entries(labels)) {
+    const item = node('span', label);
+    item.dataset.tone = key;
+    if (group) item.append(node('b', fmt(group[key])));
+    target.append(item);
+  }
+}
+
+function summary(node, g) {
+  $('dash-total').textContent = fmt(g.total);
+  const ring = $('dash-ring');
+  ring.style.setProperty('--fill', occupancy(g) === '—' ? '0%' : occupancy(g));
+  ring.append(node('strong', occupancy(g)), node('span', '점유율'));
+  $('dash-composition').append(bar(node, g, inventory));
+  legend(node, $('dash-legend'), inventory, g);
+  for (const [key, [title, hint]] of Object.entries(signals)) {
+    const card = node('button');
+    card.dataset.signal = key;
+    card.dataset.tone = key;
+    card.append(node('span', title), node('strong', fmt(g[key])), node('small', hint));
+    $('dash-signals').append(card);
+  }
+}
+
+function pager(node, target, page, length, size, change) {
+  target.replaceChildren();
+  if (length <= size) return;
+  const prev = node('button', '이전'), next = node('button', '다음');
+  prev.disabled = page === 0;
+  next.disabled = (page + 1) * size >= length;
+  prev.onclick = () => change(page - 1);
+  next.onclick = () => change(page + 1);
+  target.append(prev, node('span', `${page + 1} / ${Math.ceil(length / size)}`), next);
+}
+
+function teams(context, {keys, names, groups}, snapshot, draft) {
+  const {node, navigate} = context, {vrf, cidr: range} = snapshot;
+  const sort = $('dash-sort'), list = $('dash-team-list');
+  const name = key => names.has(key) ? `${names.get(key)} · ${key}` : key ?? '미지정';
+  const largest = Math.max(1, ...keys.map(key => groups.get(key).ASSIGNED));
+  let close;
+  legend(node, $('dash-team-key'), observed);
+  function inspect(key) {
+    close?.();
+    close = openInspection(context, {vrf, range, key, label: name(key), snapshot, group: groups.get(key), basis: 'department'});
+  }
+  function draw(page) {
+    const ratio = sort.value === 'ratio';
+    const score = g => ratio ? (g.ASSIGNED ? g.assignedQuiet / g.ASSIGNED : -1) : g[sort.value];
+    const ranked = [...keys].sort((a, b) => score(groups.get(b)) - score(groups.get(a)));
+    list.replaceChildren();
+    for (const key of ranked.slice(page * 8, page * 8 + 8)) {
+      const g = groups.get(key), label = name(key);
+      const row = node('button'), track = bar(node, g, observed);
+      row.dataset.team = key ?? '';
+      track.style.width = `${100 * g.ASSIGNED / (ratio ? g.ASSIGNED || 1 : largest)}%`;
+      row.append(node('b', label), track, node('strong', `할당 ${fmt(g.ASSIGNED)}`),
+        node('span', `미관측 ${fmt(g.assignedQuiet)} · ${pct(g.assignedQuiet, g.ASSIGNED)}`),
+        node('small', `관측 ${fmt(g.assignedSeen)} · 판정 불가 ${fmt(g.assignedUnknown)}`));
+      row.disabled = key === '-';
+      row.onclick = () => { if (row.isConnected && !row.disabled) inspect(key); };
+      list.append(row);
+    }
+    pager(node, $('dash-team-pages'), page, keys.length, 8, draw);
+  }
+  if (draft.sort) sort.value = draft.sort;
+  sort.onchange = () => { draft.sort = sort.value; draw(0); };
+  $('dash-plan').onclick = () => navigate({view: 'plan', basis: 'managing', range});
+  draw(0);
+  return {close: () => close?.(), name, inspect};
+}
+
+function priorities(node, {departments, totals, blocks}, team) {
+  const panel = $('dash-priority');
+  function action(key, title, hint, go) {
+    const button = node('button');
+    button.dataset.tone = key;
+    button.append(node('b', title), node('span', hint));
+    button.onclick = () => { if (button.isConnected) go(); };
+    panel.append(button);
+  }
+  const {keys, groups} = departments;
+  const first = [...keys].filter(k => k !== '-' && groups.get(k).assignedQuiet)
+    .sort((a, b) => groups.get(b).assignedQuiet - groups.get(a).assignedQuiet)[0];
+  if (first !== undefined) {
+    const n = groups.get(first).assignedQuiet;
+    action('assignedQuiet', `${team.name(first)} 수거 검토`,
+      `할당 중 최근 30일 미관측 ${fmt(n)}개 · 전체 수거 검토의 ${pct(n, totals.assignedQuiet)}입니다. 사용 여부와 보호 사유를 확인하세요.`,
+      () => team.inspect(first));
+  }
+  for (const [key, hint] of [['freeSeen', '현재 미할당이지만 관측 이력이 있습니다. 이전 할당과 관측 시각을 대조하세요.'],
+    ['UNKNOWN', '수집 범위가 불완전합니다. 미사용 판단에서 제외하고 수집 상태를 점검하세요.']]) {
+    if (!totals[key]) continue;
+    const top = blocks.reduce((a, b) => b[key] > a[key] ? b : a);
+    action(key, `${signals[key][0]} · ${top.key}`, `${top[key]}개 주소 · ${hint}`,
+      () => $('dash-signals').querySelector(`[data-signal=${key}]`).click());
+  }
+  if (!panel.childElementCount) panel.append(node('p', '이 범위에 우선 검토할 항목이 없습니다.'));
+}
+
+function stateOf(row, flag, candidates) {
+  if (row.activity === 'UNKNOWN') return 'UNKNOWN';
+  if (row.allocation === 'BLOCKED') return 'BLOCKED';
+  if (row.allocation === 'RESERVED') return 'held';
+  if (row.allocation === 'ASSIGNED') return row.activity === 'SEEN' ? 'assignedSeen' : 'assignedQuiet';
+  if (row.activity === 'SEEN') return 'freeSeen';
+  if (row.future_reserved || flag?.protected || flag?.scheduled) return 'held';
+  return candidates.has(row) ? 'check' : 'unverified';
+}
+
+// Preserve physical positions (including invisible holes), with a single tab stop.
+function addressGrid({node, openMap}, cidr, items, flags, runs) {
+  const grid = $('dash-grid'), cells = new Map(), candidates = new Set(runs.flat());
+  const hover = $('dash-hover'), moves = {ArrowLeft: -1, ArrowRight: 1, ArrowUp: -16, ArrowDown: 16};
+  for (const row of items) {
+    const n = host(row), cell = node('button', n), flag = flags.get(row.ip);
+    const state = stateOf(row, flag, candidates);
+    cell.dataset.host = n;
+    cell.dataset.state = state;
+    cell.dataset.tone = state;
+    cell.title = [row.ip, inventory[row.allocation], {QUIET: '미관측', SEEN: '관측', UNKNOWN: '판정 불가'}[row.activity],
+      row.department_code, row.future_reserved ? '향후 예약' : flag?.scheduled ? '예정 구간' : '',
+      flag?.protected ? '보호' : '', state === 'unverified' ? '제한 또는 관리 부서 미확인' : ''].filter(Boolean).join(' · ');
+    cell.setAttribute('aria-label', cell.title);
+    cell.tabIndex = cells.size ? -1 : 0;
+    cell.onmouseenter = () => { hover.textContent = cell.title; };
+    cell.onfocus = () => {
+      grid.querySelector('[tabindex="0"]').tabIndex = -1;
+      cell.tabIndex = 0;
+      hover.textContent = cell.title;
+    };
+    cell.onkeydown = event => {
+      if (!Object.hasOwn(moves, event.key)) return;
+      event.preventDefault();
+      const step = moves[event.key];
+      for (let i = n + step; i >= 0 && i < 256; i += step) {
+        if (cells.has(i)) return cells.get(i).focus();
+      }
+    };
+    cell.onclick = () => openMap(cidr, '', '', row.ip);
+    cells.set(n, cell);
+  }
+  grid.replaceChildren(...Array.from({length: 256}, (_, i) => cells.get(i) || node('span')));
+  hover.textContent = '끝자리를 누르면 IP 상세로 이동합니다. 빈칸은 조회 결과가 없습니다.';
+  legend(node, $('dash-colors'), states);
+  return cells;
+}
+
+function proposal(node, cells, runs, demand, unverified) {
+  const target = $('dash-proposal');
+  target.replaceChildren();
+  for (const cell of cells.values()) delete cell.dataset.match;
+  if (!demand) return;
+  const best = runs[0];
+  if (!best || best.length < demand) {
+    if (unverified) {
+      target.append(node('b', '배정 전 확인 필요'), node('p', '보호 정책 또는 관리 부서가 확인되지 않은 주소는 연속 구간으로 제안하지 않습니다.'));
+      return;
+    }
+    target.append(node('b', `연속 ${demand}개 검토 구간 없음`),
+      node('p', `같은 관리 부서 내 최장 ${best?.length || 0}개 · 보호·예정 주소 제외`));
+    return;
+  }
+  const chosen = best.slice(0, demand);
+  for (const row of chosen) cells.get(host(row)).dataset.match = 'true';
+  const label = chosen[0].ip + (demand > 1 ? ` – ${chosen.at(-1).ip}` : '');
+  const jump = node('button', label, 'mono');
+  jump.onclick = () => cells.get(host(chosen[0])).click();
+  target.append(node('b', `연속 ${demand}개 검토 · 관리 ${chosen[0].managing_department_code}`), jump,
+    node('p', '보호·예정 주소 제외 · 배정 전 사용 여부와 정책을 다시 확인하세요.'));
+}
+
+function detail(context, vrf) {
+  const {node, api, stamp, session, openMap} = context;
+  let update;
+  function select(g, demand) {
+    const cidr = g.key, live = $('dash-live');
+    update = null;
+    for (const id of ['dash-links', 'dash-grid', 'dash-hover', 'dash-colors', 'dash-proposal']) $(id).replaceChildren();
+    $('dash-selected').textContent = cidr;
+    $('dash-map').onclick = () => openMap(cidr);
+    for (const [key, [title, , allocation, activity]] of Object.entries(signals)) {
+      const button = node('button', title + ' ');
+      button.dataset.open = key;
+      button.append(node('b', g[key]));
+      button.onclick = () => openMap(cidr, allocation, activity);
+      button.disabled = !g[key];
+      $('dash-links').append(button);
+    }
+    live.textContent = '현재 원장을 확인하고 있습니다.';
+    const query = {vrf, cidr, limit: 500};
+    if (session.actions.includes('request')) query.review = 'true';
+    api('dash-live', 'addresses', query, data => {
+      const flags = reviewBlock(context, data, query);
+      const items = [...data.items].sort((a, b) => host(a) - host(b));
+      const runs = candidateRuns(items, flags).sort((a, b) => b.length - a.length);
+      const changed = items.length !== g.total || Object.entries(signals).some(([key, [, , allocation, activity]]) =>
+        items.filter(r => (!allocation || allocation === r.allocation) && r.activity === activity).length !== g[key]);
+      live.textContent = `현재 원장 ${stamp(data.as_of)} · ${items.length}개` +
+        (changed ? ' · 위 집계와 수량 차이' : '') + (flags.size < items.length ? ' · 일부 보호 정보 미확인' : '');
+      const cells = addressGrid(context, cidr, items, flags, runs);
+      const unverified = [...cells.values()].some(cell => cell.dataset.state === 'unverified');
+      update = n => proposal(node, cells, runs, n, unverified);
+      update(demand());
+    }, error => { live.textContent = `현재 주소를 확인하지 못했습니다. ${error}`; });
+  }
+  return {select, resize: n => update?.(n)};
+}
+
+function regions(context, blocks, vrf, draft) {
+  const {node} = context, order = $('dash-order'), input = $('dash-demand');
+  const view = detail(context, vrf), tiles = $('dash-tiles'), best = $('dash-best');
+  if (draft.order) order.value = draft.order;
+  if (draft.demand) input.value = draft.demand;
+  const demand = () => input.validity.valid ? input.valueAsNumber : 0;
+  const score = g => order.value === 'occupancy' ? (g.total === g.BLOCKED ? -1 : used(g) / (g.total - g.BLOCKED)) :
+    order.value === 'ip' ? 0 : g[order.value];
+  const max = Math.max(...blocks.map(g => g.longest));
+  $('dash-block-count').textContent = `/24 · ${blocks.length}개`;
+  let selected = blocks.find(g => g.key === draft.block), page = 0;
+  function select(g) {
+    if (selected !== g || !$('dash-selected').textContent) view.select(g, demand);
+    selected = g;
+    draft.block = g.key;
+    for (const tile of tiles.children) tile.setAttribute('aria-pressed', String(tile.dataset.block === g.key));
+  }
+  function draw(index, reset = true) {
+    const n = demand(), field = order.value;
+    draft.demand = n;
+    draft.order = field;
+    const ranked = [...blocks].sort((a, b) => score(b) - score(a));
+    page = reset ? index : Math.floor(ranked.indexOf(selected) / 10);
+    const count = ranked.filter(g => g.longest >= n).length;
+    const split = ranked.filter(g => g.freeQuiet >= n && g.longest < n).length;
+    input.setAttribute('aria-invalid', String(!n));
+    $('dash-supply').textContent = n ? `연속 충족 ${count}개 대역 · 총량만 충족 ${split}개 대역` : '1~256 사이 정수를 입력하세요.';
+    $('dash-fragment').textContent = n && split && !count ?
+      `최장 ${max}개입니다. 연속 ${n}개가 필요하면 분산 배정 또는 다른 범위를 검토하세요.` : '';
+    best.disabled = !n || !max;
+    const top = ranked[0], focus = Object.hasOwn(signals, field);
+    $('dash-insight').textContent = focus ? (top[field] ? `${signals[field][0]} 우선 대역  ${top.key} · ${top[field]}개` :
+      `${signals[field][0]}에 해당하는 주소가 없습니다.`) : field === 'longest' ? `미할당·미관측 최장 ${max}개 연속 · 관리 부서 경계 확인 전` :
+      field === 'ip' ? '주소 순으로 정렬했습니다. 대역을 눌러 세부 현황을 확인하세요.' :
+      top.total === top.BLOCKED ? '점유율을 계산할 수 있는 주소가 없습니다.' :
+      `점유율 최고  ${top.key} · ${occupancy(top)}  /  미할당 ${top.FREE}개 중 미관측 ${top.freeQuiet}개`;
+    for (const card of $('dash-signals').children) card.setAttribute('aria-pressed', String(card.dataset.signal === field));
+    const shown = ranked.slice(page * 10, page * 10 + 10);
+    tiles.replaceChildren();
+    for (const g of shown) {
+      const tile = node('button'), head = node('span', '', 'dash-tile-head');
+      tile.dataset.block = g.key;
+      head.append(node('b', g.key, 'mono'), node('strong', focus ? `${g[field]}개` : occupancy(g)));
+      const footer = node('span', '', 'dash-tile-info');
+      footer.append(node('span', `${g.total < 256 ? `일부 ${g.total} · ` : ''}미할당 ${g.FREE}`),
+        node('b', `연속 ${g.longest}${n && g.longest >= n ? ' ✓' : ''}`));
+      tile.dataset.fit = String(Boolean(n && g.longest >= n));
+      tile.title = Object.entries(inventory).map(([key, label]) => `${label} ${g[key]}`).join(' · ') + ` · 점유율 ${occupancy(g)}`;
+      tile.append(head, bar(node, g, inventory), footer);
+      tile.onclick = () => {
+        select(g);
+        if (matchMedia('(max-width: 900px)').matches) $('dash-selected').scrollIntoView({block: 'start'});
+      };
+      tiles.append(tile);
+    }
+    pager(node, $('dash-block-pages'), page, blocks.length, 10, draw);
+    select(reset ? shown[0] : selected);
+  }
+  input.oninput = () => { draw(page, false); view.resize(demand()); };
+  order.onchange = () => draw(0);
+  function sortBy(field) {
+    order.value = field;
+    draw(0);
+    tiles.firstElementChild.focus();
+  }
+  best.onclick = () => sortBy('longest');
+  for (const card of $('dash-signals').children) card.onclick = () => sortBy(card.dataset.signal);
+  draw(0, !selected);
+}
+
+// Only the active identity can restore choices after drilling into a map and going Back.
+const drafts = new WeakMap();
+
+export function mountDashboard(context) {
+  const {state, session, node, api, stamp, save, navigate, cancel} = context;
+  const {vrf} = state, root = $('dashboard'), selector = $('dash-range');
+  const ranges = new Set((session.grants || []).filter(g => g.vrf === vrf && g.actions.includes('read')).map(g => region(g.cidr)));
+  const current = region(state.cidr);
+  const cidr = ranges.has(state.range) ? state.range : ranges.has(current) ? current : [...ranges][0];
+  Object.assign(state, {basis: '', range: cidr || ''});
+  save();
+  selector.replaceChildren(...Array.from(ranges, value => new Option(value, value)));
+  selector.value = cidr || '';
+  selector.onchange = () => navigate({range: selector.value});
+  let close;
+  $('message').textContent = cidr ? '할당과 관측 정보를 비교하고 있습니다.' : '분석할 수 있는 대역이 없습니다.';
+  if (cidr) api('dashboard', 'dashboard', {vrf, cidr}, data => {
+    const model = dashboardModel(data, vrf, cidr);
+    const {blocks, totals, departments} = model;
+    $('as-of').textContent = `조회 권한 내 · ${stamp(data.as_of)} · 세대 ${data.generation} · 조회 시 지연 ${fmt(Math.ceil(data.lag_seconds))}초` +
+      (data.lag_seconds > 300 ? ' · 5분 초과' : '');
+    if (!totals.total) {
+      $('message').textContent = '집계된 관리 주소가 없습니다. 범위나 VRF를 바꿔 보세요.';
+      return;
+    }
+    root.replaceChildren($('dashboard-template').content.cloneNode(true));
+    summary(node, totals);
+    const previous = drafts.get(session);
+    const draft = previous?.vrf === vrf && previous.cidr === cidr ? previous : {vrf, cidr};
+    drafts.set(session, draft);
+    const team = teams({...context, root}, departments, data, draft);
+    close = team.close;
+    regions(context, blocks, vrf, draft);
+    priorities(node, model, team);
+    $('message').textContent = '';
+    root.hidden = false;
+  }, error => {
+    root.replaceChildren();
+    $('message').textContent = `대시보드를 표시하지 못했습니다. ${error}`;
+  });
+  return () => {
+    cancel('dashboard');
+    cancel('dash-live');
+    close?.();
+    selector.onchange = null;
+    selector.replaceChildren();
+    root.hidden = true;
+    root.replaceChildren();
+  };
+}
