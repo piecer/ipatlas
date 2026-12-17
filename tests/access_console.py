@@ -66,6 +66,7 @@ def no_overflow(page):
 
 def inspect_rights(page):
     page.locator('[data-group="ops"]').click()
+    assert not page.locator('#acl-login-overview').count()
     assert not page.locator('[data-group="access-admin"], [data-user="access"], img').count()
     assert UNTRUSTED in page.locator('#acl-audit').inner_text()
     assert '김담당' in page.locator('#acl-affected').inner_text()

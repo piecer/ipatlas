@@ -25,6 +25,7 @@ def first_login(page, username, temp):
     page.locator('#change-submit').click()
     expect(page.locator('#login-submit')).to_be_enabled()
     sign_in(page, username, updated)
+    return updated
 
 
 def approval(browser, admin, base, errors):
@@ -142,6 +143,9 @@ def exercise(base, password, *, screenshots=None, tls=False):
         if tls:
             assert '합성 데이터' not in admin.locator('header').inner_text()
             assert admin.evaluate('window.isSecureContext')
+            expect(admin.locator('#acl-login-overview [data-state="ALL"] strong')).to_have_text('0')
+            admin.locator('#acl-users').click()
+            expect(admin.locator('.acl-detail')).to_contain_text('등록된 사용자가 없습니다')
             # Keep the real HTTPS identity; fail only the initial grants request.
             tab = admin.context.new_page()
             tab.on('pageerror', lambda exc: errors.append(type(exc).__name__))
@@ -155,7 +159,10 @@ def exercise(base, password, *, screenshots=None, tls=False):
             assert not errors, errors
             browser.close()
             return
-        admin.locator('#acl-users').click()
+        overview = admin.locator('#acl-login-overview')
+        expect(overview.locator('[data-state="UNISSUED"] strong')).to_have_text('6')
+        overview.locator('[data-state="UNISSUED"]').click()
+        expect(admin.locator('#acl-users')).to_have_attribute('aria-pressed', 'true')
         admin.locator('#acl-create-user').click()
         admin.locator('#acl-id').fill('branchviewer')
         admin.locator('#acl-name').fill('연구소 열람자')
@@ -165,6 +172,10 @@ def exercise(base, password, *, screenshots=None, tls=False):
         expect(admin.locator('#acl-dialog')).to_have_count(0)
         admin.locator('button[data-user="branchviewer"]').click()
         expect(admin.locator('#acl-switch')).to_have_count(0)
+        detail = admin.locator('#acl-login-detail')
+        expect(detail).to_contain_text('미발급')
+        expect(detail).to_contain_text('기록 없음')
+        expect(overview.locator('[data-state="ALL"] strong')).to_have_text('7')
         admin.locator('#acl-login').click()
         temp = token_urlsafe(24)
         admin.locator('#account-reset-password').fill(temp)
@@ -172,6 +183,8 @@ def exercise(base, password, *, screenshots=None, tls=False):
         with admin.expect_response(lambda r: r.url.endswith('/auth/admin/reset')) as response:
             admin.locator('#account-reset-submit').click()
         assert response.value.status == 200
+        expect(detail).to_contain_text('변경 대기')
+        expect(overview.locator('[data-state="TEMPORARY"] strong')).to_have_text('1')
         sign_in(viewer, 'branchviewer', temp)
         expect(viewer.locator('#change-submit')).to_be_enabled()
         viewer.locator('#change-current').fill(temp)
@@ -200,7 +213,7 @@ def exercise(base, password, *, screenshots=None, tls=False):
         expect(viewer.locator('#login-submit')).to_be_enabled(timeout=2000)
         assert not viewer.locator('#change-current').input_value()
         tab.close()
-        first_login(viewer, 'branchviewer', temp)
+        updated = first_login(viewer, 'branchviewer', temp)
         expect(viewer.locator('#vrf')).to_have_value('lab')
         expect(viewer.locator('#map button:enabled')).to_have_count(128)
         expect(viewer.locator('#show-pools')).to_be_hidden()
@@ -216,12 +229,75 @@ def exercise(base, password, *, screenshots=None, tls=False):
         viewer.keyboard.press('Escape')
         expect(viewer.locator('#account-dialog')).not_to_be_visible()
         admin.keyboard.press('Escape')
+        admin.locator('#acl-reload').click()
+        expect(detail).to_contain_text('설정 완료')
+        expect(detail).to_contain_text('KST')
+        expect(overview.locator('[data-state="LIVE"] strong')).to_have_text('1')
+        # Invalid or incomplete account evidence must not become a zero count.
+        def missing_row(route):
+            response = route.fetch()
+            data = response.json()
+            data['logins'].pop()
+            route.fulfill(response=response, json=data)
+
+        admin.route('**/api/v2/access', missing_row, times=1)
+        admin.locator('#acl-reload').click()
+        expect(admin.locator('#acl-status')).to_contain_text('새로고침')
+        expect(overview).to_have_count(0)
+        admin.locator('#acl-reload').click()
+        overview.locator('[data-state="LIVE"]').click()
+        expect(admin.locator('[data-user]:visible')).to_have_count(1)
+        admin.locator('#acl-search').fill('없는 이름')
+        expect(admin.locator('[data-user]:visible')).to_have_count(0)
+        expect(admin.locator('#acl-login')).to_have_count(0)
+        admin.locator('#acl-search').fill('연구소')
+        expect(admin.locator('[data-user="branchviewer"]')).to_have_attribute('aria-current', 'true')
+        for width in (360, 1366):
+            admin.set_viewport_size({'width': width, 'height': 900})
+            assert admin.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            if screenshots:
+                admin.screenshot(path=str(Path(screenshots) / f'directory{width}.png'))
+        admin.locator('#acl-login').click()
+        admin.once('dialog', lambda dialog: dialog.accept())
+        # Close the dialog and refresh while the session termination is in flight.
+        # The older GET must not overwrite the successful termination.
+        waiting = []
+        admin.route('**/auth/admin/revoke', waiting.append, times=1)
+        admin.evaluate('''() => {
+            const read = Response.prototype.json;
+            Response.prototype.json = async function() {
+                const data = await read.call(this);
+                if (this.url.endsWith('/api/v2/access')) {
+                    Response.prototype.json = read;
+                    window.previousCount = data.logins.find(row => row.subject === 'branchviewer').active_sessions;
+                    await new Promise(resolve => { window.resumeRead = resolve; });
+                }
+                return data;
+            };
+        }''')
+        with admin.expect_request('**/auth/admin/revoke'):
+            admin.locator('#account-revoke-all').click()
+        admin.keyboard.press('Escape')
+        admin.locator('#acl-reload').click()
+        admin.wait_for_function('() => typeof window.resumeRead === "function"', timeout=5000)
+        assert admin.evaluate('window.previousCount') == 1
+        waiting.pop().continue_()
+        expect(admin.locator('#account-logout')).to_be_enabled()
+        admin.evaluate('window.resumeRead()')
+        expect(overview.locator('[data-state="LIVE"] strong')).to_have_text('0')
+        expect(admin.locator('[data-user="branchviewer"]')).to_have_attribute('aria-current', 'true')
+        viewer.locator('#refresh').click()
+        expect(viewer.locator('#login-submit')).to_be_enabled()
+        sign_in(viewer, 'branchviewer', updated)
+        expect(viewer.locator('#map button:enabled')).to_have_count(128)
         admin.locator('#acl-edit-user').click()
         admin.locator('#acl-enabled').uncheck()
         admin.locator('#acl-reason').fill('접근 종료')
         admin.on('dialog', lambda dialog: dialog.accept())
         admin.locator('#acl-save').click()
         expect(admin.locator('#acl-dialog')).to_have_count(0)
+        expect(overview.locator('[data-state="DISABLED"] strong')).to_have_text('1')
+        expect(admin.locator('#acl-login')).to_have_count(0)
         viewer.locator('#refresh').click()
         expect(viewer.locator('#login-submit')).to_be_enabled()
         expect(viewer.locator('#map')).to_have_count(0)
@@ -253,7 +329,7 @@ def main(screenshots=None):
         db.commit()
         with server(tls=tls) as base:
             exercise(base, secret, tls=True)
-    print('PASS: sign in → administrator provision → forced change → scoped viewer → revocation → sign out')
+    print('PASS: login status, filters, scoped viewer, session revocation, disable, IP approval and HTTPS logout')
 
 
 if __name__ == '__main__':

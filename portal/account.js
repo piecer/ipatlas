@@ -85,7 +85,7 @@ export function mountAccount(container, options) {
   dialog.onclose = () => { if (!dialog.open) clear(); };
 
   // A write holds the whole mount until settlement, even if the dialog closes.
-  async function mutate(owner, path, data, complete) {
+  async function mutate(owner, path, data, complete, changed) {
     if (busy || !mounted() || (owner === logout ? dialog.open : !current(owner))) return;
     if (path.startsWith('admin/') && !canManage(data.subject)) return dismiss();
     busy = controls.disabled = logout.disabled = true;
@@ -109,9 +109,10 @@ export function mountAccount(container, options) {
     }
     busy = controls.disabled = logout.disabled = false;
     if (current(owner)) complete();
+    changed?.();
   }
 
-  function credentials(subject) {
+  function credentials(subject, changed) {
     const form = el('form', {method: 'post'});
     function field(id, label, autocomplete = 'new-password') {
       const input = el('input', {id, type: 'password', autocomplete, required: true, disabled: true});
@@ -146,7 +147,7 @@ export function mountAccount(container, options) {
         return confirm.focus();
       }
       if (subject) {
-        mutate(form, 'admin/reset', {subject, password: next.value}, () => notice('임시 비밀번호를 설정했습니다.'));
+        mutate(form, 'admin/reset', {subject, password: next.value}, () => notice('임시 비밀번호를 설정했습니다.'), changed);
       } else {
         mutate(form, 'password', {current_password: old.value, new_password: next.value});
       }
@@ -226,7 +227,7 @@ export function mountAccount(container, options) {
     controls.append(menu, page);
   }
 
-  function show(subject) {
+  function show(subject, changed) {
     if (busy || !mounted()) return;
     clear();
     feedback.textContent = '';
@@ -237,16 +238,16 @@ export function mountAccount(container, options) {
     else {
       const revoke = button('account-revoke-all', '모든 세션 종료', () => {
         if (window.confirm(`${subject} 사용자의 모든 세션을 종료할까요?`)) {
-          mutate(revoke, 'admin/revoke', {subject}, () => notice('모든 세션을 종료했습니다.'));
+          mutate(revoke, 'admin/revoke', {subject}, () => notice('모든 세션을 종료했습니다.'), changed);
         }
       }, 'account-danger');
-      controls.append(credentials(subject), revoke);
+      controls.append(credentials(subject, changed), revoke);
     }
     if (!dialog.open) dialog.showModal();
     else close.focus();
   }
 
-  return function adminUser(subject) {
-    if (canManage(subject)) show(subject);
+  return function adminUser(subject, changed) {
+    if (canManage(subject)) show(subject, changed);
   };
 }

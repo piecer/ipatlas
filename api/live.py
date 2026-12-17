@@ -318,10 +318,15 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None):
                     info['pool_vrfs'] = permitted
             return JSONResponse(info)
 
+    def directory_response(db, data):
+        if accounts:
+            data['logins'] = access.login_status(db, data)
+        return JSONResponse(data)
+
     @app.get('/api/v2/access')
     def directory(request: Request):
         with authorized(request, 'manage_access') as (db, _):
-            return JSONResponse(access.catalog(db, request.state.write_enabled))
+            return directory_response(db, access.catalog(db, request.state.write_enabled))
 
     @app.post('/api/v2/access')
     def edit_directory(request: Request):
@@ -332,7 +337,7 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None):
                 from auth.accounts import invalidate
                 invalidate(db, payload, request.state.request_id, actor)
             request.state.revision = data['revision']
-            return JSONResponse(data)
+            return directory_response(db, data)
 
     def read(request, action, operation, *args):
         # A writer can commit while the REPEATABLE READ snapshot waits for
