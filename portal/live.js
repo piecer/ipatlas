@@ -2,6 +2,7 @@
 import {mountAccess} from './access.js';
 import {mountOperations} from './operations.js';
 import {mountPlanning} from './planning.js';
+import {renderFollowup} from './followup.js';
 import {aggregate} from './metrics.js';
 
 const $ = id => document.getElementById(id);
@@ -20,6 +21,8 @@ const labels = {
   422: '입력한 값과 범위를 확인하세요.', 429: '요청이 많습니다. 잠시 후 다시 시도하세요.',
   503: '서비스를 사용할 수 없습니다. 잠시 후 다시 시도하세요.',
   HISTORY_INCOMPLETE: '이력 불완전 · 해당 시점의 상태를 확인할 수 없습니다.',
+  FOLLOWUP_NOT_READY: '전환 시작 기록이 없습니다. 전환 후 새로고침하세요.',
+  ROLLUP_NOT_READY: '비교할 집계가 아직 준비되지 않았습니다.',
   POLICY_STALE: '다른 변경이 먼저 저장됐습니다. 최신 권한을 다시 불러오세요.',
   POLICY_LIMIT: '정책의 등록 한도에 도달했습니다.',
   GROUP_IN_USE: '하위 그룹·소속 사용자·직접 권한이 남아 있는 그룹은 삭제할 수 없습니다.',
@@ -36,6 +39,7 @@ const labels = {
 };
 const noFilter = {department_code: '', allocation: '', activity: ''};
 const mapView = {view: '', basis: '', range: ''};
+const handoverRange = {vrf: 'lab', cidr: '10.10.10.128/28', ip: ''};
 const initial = {vrf: 'core', cidr: '10.10.10.0/24', ip: '10.10.10.2', mode: 'allocation', as_of: '', group_by: '', ...noFilter, ...mapView};
 const state = {...initial};
 let session, actor = 'manager', rows = [];
@@ -149,6 +153,13 @@ function restore() {
     if (params.has(key)) state[key] = params.get(key);
   }
   if (!session.vrfs.includes(state.vrf)) state.vrf = session.vrfs.includes('core') ? 'core' : session.vrfs[0];
+  if (state.view === 'followup') {
+    const permitted = session.followup === true && state.vrf === 'lab';
+    Object.assign(state, initial, permitted ? {...handoverRange, view: 'followup'} :
+      {vrf: state.vrf, cidr: initialBlock(state.vrf, initial.cidr), ip: ''});
+    save();
+    return load();
+  }
   if (state.view === 'plan') {
     const {vrf, view, basis, range} = state;
     Object.assign(state, initial, {vrf, view, basis, range});
@@ -176,14 +187,16 @@ function restore() {
 
 function showControls() {
   $('vrf').value = state.vrf;
-  const plan = state.view === 'plan';
+  const plan = state.view === 'plan', followup = state.view === 'followup';
+  $('vrf').disabled = followup;
   $('show-plan').setAttribute('aria-pressed', String(plan));
-  $('show-map').setAttribute('aria-pressed', String(!plan));
-  document.querySelector('h1').textContent = plan ? '부서별 자원 계획' : '주소 탐색';
+  $('show-followup').setAttribute('aria-pressed', String(followup));
+  $('show-map').setAttribute('aria-pressed', String(!plan && !followup));
+  document.querySelector('h1').textContent = followup ? '전환 후 점검' : plan ? '부서별 자원 계획' : '주소 탐색';
   document.title = document.querySelector('h1').textContent + ' · IPAtlas';
   $('plan-scope').hidden = $('plan-basis').hidden = $('plan-time').hidden = !plan;
-  $('find').hidden = plan;
-  if (plan) {
+  $('find').hidden = plan || followup;
+  if (plan || followup) {
     $('up').hidden = $('filters').hidden = true;
     $('find').reset();
     $('filters').reset();
@@ -230,7 +243,7 @@ function cancel(channel) {
 
 function sameGrants(previous, current) {
   return Array.isArray(current.grants) &&
-    ['subject', 'actions', 'vrfs', 'write_enabled', 'groups', 'grants'].every(key =>
+    ['subject', 'actions', 'vrfs', 'write_enabled', 'groups', 'grants', 'followup'].every(key =>
       JSON.stringify(previous[key]) === JSON.stringify(current[key]));
 }
 
@@ -505,6 +518,9 @@ function render(data) {
 }
 
 function clearMap() {
+  cancel('followup');
+  $('followup').hidden = true;
+  $('followup').replaceChildren();
   unmountPlanning?.();
   unmountPlanning = null;
   clearOperations();
@@ -526,6 +542,26 @@ function load() {
   cancel('map');
   clearMap();
   showControls();
+  if (state.view === 'followup') {
+    clearBlocks();
+    const root = $('followup');
+    $('message').textContent = '전환 시점과 현재 원장을 대조하고 있습니다.';
+    return api('followup', 'followup', null, data => {
+      requireData(data.profile === (rehearsal ? 'rehearsal' : 'synthetic-history'));
+      const inspect = as_of => {
+        if (session?.followup !== true || state.view !== 'followup') return;
+        navigate({...initial, ...handoverRange, as_of});
+        $('query').focus();
+      };
+      renderFollowup(root, data, {node, stamp, inspect});
+      root.hidden = false;
+      $('message').textContent = '';
+    }, error => {
+      root.hidden = true;
+      root.replaceChildren();
+      $('message').textContent = `전환 후 점검을 표시하지 못했습니다. ${error}`;
+    });
+  }
   if (state.view === 'plan') {
     clearBlocks();
     unmountPlanning = mountPlanning({state, session, api, cancel, navigate, save, stamp, node, inside, validateRow,
@@ -562,6 +598,7 @@ function clearSession() {
   document.querySelector('h1').textContent = '주소 탐색';
   document.title = '주소 탐색 · IPAtlas';
   $('views').hidden = $('plan-scope').hidden = $('plan-basis').hidden = $('plan-time').hidden = true;
+  $('show-followup').hidden = true;
   $('plan-range').replaceChildren();
   $('find').hidden = false;
   document.querySelector('.toolbar').hidden = false;
@@ -618,6 +655,7 @@ function connect(reset = false) {
     }
     $('find').inert = false;
     $('views').hidden = false;
+    $('show-followup').hidden = data.followup !== true;
     $('review').hidden = !allowed('approve') && !allowed('request');
     $('vrf').replaceChildren(...data.vrfs.map(vrf => new Option(vrf, vrf)));
     $('vrf').disabled = false;
@@ -651,8 +689,11 @@ $('actor').onchange = () => switchUser($('actor').value);
 $('show-plan').onclick = () => {
   if (state.view !== 'plan') navigate({view: 'plan', basis: 'department', range: ''});
 };
+$('show-followup').onclick = () => {
+  if (session?.followup === true && state.view !== 'followup') navigate({...initial, ...handoverRange, view: 'followup'});
+};
 $('show-map').onclick = () => {
-  if (state.view !== 'plan') return;
+  if (!state.view) return;
   const cidr = initialBlock(state.vrf, state.cidr);
   navigate({...mapView, cidr, group_by: network(cidr).bits < 24 ? state.group_by || 'block' : ''});
 };

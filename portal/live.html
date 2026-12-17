@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/access.css">
   <link rel="stylesheet" href="/operations.css">
   <link rel="stylesheet" href="/planning.css">
+  <link rel="stylesheet" href="/followup.css">
   <script type="module" src="/live.js"></script>
 </head>
 <body>
@@ -26,6 +27,9 @@
         </button>
         <button id="show-plan" aria-pressed="false">
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 2v16h16M6 14V9m5 5V4m5 10V7"/></svg>부서별 자원 계획
+        </button>
+        <button id="show-followup" aria-pressed="false" hidden>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 3h12v15H4zM7 1v4m6-4v4M7 11l2 2 4-5"/></svg>전환 후 점검
         </button>
       </nav>
       <button id="review" hidden>요청 확인 · 승인</button>
@@ -99,6 +103,7 @@
       <button type="button" id="now" hidden>현재로 복귀</button>
     </form>
     <p role="status" id="message">접근 범위를 확인하고 있습니다.</p>
+    <section id="followup" hidden aria-label="전환 후 점검"></section>
     <section id="planning" hidden aria-label="부서별 자원 계획"></section>
     <template id="plan-template">
       <div id="plan-summary">

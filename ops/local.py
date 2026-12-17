@@ -153,6 +153,7 @@ def check(config, browser):
         python, '-m', 'unittest', 'discover', '-v')
     if browser:
         run(config, python, 'tests/portal_browser.py')
+        run(config, python, '-m', 'unittest', '-v', 'tests.followup_view')
         run(config, python, '-m', 'ops.browser_test')
         run(config, python, 'tests/access_console.py')
         run(config, python, 'tests/operations_console.py')
@@ -238,7 +239,8 @@ def main():
                 check(config, args.browser)
             elif args.mode == 'integrate':
                 run({**config, 'IPATLAS_MIXED_TEST': 'yes'}, sys.executable, '-m', 'unittest',
-                    'tests.test_synthetic', 'tests.test_dense_reads.ReadPlan', '-v')
+                    'tests.test_synthetic', 'tests.test_dense_reads.ReadPlan',
+                    'tests.test_followup_seed', 'tests.test_followup.FollowupHistory', '-v')
                 run(config, sys.executable, '-m', 'ops.exercise', *(['--browser'] if args.browser else []))
                 run({**config, 'IPATLAS_LIVE_TEST': 'yes'}, sys.executable, '-m', 'unittest',
                     'tests.test_s3_http', '-v')

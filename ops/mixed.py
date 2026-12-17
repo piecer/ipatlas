@@ -8,10 +8,11 @@ from collections import Counter
 from datetime import timedelta
 from pathlib import Path
 
-from benchmark.generate import chunks
 from auth.policy import seed_grants
+from benchmark.generate import chunks
 from connectors.ingest import ingest_file
 from importers.ledger import import_csv
+from ops import followup_seed
 from projections.worker import refresh
 
 VRFS = ('core', 'lab', 'edge', 'dr')
@@ -154,6 +155,7 @@ def populate(db):
     db.execute('ANALYZE ipam.observation_event, ipam.last_observation, ipam.coverage_interval, ipam.observation_scope')
     db.execute('CREATE TABLE ipam_demo.mixed (seeded_at timestamptz PRIMARY KEY)')
     db.execute('INSERT INTO ipam_demo.mixed VALUES (%s)', (now,))
+    followup_seed.install(db, now)
     return {'import': imported, 'feeds': feeds, 'seeded_at': now.isoformat()}
 
 

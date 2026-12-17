@@ -80,6 +80,8 @@ class PilotHTTP(unittest.TestCase):
         self.call('pilot/ticket?subject=soc', data={'nonce': token_hex(32)}, status=422)
         auth = self.sign_in()
         info = self.call('session', authorization=auth)
+        self.assertNotIn('followup', info)
+        self.call('followup', authorization=auth, status=403)
         report = self.call('pilot/status', authorization=auth)
         self.assertIsNone(report['comparison'])
         self.assertEqual(1, report['visible'])

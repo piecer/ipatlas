@@ -1,0 +1,91 @@
+#followup {
+  display: grid; gap: 15px; min-width: 0; word-break: keep-all; overflow-wrap: anywhere;
+  grid-template-columns: minmax(0, 1fr); font-variant-numeric: tabular-nums;
+}
+#followup .review-overview {
+  display: grid; gap: 14px 24px; grid-template-columns: 1fr auto auto; align-items: center;
+  background: var(--navy); border: 0; color: white; padding: 20px 22px 0;
+}
+#followup .review-overview > div:first-child p { color: #cce2f6; font-size: 13px; }
+#followup .review-overview h2, #followup .review-dates { display: flex; align-items: baseline; flex-wrap: wrap; gap: 1px 14px; }
+#followup .review-overview .mono { font-size: 16px; color: #84efda; }
+#followup h2 { font-size: 19px; letter-spacing: -.02em; margin: 3px 0; }
+#followup #followup-verdict { padding-left: 16px; border-left: 3px solid #ffc168; color: #ffe5b7; }
+#followup #followup-verdict strong { color: #ffcd82; font-size: 19px; }
+#followup #followup-inspect { min-height: 42px; white-space: normal; }
+#followup #followup-inspect:focus-visible { outline-color: #70ffe0; }
+#followup .review-return { grid-column: 1/-1; color: #ffe5b7; }
+#followup .review-publication {
+  grid-column: 1/-1; display: flex; align-items: center; flex-wrap: wrap; gap: 5px 16px;
+  background: white; color: var(--dim); font-size: 13px; padding: 11px 22px; margin: 0 -22px;
+  border: 1px solid var(--line); border-top: 0; border-radius: 0 0 12px 12px;
+}
+#followup .review-publication span { margin-right: auto; }
+#followup .review-alert { color: #9d3a0b; background: #fff0db; padding: 3px 8px; border-radius: 5px; }
+
+#followup .review-timeline { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+#followup [data-checkpoint] { border-top: 3px solid #b3c7da; padding: 15px; font-size: 13px; }
+#followup [data-checkpoint]:has([aria-pressed=true]) { border-top-color: var(--teal); }
+#followup [data-checkpoint]:has([aria-pressed=true]) h3 { color: var(--teal); }
+#followup .review-title, #followup .review-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: space-between; }
+#followup .review-title button { padding: 4px 8px; min-height: 32px; font-size: 13px; color: var(--blue); }
+#followup .review-title [aria-pressed=true] { color: #005f50; background: #ddf7f0; border-color: #9fd8cb; }
+#followup .review-title button:focus-visible { outline-offset: 1px; }
+#followup-history { color: var(--blue); }
+.toolbar:has(#vrf:disabled) .updated { width: auto; }
+#followup h3 { font-size: 16px; }
+#followup time { color: var(--dim); }
+#followup .review-pending { color: var(--dim); border: 1px dashed #8ca3b9; background: var(--pale); }
+#followup .review-pending p { font-weight: 650; margin-top: 16px; }
+#followup .review-line, #followup .review-note {
+  display: flex; flex-wrap: wrap; gap: 4px 9px; align-items: baseline; justify-content: space-between; margin-top: 6px;
+}
+#followup .review-assigned { margin: 12px 0 7px; color: var(--blue); font-weight: 650; }
+#followup .review-assigned strong { font-size: 21px; letter-spacing: -.025em; }
+#followup .review-strip { display: grid; grid-template-columns: repeat(16, 1fr); gap: 2px; }
+#followup .assigned { --review-tone: #3c82ed; }
+#followup .reserved { --review-tone: #efac4d; }
+#followup .blocked { --review-tone: #7587a1; }
+#followup .free { --review-tone: #52cbb4; }
+#followup .review-strip i, #followup .review-key span::before { background: var(--review-tone); border-radius: 2px; height: 11px; }
+#followup .review-key span::before { content: ''; display: inline-block; width: 8px; height: 8px; margin-right: 5px; }
+#followup .review-activity { margin-top: 13px; border-top: 1px solid var(--line); padding-top: 10px; }
+#followup .review-activity b { color: #984900; }
+#followup .review-activity b:last-child { color: #7041a2; }
+#followup .review-feedback { background: var(--pale); margin-top: 11px; padding: 8px; border-radius: 6px; justify-content: start; }
+#followup .review-note { color: var(--dim); font-size: 13px; justify-content: start; margin: 0; gap: 4px 14px; }
+#followup .review-note strong { color: #8a420b; }
+
+#followup .review-compare .review-line { margin: 0; align-items: center; }
+#followup .review-compare p { color: var(--dim); font-size: 13px; margin: 6px 0 14px; }
+#followup table { width: 100%; table-layout: fixed; border-spacing: 0; text-align: right; }
+#followup :is(th, td) { padding: 9px 7px; border-bottom: 1px solid var(--line); }
+#followup thead th { color: var(--dim); background: var(--pale); font-size: 13px; }
+#followup th:first-child { text-align: left; width: 17%; }
+#followup tbody tr:hover { background: #f1f6fa; }
+#followup :is([data-field=assigned], [data-field=delta]) { color: var(--blue); font-weight: 700; }
+#followup [data-field=assigned_quiet] { color: #984900; }
+#followup [data-field=assigned_unknown] { color: #7041a2; }
+@media (max-width: 1050px) {
+  #followup table { display: block; }
+  #followup thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  #followup tbody { display: grid; gap: 15px; grid-template-columns: repeat(auto-fit,minmax(min(100%, 350px), 1fr)); }
+  #followup tbody tr { display: grid; grid-template-columns: repeat(2,minmax(0, 1fr)); gap: 0 12px; align-content: start; }
+  #followup tbody th:first-child { grid-column: 1/-1; width: auto; background: var(--pale); border-radius: 6px; }
+  #followup td { display: flex; justify-content: space-between; gap: 4px; align-items: center; padding: 8px 2px; }
+  #followup td::before { content: attr(data-label); text-align: left; font-size: 13px; color: var(--dim); font-weight: 450; }
+}
+@media (max-width: 1199px) {
+  #followup .review-timeline { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 660px) {
+  #followup .review-timeline { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 1000px) {
+  #followup .review-overview { grid-template-columns: 1fr auto; }
+  #followup .review-overview > div:first-child { grid-column: 1/-1; }
+}
+@media (max-width: 600px) {
+  #followup .review-overview { grid-template-columns: minmax(0, 1fr); padding: 16px 16px 0; }
+  #followup .review-publication { margin: 0 -16px; padding: 12px 16px; }
+}

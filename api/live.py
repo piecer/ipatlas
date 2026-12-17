@@ -23,7 +23,7 @@ import workflow
 from auth import demo_subject
 from auth.policy import resolve
 
-from . import access, audits, exports, inventory, pilot as pilot_api
+from . import access, audits, exports, followup, inventory, pilot as pilot_api
 from .inputs import Cursors, Problem
 
 PORTAL = Path(__file__).resolve().parents[1] / 'portal'
@@ -129,6 +129,13 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None):
                 app.state.integrated, = db.execute("SELECT to_regclass('ipam_demo.mixed') IS NOT NULL").fetchone()
                 restricted, = db.execute("SELECT to_regclass('ipam_demo.read_pilot') IS NOT NULL").fetchone()
                 (app.state.cutover,), = db.execute("SELECT to_regclass('ipam_demo.cutover') IS NOT NULL").fetchall()
+                app.state.followup = None
+                if app.state.cutover:
+                    app.state.followup = 'rehearsal'
+                elif app.state.integrated and not pilot and db.execute("""SELECT
+                        to_regclass('ipam_demo.followup_case') IS NOT NULL AND
+                        to_regclass('ipam_demo.followup_feed') IS NOT NULL""").fetchone() == (True,):
+                    app.state.followup = 'synthetic-history'
                 if app.state.cutover and (pilot or shared_cursors is not None):
                     raise RuntimeError('The isolated handover requires its own application')
                 if restricted and not pilot:
@@ -217,7 +224,7 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None):
     @app.get('/{asset}')
     async def asset(asset: str):
         assets = ('live.js', 'live.css', 'access.js', 'access.css', 'operations.js', 'operations.css',
-                  'planning.js', 'planning.css', 'metrics.js', 'inspection.js')
+                  'planning.js', 'planning.css', 'metrics.js', 'inspection.js', 'followup.js', 'followup.css')
         if asset not in assets and not (pilot and asset == 'pilot.js'):
             raise Problem(404, 'NOT_FOUND')
         return FileResponse(PORTAL / asset)
@@ -264,7 +271,10 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None):
     @app.get('/api/v2/session')
     def session(request: Request):
         with authorized(request) as (_, actor):
-            return JSONResponse(access.session(actor, request.state.write_enabled, app.state.integrated, now()))
+            info = access.session(actor, request.state.write_enabled, app.state.integrated, now())
+            if app.state.followup and followup.eligible(actor):
+                info['followup'] = True
+            return JSONResponse(info)
 
     @app.get('/api/v2/access')
     def directory(request: Request):
@@ -300,6 +310,10 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None):
     @app.get('/api/v2/rollups')
     def rollups(request: Request):
         return read(request, 'read', inventory.rollups)
+
+    @app.get('/api/v2/followup')
+    def followup_report(request: Request):
+        return read(request, 'history', followup.report, app.state.followup)
 
     @app.get('/api/v2/audit')
     def address_audit(request: Request):
