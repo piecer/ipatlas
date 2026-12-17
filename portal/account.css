@@ -1,0 +1,46 @@
+/* Extends live.css; the modal lives outside the header and access console. */
+.account-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; min-width: 0; max-width: 100%; }
+.account-tools [role=status]:empty { display: none; }
+.account-tools [role=status] { flex-basis: 100%; color: #ffdcaa; overflow-wrap: anywhere; }
+#account-open, #account-logout { color: white; border-color: #53708b; background: #203e5b; font-size: 13px; }
+#account-open { max-width: min(48vw, 16rem); text-overflow: ellipsis; overflow: hidden; }
+#account-open::before { content: ''; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: #54dbc0; }
+#account-logout { background: transparent; color: #deedf8; }
+:is(#account-open, #account-logout):enabled:hover { background: #285276; border-color: #9ebacf; }
+.account-tools button:focus-visible { outline-color: #54dbc0; }
+
+#account-dialog {
+  border-top: 4px solid var(--teal); padding-top: 0; box-shadow: 0 18px 60px #0b1e3733;
+  word-break: keep-all; overflow-wrap: anywhere; overscroll-behavior: contain; scroll-padding-top: 76px;
+}
+#account-dialog > .head { position: sticky; top: 0; z-index: 1; background: white; padding: 15px 0 10px; margin: 0; }
+#account-title { font-size: 20px; letter-spacing: -.4px; }
+#account-identity { color: var(--dim); margin-bottom: 14px; }
+#account-dialog bdi { color: var(--ink); font-weight: 600; }
+#account-dialog button { white-space: normal; overflow-wrap: anywhere; }
+#account-dialog .switch { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-bottom: 14px; }
+#account-dialog .switch button { padding-inline: 4px; min-height: 34px; }
+#account-dialog .switch [aria-pressed=true] { color: #065647; }
+#account-dialog label { grid-template-columns: minmax(0, 1fr); color: var(--ink); }
+#account-dialog form p, #account-page > p { color: var(--dim); margin-bottom: 10px; }
+#account-policy { display: block; margin-top: -6px; }
+#account-dialog .primary, #account-revoke-all { width: 100%; min-height: 40px; }
+#account-revoke-all { margin-top: 12px; }
+#account-dialog .account-danger { color: #a32332; border-color: #efc1c8; }
+#account-dialog .account-danger:enabled:hover { border-color: #a32332; background: #fff4f5; }
+#account-status:not(:empty) { padding: 10px 12px; margin-bottom: 12px; color: #07564b; background: #dcf4ef; border-radius: 8px; }
+#account-status.account-error:not(:empty) { color: #923826; background: #fff1ea; }
+#account-dialog ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
+#account-dialog li { padding: 12px 14px; background: var(--pale); border-radius: 10px; }
+#account-dialog li .head { gap: 5px 8px; margin-bottom: 6px; }
+#account-dialog li code, #account-dialog .account-event time { color: var(--dim); font-size: 13px; }
+#account-dialog .account-event span { font-size: 13px; font-weight: 600; padding: 2px 7px; border-radius: 5px; }
+#account-dialog .account-ok { color: #07564b; background: #dcf4ef; }
+#account-dialog .account-warn { color: #854319; background: #ffebcf; }
+@media (max-width: 480px) {
+  #account-dialog li { padding: 10px; }
+  #account-dialog dl { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  #account-dialog dd { text-align: left; margin-bottom: 5px; }
+  #account-dialog .account-event time { width: 100%; }
+  #account-dialog input { font-size: 16px; }
+}

@@ -1,4 +1,4 @@
-// Local synthetic demo only. The API, not the controls, enforces access.
+// The server selects the authentication profile and enforces directory permissions.
 import {mountAccess} from './access.js';
 import {mountOperations} from './operations.js';
 import {mountPlanning} from './planning.js';
@@ -51,8 +51,10 @@ const state = {...initial};
 let session, actor = 'manager', rows = [];
 const pilotMode = document.body.dataset.pilot === 'core';
 const rehearsal = document.body.dataset.rehearsal === 'lab';
-let pilot;
-const credentials = () => pilotMode ? pilot.headers() : {Authorization: 'Bearer demo-' + actor};
+const accountMode = document.body.dataset.accounts === 'true';
+let pilot, identity;
+const credentials = () => accountMode ? identity.headers() :
+  pilotMode ? pilot.headers() : {Authorization: 'Bearer demo-' + actor};
 let unmountAccess, reconnectAfterPublish = false;
 let unmountOperations, refreshingExports, jobs = {};
 let unmountPlanning, unmountDashboard, unmountPools;
@@ -270,6 +272,7 @@ async function samePermissions(owner, rev, previous) {
   try {
     const reply = await fetch('/api/v2/session', {headers: credentials(),
       signal: owner.signal, cache: 'no-store', redirect: 'error'});
+    if (identity?.refused(reply.status)) return false;
     if (!reply.ok) return false;
     const current = await reply.json();
     return String(current.revision) === rev && sameGrants(previous, current);
@@ -300,6 +303,7 @@ async function api(channel, path, params, done, onError, payload, key) {
     const response = await fetch(url, options);
     const body = await response.json();
     if (channels.get(channel) !== owner) return;
+    if (identity?.refused(response.status, body.code)) return;
     const rev = response.headers.get('X-Access-Revision');
     if (pilotMode && response.status === 401) {
       pilot.end('세션이 만료되었거나 접근이 중단됐습니다. 다시 연결하세요.');
@@ -339,6 +343,9 @@ async function download(jobId, signal) {
   const response = await fetch(`/api/v2/exports/${jobId}/download`, {method: 'POST', body: '{}', headers,
     cache: 'no-store', redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(20000)])});
   requireData(!signal.aborted && session === owner);
+  if (identity && !response.ok && identity.refused(response.status, (await response.clone().json()).code)) {
+    throw new Error('세션 변경');
+  }
   const rev = response.headers.get('X-Access-Revision');
   if (response.status === 401 || (rev && rev !== String(owner.revision))) {
     connect(true);
@@ -636,6 +643,7 @@ function load() {
 
 function clearSession() {
   pilot?.empty();
+  identity?.setWritable(false);
   jobs = {};
   lastId = '';
   unmountAccess?.();
@@ -691,13 +699,14 @@ function connect(reset = false) {
     if (previous && previous.revision === data.revision && sameGrants(previous, data)) jobs = refreshingExports.jobs;
     refreshingExports = null;
     session = data;
+    const manageAccount = identity?.setWritable(data.write_enabled);
     if (allowed('manage_access')) {
       document.querySelector('h1').textContent = '권한 관리';
       document.querySelector('.toolbar').hidden = true;
       $('message').textContent = '';
       $('access').textContent = data.write_enabled ? '정책 편집' : '읽기 전용';
       $('access-console').hidden = false;
-      unmountAccess = mountAccess($('access-console'), api, switchUser);
+      unmountAccess = mountAccess($('access-console'), api, accountMode ? null : switchUser, manageAccount);
       return;
     }
     myAccess();
@@ -726,7 +735,7 @@ function connect(reset = false) {
 }
 
 function switchUser(subject) {
-  if (pilotMode || publishing || !/^[a-z][a-z0-9_-]{0,31}$/.test(subject)) return;
+  if (accountMode || pilotMode || publishing || !/^[a-z][a-z0-9_-]{0,31}$/.test(subject)) return;
   actor = subject;
   $('actor').querySelector('[data-custom]')?.remove();
   if (![...$('actor').options].some(opt => opt.value === actor)) {
@@ -737,8 +746,10 @@ function switchUser(subject) {
   $('actor').value = actor;
   connect(true);
 }
-$('actor').value = actor;
-$('actor').onchange = () => switchUser($('actor').value);
+if (!accountMode) {
+  $('actor').value = actor;
+  $('actor').onchange = () => switchUser($('actor').value);
+}
 $('show-pools').onclick = () => {
   if (session?.pool_vrfs?.includes(state.vrf) && state.view !== 'pools') {
     navigate({...initial, view: 'pools', vrf: state.vrf, ip: ''});
@@ -1209,8 +1220,9 @@ async function publish(approve) {
     if (applied) load();
   } finally {
     publishing = false;
-    $('lookup').disabled = $('change-id').disabled = $('close').disabled = false;
-    if (reconnectAfterPublish) {
+    // Account expiry retires the document before this request settles.
+    if (session) $('lookup').disabled = $('change-id').disabled = $('close').disabled = false;
+    if (session && reconnectAfterPublish) {
       reconnectAfterPublish = false;
       connect(true);
       $('search-error').textContent = '권한이 변경되어 화면을 갱신했습니다. 변경 내역을 다시 확인하세요.';
@@ -1220,7 +1232,17 @@ async function publish(approve) {
 $('submit-change').onclick = () => publish(false);
 $('approve').onclick = () => publish(true);
 $('refresh').onclick = () => connect();
-if (pilotMode) {
+if (accountMode) {
+  $('refresh').disabled = true;
+  import('./identity.js').then(({identify}) => identify(clearSession)).then(current => {
+    identity = current;
+    actor = current.subject;
+    $('refresh').disabled = false;
+    connect();
+  }).catch(() => {
+    if ($('message')) $('message').textContent = '계정을 확인하지 못했습니다. 페이지를 다시 열어 주세요.';
+  });
+} else if (pilotMode) {
   $('actor').disabled = true;
   document.querySelector('.toolbar').hidden = true;
   import('./pilot.js').then(({startPilot}) => {

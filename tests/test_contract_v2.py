@@ -28,7 +28,9 @@ ID = "19bf7aca-88aa-4825-b06e-b7f0a90c5454"
 class ContractTest(unittest.TestCase):
     def test_authenticated_session(self):
         self.assertTrue(SPEC["openapi"].startswith("3.1."))
-        self.assertEqual(SPEC["security"], [{"bearerAuth": []}])
+        self.assertEqual(SPEC["security"], [{"bearerAuth": []}, {"sessionCookie": []}])
+        self.assertEqual(SPEC['components']['securitySchemes']['sessionCookie'],
+                         {'type': 'apiKey', 'in': 'cookie', 'name': '__Host-ipatlas'})
         bearer = SPEC["components"]["securitySchemes"]["bearerAuth"]
         self.assertEqual((bearer["type"], bearer["scheme"]), ("http", "bearer"))
 

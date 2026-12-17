@@ -1,0 +1,394 @@
+"""Offline Chromium tests of the account module with deferred parent callbacks."""
+import os
+import unittest
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+PORTAL = Path(__file__).resolve().parents[1] / 'portal'
+NOW = '2026-12-17T16:00:00.000000Z'
+OK = {'ok': True, 'as_of': NOW}
+CURRENT = '0bfcff44-0000-4000-9000-000000000001'
+OTHER = '0bfcff45-0000-4000-9000-000000000002'
+SESSIONS = {'as_of': NOW, 'sessions': [
+    {'session_id': sid, 'current': sid == CURRENT, 'issued_at': '2026-12-17T12:00:00Z',
+     'last_seen': NOW, 'idle_at': '2026-12-17T17:00:00Z', 'expires_at': '2026-12-18T09:00:00Z'}
+    for sid in (CURRENT, OTHER)
+]}
+ACTIVITY = {'as_of': NOW, 'events': [
+    {'at': NOW, 'actor': '<b>operator</b>' if i else None, 'target': 'target' if i else None,
+     'action': action, 'outcome': ('success', 'denied', 'limited')[i % 3],
+     'request_id': f'dd5a5c86-6332-45b0-b9d2-{i:012d}'}
+    for i, action in enumerate(['login', 'logout', 'password', 'reset', 'revoke', 'revoke_all', 'bootstrap',
+                                'access', 'denied', 'constructor'])
+]}
+
+
+class AccountView(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        pw = sync_playwright().start()
+        cls.addClassCleanup(pw.stop)
+        cls.browser = pw.chromium.launch(executable_path=os.getenv('IPATLAS_CHROMIUM'))
+        cls.addClassCleanup(cls.browser.close)
+
+    def mount(self, admin=False, writes=False, name='관제 <b>담당자</b>', ready=True):
+        p = self.browser.new_page(offline=True, service_workers='block', viewport={'width': 1280, 'height': 800})
+        self.addCleanup(p.close)
+        p.set_default_timeout(2000)
+        unexpected = []
+        self.addCleanup(self.assertEqual, unexpected, [])
+        p.on('pageerror', lambda error: unexpected.append(error.name))
+        p.on('request', lambda req: unexpected.append(req.method) if not req.url.startswith('blob:') else None)
+        p.on('console', lambda msg: unexpected.append(msg.type) if msg.type in ('log', 'error', 'warning') else None)
+        p.set_content('''<!doctype html><html lang="ko"><header><div class="bar wrap">
+            <div class="account"><span>접근 권한</span><div id="mount"></div></div></div></header>
+            <button id="manage">사용자 관리</button></html>''')
+        for css in ['live.css', 'account.css']:
+            p.add_style_tag(path=PORTAL / css)
+        module = PORTAL / 'account.js'
+        p.evaluate('''async ({source, me, writes, ready}) => {
+            const url = URL.createObjectURL(new Blob([source], {type: 'text/javascript'}));
+            const {mountAccount} = await import(url);
+            URL.revokeObjectURL(url);
+            window.calls = [];
+            window.pending = [];
+            window.ended = 0;
+            // Record only non-secret arguments and checks against synthetic input.
+            const request = (...args) => new Promise((resolve, reject) => {
+                const [path, data] = args;
+                const {password, current_password, new_password, ...rest} = data || {};
+                calls.push([path, args.length, rest, Object.keys(data || {}).sort(),
+                    current_password === 'x'.repeat(12), (new_password ?? password) === window.expected]);
+                pending.push({resolve, reject});
+            });
+            window.principal = me;
+            window.adminUser = mountAccount(document.querySelector('#mount'), {
+                me, writes, request: ready ? request : undefined, end: () => ++ended,
+            });
+            document.querySelector('#manage').onclick = () => adminUser('target');
+        }''', {'source': module.read_text(encoding='utf-8'), 'writes': writes, 'ready': ready,
+               'me': {'subject': 'operator', 'name': name, 'admin': admin, 'must_change': False,
+                      'as_of': NOW, 'expires_at': '2026-12-18T09:00:00Z', 'idle_at': '2026-12-17T17:00:00Z'}})
+        self.assertEqual(p.evaluate('typeof adminUser'), 'function')
+        self.p = p
+        self.dialog = p.locator('#account-dialog')
+        return p
+
+    def settle(self, result=OK, *, error=False, index=-1):
+        self.p.evaluate('([i, method, value]) => pending.at(i)[method](value)',
+                        [index, 'reject' if error else 'resolve', result])
+
+    def fill_password(self, value, confirmation=None):
+        self.p.evaluate('value => { window.expected = value; }', value)
+        fields = self.dialog.locator('input[type=password]')
+        if fields.count() == 3:
+            fields.first.fill('x' * 12)
+        fields.nth(-2).fill(value)
+        fields.last.fill(value if confirmation is None else confirmation)
+        return fields
+
+    def test_self_password_with_read_only_admin_operations(self):
+        p = self.mount()
+        self.assertEqual(p.locator('#account-open').inner_text(), '관제 <b>담당자</b>')
+        self.assertEqual(p.locator('#account-open b').count(), 0)
+        self.assertTrue(p.locator('#account-logout').is_visible())
+        p.locator('#account-open').click()
+        self.assertEqual(p.get_by_role('dialog', name='내 계정').count(), 1)
+        self.assertTrue(p.locator('body > dialog:modal').is_visible())
+        self.assertEqual(self.dialog.locator('form').get_attribute('method'), 'post')
+        self.assertTrue(p.get_by_label('현재 비밀번호', exact=True).is_visible())
+        fields = self.fill_password(' ' + '가' * 10 + ' ')
+        fields.last.press('Enter')
+        self.assertEqual(p.evaluate('calls'), [['password', 2, {}, ['current_password', 'new_password'], True, True]])
+        self.assertTrue(fields.first.is_disabled())
+        p.evaluate('document.querySelector("form").requestSubmit()')
+        self.assertEqual(p.evaluate('calls.length'), 1)
+        self.assertEqual(p.evaluate('ended'), 0)
+        self.settle()
+        self.assertEqual(p.evaluate('ended'), 1)
+        self.assertFalse(self.dialog.is_visible())
+        self.assertEqual(p.url, 'about:blank')
+
+    def test_password_policy_and_failure_cleanup(self):
+        p = self.mount(admin=True)
+        p.locator('#account-open').click()
+        submit = self.dialog.get_by_role('button', name='비밀번호 변경', exact=True)
+        for value, confirmation, message in [
+            ('🧪' * 11, None, '12'), ('가' * 129, None, '128'), ('　' * 12, None, '공백'),
+            ('x' * 12, None, '현재'), ('가' * 12, '나' * 12, '일치'),
+        ]:
+            self.fill_password(value, confirmation)
+            submit.click()
+            self.assertEqual(p.evaluate('calls.length'), 0)
+            self.assertIn(message, self.dialog.get_by_role('status').inner_text())
+        for code, message in [('WRONG_PASSWORD', '현재 비밀번호'), ('PASSWORD_POLICY', '비밀번호 정책')]:
+            fields = self.fill_password('🧪' * 128)
+            submit.click()
+            self.assertTrue(submit.is_disabled())
+            self.settle({'code': code, 'message': 'DO-NOT-ECHO'}, error=True)
+            self.assertIn(message, self.dialog.get_by_role('status').inner_text())
+            self.assertNotIn('DO-NOT-ECHO', self.dialog.inner_text())
+            self.assertTrue(fields.evaluate_all('inputs => inputs.every(input => !input.value)'))
+            self.assertTrue(p.evaluate('calls.at(-1).at(-1)'))
+        self.assertEqual(p.evaluate('[calls.length, ended]'), [2, 0])
+        self.fill_password('가' * 12)
+        p.evaluate('window.previous = [...document.querySelectorAll("input")]')
+        p.keyboard.press('Escape')
+        self.assertTrue(p.evaluate('previous.every(input => !input.value)'))
+        self.assertEqual(p.evaluate('document.activeElement.id'), 'account-open')
+
+    def test_logout_single_flight_and_failure(self):
+        p = self.mount()
+        logout = p.locator('#account-logout')
+        logout.click()
+        self.assertTrue(logout.is_disabled())
+        self.assertEqual(p.evaluate('calls[0].slice(0, 4)'), ['logout', 2, {}, []])
+        self.settle({'status': 503, 'message': 'DO-NOT-ECHO'}, error=True)
+        self.assertIn('잠시', p.get_by_role('status').inner_text())
+        self.assertNotIn('DO-NOT-ECHO', p.locator('body').inner_text())
+        self.assertEqual(p.evaluate('[calls.length, ended]'), [1, 0])
+        logout.click()
+        self.settle()
+        self.assertEqual(p.evaluate('[calls.length, ended]'), [2, 1])
+
+    def test_admin_requires_permission_and_other_target(self):
+        for admin, writes in [(False, True), (True, False), (True, True)]:
+            p = self.mount(admin, writes)
+            for subject in (['operator', '', None, ' operator '] if admin and writes else ['target']):
+                p.evaluate('subject => adminUser(subject)', subject)
+                self.assertFalse(self.dialog.is_visible())
+                self.assertEqual(p.locator('#account-reset-password').count(), 0)
+            self.assertEqual(p.evaluate('calls.length'), 0)
+
+    def test_no_credentials_without_parent_handler(self):
+        p = self.mount(True, True, ready=False)
+        self.assertTrue(p.locator('#account-open').is_disabled())
+        self.assertTrue(p.locator('#account-logout').is_disabled())
+        p.locator('#manage').click()
+        self.assertFalse(self.dialog.is_visible())
+        self.assertEqual(p.locator('input').count(), 0)
+
+    def test_permission_lost_before_admin_submission(self):
+        p = self.mount(True, True)
+        p.locator('#manage').click()
+        self.fill_password('임' * 12)
+        p.evaluate('principal.admin = false')
+        p.locator('#account-reset-submit').click()
+        self.assertEqual(p.evaluate('calls.length'), 0)
+        self.assertFalse(self.dialog.is_visible())
+
+    def test_reset_scoped_to_active_target(self):
+        p = self.mount(True, True)
+        p.locator('#manage').click()
+        self.assertIn('target', self.dialog.inner_text())
+        self.assertIn('첫 로그인', self.dialog.inner_text())
+        self.assertEqual(self.dialog.locator('form').get_attribute('method'), 'post')
+        self.assertTrue(p.locator('#account-reset-password').is_visible())
+        self.assertTrue(p.locator('#account-reset-confirm').is_visible())
+        self.fill_password('임' * 12)
+        p.evaluate('''() => {
+            window.oldForm = document.querySelector('form');
+            adminUser('other');
+        }''')
+        self.assertTrue(p.evaluate('[...oldForm.elements].every(item => !item.value)'))
+        # Chromium aborts requestSubmit on a detached form before reaching the handler.
+        self.assertFalse(p.evaluate('''() => {
+            for (const field of oldForm.querySelectorAll('input')) field.value = '가'.repeat(12);
+            return oldForm.dispatchEvent(new SubmitEvent('submit', {cancelable: true}));
+        }'''))
+        self.assertEqual(p.evaluate('calls.length'), 0)
+        self.assertEqual(p.locator('#account-reset-password').input_value(), '')
+        submit = p.locator('#account-reset-submit')
+        self.fill_password('짧음')
+        submit.click()
+        self.fill_password('임' * 12, '시' * 12)
+        submit.click()
+        self.assertEqual(p.evaluate('calls.length'), 0)
+        fields = self.fill_password(' ' + '임' * 11)
+        submit.click()
+        self.assertTrue(submit.is_disabled())
+        self.assertTrue(self.dialog.get_by_role('button', name='모든 세션 종료').is_disabled())
+        p.evaluate('''() => { document.querySelector('form').requestSubmit(); adminUser('third'); }''')
+        self.assertEqual(p.evaluate('calls'), [['admin/reset', 2, {'subject': 'other'}, ['password', 'subject'], False, True]])
+        self.settle()
+        self.assertTrue(fields.evaluate_all('inputs => inputs.length === 2 && inputs.every(i => !i.value)'))
+        self.assertIn('설정했습니다', self.dialog.get_by_role('status').inner_text())
+        self.assertEqual(p.evaluate('ended'), 0)
+        self.dialog.get_by_role('button', name='닫기').click()
+        self.assertEqual(p.evaluate('document.activeElement.id'), 'manage')
+
+    def test_admin_revoke_confirm_and_no_retry(self):
+        p = self.mount(True, True)
+        p.locator('#manage').click()
+        revoke = self.dialog.get_by_role('button', name='모든 세션 종료', exact=True)
+        self.assertTrue(revoke.is_visible())
+        p.once('dialog', lambda prompt: prompt.dismiss())
+        revoke.click()
+        self.assertEqual(p.evaluate('calls.length'), 0)
+        for status, text in [(403, '권한'), (404, '찾을 수'), (409, '상태'), (429, '요청'), (503, '잠시')]:
+            p.once('dialog', lambda prompt: prompt.accept())
+            revoke.click()
+            self.assertTrue(revoke.is_disabled())
+            self.settle({'status': status, 'message': 'DO-NOT-ECHO'}, error=True)
+            self.assertIn(text, self.dialog.get_by_role('status').inner_text())
+            self.assertNotIn('DO-NOT-ECHO', self.dialog.inner_text())
+        self.assertEqual(p.evaluate('calls.map(call => call.slice(0, 4))'),
+                         [['admin/revoke', 2, {'subject': 'target'}, ['subject']]] * 5)
+        p.once('dialog', lambda prompt: prompt.accept())
+        revoke.click()
+        self.dialog.get_by_role('button', name='닫기').click()
+        self.settle()
+        self.assertFalse(self.dialog.is_visible())
+        self.assertEqual(p.evaluate('[calls.length, ended]'), [6, 0])
+        p.evaluate('adminUser("other")')
+        self.assertEqual(self.dialog.get_by_role('status').inner_text(), '')
+
+    def view(self, label):
+        button = self.dialog.get_by_role('button', name=label, exact=True)
+        self.assertTrue(button.is_visible(), label)
+        button.click()
+
+    def test_session_expiry_revoke_and_end(self):
+        p = self.mount()
+        p.locator('#account-open').click()
+        self.view('활성 세션')
+        self.assertEqual(p.evaluate('calls[0].slice(0, 2)'), ['sessions', 1])
+        self.assertIn('불러오는 중', self.dialog.inner_text())
+        self.settle(SESSIONS)
+        current = self.dialog.get_by_role('listitem').filter(has_text='현재 세션')
+        for value in ['로그인', '마지막 활동', '비활동 만료', '최대 만료', '2026-12-17 21:00:00',
+                      '2026-12-18 01:00:00', '2026-12-18 02:00:00', '2026-12-18 18:00:00', 'KST']:
+            self.assertIn(value, current.inner_text())
+        other = self.dialog.get_by_role('listitem').filter(has_text='다른 세션').get_by_role('button')
+        p.once('dialog', lambda prompt: prompt.dismiss())
+        other.click()
+        self.assertEqual(p.evaluate('calls.length'), 1)
+        p.once('dialog', lambda prompt: prompt.accept())
+        other.click()
+        self.assertTrue(other.is_disabled())
+        self.assertEqual(p.evaluate('calls[1].slice(0, 3)'), ['revoke', 2, {'session_id': OTHER}])
+        self.settle()
+        self.assertEqual(p.evaluate('calls[2].slice(0, 2)'), ['sessions', 1])
+        self.assertEqual(p.evaluate('ended'), 0)
+        self.settle({'status': 503}, error=True)
+        self.assertIn('종료했습니다', self.dialog.inner_text())
+        self.assertIn('잠시', self.dialog.inner_text())
+        self.assertFalse(other.is_visible())
+        self.view('새로고침')
+        self.settle({'as_of': NOW, 'sessions': SESSIONS['sessions'][:1]})
+        p.once('dialog', lambda prompt: prompt.accept())
+        current.get_by_role('button').click()
+        self.assertEqual(p.evaluate('calls.at(-1).slice(0, 3)'), ['revoke', 2, {'session_id': CURRENT}])
+        p.keyboard.press('Escape')
+        self.settle()
+        self.assertEqual(p.evaluate('[calls.length, ended]'), [5, 1])
+
+    def test_session_read_ownership_across_reopen_and_switch(self):
+        p = self.mount(True, True)
+        p.locator('#account-open').click()
+        fields = self.fill_password('임' * 12)
+        fields.first.evaluate('el => { window.retired = el; }')
+        self.view('활성 세션')
+        self.assertFalse(p.evaluate('Boolean(retired.value)'))
+        self.view('비밀번호')
+        self.view('활성 세션')
+        self.settle({'as_of': NOW, 'sessions': []})
+        self.settle(SESSIONS, index=0)
+        self.assertIn('활성 세션이 없습니다', self.dialog.inner_text())
+        self.assertEqual(self.dialog.get_by_role('listitem').count(), 0)
+        self.view('새로고침')
+        p.keyboard.press('Escape')
+        p.locator('#manage').click()
+        self.settle({'status': 503}, error=True)
+        self.assertEqual(self.dialog.get_by_role('status').inner_text(), '')
+        self.assertTrue(p.locator('#account-reset-submit').is_enabled())
+
+    def test_activity_scope_and_safe_rows(self):
+        for admin, label, scope in [(False, '내 활동', '내 활동'), (True, '감사 기록', '전체 사용자')]:
+            p = self.mount(admin=admin)
+            p.locator('#account-open').click()
+            self.view(label)
+            self.assertEqual(p.evaluate('calls[0].slice(0, 2)'), ['activity', 1])
+            self.settle(ACTIVITY)
+            text = self.dialog.inner_text()
+            for value in [scope, '최근 50건', '로그인', '로그아웃', '비밀번호 변경', '비밀번호 재설정',
+                          '세션 종료', '모든 세션 종료', '초기 관리자', '접근 권한', '접근 거부', '기타',
+                          '성공', '거부', '제한', '<b>operator</b>', 'target', '2026-12-18 01:00:00 KST']:
+                self.assertIn(value, text)
+            self.assertEqual(self.dialog.locator('b').count(), 0)
+            rows = self.dialog.get_by_role('listitem').all_inner_texts()
+            self.assertEqual(len(rows), len(ACTIVITY['events']))
+            for event, row in zip(ACTIVITY['events'], rows):
+                self.assertIn(event['request_id'], row)
+            self.view('새로고침')
+            self.settle({'as_of': NOW, 'events': []})
+            self.assertIn('기록이 없습니다', self.dialog.inner_text())
+            self.assertEqual(self.dialog.get_by_role('listitem').count(), 0)
+
+    def test_narrow_dialog_reflow_and_keyboard(self):
+        p = self.mount(True, True, name='X' * 64)
+        p.set_viewport_size({'width': 320, 'height': 540})
+        self.assertTrue(p.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+        p.keyboard.press('Tab')
+        p.keyboard.press('Enter')
+        self.assertTrue(self.dialog.is_visible())
+        self.assertIn('dialog "내 계정"', self.dialog.aria_snapshot())
+        self.assertEqual(p.evaluate('document.activeElement.id'), 'account-close')
+
+        def check_geometry():
+            self.assertTrue(self.dialog.evaluate('''el => {
+                const box = el.getBoundingClientRect();
+                const controls = el.querySelectorAll('input,button,li,dd');
+                return box.left >= 0 && box.right <= innerWidth && box.height <= innerHeight &&
+                    el.scrollWidth <= el.clientWidth && [...controls].every(item => {
+                        const rect = item.getBoundingClientRect();
+                        return rect.left >= box.left && rect.right <= box.right && rect.width > 0;
+                    });
+            }'''))
+
+        check_geometry()
+        self.view('활성 세션')
+        self.settle(SESSIONS)
+        check_geometry()
+        self.view('감사 기록')
+        event = {**ACTIVITY['events'][0], 'actor': 'a' * 64, 'target': 'b' * 64}
+        self.settle({'as_of': NOW, 'events': [event] * 50})
+        self.assertEqual(self.dialog.get_by_role('listitem').count(), 50)
+        self.dialog.get_by_role('listitem').last.scroll_into_view_if_needed()
+        check_geometry()
+        self.assertGreaterEqual(p.locator('#account-close').bounding_box()['y'], 0)
+        self.view('닫기')
+        self.assertEqual(p.evaluate('document.activeElement.id'), 'account-open')
+        p.evaluate('adminUser("a".repeat(32))')
+        check_geometry()
+        self.fill_password('임' * 12)
+        p.locator('#account-reset-confirm').press('Enter')
+        self.settle({'code': 'PASSWORD_POLICY'}, error=True)
+        check_geometry()
+        self.assertEqual(p.evaluate('calls.at(-1)[0]'), 'admin/reset')
+
+    def test_feedback_visible_below_header_after_small_screen_submit(self):
+        p = self.mount(True, True)
+        p.set_viewport_size({'width': 320, 'height': 450})
+        p.locator('#manage').click()
+        self.fill_password('임' * 12)
+        p.locator('#account-reset-submit').click()
+        self.settle({'status': 409}, error=True)
+        status = self.dialog.get_by_role('status').bounding_box()
+        close = self.dialog.get_by_role('button', name='닫기').bounding_box()
+        self.assertGreater(status['y'], close['y'] + close['height'])
+        self.assertLess(status['y'] + status['height'], 450)
+
+    def test_account_header_purpose_and_hover(self):
+        p = self.mount()
+        button = p.locator('#account-open')
+        bg = 'el => getComputedStyle(el).backgroundColor'
+        original = button.evaluate(bg)
+        button.hover()
+        self.assertNotEqual(button.evaluate(bg), original)
+        self.assertIn('내 계정', button.aria_snapshot())
+
+
+if __name__ == '__main__':
+    unittest.main()
