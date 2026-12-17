@@ -1,0 +1,244 @@
+"""Administrator pool lifecycle using the real approval endpoints in a private database."""
+import os
+import unittest
+from contextlib import contextmanager
+from uuid import uuid4
+
+from tests.test_live_read import Client
+
+AREA = '10.10.0.0/16'
+
+
+@contextmanager
+def sandbox():
+    import psycopg
+
+    from ops import local, recovery
+    from ops.seed import seed
+    from projections.worker import refresh
+
+    with local.private_engine(), local.private_postgres() as config:
+        recovery._private_container(config)
+        local.install(config)
+        os.environ.update(config)
+        with psycopg.connect() as db:
+            seed(db)
+            (now,), = db.execute('SELECT clock_timestamp()').fetchall()
+            refresh(db, now)
+        yield config
+
+
+@unittest.skipUnless(os.getenv('IPATLAS_TEST_DOCKER') == 'yes', 'requires private Docker')
+class Pools(Client):
+    @classmethod
+    def setUpClass(cls):
+        from ops.http_test import serve
+        cls.config = cls.enterClassContext(sandbox())
+        cls.url = cls.enterClassContext(serve(writes=True))
+
+    def report(self, vrf='core', **kwargs):
+        return self.call('pools', {'vrf': vrf, **kwargs})
+
+    def body(self, action, cidr, vrf='core', **kwargs):
+        return {'vrf': vrf, 'action': 'POOL_' + action, 'cidr': cidr,
+                'policy_version': self.report(vrf)['policy_version'], 'ticket': 'IP-500',
+                'reason': '신규 서비스', **kwargs}
+
+    def submit(self, body, key=None, status=202):
+        return self.call('changes', headers={'Idempotency-Key': key or str(uuid4())}, body=body, status=status)
+
+    def approve(self, pending, role='approver', status=200):
+        return self.call('changes/' + pending['change_id'] + '/approve', role=role, status=status,
+                         route='changes/{id}/approve', body={'diff_hash': pending['diff_hash']})
+
+    def apply(self, body):
+        preview = self.call('changes/preview', body=body)
+        key = str(uuid4())
+        pending = self.submit(body, key)
+        self.assertEqual(preview['diff_hash'], pending['diff_hash'])
+        self.assertEqual(pending, self.submit(body, key))
+        review = self.call('changes/' + pending['change_id'], role='approver', route='changes/{id}')
+        self.assertEqual(review['status'], 'PENDING')
+        self.approve(pending, 'manager', 403)
+        applied = self.approve(pending)
+        self.assertEqual(applied['status'], 'APPLIED')
+        self.assertEqual(applied, self.approve(pending))
+        self.assertEqual(applied, self.submit(body, key))
+        return applied
+
+    def test_read_and_validation(self):
+        self.assertEqual(['core', 'lab'], self.call('session')['pool_vrfs'])
+        self.assertNotIn('pool_vrfs', self.call('session', role='soc'))
+        for role, vrf in [('security', 'core'), ('viewer', 'lab'), ('soc', 'core'), ('access', 'core')]:
+            self.call('pools', {'vrf': vrf}, role=role, status=(403, 404))
+        for extra in [{'demand': '0'}, {'demand': '65535'}, {'after': 'x'}, {'group_by': 'department'}]:
+            self.call('pools', {'vrf': 'core', **extra}, status=422)
+        self.call('pools', {'vrf': 'other'}, status=404)
+        body = self.body('REGISTER', '10.10.64.0/18', name='등록')
+        for change in [{'cidr': '10.10.0.0/15'}, {'cidr': '10.10.64.1/18'}, {'cidr': '::/16'},
+                       {'name': ' '}, {'name': 'x' * 61}, {'department_code': 'DEV'}, {'policy_version': True}]:
+            self.call('changes/preview', body={**body, **change}, status=422)
+        self.call('changes/preview', body={**body, 'cidr': '10.11.0.0/16'}, status=404)
+
+    def test_atomicity_and_scope(self):
+        import psycopg
+
+        import workflow
+        from auth.policy import resolve
+
+        with psycopg.connect() as db:
+            try:
+                manager, reviewer = resolve(db, 'manager'), resolve(db, 'approver')
+                body = self.body('REGISTER', '10.10.192.0/20', 'lab', name='원자성')
+                pending = workflow.submit(db, manager, body, str(uuid4()))
+                db.execute('''CREATE FUNCTION pg_temp.reject_event() RETURNS trigger
+                              LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$''')
+                db.execute('''CREATE TRIGGER reject_event BEFORE INSERT ON ipam.outbox
+                              FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_event()''')
+                with self.assertRaisesRegex(workflow.ChangeError, 'WRITE_FAILED'):
+                    workflow.approve(db, reviewer, pending['change_id'], pending['diff_hash'])
+                self.assertEqual((0,), db.execute('''SELECT count(*) FROM ipam.pool
+                    WHERE vrf='lab' AND cidr='10.10.192.0/20' ''').fetchone())
+                db.execute("""UPDATE ipam.access_grant SET department_code='DEV'
+                              WHERE group_id='managers' AND vrf='lab'""")
+                with self.assertRaisesRegex(workflow.ChangeError, 'REQUESTER_REVOKED'):
+                    workflow.approve(db, reviewer, pending['change_id'], pending['diff_hash'])
+                with self.assertRaisesRegex(workflow.ChangeError, 'NOT_FOUND'):
+                    workflow.preview(db, resolve(db, 'manager'), body)
+            finally:
+                db.rollback()
+
+    def test_register_and_allocate_500(self):
+        report = self.report(demand=500)
+        self.assertEqual([], report['pools'])
+        self.assertEqual(256, report['legacy'][0]['registered'])
+        self.assertIsNone(report['recommendation'])
+        self.apply(self.body('REGISTER', AREA, name='본사'))
+        result = self.report(demand=500)
+        root, = result['pools']
+        self.assertEqual('본사', root['name'])
+        self.assertEqual([], result['legacy'])
+        self.assertEqual(['10.10.10.0/24'], [r['cidr'] for r in root['leaves'] if r['state'] == 'LEGACY'])
+        best = result['recommendation']
+        self.assertEqual(510, best['usable'])
+        self.assertTrue(best['cidr'].endswith('/23'))
+        self.submit(self.body('REGISTER', '10.10.16.0/20', name='중복'), status=409)
+        self.submit(self.body('ALLOCATE', '10.10.10.0/24', department_code='DEV'), status=409)
+        self.apply(self.body('ALLOCATE', best['cidr'], department_code='DEV'))
+        after = self.report()
+        leaf, = [r for r in after['pools'][0]['leaves'] if r['state'] == 'DELEGATED']
+        self.assertEqual(('DEV', 512, 0, 2), tuple(leaf[k] for k in ('department_code', 'registered', 'assigned', 'blocked')))
+        self.assertEqual('POOL_ALLOCATE', after['history'][0]['payload']['action'])
+        self.assertEqual('APPLIED', after['history'][0]['status'])
+        self.assertNotIn(AREA, [p['cidr'] for p in self.report('lab')['pools']])
+        first = self.call('addresses', {'vrf': 'core', 'cidr': best['cidr']})['items'][1]
+        self.assertEqual('DEV', first['managing_department_code'])
+        old = self.call('addresses', {'vrf': 'core', 'ip': '10.10.10.1'})['items'][0]
+        self.assertEqual('IDC', old['managing_department_code'])
+        self.assertNotIn('pool_managed', old)
+        self.assertTrue(self.call('addresses', {'vrf': 'core', 'ip': first['ip']})['items'][0]['pool_managed'])
+        self.check_host_assignment(first, best['cidr'])
+
+    def check_host_assignment(self, first, cidr):
+        import psycopg
+
+        from projections.worker import refresh
+
+        payload = {'action': 'ASSIGN', 'ip': first['ip'], 'vrf': 'core', 'purpose': '서비스',
+                   'ticket': 'NET-12', 'reason': '테스트', 'department_code': 'DEV',
+                   'address_version': first['address_version'], 'policy_version': first['policy_version']}
+        self.assertEqual('COVERAGE_GAP', self.submit(payload, status=409)['code'])
+        with psycopg.connect() as db:
+            db.execute("""INSERT INTO ipam.observation_scope(scope_id,source,vrf,network,freshness_seconds)
+                          VALUES ('host-scope','TEST','core',%s,300)""", (cidr,))
+            db.execute("""INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                          VALUES ('host-scope',now()-interval '31 days',now(),now(),'COMPLETE','OK')""")
+        self.assertEqual('POOL_OWNER', self.submit({**payload, 'department_code': 'QA'}, status=409)['code'])
+        pending = self.submit(self.body('RECLAIM', cidr, from_department='DEV'))
+        self.apply(payload)
+        self.assertEqual('POOL_IN_USE', self.approve(pending, status=409)['code'])
+        leaf, = [r for r in self.report()['pools'][0]['leaves'] if r['state'] == 'DELEGATED']
+        self.assertEqual(1, leaf['assigned'])
+        with psycopg.connect() as db:
+            (now,), = db.execute('SELECT clock_timestamp()').fetchall()
+            refresh(db, now)
+        result = self.call('dashboard', {'vrf': 'core', 'cidr': AREA})
+        self.assertEqual(256 + 512, result['total'])
+        self.assertEqual(1, sum(g['count'] for g in result['blocks'] if g['allocation'] == 'ASSIGNED'
+                                and g['key'] != '10.10.10.0/24'))
+
+    def test_expired_department_cannot_receive_a_moved_block(self):
+        import psycopg
+
+        vrf, root = 'lab', '10.10.96.0/24'
+        src, dest = '10.10.96.0/26', '10.10.96.64/26'
+        with psycopg.connect() as db:
+            db.execute("INSERT INTO ipam.department VALUES ('OLD','이전 조직')")
+            db.execute("INSERT INTO ipam.department_history(code,name,valid_from) VALUES ('OLD','이전 조직',now())")
+        self.apply(self.body('REGISTER', root, vrf, name='조직 변경'))
+        self.apply(self.body('ALLOCATE', src, vrf, department_code='OLD'))
+        move = self.body('MOVE', src, vrf, from_department='OLD', destination=dest)
+        pending = self.submit(move)
+        with psycopg.connect() as db:
+            db.execute("UPDATE ipam.department_history SET valid_to=now() WHERE code='OLD'")
+        self.approve(pending, status=404)
+        self.call('changes/preview', body=move, status=404)
+        self.submit(move, status=404)
+        data = self.report(vrf)
+        self.assertEqual(move['policy_version'], data['policy_version'])
+        self.assertNotIn('OLD', [d['code'] for d in data['departments']])
+        pool, = [r for r in data['pools'] if r['cidr'] == root]
+        self.assertEqual([src], [l['cidr'] for l in pool['leaves'] if l['department_code'] == 'OLD'])
+        self.assertEqual([], self.call('addresses', {'vrf': vrf, 'cidr': dest})['items'])
+        self.apply(self.body('TRANSFER', src, vrf, from_department='OLD', department_code='DEV'))
+        self.assertEqual('DEV', self.call('addresses', {'vrf': vrf, 'cidr': src})['items'][1]['managing_department_code'])
+
+    def test_lifecycle_and_conflicts(self):
+        import psycopg
+
+        vrf = 'lab'
+        root, left, right = '10.10.64.0/20', '10.10.64.0/21', '10.10.72.0/21'
+        src, dst = '10.10.64.0/26', '10.10.72.0/26'
+
+        def body(action, cidr, **fields):
+            return self.body(action, cidr, vrf, **fields)
+
+        self.apply(body('REGISTER', root, name='연구소'))
+        self.apply(body('SPLIT', root))
+        pool, = [r for r in self.report(vrf)['pools'] if r['cidr'] == root]
+        self.assertEqual([left, right], [item['cidr'] for item in pool['leaves']])
+        self.apply(body('HOLD', left))
+        self.submit(body('MERGE', root), status=409)
+        self.assertEqual(right, self.report(vrf, demand=2000)['recommendation']['cidr'])
+        self.apply(body('UNHOLD', left))
+        self.apply(body('MERGE', root))
+        stale = self.submit(body('ALLOCATE', src, department_code='LAB'))
+        self.apply(body('ALLOCATE', src, department_code='DEV'))
+        self.approve(stale, status=409)
+        self.submit({'vrf': vrf, 'action': 'DELEGATE', 'cidr': src, 'policy_version': self.report(vrf)['policy_version'],
+                     'department_code': 'LAB', 'reason': '우회', 'ticket': 'IP-500'}, status=409)
+        self.apply(body('TRANSFER', src, from_department='DEV', department_code='LAB'))
+        self.apply(body('MOVE', src, from_department='LAB', destination=dst))
+        self.assertEqual([], self.call('addresses', {'vrf': vrf, 'cidr': src})['items'])
+        rows = self.call('addresses', {'vrf': vrf, 'cidr': dst})['items']
+        self.assertEqual(64, len(rows))
+        self.assertEqual('LAB', rows[1]['managing_department_code'])
+        self.assertEqual('BLOCKED', rows[-1]['allocation'])
+        self.submit(body('RECLAIM', dst, from_department='DEV'), status=409)
+        reclaim = self.submit(body('RECLAIM', dst, from_department='LAB'))
+        with psycopg.connect() as db:
+            db.execute("""INSERT INTO ipam.allocation(address_id,state,valid_from)
+                          SELECT id,'RESERVED',now()+interval '1 hour' FROM ipam.address
+                          WHERE vrf='lab' AND ip='10.10.72.1'""")
+        self.approve(reclaim, status=409)
+        with psycopg.connect() as db:
+            db.execute("""DELETE FROM ipam.allocation USING ipam.address a WHERE a.id=address_id
+                          AND a.vrf='lab' AND a.ip='10.10.72.1' AND state='RESERVED'""")
+        self.approve(reclaim)
+        self.apply(body('ALLOCATE', dst, department_code='QA'))
+        self.assertEqual('QA', self.call('addresses', {'vrf': vrf, 'cidr': dst})['items'][1]['managing_department_code'])
+        with psycopg.connect() as db:
+            self.assertEqual((2,), db.execute("""SELECT count(*) FROM ipam.address_lifecycle c JOIN ipam.address a
+                ON a.id=c.address_id WHERE a.vrf='lab' AND a.ip='10.10.72.1'""").fetchone())
+            self.assertEqual((0,), db.execute("""SELECT count(*) FROM ipam.change_request c LEFT JOIN ipam.outbox o
+                ON o.audit_id=c.audit_id WHERE c.approved_at IS NOT NULL AND o.audit_id IS NULL""").fetchone())

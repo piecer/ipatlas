@@ -23,6 +23,8 @@ def lock_sources(db, payload):
                    ipam.last_observation, ipam.observation_legacy,
                    ipam.observation_scope, ipam.coverage_interval, ipam.release_blocker IN SHARE MODE
     """)
+    if payload['action'].startswith('POOL_'):
+        db.execute('LOCK TABLE ipam.pool, ipam.pool_leaf, ipam.address_lifecycle IN SHARE ROW EXCLUSIVE MODE')
 
 
 def _insert(db, query, params):
@@ -31,7 +33,7 @@ def _insert(db, query, params):
     return cursor
 
 
-def _delegate(db, body, at, block):
+def _advance_policy(db, body, at):
     vrf = body["vrf"]
     version = body["policy_version"]
     closed = db.execute("""
@@ -42,6 +44,10 @@ def _delegate(db, body, at, block):
     _insert(db, """
         INSERT INTO ipam.policy_history(vrf, version, valid_from) VALUES (%s, %s, %s)
     """, (vrf, version + 1, at))
+
+
+def _delegate(db, body, at, block):
+    vrf, version = body['vrf'], body['policy_version']
     old = db.execute("""
         UPDATE ipam.prefix SET valid_to = %s
         WHERE vrf = %s AND network = %s AND valid_from < %s AND valid_to IS NULL
@@ -135,7 +141,14 @@ def _address(db, body, at, row, change_id):
 def apply(db, change, actor, current):
     at, block, rows = current.at, current.block, current.rows
     body = change["payload"]
-    if body["action"] == "DELEGATE":
+    if body['action'].startswith('POOL_') or body['action'] == 'DELEGATE':
+        _advance_policy(db, body, at)
+    if body['action'].startswith('POOL_'):
+        from . import pools
+        address_id, policy_vrf, before, after = pools.apply(db, body, current)
+        if body['action'] == 'POOL_MOVE':
+            block = current.pool.root
+    elif body["action"] == "DELEGATE":
         address_id, policy_vrf, before, after = _delegate(db, body, at, block)
     else:
         address_id, policy_vrf, before, after = _address(db, body, at, rows[0], change['change_id'])

@@ -1,0 +1,48 @@
+#pools { display: grid; gap: 16px; overflow-wrap: anywhere; word-break: keep-all; }
+#pools > *, .pool-layout > *, .pool-side > *, .pool-card > *, .pool-card label { min-width: 0; }
+#pools .pool-top, .pool-line { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+#pools .pool-top > :first-child { margin-right: auto; }
+#pools h2 { font-size: 22px; letter-spacing: -.6px; }
+#pool-meta, #pool-log-info, #pools .pool-card p, #pool-result { font-size: 13px; color: var(--dim); }
+.pool-layout { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr) minmax(330px, 29%); align-items: start; }
+.pool-side, #pools .pool-card, #pool-edit { display: grid; gap: 12px; }
+#pools .pool-card { background: white; border-radius: 14px; padding: 18px; border: 1px solid var(--line); }
+#pools .pool-card h3 { font-size: 17px; letter-spacing: -.35px; }
+#pools .pool-card label { font-size: 13px; display: grid; gap: 4px; color: var(--dim); font-weight: 600; }
+#pools .pool-card :is(input,select) { width: 100%; min-height: 39px; }
+#pools .pool-card input:read-only { color: var(--dim); background: var(--pale); }
+#pools .pool-card button { white-space: normal; }
+.pool-line { align-items: end; }
+.pool-line label { flex: 1 1 145px; }
+.pool-line button { flex: 1 0 auto; min-height: 39px; }
+#pools #pool-fit { border: none; color: white; background: linear-gradient(120deg,#102a43,#104856); }
+#pools #pool-fit :is(p,label), #pool-result { color: #d4e8f0; }
+#pools #pool-fit button { color: #0f3742; border-color: #72dfc9; background: #82e9d3; }
+#pools #pool-fit button:hover { background: #b5ffed; }
+#pool-result strong { color: white; font-size: 17px; }
+#pool-adopt { width: 100%; margin-top: 10px; }
+#pools #pool-impact { border-left: 3px solid var(--teal); background: #eef9f6; padding: 8px 10px; color: #155647; }
+#pools #pool-impact.invalid { color: #903b0a; border-color: #b3510d; background: #fff5e7; }
+#pool-work, #pool-log { scroll-margin: 14px; }
+#pool-history button { display: grid; width: 100%; align-items: center; grid-template-columns: 86px minmax(130px, .7fr) minmax(160px,1.4fr) 310px 58px; gap: 12px; text-align: left; padding: 13px 6px; font-weight: 450; border: 0; border-top: 1px solid var(--line); border-radius: 0; }
+#pool-history small { display: block; font-size: 12px; color: var(--dim); margin-top: 2px; }
+#pool-history b { color: var(--teal); background: #e6f7f2; border-radius: 5px; padding: 5px; text-align: center; font-size: 13px; }
+#pool-history [data-status=PENDING] b { background: #fff3d9; color: #8a4a00; }
+#pool-history [data-status=EXPIRED] b { background: var(--pale); color: var(--dim); }
+#pool-history span:last-child { color: var(--blue); font-weight: 650; }
+#pools #pool-error { color: #a62336; }
+#pool-log .pool-line:not(:has(button:not([hidden]))), #pool-error:empty { display: none; }
+@media (min-width: 1000px) and (min-height: 920px) { .pool-side { position: sticky; top: 10px; } }
+@media (max-width: 999px) {
+  .pool-layout { grid-template-columns: minmax(0,1fr); }
+  .pool-side { grid-template-columns: repeat(auto-fit, minmax(min(315px, 100%), 1fr)); align-items: start; }
+  #pool-history button { grid-template-columns: 90px minmax(0,1fr); gap: 7px 12px; }
+  #pool-history button > span { grid-column: 2; }
+  #pool-history button > span:last-child { grid-column: 1; grid-row: 2; text-align: center; }
+}
+@media (max-width: 560px) {
+  #pools > .pool-top > div { width: 100%; }
+  #pools > .pool-top button { flex: auto; font-size: 13px; padding-inline: 5px; }
+  #pools .pool-card { padding: 14px; }
+  #pool-history button { grid-template-columns: 74px minmax(0,1fr); font-size: 13px; }
+}

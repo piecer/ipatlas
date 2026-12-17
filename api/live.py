@@ -23,7 +23,7 @@ import workflow
 from auth import demo_subject
 from auth.policy import resolve
 
-from . import access, audits, dashboard, exports, followup, inventory, pilot as pilot_api
+from . import access, audits, dashboard, exports, followup, inventory, pilot as pilot_api, pools
 from .inputs import Cursors, Problem
 
 PORTAL = Path(__file__).resolve().parents[1] / 'portal'
@@ -225,7 +225,7 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None):
     async def asset(asset: str):
         assets = ('live.js', 'live.css', 'access.js', 'access.css', 'operations.js', 'operations.css',
                   'planning.js', 'planning.css', 'metrics.js', 'inspection.js', 'followup.js', 'followup.css',
-                  'dashboard.js', 'dashboard.css')
+                  'dashboard.js', 'dashboard.css', 'pools.js', 'pools.css', 'pool_tree.js', 'pool_tree.css')
         if asset not in assets and not (pilot and asset == 'pilot.js'):
             raise Problem(404, 'NOT_FOUND')
         return FileResponse(PORTAL / asset)
@@ -275,6 +275,10 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None):
             info = access.session(actor, request.state.write_enabled, app.state.integrated, now())
             if app.state.followup and followup.eligible(actor):
                 info['followup'] = True
+            if not pilot and not app.state.cutover:
+                permitted = [v for v in actor.vrfs if pools.eligible(actor, v)]
+                if permitted:
+                    info['pool_vrfs'] = permitted
             return JSONResponse(info)
 
     @app.get('/api/v2/access')
@@ -311,6 +315,12 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None):
     @app.get('/api/v2/rollups')
     def rollups(request: Request):
         return read(request, 'read', inventory.rollups)
+
+    @app.get('/api/v2/pools')
+    def pool_report(request: Request):
+        if pilot or app.state.cutover:
+            raise Problem(404, 'NOT_FOUND')
+        return read(request, 'read', pools.report)
 
     @app.get('/api/v2/dashboard')
     def allocation_dashboard(request: Request):

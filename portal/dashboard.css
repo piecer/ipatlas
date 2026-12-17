@@ -1,5 +1,5 @@
-/* Keep the navigation and allocation grid usable even with all four views. */
-@media (max-width: 1220px) {
+/* Wrap navigation ahead of the account controls. */
+@media (max-width: 1450px) {
   .bar:has(#show-dashboard:not([hidden])) #views { order: 3; width: 100%; }
   .bar:has(#show-dashboard:not([hidden])) #views button { flex: auto; }
 }
@@ -7,7 +7,8 @@
   #views:has(#show-dashboard:not([hidden])) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   #views:has(#show-dashboard:not([hidden])) button { font-size: 13px; padding-inline: 3px; white-space: normal; }
   #views:has(#show-dashboard:not([hidden])) svg { display: none; }
-  #views:has(#show-dashboard:not([hidden])):has(#show-followup[hidden]) #show-plan { grid-column: 1 / -1; }
+  #views:has(#show-dashboard:not([hidden])):has(#show-followup[hidden]):has(#show-pools[hidden]) #show-plan,
+  #views:has(#show-pools:not([hidden])) #show-followup { grid-column: 1 / -1; }
   #dash-scope { flex-wrap: wrap; }
 }
 #dashboard {
