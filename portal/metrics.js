@@ -57,6 +57,50 @@ export function aggregate(data, vrf, groupBy) {
   return {keys, groups, totals, names};
 }
 
+// The two axes describe the same addresses, not two pools to be added.
+export function dashboardModel(data, vrf, cidr) {
+  check(data.cidr === cidr && data.total <= 65536 && Array.isArray(data.department_names) &&
+    Array.isArray(data.spans) && data.spans.length <= 256);
+  const axis = aggregate({...data, groups: data.blocks, group_by: 'block', department_names: []}, vrf, 'block');
+  const departments = aggregate({...data, groups: data.departments, group_by: 'department'}, vrf, 'department');
+  const joint = new Map();
+  for (const [rows, sign] of [[data.blocks, 1], [data.departments, -1]]) {
+    for (const {allocation, activity, count} of rows) {
+      const key = allocation + ':' + activity;
+      joint.set(key, (joint.get(key) || 0) + sign * count);
+    }
+  }
+  check([...joint.values()].every(n => n === 0));
+  const longest = new Map();
+  for (const {block, longest: length} of data.spans) {
+    const count = axis.groups.get(block)?.freeQuiet;
+    // Even with partial grants, the other 256 - count positions can separate at most 257 - count runs.
+    check(!longest.has(block) && integer(length) && length > 0 && length <= count && length * (257 - count) >= count);
+    longest.set(block, length);
+  }
+  const blocks = axis.keys.map(key => {
+    const group = axis.groups.get(key);
+    check(key.split('.').slice(0, 2).join('.') + '.0.0/16' === cidr && longest.has(key) === (group.freeQuiet > 0));
+    return {...group, key, longest: longest.get(key) || 0};
+  });
+  return {blocks, departments, totals: axis.totals};
+}
+
+// Ordered rows of a single live /24. Unknown restrictions cannot authorize a suggestion.
+export function candidateRuns(items, flags) {
+  const runs = [];
+  for (const row of items) {
+    const limit = flags.get(row.ip), owner = row.managing_department_code;
+    if (row.allocation !== 'FREE' || row.activity !== 'QUIET' || !row.covered || row.future_reserved ||
+        !text(owner) || limit?.protected !== false || limit.scheduled !== false) continue;
+    const last = runs.at(-1)?.at(-1);
+    if (!last || last.managing_department_code !== owner ||
+        Number(last.ip.split('.').at(-1)) + 1 !== Number(row.ip.split('.').at(-1))) runs.push([]);
+    runs.at(-1).push(row);
+  }
+  return runs;
+}
+
 // A hypothetical balance, not a decision about eligibility or release.
 export function project({freeQuiet, assignedQuiet}, demand, returns) {
   if (![freeQuiet, assignedQuiet, demand, returns].every(integer) || demand > 20_000_000 ||

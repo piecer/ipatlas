@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/operations.css">
   <link rel="stylesheet" href="/planning.css">
   <link rel="stylesheet" href="/followup.css">
+  <link rel="stylesheet" href="/dashboard.css">
   <script type="module" src="/live.js"></script>
 </head>
 <body>
@@ -24,6 +25,9 @@
       <nav id="views" hidden aria-label="IP 자원 관리">
         <button id="show-map" aria-pressed="true">
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 2h16v16H2zM2 8h16M8 2v16"/></svg>주소 탐색
+        </button>
+        <button id="show-dashboard" aria-pressed="false" hidden>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 2h6v9H2zM12 2h6v5h-6zM2 15h6v3H2zM12 11h6v7h-6z"/></svg>IP 할당 대시보드
         </button>
         <button id="show-plan" aria-pressed="false">
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 2v16h16M6 14V9m5 5V4m5 10V7"/></svg>부서별 자원 계획
@@ -74,6 +78,7 @@
     <section id="operations" hidden aria-label="감사 및 내보내기"></section>
     <div class="toolbar">
       <label>VRF <select id="vrf" aria-label="VRF" disabled></select></label>
+      <label id="dash-scope" hidden>분석 범위 <select id="dash-range"></select></label>
       <label id="plan-scope" hidden>계획 범위 <select id="plan-range"></select></label>
       <div id="plan-basis" role="group" class="switch" aria-label="부서 기준" hidden>
         <button data-basis="department">담당 부서</button>
@@ -103,6 +108,81 @@
       <button type="button" id="now" hidden>현재로 복귀</button>
     </form>
     <p role="status" id="message">접근 범위를 확인하고 있습니다.</p>
+    <section id="dashboard" hidden aria-label="IP 할당 대시보드"></section>
+    <template id="dashboard-template">
+      <div class="dash-head">
+        <div class="dash-overview">
+          <div id="dash-ring"></div>
+          <div class="dash-inventory">
+            <h2>관리 IP <strong id="dash-total"></strong></h2>
+            <div id="dash-composition"></div>
+            <div id="dash-legend"></div>
+          </div>
+        </div>
+        <div id="dash-signals" role="group" aria-label="검토 항목으로 대역 정렬"></div>
+      </div>
+      <div class="dash-layout">
+        <section class="panel dash-regions" aria-label="대역 분석">
+          <div class="dash-title">
+            <h2>대역별 할당 분포 <small id="dash-block-count"></small></h2>
+            <select id="dash-order" aria-label="대역 정렬 기준">
+              <option value="occupancy">점유율 높은 순</option>
+              <option value="longest">연속 여유 큰 순</option>
+              <option value="freeQuiet">신규 배정 검토순</option>
+              <option value="assignedQuiet">수거 검토순</option>
+              <option value="freeSeen">미할당 관측순</option>
+              <option value="UNKNOWN">수집 공백순</option>
+              <option value="ip">IP 순</option>
+            </select>
+          </div>
+          <div class="dash-search">
+            <label>연속 IP <input id="dash-demand" type="number" inputmode="numeric" min="1" max="256" value="4" required>개</label>
+            <div id="dash-supply" role="status"></div>
+            <button id="dash-best">최장 대역 보기 →</button>
+          </div>
+          <p id="dash-insight"></p>
+          <div id="dash-tiles"></div>
+          <div id="dash-block-pages" class="dash-pages"></div>
+          <p class="dash-help">점유율 = (할당 + 예약) ÷ (전체 − 제외). 일부는 조회된 주소가 256개 미만입니다. 연속 길이는 미할당·미관측 기준이며 향후 예약·보호 확인 전입니다.</p>
+        </section>
+        <section class="panel dash-detail" aria-label="선택 대역의 현재 주소">
+          <div class="dash-title">
+            <h2 id="dash-selected" class="mono"></h2>
+            <button id="dash-map">주소 탐색 →</button>
+          </div>
+          <div id="dash-links"></div>
+          <div id="dash-live" role="status"></div>
+          <div id="dash-grid" role="group" aria-label="IP 끝자리 지도. 화살표로 이동하고 Enter로 상세 보기"></div>
+          <div id="dash-hover"></div>
+          <div id="dash-colors"></div>
+          <div id="dash-proposal" aria-live="polite"></div>
+        </section>
+        <section class="panel dash-actions" aria-label="검토 우선순위">
+          <h2>먼저 확인할 일</h2>
+          <p id="dash-fragment"></p>
+          <div id="dash-priority"></div>
+          <p class="dash-help">미관측은 미사용 확정이 아닙니다. 확인 전에는 반납하거나 재배정하지 마세요.</p>
+        </section>
+        <section class="panel dash-teams" aria-label="담당 부서별 할당 분석">
+          <div class="dash-title">
+            <h2>담당 부서별 할당 <small>최근 30일</small></h2>
+            <select id="dash-sort" aria-label="담당 부서 정렬 기준">
+              <option value="ASSIGNED">할당 많은 순</option>
+              <option value="assignedQuiet">미관측 많은 순</option>
+              <option value="ratio">미관측 비율순</option>
+              <option value="assignedUnknown">판정 불가 많은 순</option>
+            </select>
+          </div>
+          <div id="dash-team-key"></div>
+          <div id="dash-team-list"></div>
+          <div id="dash-team-pages" class="dash-pages"></div>
+          <div class="dash-footer">
+            <p class="dash-help">부서를 눌러 미사용 근거를 확인하세요. 반납 확정 시 주소는 관리 부서로 돌아갑니다.</p>
+            <button id="dash-plan">관리 부서 수급 계산 →</button>
+          </div>
+        </section>
+      </div>
+    </template>
     <section id="followup" hidden aria-label="전환 후 점검"></section>
     <section id="planning" hidden aria-label="부서별 자원 계획"></section>
     <template id="plan-template">

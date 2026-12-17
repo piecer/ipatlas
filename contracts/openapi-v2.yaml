@@ -301,6 +301,30 @@ paths:
         '422': {$ref: '#/components/responses/InvalidInput'}
         '429': {$ref: '#/components/responses/RateLimited'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v2/dashboard:
+    get:
+      operationId: getAllocationDashboard
+      summary: 동일 세대의 /24별·담당 부서별 할당과 관측, 최장 연속 미할당·미관측 수량
+      description: 지정한 /16 내 조회 가능한 관리 주소만 포함한다. 연속 수량은 부서 경계·보호·미래 예약을 반영한 배정 보장이 아니다.
+      parameters:
+        - {$ref: '#/components/parameters/vrf'}
+        - name: cidr
+          in: query
+          required: true
+          schema: {type: string, format: ipv4-cidr, pattern: '/16$'}
+      responses:
+        '200':
+          description: 두 집계 축은 동일한 주소를 각 한 번씩 포함한다. 서로 합산하지 않는다.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AllocationDashboard'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /api/v2/followup:
     get:
       operationId: getCutoverFollowup
@@ -798,6 +822,59 @@ components:
       if: {properties: {item: {type: 'null'}}}
       then: {properties: {code: {const: HISTORY_INCOMPLETE}}}
       else: {properties: {code: {type: 'null'}}}
+    AllocationDashboard:
+      type: object
+      additionalProperties: false
+      required: [as_of, generation, lag_seconds, vrf, cidr, total, blocks, departments, department_names, spans]
+      properties:
+        as_of: {$ref: '#/components/schemas/UTC'}
+        generation: {type: integer, minimum: 1}
+        lag_seconds: {type: number, minimum: 0}
+        vrf: {type: string}
+        cidr: {type: string, format: ipv4-cidr, pattern: '/16$'}
+        total: {type: integer, minimum: 0, maximum: 65536}
+        blocks:
+          type: array
+          maxItems: 3072
+          items:
+            $ref: '#/components/schemas/DashboardBucket'
+            properties:
+              key: {type: string, format: ipv4-cidr, pattern: '/24$'}
+              count: {maximum: 256}
+        departments:
+          type: array
+          maxItems: 4096
+          items: {$ref: '#/components/schemas/DashboardBucket'}
+        department_names:
+          type: array
+          maxItems: 4096
+          items:
+            type: object
+            additionalProperties: false
+            required: [code, name]
+            properties:
+              code: {type: string}
+              name: {type: string}
+        spans:
+          description: 미할당·미관측 주소가 있는 /24만 포함한다. 권한 밖이나 관리하지 않는 주소는 연결하지 않는다.
+          type: array
+          maxItems: 256
+          items:
+            type: object
+            additionalProperties: false
+            required: [block, longest]
+            properties:
+              block: {type: string, format: ipv4-cidr, pattern: '/24$'}
+              longest: {type: integer, minimum: 1, maximum: 256}
+    DashboardBucket:
+      type: object
+      additionalProperties: false
+      required: [key, allocation, activity, count]
+      properties:
+        key: {type: [string, 'null']}
+        allocation: {$ref: '#/components/schemas/Allocation'}
+        activity: {$ref: '#/components/schemas/Activity'}
+        count: {type: integer, minimum: 1, maximum: 65536}
     GroupBy: {type: string, enum: [department, block, managing, using, total]}
     Rollups:
       type: object
