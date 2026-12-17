@@ -95,7 +95,7 @@ class S3ContractTest(unittest.TestCase):
         self.assertIn(path, list(SPEC["paths"]))
         self.assertEqual(set(SPEC["paths"][path]), {method})
         op = SPEC["paths"][path][method]
-        self.assertEqual(op.get("security", SPEC["security"]), [{"bearerAuth": []}])
+        self.assertEqual(op.get("security", SPEC["security"]), [{"bearerAuth": []}, {"sessionCookie": []}])
         self.assertEqual(set(op["responses"]), {str(status), *map(str, ERRORS)})
         if method == "post":
             self.assertTrue(op["requestBody"]["required"])

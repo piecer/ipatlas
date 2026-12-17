@@ -2,3 +2,4 @@
 PyYAML==6.0.3
 jsonschema==4.26.0
 playwright==1.66.0
+httpx==0.29.0

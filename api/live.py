@@ -1,4 +1,4 @@
-"""IPAtlas v2. Synthetic identities are for private, seeded databases only."""
+"""IPAtlas v2. Launch dedicated HTTPS account services through ops.accounts."""
 import argparse
 import asyncio
 import json
@@ -17,13 +17,15 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from psycopg import Error as DatabaseError
 from psycopg.errors import SerializationFailure
 from psycopg_pool import ConnectionPool, PoolTimeout, TooManyRequests
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 
 import workflow
 from auth import demo_subject
 from auth.policy import resolve
 
-from . import access, audits, dashboard, exports, followup, inventory, pilot as pilot_api, pools
+from . import access, audits, dashboard, exports, followup, inventory, pools, signin
+from . import pilot as pilot_api
 from .inputs import Cursors, Problem
 
 PORTAL = Path(__file__).resolve().parents[1] / 'portal'
@@ -103,8 +105,10 @@ def export_worker(pool, stop, wake):
                 wake.wait(1)
 
 
-def create_app(*, writes=False, pilot=None, shared_cursors=None):
-    if os.environ.get('IPAM_DISPOSABLE') != 'yes':
+def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None):
+    if accounts is not None and (not isinstance(accounts, signin.Origin) or pilot is not None or shared_cursors is not None):
+        raise ValueError('Account authentication cannot mix with pilot or demo readers')
+    if accounts is None and os.environ.get('IPAM_DISPOSABLE') != 'yes':
         raise RuntimeError('Only isolated IPAtlas demo databases are supported')
     if pilot is not None and (writes or pilot not in ('soc', 'security')):
         raise ValueError('The core pilot only supports read-only synthetic analysts')
@@ -124,7 +128,12 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None):
         try:
             pool.open(wait=True, timeout=10)
             with pool.connection() as db:
-                if db.execute('SELECT synthetic FROM ipam_demo.v2_marker').fetchall() != [(True,)]:
+                if accounts:
+                    from ops.accounts import ready
+                    ready(db, local=accounts.local)
+                elif db.execute("SELECT to_regclass('ipam.login_profile') IS NOT NULL").fetchone() != (False,):
+                    raise RuntimeError('Account database cannot use demo identities')
+                elif db.execute('SELECT synthetic FROM ipam_demo.v2_marker').fetchall() != [(True,)]:
                     raise RuntimeError('Missing IPAtlas v2 demo marker')
                 app.state.integrated, = db.execute("SELECT to_regclass('ipam_demo.mixed') IS NOT NULL").fetchone()
                 restricted, = db.execute("SELECT to_regclass('ipam_demo.read_pilot') IS NOT NULL").fetchone()
@@ -132,7 +141,7 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None):
                 app.state.followup = None
                 if app.state.cutover:
                     app.state.followup = 'rehearsal'
-                elif app.state.integrated and not pilot and db.execute("""SELECT
+                elif app.state.integrated and not pilot and not accounts and db.execute("""SELECT
                         to_regclass('ipam_demo.followup_case') IS NOT NULL AND
                         to_regclass('ipam_demo.followup_feed') IS NOT NULL""").fetchone() == (True,):
                     app.state.followup = 'synthetic-history'
@@ -158,6 +167,8 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None):
             pool.close()
 
     app = FastAPI(openapi_url=None, lifespan=lifespan, redirect_slashes=False)
+    if accounts:
+        signin.routes(app, pool, accounts, writes, body)
 
     @app.exception_handler(HTTPException)
     async def missing(request, exc):
@@ -175,7 +186,9 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None):
                 request.state.raw = await receive_post(request)
             host = request.headers.get('host', '')
             origin = request.headers.get('origin')
-            if (len(request.headers.getlist('host')) != 1 or len(request.headers.getlist('origin')) > 1
+            if accounts:
+                await accounts.admit(request, pool)
+            elif (len(request.headers.getlist('host')) != 1 or len(request.headers.getlist('origin')) > 1
                     or not re.fullmatch(r'(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?', host)
                     or (origin is not None and origin != 'http://' + host)):
                 raise Problem(403, 'FORBIDDEN')
@@ -183,7 +196,10 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None):
                 raise Problem()
             if request.url.path.startswith('/api/'):
                 request.state.params = unique(request.query_params.multi_items())
-                if pilot:
+                if accounts:
+                    if request.url.path.startswith(pilot_api.PREFIX):
+                        raise Problem(404, 'NOT_FOUND')
+                elif pilot:
                     request.state.subject = pilot_api.identify(request, app.state.broker)
                 elif request.url.path.startswith(pilot_api.PREFIX):
                     raise Problem(404, 'NOT_FOUND')
@@ -207,14 +223,28 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None):
                                  'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
                                  'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; "
                                                             "frame-ancestors 'none'; base-uri 'none'; object-src 'none'"})
-        if response.status_code == 401:
+        if accounts:
+            response.headers['Content-Security-Policy'] += "; form-action 'self'"
+            response.headers['Cross-Origin-Resource-Policy'] = 'same-origin'
+            if not accounts.local:
+                response.headers['Strict-Transport-Security'] = 'max-age=31536000'
+            if response.status_code == 403 and hasattr(request.state, 'subject'):
+                try:
+                    await run_in_threadpool(signin.denied, pool, request)
+                except (DatabaseError, PoolTimeout, TooManyRequests, RuntimeError):
+                    LOG.error('request_id=%s denial audit unavailable', request.state.request_id)
+        elif response.status_code == 401:
             response.headers['WWW-Authenticate'] = 'Bearer'
         if hasattr(request.state, 'revision'):
             response.headers['X-Access-Revision'] = str(request.state.revision)
         return response
 
     @app.get('/')
-    async def portal():
+    async def portal(request: Request):
+        if accounts:
+            if not hasattr(request.state, 'subject') or request.state.limited:
+                return FileResponse(PORTAL / 'login.html')
+            return HTMLResponse(signin.portal(PORTAL, accounts.local))
         if pilot or app.state.cutover:
             html = (PORTAL / 'live.html').read_text(encoding='utf-8')
             mode = 'data-pilot="core"' if pilot else 'data-rehearsal="lab"'
@@ -226,6 +256,8 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None):
         assets = ('live.js', 'live.css', 'access.js', 'access.css', 'operations.js', 'operations.css',
                   'planning.js', 'planning.css', 'metrics.js', 'inspection.js', 'followup.js', 'followup.css',
                   'dashboard.js', 'dashboard.css', 'pools.js', 'pools.css', 'pool_tree.js', 'pool_tree.css')
+        if accounts:
+            assets += ('login.js', 'login.css', 'account.js', 'account.css', 'identity.js')
         if asset not in assets and not (pilot and asset == 'pilot.js'):
             raise Problem(404, 'NOT_FOUND')
         return FileResponse(PORTAL / asset)
@@ -236,7 +268,12 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None):
             if query:
                 # Row-share policy lock and inventory read live in this same snapshot.
                 db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
-            actor = resolve(db, request.state.subject, edit=mutate and action == 'manage_access')
+            edit = mutate and action == 'manage_access'
+            if accounts:
+                from auth.accounts import locked
+                actor, _ = locked(db, request.state.token, request.state.subject, edit=edit)
+            else:
+                actor = resolve(db, request.state.subject, edit=edit)
             if pilot:
                 from auth.pilot import restrict
                 broker = app.state.broker
@@ -289,7 +326,11 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None):
     @app.post('/api/v2/access')
     def edit_directory(request: Request):
         with authorized(request, 'manage_access', mutate=True) as (db, actor):
-            data = access.update(db, actor, body(request, policy=True), request.state.request_id)
+            payload = body(request, policy=True)
+            data = access.update(db, actor, payload, request.state.request_id)
+            if accounts:
+                from auth.accounts import invalidate
+                invalidate(db, payload, request.state.request_id, actor)
             request.state.revision = data['revision']
             return JSONResponse(data)
 
@@ -418,15 +459,19 @@ def main():
     import uvicorn
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=18766)
+    parser.add_argument('--local-accounts', action='store_true', help='Private loopback account demo only')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--enable-writes', action='store_true')
     mode.add_argument('--pilot', choices=('soc', 'security'))
     mode.add_argument('--read-workers', type=int, choices=range(1, 9), default=1)
     args = parser.parse_args()
+    if args.local_accounts and (args.pilot or args.read_workers != 1):
+        parser.error('account login cannot use pilot or parallel demo workers')
+    profile = signin.Origin(f'http://127.0.0.1:{args.port}', local=True) if args.local_accounts else None
     if args.read_workers > 1:
         from .readers import serve_forever
         return serve_forever(args.port, args.read_workers)
-    uvicorn.run(create_app(writes=args.enable_writes, pilot=args.pilot), host='127.0.0.1', port=args.port,
+    uvicorn.run(create_app(writes=args.enable_writes, pilot=args.pilot, accounts=profile), host='127.0.0.1', port=args.port,
                 access_log=False, proxy_headers=False, ws='none')
 
 

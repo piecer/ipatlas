@@ -49,7 +49,7 @@ function index(data) {
   return {...data, groups, byId, paths, users, departments, groupCount: data.groups.length, userCount: data.users.length};
 }
 
-export function mountAccess(root, api, switchUser) {
+export function mountAccess(root, api, switchUser, manageAccount) {
   let model, groupId, subject, mode = 'groups';
   let retired = false, pending = false, sequence = 0;
   const reload = button('acl-reload', '새로고침', () => request());
@@ -265,6 +265,7 @@ export function mountAccess(root, api, switchUser) {
     limit();
     fields.push(el('label', {className: 'acl-check'}, enabled, '계정 활성화'), memberships,
       hint('여러 그룹을 선택하면 각 그룹의 권한을 모두 받습니다. 소속이 없으면 권한도 없습니다.'));
+    if (manageAccount && !user) fields.push(hint('생성 후 로그인 관리에서 임시 비밀번호를 발급해야 로그인할 수 있습니다.'));
     editor(user ? 'update_user' : 'create_user', fields, () => {
       if (!name.value.trim()) return '사용자 이름을 입력하세요.';
       if (!user && (id.value === 'access' || model.users.some(u => u.subject === id.value))) return '이미 사용 중인 사용자 ID입니다.';
@@ -415,9 +416,14 @@ export function mountAccess(root, api, switchUser) {
         links.append(button('', `${identity(u)} · ${u.enabled ? membership : '비활성'}`, () => choose(false, u.subject)));
       }
     } else {
-      const demo = button('acl-switch', '이 사용자로 체험', () => switchUser(user.subject));
-      demo.disabled = !user.enabled;
-      title.append(demo, editButton('acl-edit-user', '사용자 수정', () => editUser(user)));
+      if (switchUser) {
+        const demo = button('acl-switch', '이 사용자로 체험', () => switchUser(user.subject));
+        demo.disabled = !user.enabled;
+        title.append(demo);
+      } else if (manageAccount && model.write_enabled) {
+        title.append(button('acl-login', '로그인 관리', () => manageAccount(user.subject)));
+      }
+      title.append(editButton('acl-edit-user', '사용자 수정', () => editUser(user)));
       links.append(el('strong', {}, `소속 그룹 ${direct.length}개`));
       for (const id of direct) links.append(button('', identity(model.byId.get(id)), () => choose(true, id)));
     }

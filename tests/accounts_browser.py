@@ -1,0 +1,260 @@
+"""Exercise account mode, not the role picker, in independent real browsers."""
+import os
+from pathlib import Path
+from secrets import token_urlsafe
+
+from tests.test_accounts import private_db, server
+
+
+def sign_in(page, username, password):
+    page.locator('#login-username').fill(username)
+    page.locator('#login-password').fill(password)
+    page.locator('#login-submit').click()
+
+
+def first_login(page, username, temp):
+    from playwright.sync_api import expect
+
+    updated = token_urlsafe(24)
+    sign_in(page, username, temp)
+    expect(page.locator('#change-current')).to_be_visible()
+    expect(page.locator('#map')).to_have_count(0)
+    page.locator('#change-current').fill(temp)
+    page.locator('#change-new').fill(updated)
+    page.locator('#change-confirm').fill(updated)
+    page.locator('#change-submit').click()
+    expect(page.locator('#login-submit')).to_be_enabled()
+    sign_in(page, username, updated)
+
+
+def approval(browser, admin, base, errors):
+    from playwright.sync_api import expect
+
+    auth = base + '/api/v2/auth/'
+    headers = {'Origin': base, 'X-CSRF-Token': admin.request.get(auth + 'me').json()['csrf_token']}
+    manager, approver = browser.new_page(), browser.new_page()
+    for page, name in [(manager, 'manager'), (approver, 'approver')]:
+        temp = token_urlsafe(24)
+        assert admin.request.post(auth + 'admin/reset', headers=headers, data={'subject': name, 'password': temp}).ok
+        page.on('pageerror', lambda exc: errors.append(type(exc).__name__))
+        page.goto(base)
+        first_login(page, name, temp)
+        expect(page.locator('#review')).to_be_visible()
+    items = manager.request.get(base + '/api/v2/addresses', params={
+        'vrf': 'core', 'cidr': '10.10.10.0/24', 'allocation': 'FREE', 'activity': 'QUIET'}).json()['items']
+    free = iter(row['ip'] for row in items if not row['future_reserved'])
+
+    def preview(ip):
+        manager.locator(f'#map button[data-ip="{ip}"]').click()
+        expect(manager.locator('#ip')).to_have_text(ip)
+        manager.locator('#request').click()
+        for field, value in [('target-department', 'DEV'), ('reason', '신청 사유'), ('ticket', 'IPAM-14'), ('purpose', '업무용')]:
+            manager.locator('#' + field).fill(value)
+        manager.locator('#preview').click()
+        expect(manager.locator('#submit-change')).to_be_visible()
+
+    preview(next(free))
+    manager.locator('#submit-change').click()
+    expect(manager.locator('#diff')).to_contain_text('본인 승인 불가')
+    key = manager.locator('#receipt').inner_text()
+    manager.locator('#close').click()
+    approver.locator('#review').click()
+    approver.locator('#change-id').fill(key)
+    approver.locator('#lookup').click()
+    with approver.expect_response(f'**/changes/{key}/approve') as response:
+        approver.locator('#approve').click()
+    result = response.value.json()
+    assert result['status'] == 'APPLIED' and result['requester'] == 'manager'
+    expect(approver.locator('#diff')).to_contain_text('적용 완료')
+
+    # Losing the session during an open draft must not resubmit, even once.
+    preview(next(free))
+    assert admin.request.post(auth + 'admin/revoke', headers=headers, data={'subject': 'manager'}).ok
+    statuses = []
+    manager.on('response', lambda r: statuses.append(r.status) if r.url.endswith('/changes') else None)
+    manager.locator('#submit-change').click()
+    expect(manager.locator('#login-submit')).to_be_enabled()
+    assert statuses == [401], statuses
+    assert not errors, errors
+
+
+def concurrent_tabs(pw, browser, base, password):
+    """Delay the first anonymous challenge until the other tab has started."""
+    from playwright.sync_api import expect
+
+    with browser.new_context(ignore_https_errors=True) as ctx:
+        first, second = ctx.new_page(), ctx.new_page()
+        held = []
+        # Isolate the delayed response's cookie until the browser receives it.
+        wire = pw.request.new_context(ignore_https_errors=True)
+        try:
+            def delay(route):
+                response = wire.get(route.request.url)
+                held.append((route, response))
+                first.evaluate('window.challengeHeld = true')
+
+            first.route('**/auth/csrf', delay, times=1)
+            first.goto(base)
+            first.wait_for_function('() => window.challengeHeld', timeout=5000)
+            second.goto(base)
+            second.wait_for_function('''async () => !document.getElementById('login-submit').disabled ||
+                                        (await navigator.locks.query()).pending.length > 0''', timeout=5000)
+            route, response = held.pop()
+            assert response.status == 200
+            route.fulfill(response=response)
+        finally:
+            wire.dispose()
+        for tab in (first, second):
+            expect(tab.locator('#login-submit')).to_be_enabled()
+        with second.expect_response('**/auth/login') as login:
+            sign_in(second, 'access', password)
+        assert login.value.status == 200, login.value.status
+        second.locator('#account-logout').click()
+        expect(second.locator('#login-submit')).to_be_enabled()
+
+
+def exercise(base, password, *, screenshots=None, tls=False):
+    from playwright.sync_api import expect, sync_playwright
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=os.getenv('IPATLAS_CHROMIUM'))
+        if tls:
+            concurrent_tabs(pw, browser, base, password)
+        admin, viewer = (browser.new_context(ignore_https_errors=tls).new_page() for _ in range(2))
+        errors = []
+        for user in (admin, viewer):
+            user.set_default_timeout(8000)
+            user.on('pageerror', lambda exc: errors.append(type(exc).__name__))
+            user.goto(base)
+            expect(user.locator('#login-submit')).to_be_enabled()
+            expect(user.locator('#actor')).to_have_count(0)
+        if screenshots:
+            for width in (1366, 360):
+                admin.set_viewport_size({'width': width, 'height': 820})
+                admin.screenshot(path=str(Path(screenshots) / f'login{width}.png'))
+                assert admin.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            admin.set_viewport_size({'width': 1366, 'height': 880})
+        sign_in(admin, 'access', password)
+        expect(admin.locator('#acl-users')).to_be_visible()
+        expect(admin.locator('#actor')).to_have_count(0)
+        expect(admin.locator('#account-logout')).to_be_visible()
+        assert admin.context != viewer.context
+        if tls:
+            assert '합성 데이터' not in admin.locator('header').inner_text()
+            assert admin.evaluate('window.isSecureContext')
+            # Keep the real HTTPS identity; fail only the initial grants request.
+            tab = admin.context.new_page()
+            tab.on('pageerror', lambda exc: errors.append(type(exc).__name__))
+            tab.route('**/api/v2/session', lambda route: route.fulfill(status=503, json={'code': 'UNAVAILABLE'}))
+            tab.goto(base)
+            expect(tab.locator('#message')).to_contain_text('UNAVAILABLE')
+            expect(tab.locator('#account-logout')).to_be_enabled(timeout=2000)
+            tab.locator('#account-logout').click()
+            expect(tab.locator('#login-submit')).to_be_enabled()
+            expect(admin.locator('#login-submit')).to_be_enabled()
+            assert not errors, errors
+            browser.close()
+            return
+        admin.locator('#acl-users').click()
+        admin.locator('#acl-create-user').click()
+        admin.locator('#acl-id').fill('branchviewer')
+        admin.locator('#acl-name').fill('연구소 열람자')
+        admin.locator('#acl-memberships [value=observers]').check()
+        admin.locator('#acl-reason').fill('연구소 주소 확인')
+        admin.locator('#acl-save').click()
+        expect(admin.locator('#acl-dialog')).to_have_count(0)
+        admin.locator('button[data-user="branchviewer"]').click()
+        expect(admin.locator('#acl-switch')).to_have_count(0)
+        admin.locator('#acl-login').click()
+        temp = token_urlsafe(24)
+        admin.locator('#account-reset-password').fill(temp)
+        admin.locator('#account-reset-confirm').fill(temp)
+        with admin.expect_response(lambda r: r.url.endswith('/auth/admin/reset')) as response:
+            admin.locator('#account-reset-submit').click()
+        assert response.value.status == 200
+        sign_in(viewer, 'branchviewer', temp)
+        expect(viewer.locator('#change-submit')).to_be_enabled()
+        viewer.locator('#change-current').fill(temp)
+        tab = viewer.context.new_page()
+        tab.goto(base)
+        # Hold a real successful session read until a sibling tab has signed out.
+        held = []
+        def hold_session(route):
+            held.append((route, route.fetch()))
+            viewer.evaluate('window.sessionHeld = true')
+
+        viewer.route('**/auth/me', hold_session, times=1)
+        viewer.evaluate('''() => {
+            window.notice = new BroadcastChannel('ipatlas-session');
+            window.notice.onmessage = () => { window.notified = true; };
+            document.dispatchEvent(new Event('visibilitychange'));
+        }''')
+        expect(viewer.locator('#change-submit')).to_be_disabled()
+        viewer.wait_for_function('() => window.sessionHeld', timeout=5000)
+        tab.locator('#change-logout').click()
+        expect(tab.locator('#login-submit')).to_be_enabled()
+        viewer.wait_for_function('() => window.notified', timeout=3000)
+        route, stale = held.pop()
+        assert stale.status == 200
+        route.fulfill(response=stale)
+        expect(viewer.locator('#login-submit')).to_be_enabled(timeout=2000)
+        assert not viewer.locator('#change-current').input_value()
+        tab.close()
+        first_login(viewer, 'branchviewer', temp)
+        expect(viewer.locator('#vrf')).to_have_value('lab')
+        expect(viewer.locator('#map button:enabled')).to_have_count(128)
+        expect(viewer.locator('#show-pools')).to_be_hidden()
+        expect(viewer.locator('#review')).to_be_hidden()
+        expect(viewer.locator('#account-open')).to_be_visible()
+        assert viewer.evaluate('localStorage.length === 0 && sessionStorage.length === 0 && document.cookie === ""')
+        viewer.reload()
+        expect(viewer.locator('#map button:enabled')).to_have_count(128)
+        viewer.locator('#account-open').click()
+        expect(viewer.locator('#account-dialog')).to_be_visible()
+        if screenshots:
+            viewer.screenshot(path=str(Path(screenshots) / 'account.png'))
+        viewer.keyboard.press('Escape')
+        expect(viewer.locator('#account-dialog')).not_to_be_visible()
+        admin.keyboard.press('Escape')
+        admin.locator('#acl-edit-user').click()
+        admin.locator('#acl-enabled').uncheck()
+        admin.locator('#acl-reason').fill('접근 종료')
+        admin.on('dialog', lambda dialog: dialog.accept())
+        admin.locator('#acl-save').click()
+        expect(admin.locator('#acl-dialog')).to_have_count(0)
+        viewer.locator('#refresh').click()
+        expect(viewer.locator('#login-submit')).to_be_enabled()
+        expect(viewer.locator('#map')).to_have_count(0)
+        expect(admin.locator('#acl-users')).to_be_visible()
+        approval(browser, admin, base, errors)
+        admin.locator('#account-logout').click()
+        expect(admin.locator('#login-submit')).to_be_enabled()
+        assert not errors, errors
+        browser.close()
+
+
+def main(screenshots=None):
+    import psycopg
+
+    from ops import accounts
+
+    with private_db(synthetic=True), psycopg.connect() as db:
+        secret = token_urlsafe(24)
+        accounts.install(db, local=True)
+        accounts.bootstrap(db, secret, local=True)
+        db.commit()
+        with server() as base:
+            exercise(base, secret, screenshots=screenshots)
+    from tests.test_account_tls import tls_material
+    with private_db(), tls_material() as tls, psycopg.connect() as db:
+        secret = token_urlsafe(24)
+        accounts.install(db)
+        accounts.bootstrap(db, secret)
+        db.commit()
+        with server(tls=tls) as base:
+            exercise(base, secret, tls=True)
+    print('PASS: sign in → administrator provision → forced change → scoped viewer → revocation → sign out')
+
+
+if __name__ == '__main__':
+    main()
