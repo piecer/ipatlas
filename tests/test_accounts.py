@@ -215,6 +215,57 @@ class AccountHTTP(unittest.TestCase):
         user.headers['X-CSRF-Token'] = second.json()['csrf_token']
         self.assertEqual('INVALID_CSRF', user.api('auth/login', data, 403)['code'])
 
+    def test_directory_login_status_tracks_issuance_expiry_and_disabling(self):
+        import psycopg
+        from jsonschema import ValidationError
+
+        from contracts.check_v2 import validate
+
+        admin, first, second = self.admin(), self.client(), self.client()
+        account = {'subject': 'helpdesk', 'groups': ['observers'], 'name': '헬프데스크', 'reason': '발급 확인'}
+
+        def status(state, count, edit=None):
+            data = admin.api('access', edit)
+            self.assertIn('logins', data.keys())
+            method = 'post' if edit else 'get'
+            validate('/api/v2/access', method, 200, data)
+            items = {item['subject']: item for item in data['logins']}
+            self.assertEqual(len(items), len(data['logins']))
+            self.assertEqual(set(items), {u['subject'] for u in data['users']} - {'access'})
+            row = items['helpdesk']
+            self.assertEqual(set(row), {'subject', 'state', 'active_sessions', 'last_login_at'})
+            self.assertEqual((state, count), (row['state'], row['active_sessions']))
+            return row
+
+        create = dict(account, enabled=True, op='create_user', revision=admin.api('access')['revision'])
+        fresh = status('UNISSUED', 0, create)
+        self.assertIsNone(fresh['last_login_at'])
+        snapshot = admin.api('access')
+        for bad in ({'subject': 'access'}, {'state': 'other'}, {'active_sessions': -1}, {'active_sessions': 11},
+                    {'session_id': str(uuid4())}, {'last_login_at': 'never'}):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                validate('/api/v2/access', 'get', 200, {**snapshot, 'logins': [{**fresh, **bad}]})
+        temp, changed = token_urlsafe(26), token_urlsafe(26)
+        admin.api('auth/admin/reset', {'subject': 'helpdesk', 'password': temp})
+        first.login('helpdesk', changed, 401)
+        self.assertIsNone(status('TEMPORARY', 0)['last_login_at'])
+        first.login('helpdesk', temp)
+        self.assertIsNotNone(status('TEMPORARY', 1)['last_login_at'])
+        first.api('auth/password', {'current_password': temp, 'new_password': changed})
+        status('SET', 0)
+        first.login('helpdesk', changed)
+        second.login('helpdesk', changed)
+        latest = status('SET', 2)['last_login_at']
+        second.api('access', status=403)
+        with psycopg.connect() as db:
+            db.execute('''UPDATE ipam.login_session SET issued_at=now()-interval '1 hour',
+                          last_seen=now()-interval '1 hour', idle_at=now()-interval '1 minute'
+                          WHERE id=(SELECT id FROM ipam.login_session WHERE subject='helpdesk' LIMIT 1)''')
+        status('SET', 1)
+        disable = dict(account, enabled=False, op='update_user', revision=admin.api('access')['revision'])
+        self.assertEqual(status('SET', 0, disable)['last_login_at'], latest)
+        self.assertEqual(status('SET', 0)['last_login_at'], latest)
+
     def test_first_change_scope_and_forced_revocation(self):
         admin, temp = self.enroll('north', ['observers'])
         viewer = self.client()
@@ -399,6 +450,7 @@ class AccountHTTP(unittest.TestCase):
         with server(writes=False) as url, closing(Browser(url)) as user:
             user.login('access', self.secret)
             self.assertFalse(user.api('session')['write_enabled'])
+            self.assertTrue(user.api('access')['logins'])
             user.api('auth/admin/reset', {'subject': 'security', 'password': token_urlsafe(21)}, 403)
             user.api('auth/admin/revoke', {'subject': 'security'}, 403)
             user.api('access', {}, 403)

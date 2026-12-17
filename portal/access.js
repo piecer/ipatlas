@@ -6,6 +6,24 @@ const operations = {
 };
 const stamp = iso => new Date(Date.parse(iso) + 9 * 3600000).toISOString().slice(0, 19).replace('T', ' ') + ' KST';
 const identity = item => `${item.name} · ${item.subject ?? item.id}`;
+const loginLabels = {ALL: '전체 사용자', UNISSUED: '비밀번호 미발급', TEMPORARY: '변경 대기',
+  SET: '설정 완료', DISABLED: '비활성', LIVE: '세션 보유'};
+
+function loginIndex(rows, users) {
+  if (!Array.isArray(rows) || rows.length !== users.length) throw Error('Missing login information');
+  const byUser = new Map(rows.map(row => [row.subject, row]));
+  for (const user of users) {
+    const row = byUser.get(user.subject);
+    if (!row || !['UNISSUED', 'TEMPORARY', 'SET'].includes(row.state) ||
+        !Number.isInteger(row.active_sessions) || row.active_sessions < 0 || row.active_sessions > 10 ||
+        ((!user.enabled || row.state === 'UNISSUED') && row.active_sessions > 0) ||
+        (row.last_login_at !== null && (typeof row.last_login_at !== 'string' ||
+          !row.last_login_at.endsWith('Z') || !Number.isFinite(Date.parse(row.last_login_at))))) {
+      throw Error('Invalid login information');
+    }
+  }
+  return byUser;
+}
 
 // Text and option labels from the server never enter an HTML or selector string.
 function el(tag, props, ...children) {
@@ -51,6 +69,7 @@ function index(data) {
 
 export function mountAccess(root, api, switchUser, manageAccount) {
   let model, groupId, subject, mode = 'groups';
+  let logins, refreshPending = false;
   let retired = false, pending = false, sequence = 0;
   const reload = button('acl-reload', '새로고침', () => request());
   const meta = hint('');
@@ -67,10 +86,20 @@ export function mountAccess(root, api, switchUser, manageAccount) {
     dialog?.close();
     dialog?.remove();
     dialog = null;
+    if (refreshPending) queueMicrotask(() => { if (refreshPending && !dialog) request(); });
+  }
+
+  function loginChanged() {
+    if (retired) return;
+    // Do not drop a draft or interrupt a policy write if the security dialog
+    // closed before the server acknowledged a reset or revocation.
+    if (pending || dialog) refreshPending = true;
+    else request();
   }
 
   function request(payload) {
     if (retired || pending || (payload && model.write_enabled !== true)) return;
+    refreshPending = false;
     const owner = ++sequence;
     restore.hidden = true;
     pending = reload.disabled = content.inert = true;
@@ -84,6 +113,7 @@ export function mountAccess(root, api, switchUser, manageAccount) {
       if (retired || owner !== sequence) return;
       sequence++;
       pending = reload.disabled = false;
+      refreshPending = false;
       // Only an explicit CAS refusal proves the edit did not commit. Never
       // resubmit on a timeout, or keep drafts past this administrator mount.
       if (payload && code === 'POLICY_STALE') draft = {payload, original: targetOf(payload)};
@@ -97,11 +127,16 @@ export function mountAccess(root, api, switchUser, manageAccount) {
     }
     api('access', 'access', null, data => {
       if (retired || owner !== sequence) return;
+      if (refreshPending && !payload) {
+        pending = false;
+        return request();
+      }
       if (!data || (model && data.revision < model.revision) || (payload && data.revision <= payload.revision)) {
         return fail('이전 버전의 응답입니다.');
       }
       try {
         model = index(data);
+        logins = switchUser === null ? loginIndex(data.logins, model.users) : null;
         if (payload?.op === 'create_group') groupId = payload.id;
         if (payload?.op === 'create_user') subject = payload.subject;
         if (!model.byId.has(groupId)) groupId = model.groups.find(g => !g.parent_id)?.id;
@@ -308,12 +343,49 @@ export function mountAccess(root, api, switchUser, manageAccount) {
   const search = el('input', {id: 'acl-search', type: 'search', placeholder: '이름 또는 ID 검색', autocomplete: 'off'});
   const sidebar = box('panel acl-sidebar', box('acl-tabs', groupTab, userTab), search, directory);
   const noResults = hint('일치하는 항목이 없습니다.');
+  const overview = el('section', {id: 'acl-login-overview', ariaLabel: '로그인 현황'});
+
+  function category(user) {
+    return user.enabled ? logins.get(user.subject).state : 'DISABLED';
+  }
+
+  function matches(user, key) {
+    if (key === 'ALL') return true;
+    if (key === 'LIVE') return logins.get(user.subject).active_sessions > 0;
+    return category(user) === key;
+  }
+
+  function loginOverview() {
+    const cards = box('acl-login-cards');
+    const sessions = model.users.reduce((n, user) => n + logins.get(user.subject).active_sessions, 0);
+    for (const [key, label] of Object.entries(loginLabels)) {
+      const count = model.users.filter(user => matches(user, key)).length;
+      const card = button('', '', () => { mode = 'users'; browse(key); });
+      card.dataset.state = key;
+      card.append(el('span', {}, label), el('div', {}, el('strong', {}, String(count)), '명'));
+      cards.append(card);
+    }
+    overview.replaceChildren(box('acl-row', el('h3', {}, '로그인 현황'),
+      hint(`활성 세션 ${sessions}개 · 권한 관리자 제외 · 상태별로 사용자 보기`)), cards);
+  }
+
+  function loginDetail(user) {
+    const {state, active_sessions: count, last_login_at: last} = logins.get(user.subject);
+    const note = !user.enabled ? '비활성 계정입니다. 사용자 수정에서 활성화한 뒤 로그인 정보를 관리하세요.' :
+      state === 'UNISSUED' ? '로그인 관리에서 임시 비밀번호를 발급해야 로그인할 수 있습니다.' :
+      state === 'TEMPORARY' ? '임시 비밀번호를 변경해야 IP 관리 화면에 접근할 수 있습니다.' :
+      'IP 조회와 변경 범위는 아래 그룹 권한에 따릅니다.';
+    const metric = (label, value) => el('div', {}, hint(label), el('b', {}, value));
+    return el('div', {id: 'acl-login-detail'}, metric('비밀번호', loginLabels[state]),
+      metric('활성 세션', `${count}개`), metric('최근 로그인 성공', last ? stamp(last) : '기록 없음'), hint(note));
+  }
+
   search.oninput = () => {
     const query = search.value.trim().toLowerCase();
     const visible = new Set();
     for (const row of directory.querySelectorAll('button')) {
-      const match = row.textContent.toLowerCase().includes(query);
       const id = row.dataset.group ?? row.dataset.user;
+      const match = (row.title || row.textContent).toLowerCase().includes(query);
       if (match) for (const key of mode === 'groups' ? model.paths.get(id) : [id]) visible.add(key);
     }
     for (const row of directory.querySelectorAll('button')) {
@@ -321,6 +393,10 @@ export function mountAccess(root, api, switchUser, manageAccount) {
     }
     noResults.hidden = visible.size > 0;
     directory.scrollTop = 0;
+    if (mode === 'users' && logins) {
+      if (!visible.has(subject)) subject = visible.values().next().value;
+      showSelection();
+    }
   };
 
   function render() {
@@ -332,11 +408,19 @@ export function mountAccess(root, api, switchUser, manageAccount) {
         el('strong', {}, `${op} · ${row.target}`), el('span', {}, `${row.actor} · ${row.reason}`)));
     }
     content.replaceChildren(box('acl-workspace', sidebar, detail), audit);
+    if (logins) {
+      loginOverview();
+      content.prepend(overview);
+    }
     browse();
   }
 
-  function browse() {
+  function browse(filter = 'ALL') {
     const groups = mode === 'groups';
+
+    for (const card of overview.querySelectorAll('button')) {
+      card.setAttribute('aria-pressed', String(!groups && card.dataset.state === filter));
+    }
     groupTab.textContent = `그룹 ${model.groups.length}`;
     userTab.textContent = `사용자 ${model.users.length}`;
     groupTab.setAttribute('aria-pressed', String(groups));
@@ -349,7 +433,13 @@ export function mountAccess(root, api, switchUser, manageAccount) {
         showSelection();
       });
       row.dataset[groups ? 'group' : 'user'] = key;
-      row.append(el('strong', {}, item.name), hint(key + (item.enabled === false ? ' · 비활성' : '')));
+      row.append(el('strong', {}, item.name), hint(key + (!logins && item.enabled === false ? ' · 비활성' : '')));
+      if (!groups && logins) {
+        row.title = identity(item);
+        const badge = hint(loginLabels[category(item)]);
+        badge.dataset.state = category(item);
+        row.append(badge);
+      }
       return el('li', {}, row);
     }
     function branch(parent) {
@@ -362,7 +452,8 @@ export function mountAccess(root, api, switchUser, manageAccount) {
       }
       return list;
     }
-    const list = groups ? branch(null) : el('ul', {}, ...model.users.map(entry));
+    const users = logins ? model.users.filter(user => matches(user, filter)) : model.users;
+    const list = groups ? branch(null) : el('ul', {}, ...users.map(entry));
     list.setAttribute('aria-label', groups ? '그룹 계층' : '사용자 목록');
     search.value = '';
     search.setAttribute('aria-label', groups ? '그룹 검색' : '사용자 검색');
@@ -372,7 +463,8 @@ export function mountAccess(root, api, switchUser, manageAccount) {
     sidebar.append(groups
       ? editButton('acl-create-group', '+ 그룹 생성', () => editGroup(), model.groupCount >= 64, 'acl-create')
       : editButton('acl-create-user', '+ 사용자 생성', () => editUser(), model.userCount >= 128, 'acl-create'));
-    showSelection();
+    if (!groups && logins) search.oninput();
+    else showSelection();
     const current = directory.querySelector('[aria-current=true]');
     if (current) directory.scrollTop = current.offsetTop - 8;
   }
@@ -393,6 +485,7 @@ export function mountAccess(root, api, switchUser, manageAccount) {
       row.setAttribute('aria-current', String(groups ? row.dataset.group === groupId : row.dataset.user === subject));
     }
     const item = groups ? group : user;
+    if (!groups && !item && model.users.length) return detail.replaceChildren(hint('조건에 맞는 사용자가 없습니다.'));
     if (!item) return detail.replaceChildren(hint(groups ? '등록된 그룹이 없습니다.' : '등록된 사용자가 없습니다.'));
     const direct = groups ? [group.id] : user.groups;
     const path = groups ? model.paths.get(group.id).map(id => model.byId.get(id).name).join('  ›  ')
@@ -420,10 +513,11 @@ export function mountAccess(root, api, switchUser, manageAccount) {
         const demo = button('acl-switch', '이 사용자로 체험', () => switchUser(user.subject));
         demo.disabled = !user.enabled;
         title.append(demo);
-      } else if (manageAccount && model.write_enabled) {
-        title.append(button('acl-login', '로그인 관리', () => manageAccount(user.subject)));
+      } else if (manageAccount && model.write_enabled && user.enabled) {
+        title.append(button('acl-login', '로그인 관리', () => manageAccount(user.subject, loginChanged), 'primary'));
       }
       title.append(editButton('acl-edit-user', '사용자 수정', () => editUser(user)));
+      if (logins) detail.append(loginDetail(user));
       links.append(el('strong', {}, `소속 그룹 ${direct.length}개`));
       for (const id of direct) links.append(button('', identity(model.byId.get(id)), () => choose(true, id)));
     }

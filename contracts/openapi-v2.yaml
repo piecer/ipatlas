@@ -408,6 +408,7 @@ paths:
       description: |
         manage_access는 보호 그룹 access-admin에 단독 소속된 access 사용자 전용이다.
         일반 그룹은 상위 그룹의 권한을 가산 방식으로 상속한다.
+        계정 모드에서만 보호 계정을 제외한 사용자별 로그인 상태를 포함한다.
       responses:
         '200': {$ref: '#/components/responses/Access'}
         '401': {$ref: '#/components/responses/Unauthenticated'}
@@ -424,6 +425,7 @@ paths:
         manage_access 권한과 쓰기 활성화가 필요하다. 조회한 revision이 다르면 409로 거절한다.
         서버는 그룹 참조와 순환 여부, 최대 8단계의 상속 깊이, VRF와 부서 등록 여부를 검사한다.
         access 사용자와 access-admin 그룹은 변경할 수 없다. 보호 그룹은 소속·상위 그룹이나 권한 부여 대상으로 선택할 수 없다.
+        계정 모드의 로그인 현황은 세션 회수까지 반영한 결과다.
       requestBody:
         required: true
         content:
@@ -1757,6 +1759,22 @@ components:
           type: array
           maxItems: 128
           items: {$ref: '#/components/schemas/AccessUser'}
+        logins:
+          description: 계정 모드에서만 제공. 최근 성공에는 임시 비밀번호 로그인도 포함한다. 계정 활성 여부는 users.enabled에서 확인한다.
+          type: array
+          maxItems: 127
+          items:
+            type: object
+            additionalProperties: false
+            required: [subject, state, active_sessions, last_login_at]
+            properties:
+              subject:
+                allOf: [{$ref: '#/components/schemas/AccessId'}, {not: {const: access}}]
+              state: {type: string, enum: [UNISSUED, TEMPORARY, SET]}
+              active_sessions: {type: integer, minimum: 0, maximum: 10}
+              last_login_at: {$ref: '#/components/schemas/NullableUTC'}
+            if: {properties: {state: {const: UNISSUED}}}
+            then: {properties: {active_sessions: {const: 0}}}
         grants:
           type: array
           maxItems: 128

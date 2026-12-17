@@ -53,6 +53,22 @@ def catalog(db, writes):
     return result
 
 
+def login_status(db, data):
+    """Account admin response only, never part of a policy diff or its audit."""
+    subjects = [user['subject'] for user in data['users'] if user['subject'] != 'access']
+    rows = db.execute('''SELECT u.subject,
+               CASE WHEN l.subject IS NULL THEN 'UNISSUED'
+                    WHEN l.must_change THEN 'TEMPORARY' ELSE 'SET' END,
+               (SELECT count(*) FROM ipam.login_session s WHERE s.subject=u.subject
+                  AND s.idle_at > %(at)s::timestamptz AND s.expires_at > %(at)s::timestamptz),
+               (SELECT a.at FROM ipam.login_audit a WHERE a.actor=u.subject
+                  AND a.action='login' AND a.outcome='success' ORDER BY a.id DESC LIMIT 1)
+           FROM ipam.access_user u LEFT JOIN ipam.login_user l USING(subject)
+           WHERE u.subject=ANY(%(subjects)s) ORDER BY u.subject''', {'subjects': subjects, 'at': data['as_of']})
+    return [{'subject': subject, 'state': state, 'active_sessions': count,
+             'last_login_at': utc(last) if last else None} for subject, state, count, last in rows]
+
+
 def _check(ok):
     if not ok:
         raise Problem()
