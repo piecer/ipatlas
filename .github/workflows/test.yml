@@ -31,3 +31,5 @@ jobs:
           set -euo pipefail
           python -m ops.s4 --rows 100000 --workers 2 --peak 25
           IPATLAS_FAILOVER_TEST=yes IPATLAS_PITR_TEST=yes python -m unittest -v tests.test_failover tests.test_pitr
+      - name: S5 isolated handover and rollback with two browser sessions
+        run: python -m ops.s5 --browser
