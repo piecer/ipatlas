@@ -301,6 +301,29 @@ paths:
         '422': {$ref: '#/components/responses/InvalidInput'}
         '429': {$ref: '#/components/responses/RateLimited'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v2/pools:
+    get:
+      operationId: getPools
+      summary: VRF의 상위 대역, 세부 배정과 실제 호스트 약정, 대역 변경 이력
+      description: 전체 범위 조회와 신청 또는 승인 권한이 필요하다. 추천은 단일 미배정 구간에서만 찾으며 주소의 미사용을 보장하지 않는다.
+      parameters:
+        - {$ref: '#/components/parameters/vrf'}
+        - {name: demand, in: query, schema: {type: integer, minimum: 1, maximum: 65534}}
+        - {name: root, in: query, description: 수요 추천을 이 상위 대역으로 제한, schema: {type: string, format: ipv4-cidr}}
+        - {name: before, in: query, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: 원장 기준 스냅샷 및 최근 신청 20건. 승인 권한이 없으면 본인 신청만 제공한다.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PoolReport'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /api/v2/dashboard:
     get:
       operationId: getAllocationDashboard
@@ -777,6 +800,7 @@ components:
         department: {type: [string, 'null'], description: 담당 부서 표시명}
         origin: {enum: [override, prefix, null]}
         matched_prefix: {type: [string, 'null']}
+        pool_managed: {const: true, description: '신청 가능한 관리 대역의 주소. 부서 변경은 IP 자원 관리에서만 가능하다.'}
         allocation: {$ref: '#/components/schemas/Allocation'}
         purpose: {type: [string, 'null']}
         valid_from: {$ref: '#/components/schemas/NullableUTC'}
@@ -911,8 +935,110 @@ components:
               allocation: {$ref: '#/components/schemas/Allocation'}
               activity: {$ref: '#/components/schemas/Activity'}
               count: {type: integer, minimum: 0}
+    PoolLeaf:
+      type: object
+      additionalProperties: false
+      required: [cidr, state, department_code, registered, assigned, reserved, blocked]
+      properties:
+        cidr: {type: string, format: ipv4-cidr}
+        state: {type: string, enum: [FREE, HELD, LEGACY, DELEGATED]}
+        department_code: {type: [string, 'null']}
+        registered: {type: integer, minimum: 0, maximum: 65536}
+        assigned: {type: integer, minimum: 0, maximum: 65536}
+        reserved: {type: integer, minimum: 0, maximum: 65536}
+        blocked: {type: integer, minimum: 0, maximum: 65536}
+      if: {properties: {state: {const: DELEGATED}}}
+      then: {properties: {department_code: {type: string}}}
+      else: {properties: {department_code: {type: 'null'}}}
+    PoolReport:
+      type: object
+      additionalProperties: false
+      required: [as_of, vrf, scope, policy_version, departments, pools, legacy, demand, recommendation, history, next_before]
+      properties:
+        as_of: {$ref: '#/components/schemas/UTC'}
+        vrf: {type: string}
+        scope: {type: string, format: ipv4-cidr, pattern: '/16$'}
+        policy_version: {type: integer, minimum: 0}
+        departments:
+          type: array
+          maxItems: 256
+          items:
+            type: object
+            additionalProperties: false
+            required: [code, name]
+            properties:
+              code: {type: string}
+              name: {type: string}
+        pools:
+          type: array
+          maxItems: 256
+          items:
+            type: object
+            additionalProperties: false
+            required: [cidr, name, leaves]
+            properties:
+              cidr: {type: string, format: ipv4-cidr}
+              name: {type: string, minLength: 1, maxLength: 60}
+              leaves: {type: array, minItems: 1, maxItems: 512, items: {$ref: '#/components/schemas/PoolLeaf'}}
+        legacy: {type: array, maxItems: 256, items: {$ref: '#/components/schemas/PoolLeaf'}}
+        demand: {type: [integer, 'null'], minimum: 1, maximum: 65534}
+        recommendation:
+          type: [object, 'null']
+          additionalProperties: false
+          required: [cidr, root, usable]
+          properties:
+            cidr: {type: string, format: ipv4-cidr}
+            root: {type: string, format: ipv4-cidr}
+            usable: {type: integer, minimum: 1, maximum: 65534}
+        next_before: {type: [string, 'null'], format: uuid}
+        history:
+          type: array
+          maxItems: 20
+          items:
+            type: object
+            additionalProperties: false
+            required: [change_id, requested_at, expires_at, approved_at, requester, approver, audit_id, payload, status]
+            properties:
+              change_id: {type: string, format: uuid}
+              requested_at: {$ref: '#/components/schemas/UTC'}
+              expires_at: {$ref: '#/components/schemas/UTC'}
+              approved_at: {$ref: '#/components/schemas/NullableUTC'}
+              requester: {type: string}
+              approver: {type: [string, 'null']}
+              audit_id: {type: [integer, 'null']}
+              payload: {$ref: '#/components/schemas/PoolChange'}
+              status: {type: string, enum: [PENDING, APPLIED, EXPIRED]}
+    PoolChange:
+      type: object
+      additionalProperties: false
+      required: [action, vrf, cidr, policy_version, reason, ticket]
+      properties:
+        action: {type: string, enum: [POOL_REGISTER, POOL_SPLIT, POOL_MERGE, POOL_HOLD, POOL_UNHOLD, POOL_ALLOCATE, POOL_RECLAIM, POOL_TRANSFER, POOL_MOVE]}
+        vrf: {type: string}
+        cidr: {type: string, format: ipv4-cidr, pattern: '/(1[6-9]|2[0-9]|3[0-2])$'}
+        policy_version: {type: integer, minimum: 0}
+        reason: {type: string, minLength: 1, maxLength: 500}
+        ticket: {type: string, minLength: 1, maxLength: 100}
+        name: {type: string, minLength: 1, maxLength: 60}
+        department_code: {type: string}
+        from_department: {type: string}
+        destination: {type: string, format: ipv4-cidr}
+      allOf:
+        - if: {properties: {action: {const: POOL_REGISTER}}}
+          then: {required: [name], properties: {cidr: {pattern: '/(1[6-9]|2[0-4])$'}}}
+          else: {properties: {name: false}}
+        - if: {properties: {action: {enum: [POOL_ALLOCATE, POOL_TRANSFER]}}}
+          then: {required: [department_code]}
+          else: {properties: {department_code: false}}
+        - if: {properties: {action: {enum: [POOL_RECLAIM, POOL_TRANSFER, POOL_MOVE]}}}
+          then: {required: [from_department]}
+          else: {properties: {from_department: false}}
+        - if: {properties: {action: {const: POOL_MOVE}}}
+          then: {required: [destination]}
+          else: {properties: {destination: false}}
     ChangePayload:
       oneOf:
+        - {$ref: '#/components/schemas/PoolChange'}
         - {$ref: '#/components/schemas/AddressChange'}
         - {$ref: '#/components/schemas/Delegation'}
     AddressChange:
@@ -1361,6 +1487,7 @@ components:
         vrfs: {type: array, items: {type: string}}
         write_enabled: {type: boolean}
         integrated: {const: true, description: '확장 합성 대역 탐색 가능. 기본 모드 및 제한 역할에서는 생략한다.'}
+        pool_vrfs: {type: array, items: {type: string}, minItems: 1, maxItems: 128, uniqueItems: true}
         followup: {const: true, description: '단일 합성 대역의 전환 후 점검 권한 보유. 미지원·권한 밖은 생략한다.'}
         revision: {$ref: '#/components/schemas/AccessRevision'}
         name: {$ref: '#/components/schemas/AccessName'}

@@ -1,0 +1,288 @@
+import {renderTree, states} from './pool_tree.js';
+
+const $ = id => document.getElementById(id);
+const el = id => $('pool-' + id);
+const fmt = n => n.toLocaleString('ko-KR');
+const size = cidr => 2 ** (32 - Number(cidr.split('/')[1]));
+const usable = cidr => size(cidr) - (size(cidr) > 2 ? 2 : 0);
+const ip = n => [24, 16, 8, 0].map(shift => (n >>> shift) & 255).join('.');
+
+const status = {APPLIED: '적용 완료', PENDING: '승인 대기', EXPIRED: '기한 만료'};
+
+// Load these assets only for a server advertising the pool capability.
+for (const href of ['/pool_tree.css', '/pools.css']) {
+  const link = document.createElement('link');
+  link.rel = 'stylesheet';
+  link.href = href;
+  document.head.append(link);
+}
+
+function reveal(element) {
+  element.focus({preventScroll: true});
+  element.scrollIntoView({block: 'nearest'});
+}
+
+// The tree splits at address midpoints. Verify exact partitioning and host
+// conservation before rendering or deriving a department change from it.
+function validateLedger({vrf, network, numericIP, intersects, requireData}, data) {
+  const count = n => Number.isSafeInteger(n) && n >= 0;
+  requireData(data.vrf === vrf && data.scope === '10.10.0.0/16' && count(data.policy_version) &&
+    data.pools.length <= 256 && data.legacy.length <= 256 && data.departments.length <= 256);
+  requireData(Array.isArray(data.departments) && data.departments.every(d => typeof d.code === 'string' && d.code.trim()));
+  let limit = 512, end = 0;
+  for (const root of [...data.pools, ...data.legacy.map(l => ({cidr: l.cidr, leaves: [l], outside: true}))]
+    .sort((a, b) => numericIP(network(a.cidr).ip) - numericIP(network(b.cidr).ip))) {
+    const net = network(root.cidr);
+    requireData(net.bits <= 24 && intersects(data.scope, root.cidr) && numericIP(net.ip) >= end);
+    let next = numericIP(net.ip);
+    end = next + size(root.cidr);
+    if (!root.outside) limit -= root.leaves.length;
+    requireData(limit >= 0);
+    for (const l of root.leaves) {
+      const block = network(l.cidr), width = size(l.cidr);
+      requireData(numericIP(block.ip) === next && Object.hasOwn(states, l.state) &&
+        [l.registered, l.assigned, l.reserved, l.blocked].every(count) &&
+        l.assigned + l.reserved + l.blocked <= l.registered && l.registered <= width &&
+        (!root.outside || l.state === 'LEGACY') && (l.state !== 'LEGACY' || block.bits === 24));
+      if (l.state === 'DELEGATED') requireData(typeof l.department_code === 'string' && l.department_code.trim() && l.registered === width);
+      else requireData(l.department_code === null && (l.state === 'LEGACY' || l.registered === 0));
+      next += width;
+    }
+    requireData(next === end);
+  }
+}
+
+function historyPane(ctx, data) {
+  const {api, vrf, actions, stamp, node, requireData, reviewPool} = ctx;
+  const log = el('history');
+  function display(page, previous) {
+    requireData(page.vrf === vrf && Array.isArray(page.history) && page.history.length <= 20);
+    const rows = page.history.map(entry => {
+      const p = entry.payload;
+      requireData(p.vrf === vrf && p.action.startsWith('POOL_') && Object.hasOwn(actions, p.action) &&
+        Object.hasOwn(status, entry.status) && /^[a-f0-9-]{36}$/.test(entry.change_id));
+      const row = node('button');
+      row.dataset.poolChange = entry.change_id;
+      row.dataset.status = entry.status;
+      const target = [p.cidr, p.from_department, p.destination || p.department_code || p.name].filter(Boolean).join(' → ');
+      const detail = entry.approved_at ? `${entry.approver} 승인 · ${stamp(entry.approved_at)} · 감사 #${entry.audit_id}` :
+        `${stamp(entry.expires_at)} 만료`;
+      const context = node('span');
+      context.append(node('strong', actions[p.action]), node('small', `${p.ticket} · ${entry.requester}`));
+      const facts = node('span');
+      facts.append(node('strong', target), node('small', p.reason));
+      const when = node('span', stamp(entry.requested_at));
+      when.append(node('small', detail));
+      row.append(node('b', status[entry.status]), context, facts, when, node('span', '확인 ›'));
+      row.onclick = () => reviewPool(entry.change_id);
+      return row;
+    });
+    log.replaceChildren(...(rows.length ? rows : [node('p', '아직 신청한 대역 변경이 없습니다.')]));
+    el('log-info').textContent = (previous ? '이전 신청' : '최근 신청') + ` ${rows.length}건 · 선택하여 상세 확인`;
+    el('older').hidden = !page.next_before;
+    el('first').hidden = !previous;
+    el('older').onclick = () => load(page.next_before);
+    el('first').onclick = () => load(null);
+  }
+  function load(before) {
+    el('error').textContent = '';
+    api('pool-log', 'pools', before ? {vrf, before} : {vrf}, page => {
+      display(page, Boolean(before));
+      reveal(el('log'));
+    }, error => { el('error').textContent = error; });
+  }
+  el('log-link').onclick = () => reveal(el('log'));
+  display(data, false);
+}
+
+function calculator(ctx, data, select, canRequest) {
+  const {vrf, api, cancel, node, network, intersects, requireData} = ctx;
+  const root = el('root'), demand = el('demand'), result = el('result');
+  el('fit').hidden = !data.pools.length;
+  root.parentElement.hidden = data.pools.length < 2;
+  root.add(new Option('등록 대역 전체', ''));
+  for (const r of data.pools) root.add(new Option(`${r.name} · ${r.cidr}`, r.cidr));
+  function reset() {
+    cancel('pool-fit');
+    result.textContent = '경계 주소를 제외하고 한 구간에 들어가는 가장 작은 CIDR을 찾습니다.';
+  }
+  reset();
+  el('fit').oninput = reset;
+  el('fit').onsubmit = event => {
+    event.preventDefault();
+    const count = demand.valueAsNumber;
+    const params = {vrf, demand: count};
+    if (root.value) params.root = root.value;
+    result.textContent = '미배정 대역을 확인하고 있습니다.';
+    api('pool-fit', 'pools', params, page => {
+      requireData(page.vrf === vrf && page.demand === count && page.scope === data.scope);
+      if (page.policy_version !== data.policy_version) {
+        result.textContent = '대역 구성이 바뀌었습니다. 새로고침 후 다시 확인하세요.';
+        return;
+      }
+      const match = page.recommendation;
+      if (match === null) {
+        result.textContent = '한 구간에 수용할 수 없습니다. 다른 상위 대역이나 미배정 형제 구간의 병합을 검토하세요.';
+        return;
+      }
+      const source = data.pools.find(r => r.cidr === match.root)?.leaves.find(l =>
+        l.state === 'FREE' && intersects(l.cidr, match.cidr) && size(l.cidr) >= size(match.cidr));
+      requireData(source && (!params.root || params.root === match.root) && network(match.cidr) &&
+        usable(match.cidr) === match.usable && match.usable >= count);
+      result.replaceChildren(node('strong', match.cidr, 'mono'),
+        node('p', `전체 ${fmt(size(match.cidr))}개 · 호스트 ${fmt(match.usable)}개 · 수요 외 ${fmt(match.usable - count)}개`));
+      if (canRequest) {
+        const adopt = node('button', '이 대역으로 배정안 작성 ↓');
+        adopt.type = 'button';
+        adopt.id = 'pool-adopt';
+        adopt.onclick = () => select(source, match.cidr);
+        result.append(adopt);
+      }
+    }, error => { result.textContent = error; });
+  };
+}
+
+function editor(ctx, data, canRequest) {
+  const {vrf, session, actions, network, numericIP, intersects, openMap, previewPool} = ctx;
+  const form = el('edit'), action = el('action'), cidr = el('cidr'), team = el('team');
+  const dest = el('destination'), impact = el('impact'), block = el('block');
+  const start = value => numericIP(network(value).ip);
+  const contains = (outer, inner) => intersects(outer, inner) && size(outer) >= size(inner);
+  const options = {FREE: ['ALLOCATE', 'HOLD', 'SPLIT'], HELD: ['UNHOLD'],
+    DELEGATED: ['TRANSFER', 'MOVE', 'RECLAIM'], LEGACY: []};
+  let leaf, root, parent;
+  el('mode').textContent = session.write_enabled ? '다른 사용자의 승인을 거쳐 반영됩니다.' : '읽기 전용 · 미리보기만 가능합니다.';
+  el('explore').onclick = () => openMap(block.value);
+
+  function explain() {
+    const op = action.value, target = cidr.value.trim(), net = network(target);
+    let error = '', note = '';
+    if (!net || !contains(data.scope, target)) error = `${data.scope} 안에서 경계에 맞는 CIDR을 입력하세요.`;
+    else if (op === 'POOL_REGISTER') {
+      if (net.bits > 24) error = '상위 대역은 /16부터 /24까지 등록할 수 있습니다.';
+      else if (data.pools.some(r => intersects(r.cidr, target))) error = '이미 등록된 상위 대역과 겹칩니다.';
+      else {
+        const locked = data.legacy.filter(l => intersects(l.cidr, target)).length * 256;
+        note = `전체 ${fmt(size(target))}개 중 기존 원장 ${fmt(locked)}개 보호 · 미배정 ${fmt(size(target) - locked)}개. 부서 배정 전에는 개별 IP를 만들지 않습니다.`;
+      }
+    } else if (op === 'POOL_MERGE') note = `미배정 형제 구간 두 개를 ${target} 하나로 합칩니다.`;
+    else if (!contains(leaf.cidr, target)) error = `선택 구간 ${leaf.cidr} 안의 CIDR을 입력하세요.`;
+    else if (op === 'POOL_SPLIT') note = `/${net.bits + 1} 두 구간으로 분할합니다. 각 ${fmt(size(target) / 2)}개입니다.`;
+    else if (op === 'POOL_ALLOCATE') {
+      note = `전체 ${fmt(size(target))}개 · 호스트 ${fmt(usable(target))}개 · 경계 보호 ${size(target) - usable(target)}개. 나머지 구간은 미배정으로 유지합니다.`;
+    } else if (op === 'POOL_HOLD') note = `주소 ${fmt(size(target))}개를 추천에서 제외합니다. 개별 IP 예약과 다릅니다.`;
+    else if (op === 'POOL_UNHOLD') note = '이 구간을 다시 미배정으로 전환합니다.';
+    else {
+      note = '할당·예약·보호 내역과 관측 근거를 승인 시 다시 확인합니다. 호스트를 자동 이전하지 않습니다.';
+      if (op === 'POOL_MOVE') {
+        const to = dest.value.trim();
+        if (network(to)?.bits !== net.bits || !root.leaves.some(l => l.state === 'FREE' && contains(l.cidr, to))) {
+          error = `같은 상위 대역의 미배정 구간 안에서 /${net.bits} 위치를 지정하세요.`;
+        }
+      }
+    }
+    impact.textContent = error || note;
+    impact.classList.toggle('invalid', Boolean(error));
+    el('preview').disabled = Boolean(error);
+    return !error;
+  }
+
+  function fields(target) {
+    const op = action.value;
+    for (const [field, live] of [[el('name'), op === 'POOL_REGISTER'], [dest, op === 'POOL_MOVE'],
+      [team, ['POOL_ALLOCATE', 'POOL_TRANSFER'].includes(op)]]) {
+      field.disabled = field.parentElement.hidden = !live;
+    }
+    cidr.readOnly = !['POOL_REGISTER', 'POOL_ALLOCATE', 'POOL_HOLD'].includes(op);
+    cidr.value = target || (op === 'POOL_MERGE' ? parent : leaf?.cidr || (data.pools.length ? '' : data.scope));
+    explain();
+  }
+  action.onchange = () => fields();
+  cidr.oninput = dest.oninput = explain;
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (!canRequest || form.hidden || !explain()) return;
+    const body = {action: action.value, vrf, cidr: cidr.value.trim(), policy_version: data.policy_version,
+      reason: el('reason').value.trim(), ticket: el('ticket').value.trim()};
+    if (!el('name').disabled) body.name = el('name').value.trim();
+    if (!dest.disabled) body.destination = dest.value.trim();
+    if (!team.disabled) body.department_code = team.value;
+    if (leaf?.department_code) body.from_department = leaf.department_code;
+    if (Object.values(body).includes('')) {
+      impact.textContent = '빈 항목을 확인하세요.';
+      return;
+    }
+    previewPool(body);
+  };
+
+  return (selection, target, focus = true) => {
+    leaf = selection;
+    root = leaf && data.pools.find(r => contains(r.cidr, leaf.cidr));
+    form.reset();
+    const inactive = leaf?.state === 'DELEGATED' && !data.departments.some(d => d.code === leaf.department_code);
+    const choices = leaf ? options[leaf.state].filter(op => !inactive || op !== 'MOVE') : ['REGISTER'];
+    if (leaf?.state === 'FREE') {
+      const bits = network(leaf.cidr).bits, width = size(leaf.cidr) * 2;
+      if (bits === 32) choices.pop();
+      parent = `${ip(Math.floor(start(leaf.cidr) / width) * width)}/${bits - 1}`;
+      if (bits > network(root.cidr).bits && root.leaves.some(l => l.state === 'FREE' && l.cidr !== leaf.cidr &&
+          size(l.cidr) === width / 2 && contains(parent, l.cidr))) choices.push('MERGE');
+    }
+    el('selected').textContent = leaf ? `${states[leaf.state]} · ${leaf.cidr}` : canRequest ? '상위 대역 등록' : '대역 검토';
+    el('info').textContent = !leaf ? (canRequest ? `${data.scope} 내 /16~24 대역을 등록하세요.` : '이력에서 신청 내용을 확인하세요.') :
+      leaf.state === 'LEGACY' ? '기존 원장 보호 구간입니다. 일괄 변경할 수 없습니다.' :
+      leaf.state === 'DELEGATED' ? `${leaf.department_code} · 할당 ${fmt(leaf.assigned)} · 예약 ${fmt(leaf.reserved)} · 제외 ${fmt(leaf.blocked)}` :
+      `${root.name} · ${fmt(size(leaf.cidr))}개`;
+    if (inactive) el('info').append(' · 현재 부서 목록에 없음. 활성 부서로 이관하거나 회수하세요.');
+    el('drill').hidden = !leaf?.registered || inactive;
+    block.replaceChildren();
+    if (leaf?.registered) {
+      if (size(leaf.cidr) <= 256) block.add(new Option(leaf.cidr, leaf.cidr));
+      else for (let offset = 0; offset < size(leaf.cidr); offset += 256) {
+        const value = `${ip(start(leaf.cidr) + offset)}/24`;
+        block.add(new Option(value, value));
+      }
+    }
+    form.hidden = !canRequest || !choices.length;
+    if (!form.hidden) {
+      action.replaceChildren(...choices.map(a => new Option(actions['POOL_' + a], 'POOL_' + a)));
+      team.replaceChildren(new Option('부서 선택', ''), ...data.departments.filter(d => d.code !== leaf?.department_code)
+        .map(d => new Option(`${d.name} · ${d.code}`, d.code)));
+      fields(target);
+    }
+    if (focus) reveal(el('work'));
+  };
+}
+
+export function mountPools(ctx) {
+  const {vrf, session, api, stamp} = ctx;
+  const container = $('pools');
+  api('pools', 'pools', {vrf}, data => {
+    try {
+      validateLedger(ctx, data);
+    } catch {
+      $('message').textContent = '대역 원장 응답을 확인할 수 없습니다. 새로고침 후 다시 확인하세요.';
+      return;
+    }
+    const canRequest = session.grants.some(g => g.vrf === vrf && g.cidr === data.scope &&
+      g.department_code === null && g.actions.includes('request'));
+    container.replaceChildren(el('template').content.cloneNode(true));
+    el('meta').textContent = `${vrf} · ${data.scope} · 정책 v${data.policy_version}`;
+    $('as-of').textContent = `${stamp(data.as_of)} 원장 기준`;
+    const select = editor(ctx, data, canRequest);
+    const highlight = renderTree(el('tree'), data, item => select(item));
+    const leaves = data.pools.flatMap(r => r.leaves);
+    const first = leaves.find(l => l.state === 'FREE') || leaves[0];
+    if (first) highlight(first.cidr);
+    select(first, null, false);
+    el('add').hidden = !canRequest || data.pools.reduce((sum, r) => sum + size(r.cidr), 0) === size(data.scope);
+    el('add').onclick = () => { highlight(null); select(null); };
+    calculator(ctx, data, (source, target) => { highlight(source.cidr); select(source, target); }, canRequest);
+    historyPane(ctx, data);
+    $('message').textContent = '';
+    container.hidden = false;
+  }, error => {
+    container.replaceChildren();
+    $('message').textContent = error;
+  });
+}

@@ -17,7 +17,8 @@ IMAGE = 'postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db
 MIGRATIONS = ('db/001_init.sql', 'commands/002_assign.sql', 'db/003_history.sql',
               'db/004_observation.sql', 'db/005_read.sql', 'db/006_projections.sql',
               'db/007_changes.sql', 'db/008_access.sql', 'db/009_feed.sql', 'db/010_lifecycle.sql',
-              'db/011_exports.sql', 'db/012_bounded_reads.sql', 'db/013_bulk.sql', 'db/014_regions.sql')
+              'db/011_exports.sql', 'db/012_bounded_reads.sql', 'db/013_bulk.sql', 'db/014_regions.sql',
+              'db/015_pools.sql')
 
 
 def docker(*args):
@@ -154,6 +155,8 @@ def check(config, browser):
     if browser:
         run(config, python, 'tests/portal_browser.py')
         run(config, python, '-m', 'unittest', '-v', 'tests.followup_view')
+        run(config, python, '-m', 'unittest', '-v', 'tests.pool_tree_view')
+        run(config, python, '-m', 'tests.pools_browser')
         run(config, python, '-m', 'ops.browser_test')
         run(config, python, 'tests/access_console.py')
         run(config, python, 'tests/operations_console.py')

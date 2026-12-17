@@ -27,6 +27,9 @@ def require(condition, status=422, code="INVALID_INPUT"):
 def validate(payload):
     require(isinstance(payload, dict))
     op = payload.get("action")
+    if isinstance(op, str) and op.startswith('POOL_'):
+        from . import pools
+        return pools.validate(payload)
     require(op in ("ASSIGN", "RELEASE", "RESERVE", "DELEGATE", "FINALIZE", "COMPENSATE"))
     fields = {"action", "vrf", "policy_version", "reason", "ticket"}
     if op == "DELEGATE":
@@ -72,6 +75,13 @@ def validate(payload):
 def authorize(actor, action, payload, block, original=()):
     require(action in actor.actions, 403, "FORBIDDEN")
     vrf = payload["vrf"]
+    if payload['action'].startswith('POOL_'):
+        from . import pools
+        scope = IPv4Network(pools.INVENTORY)
+        require(pools.permitted(actor, vrf, action) and block.subnet_of(scope)
+                and ('destination' not in payload or IPv4Network(payload['destination']).subnet_of(scope)),
+                404, 'NOT_FOUND')
+        return
     networks = tuple(actor.networks(vrf, action))
     require(all(any(ip in network for network in networks) for ip in block), 404, "NOT_FOUND")
     codes = set(original)
@@ -88,12 +98,15 @@ class Snapshot:
     rows: list[dict]
     departments: set[str | None]
     prefix: tuple | None
+    pool: object | None = None
 
 
 def snapshot(db, actor, action, payload, original=()):
     block = validate(payload)
     authorize(actor, action, payload, block, original)
     at, = db.execute("SELECT clock_timestamp()").fetchone()
+    if payload['action'].startswith('POOL_'):
+        return Snapshot(at, block, [], set(), None)
     cursor = db.execute("""
         WITH inventory AS MATERIALIZED (SELECT * FROM ipam.inventory_at(%s, %s, %s))
         SELECT a.id, host(a.ip) AS ip, i.address_version, i.policy_version,
@@ -209,13 +222,24 @@ def plan(db, requester, payload, current):
             409, "VERSION_CONFLICT")
     require(all(r["policy_version"] == payload["policy_version"] for r in rows),
             409, "VERSION_CONFLICT")
-    if "department_code" in payload:
+    # A move reissues the same delegation at another address. Revalidate
+    # its recipient too, without preventing recovery from a retired owner.
+    recipient = payload['from_department'] if payload['action'] == 'POOL_MOVE' else payload.get('department_code')
+    if recipient is not None:
         require(db.execute("""
             SELECT FROM ipam.department_history
             WHERE code = %s AND tstzrange(valid_from, valid_to, '[)') @> %s
-        """, (payload["department_code"], at)).fetchone() is not None, 404, "NOT_FOUND")
+        """, (recipient, at)).fetchone() is not None, 404, "NOT_FOUND")
     exact = None
-    if payload["action"] == "DELEGATE":
+    if payload['action'] in ('ASSIGN', 'RESERVE', 'DELEGATE'):
+        from . import pools
+        pools.check_owner(db, payload, block)
+    if payload['action'].startswith('POOL_'):
+        from . import pools
+        current.pool = pools.prepare(db, payload, block, at)
+        exact = current.pool.evidence()
+        affected = block.num_addresses
+    elif payload["action"] == "DELEGATE":
         # Replacing scheduled intervals would alter an unreviewed future plan.
         if current.prefix:
             code, start, end = current.prefix
