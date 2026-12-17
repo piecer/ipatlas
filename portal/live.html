@@ -26,6 +26,9 @@
         <button id="show-map" aria-pressed="true">
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 2h16v16H2zM2 8h16M8 2v16"/></svg>주소 탐색
         </button>
+        <button id="show-pools" aria-pressed="false" hidden>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 2h8v5H6zM2 13h6v5H2zM12 13h6v5h-6zM10 7v3M5 13v-3h10v3"/></svg>IP 자원 관리
+        </button>
         <button id="show-dashboard" aria-pressed="false" hidden>
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 2h6v9H2zM12 2h6v5h-6zM2 15h6v3H2zM12 11h6v7h-6z"/></svg>IP 할당 대시보드
         </button>
@@ -108,6 +111,54 @@
       <button type="button" id="now" hidden>현재로 복귀</button>
     </form>
     <p role="status" id="message">접근 범위를 확인하고 있습니다.</p>
+    <section id="pools" hidden aria-label="IP 자원 관리"></section>
+    <template id="pool-template">
+      <div class="pool-top">
+        <div><h2>IP 자원 관리</h2><p id="pool-meta"></p></div>
+        <button id="pool-log-link">신청·승인 이력 ↓</button>
+        <button id="pool-add" class="primary">＋ 상위 대역 등록</button>
+      </div>
+      <div class="pool-layout">
+        <div id="pool-tree"></div>
+        <div class="pool-side">
+          <form id="pool-fit" class="pool-card" autocomplete="off">
+            <h3>수요에 맞는 대역 찾기</h3>
+            <label>추천 범위<select id="pool-root"></select></label>
+            <div class="pool-line">
+              <label>필요 호스트 수<input id="pool-demand" type="number" inputmode="numeric" required min="1" max="65534" value="500"></label>
+              <button id="pool-suggest">CIDR 추천</button>
+            </div>
+            <div id="pool-result" role="status"></div>
+          </form>
+          <section id="pool-work" class="pool-card" tabindex="-1">
+            <h3 id="pool-selected"></h3>
+            <p id="pool-info"></p>
+            <div id="pool-drill" class="pool-line" hidden>
+              <label>상세 범위<select id="pool-block"></select></label>
+              <button id="pool-explore">주소 탐색 →</button>
+            </div>
+            <form id="pool-edit" autocomplete="off">
+              <label>변경 작업<select id="pool-action" required></select></label>
+              <label>대상 CIDR<input id="pool-cidr" class="mono" maxlength="18" placeholder="10.10.0.0/16" required></label>
+              <label>대역 이름<input id="pool-name" required maxlength="60" placeholder="예: 본사 서비스망"></label>
+              <label>배정 부서<select id="pool-team" required></select></label>
+              <label>옮길 CIDR<input id="pool-destination" class="mono" required maxlength="18"></label>
+              <p id="pool-impact" role="status"></p>
+              <label>티켓 번호<input id="pool-ticket" required maxlength="100" placeholder="예: NET-500"></label>
+              <label>변경 사유<input id="pool-reason" required maxlength="500" placeholder="수요와 사용 목적을 입력하세요"></label>
+              <button id="pool-preview" class="primary">영향 미리보기</button>
+              <p id="pool-mode"></p>
+            </form>
+          </section>
+        </div>
+      </div>
+      <section id="pool-log" class="pool-card" tabindex="-1">
+        <div class="pool-top"><h3>대역 신청·승인 이력</h3><span id="pool-log-info"></span></div>
+        <div id="pool-history"></div>
+        <p id="pool-error" role="alert"></p>
+        <div class="pool-line"><button id="pool-first" hidden>최신 이력</button><button id="pool-older" hidden>이전 이력 ↓</button></div>
+      </section>
+    </template>
     <section id="dashboard" hidden aria-label="IP 할당 대시보드"></section>
     <template id="dashboard-template">
       <div class="dash-head">

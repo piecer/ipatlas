@@ -127,6 +127,14 @@ def addresses(db, actor, params, cursors):
     if q.single and not rows[0]['history_complete']:
         raise Problem(409, 'HISTORY_INCOMPLETE')
     items = [public(r, r['allowed_codes']) for r in rows[:q.limit]]
+    if items and not q.as_of and 'request' in actor.actions:
+        # Only annotate the authorized page. The root and other departments
+        # are not needed to constrain the single-address editor.
+        managed = {r[0] for r in db.execute('''SELECT id FROM ipam.address
+            WHERE id=ANY(%s::bigint[]) AND pool_root IS NOT NULL''', ([r['id'] for r in rows[:q.limit]],))}
+        for row, item in zip(rows[:q.limit], items, strict=True):
+            if row['id'] in managed and actor.allows('request', q.vrf, row['ip'], row['managing_department_code']):
+                item['pool_managed'] = True
     cursor = None
     if len(rows) > q.limit:
         cursor = cursors.issue(binding, q, revision, instant, items[-1]['ip'])

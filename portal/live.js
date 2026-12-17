@@ -17,6 +17,11 @@ const reasons = {
   POLICY_SEEN: '예약·제외 주소에서 관측 · 정책과 작업 일정을 확인하세요.',
 };
 const labels = {
+  POOL_IN_USE: '사용·예약·보호 상태 또는 관측 근거를 확인하세요. 사용 이력이 있으면 수집 공백도 해소해야 합니다.',
+  POOL_OWNER: '배정 부서가 다릅니다. 관리 대역 변경은 IP 자원 관리에서 신청하세요.',
+  POOL_OVERLAP: '이미 등록된 상위 대역과 겹칩니다.',
+  POOL_CONFLICT: '선택한 구간의 상태와 CIDR 경계를 확인하세요. 기존 원장 구간은 변경할 수 없습니다.',
+  POOL_LIMIT: '구간 한도에 도달했습니다. 미배정 형제 구간을 먼저 병합하세요.',
   401: '사용자를 확인할 수 없습니다. 활성 사용자를 다시 선택하세요.', 403: '이 기능을 사용할 권한이 없습니다.',
   404: '조회할 수 없는 대상입니다.', 409: '정보가 변경됐거나 충돌했습니다. 새로고침 후 다시 확인하세요.',
   422: '입력한 값과 범위를 확인하세요.', 429: '요청이 많습니다. 잠시 후 다시 시도하세요.',
@@ -50,7 +55,7 @@ let pilot;
 const credentials = () => pilotMode ? pilot.headers() : {Authorization: 'Bearer demo-' + actor};
 let unmountAccess, reconnectAfterPublish = false;
 let unmountOperations, refreshingExports, jobs = {};
-let unmountPlanning, unmountDashboard;
+let unmountPlanning, unmountDashboard, unmountPools;
 const channels = new Map();
 const kstOffset = 9 * 3600 * 1000;
 const localTime = iso => new Date(Date.parse(iso) + kstOffset).toISOString().slice(0, 19);
@@ -100,6 +105,7 @@ function permits(action, row) {
 // A per-address override can belong to a department other than the owner
 // of the containing network. A masked manager needs an unrestricted grant.
 function canRequest(row) {
+  if (row?.pool_managed && (!row.managing_department_code || (row.allocation === 'BLOCKED' && !row.release_hold))) return false;
   if (rehearsal && (!session?.write_enabled || row?.allocation !== 'FREE' ||
       row.activity !== 'QUIET' || row.future_reserved)) return false;
   return row && !state.as_of && permits('request', row) &&
@@ -154,6 +160,11 @@ function restore() {
     if (params.has(key)) state[key] = params.get(key);
   }
   if (!session.vrfs.includes(state.vrf)) state.vrf = session.vrfs.includes('core') ? 'core' : session.vrfs[0];
+  if (state.view === 'pools' && session.pool_vrfs?.includes(state.vrf)) {
+    Object.assign(state, initial, {vrf: state.vrf, view: 'pools', ip: ''});
+    save();
+    return load();
+  }
   if (state.view === 'followup') {
     const permitted = session.followup === true && state.vrf === 'lab';
     Object.assign(state, initial, permitted ? {...handoverRange, view: 'followup'} :
@@ -190,12 +201,15 @@ function showControls() {
   $('vrf').value = state.vrf;
   const plan = state.view === 'plan', followup = state.view === 'followup', dashboard = state.view === 'dashboard';
   $('vrf').disabled = followup;
+  $('show-pools').hidden = !session.pool_vrfs?.includes(state.vrf);
+  $('show-pools').setAttribute('aria-pressed', String(state.view === 'pools'));
   $('show-dashboard').setAttribute('aria-pressed', String(dashboard));
   $('dash-scope').hidden = !dashboard;
   $('show-plan').setAttribute('aria-pressed', String(plan));
   $('show-followup').setAttribute('aria-pressed', String(followup));
   $('show-map').setAttribute('aria-pressed', String(!state.view));
   document.querySelector('h1').textContent = dashboard ? 'IP 할당 대시보드' : followup ? '전환 후 점검' : plan ? '부서별 자원 계획' : '주소 탐색';
+  if (state.view === 'pools') document.querySelector('h1').textContent = 'IP 자원 관리';
   document.title = document.querySelector('h1').textContent + ' · IPAtlas';
   $('plan-scope').hidden = $('plan-basis').hidden = $('plan-time').hidden = !plan;
   $('find').hidden = Boolean(state.view);
@@ -246,7 +260,7 @@ function cancel(channel) {
 
 function sameGrants(previous, current) {
   return Array.isArray(current.grants) &&
-    ['subject', 'actions', 'vrfs', 'write_enabled', 'groups', 'grants', 'followup'].every(key =>
+    ['subject', 'actions', 'vrfs', 'write_enabled', 'groups', 'grants', 'followup', 'pool_vrfs'].every(key =>
       JSON.stringify(previous[key]) === JSON.stringify(current[key]));
 }
 
@@ -368,6 +382,7 @@ function evidence(row) {
   const tags = node('div', '', 'tags');
   tags.append(node('span', allocation[row.allocation], row.allocation), node('span', activity[row.activity], row.activity));
   const parts = [tags];
+  if (row.pool_managed) parts.push(node('p', '부서 배정 대역 · 개별 IP는 관리 부서에만 할당할 수 있습니다.', 'notice'));
   if (row.release_hold) parts.push(node('p', `반납 유예 · ${stamp(row.release_hold.eligible_at)}부터 재검증 가능. ` +
     '확정 승인 전에는 재사용할 수 없습니다.', 'notice'));
   if (row.reason) parts.push(node('p', reasons[row.reason], 'notice'));
@@ -521,6 +536,8 @@ function render(data) {
 }
 
 function clearMap() {
+  unmountPools?.();
+  unmountPools = null;
   unmountDashboard?.();
   unmountDashboard = null;
   cancel('followup');
@@ -547,6 +564,26 @@ function load() {
   cancel('map');
   clearMap();
   showControls();
+  if (state.view === 'pools') {
+    clearBlocks();
+    const owner = session, vrf = state.vrf;
+    let retired = false;
+    unmountPools = () => {
+      retired = true;
+      for (const channel of ['pools', 'pool-fit', 'pool-log']) cancel(channel);
+      $('pools').hidden = true;
+      $('pools').replaceChildren();
+    };
+    $('message').textContent = '대역 원장을 불러오고 있습니다.';
+    import('./pools.js').then(({mountPools}) => {
+      if (retired || owner !== session) return;
+      mountPools({vrf, session, api, cancel, stamp, node, network, intersects, numericIP, requireData,
+        actions, previewPool, reviewPool, openMap: cidr => navigate({...initial, vrf, cidr, ip: ''})});
+    }).catch(() => {
+      if (!retired) $('message').textContent = 'IP 자원 관리 화면을 불러오지 못했습니다. 새로고침하세요.';
+    });
+    return;
+  }
   if (state.view === 'dashboard') {
     clearBlocks();
     const openMap = (cidr, allocation = '', activity = '', ip = '') => {
@@ -613,7 +650,7 @@ function clearSession() {
   document.querySelector('h1').textContent = '주소 탐색';
   document.title = '주소 탐색 · IPAtlas';
   $('views').hidden = $('plan-scope').hidden = $('plan-basis').hidden = $('plan-time').hidden = true;
-  $('show-followup').hidden = $('show-dashboard').hidden = $('dash-scope').hidden = true;
+  $('show-pools').hidden = $('show-followup').hidden = $('show-dashboard').hidden = $('dash-scope').hidden = true;
   $('plan-range').replaceChildren();
   $('find').hidden = false;
   document.querySelector('.toolbar').hidden = false;
@@ -702,6 +739,11 @@ function switchUser(subject) {
 }
 $('actor').value = actor;
 $('actor').onchange = () => switchUser($('actor').value);
+$('show-pools').onclick = () => {
+  if (session?.pool_vrfs?.includes(state.vrf) && state.view !== 'pools') {
+    navigate({...initial, view: 'pools', vrf: state.vrf, ip: ''});
+  }
+};
 $('show-dashboard').onclick = () => {
   if (!pilotMode && state.view !== 'dashboard') navigate({view: 'dashboard', basis: '', range: state.range});
 };
@@ -726,6 +768,7 @@ window.addEventListener('popstate', () => {
 });
 $('vrf').onchange = () => {
   const vrf = $('vrf').value, cidr = initialBlock(vrf, state.cidr);
+  if (state.view === 'pools') return navigate({...initial, view: session.pool_vrfs.includes(vrf) ? 'pools' : '', vrf, cidr, ip: ''});
   if (state.view === 'dashboard') return navigate({...initial, view: 'dashboard', vrf, cidr, ip: ''});
   if (state.view === 'plan') return navigate({...initial, view: 'plan', basis: state.basis, vrf, cidr});
   navigate({vrf, cidr, as_of: '', ...noFilter});
@@ -931,6 +974,8 @@ $('map').addEventListener('keydown', event => {
 });
 // Bind the dialog to one immutable selection, then to the server's reviewed change ID.
 const actions = {ASSIGN: '할당', RESERVE: '예약', RELEASE: '반납', DELEGATE: '대역 위임',
+  POOL_REGISTER: '상위 대역 등록', POOL_ALLOCATE: '부서 배정', POOL_SPLIT: '균등 분할', POOL_MERGE: '형제 구간 병합',
+  POOL_HOLD: '예비 지정', POOL_UNHOLD: '예비 해제', POOL_RECLAIM: '대역 회수', POOL_TRANSFER: '부서 이관', POOL_MOVE: '대역 재배치',
   FINALIZE: '반납 확정', COMPENSATE: '반납 취소 · 보상 변경'};
 const transitionNotes = {
   RELEASE: '승인하면 기존 할당·예약을 종료하고 24시간 동안 재사용을 차단합니다. 유예 후 별도 검증과 확정 승인이 필요합니다.',
@@ -986,6 +1031,11 @@ function openChange(isRequest) {
     const codes = grants.some(g => g.department_code === null) ? ['IDC','SEC','DEV','NET','BIZ','LAB','QA'] :
       [...new Set(grants.map(g => g.department_code))];
     $('targets').replaceChildren(...codes.map(code => new Option(code, code)));
+    const managed = selected.pool_managed === true;
+    const delegateOption = $('action').querySelector('[value="DELEGATE"]');
+    delegateOption.hidden = delegateOption.disabled = managed;
+    $('target-department').readOnly = managed;
+    if (managed) $('target-department').value = selected.managing_department_code;
     $('target').textContent = `${selected.vrf} · ${selected.ip} · ${allocation[selected.allocation]} · ` +
       department(selected.department, selected.department_code);
     $('delegate').value = state.cidr;
@@ -1005,21 +1055,40 @@ function openChange(isRequest) {
   $(isRequest ? 'action' : 'change-id').focus();
 }
 
+function previewPool(payload) {
+  if (publishing || !allowed('request')) return;
+  dismissChange();
+  $('draft').hidden = $('lookup-form').hidden = true;
+  $('change-title').textContent = '대역 변경 미리보기';
+  $('change').showModal();
+  requestPreview(payload);
+}
+
+function reviewPool(id) {
+  openChange(false);
+  $('change-id').value = id;
+  $('lookup-form').requestSubmit();
+}
+
 function showChange(result) {
   const p = result.payload;
   requireData(Object.hasOwn(actions, p.action) && Object.hasOwn(statuses, result.status) &&
     integer(result.affected_count) && typeof result.diff_hash === 'string' && result.diff_hash.length &&
     (result.status === 'PREVIEW' || uuid.test(result.change_id)));
-  const parts = [node('h3', `${statuses[result.status]} · 영향 ${result.affected_count}개`),
+  const pool = p.action.startsWith('POOL_');
+  const parts = [node('h3', `${statuses[result.status]} · ${pool ? '대역 크기' : '영향'} ${result.affected_count}개`),
     node('p', `${stamp(result.as_of)} 기준`), facts([
       ['작업', actions[p.action]], ['대상', `${p.vrf} · ${p.cidr || p.ip}`],
-      ['대상 부서', p.department_code ?? '—'], ['용도', p.purpose ?? '—'],
+      ...(pool ? [['이름', p.name ?? '—'], ['기존 부서', p.from_department ?? '—'], ['이동 위치', p.destination ?? '—']]
+        : [['용도', p.purpose ?? '—'], ['주소 버전', p.address_version ?? '—']]),
+      ['대상 부서', p.department_code ?? (p.destination ? p.from_department : '—')],
       ['시작', p.valid_from ? stamp(p.valid_from) : '승인 시'], ['종료', p.valid_to ? stamp(p.valid_to) : '—'],
       ['정책 버전', p.policy_version],
-      ['주소 버전', p.address_version ?? '—'], ['사유', p.reason], ['티켓', p.ticket],
+      ['사유', p.reason], ['티켓', p.ticket],
       ['요청자', result.requester], ['승인 만료', result.expires_at ? stamp(result.expires_at) : '—'],
       ['차이 해시', result.diff_hash],
     ])];
+  if (pool) parts.push(node('p', '대역 단위 변경입니다. 기존 원장은 보호되며 개인별 접근 권한과 개별 IP 할당은 별도입니다.', 'notice'));
   if (transitionNotes[p.action]) parts.push(node('p', transitionNotes[p.action], 'notice'));
   if (p.checks === 'ASSET_DNS_SECURITY') parts.push(node('p', '의존 자산·DNS·보안 정책 확인 완료'));
   if (p.release_id) parts.push(node('p', `원반납 요청 ${p.release_id}`));
@@ -1078,6 +1147,10 @@ $('draft').onsubmit = event => {
     if ($('valid-from').value) payload.valid_from = isoTime($('valid-from').value);
   }
   if (Object.values(payload).includes('')) return changeError('빈 항목을 확인하세요.');
+  requestPreview(payload);
+};
+
+function requestPreview(payload) {
   $('diff').textContent = '영향을 확인하고 있습니다.';
   api('change', 'changes/preview', null, result => {
     requireData(result.status === 'PREVIEW');
@@ -1085,7 +1158,7 @@ $('draft').onsubmit = event => {
     preview = {payload, key: crypto.randomUUID()};
     $('submit-change').hidden = !session.write_enabled;
   }, changeError, payload);
-};
+}
 $('lookup-form').oninput = clearDiff;
 $('lookup-form').onsubmit = event => {
   event.preventDefault();
@@ -1115,7 +1188,7 @@ async function publish(approve) {
     await api('publish', path, null, result => {
       requireData(approve ? result.status === 'APPLIED' && result.change_id === review.change_id : result.status !== 'PREVIEW');
       showChange(result);
-      applied = result.status === 'APPLIED';
+      applied = result.status === 'APPLIED' || state.view === 'pools';
       $('change-error').textContent = '';
       $('draft').hidden = true;
       preview = review = null;
