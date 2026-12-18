@@ -1,6 +1,7 @@
 // The parent owns authentication and cancellation. A mount owns just one access snapshot.
 const actions = {read: '조회·통계', history: '이력', request: '변경 요청', approve: '승인', audit: '감사', export: '내보내기'};
 const operations = {
+  create_vrf: 'VRF 등록', create_department: '부서 등록',
   create_group: '그룹 생성', update_group: '그룹 수정', delete_group: '그룹 삭제',
   create_user: '사용자 생성', update_user: '사용자 수정', add_grant: '권한 추가', revoke_grant: '권한 회수',
 };
@@ -48,9 +49,33 @@ function validNetwork(cidr) {
   return high < 256 && low < 256 && (high * 256 + low) % (2 ** (32 - prefix)) === 0;
 }
 
+// A partial CIDR or a department-specific grant cannot be combined into
+// authority over the whole pool ledger. Count people, not rules.
+function readiness(model, logins, vrf) {
+  if (!vrf) return '먼저 주소 공간(VRF)을 등록하세요.';
+  const rules = model.grants.filter(g => g.vrf === vrf && g.cidr === '10.10.0.0/16' &&
+    g.department_code === null && g.actions.includes('read'));
+  const writers = new Set(), reviewers = new Set();
+  let waiting = 0;
+  for (const user of model.users) {
+    if (!user.enabled) continue;
+    const sources = new Set(user.groups.flatMap(id => model.paths.get(id)));
+    const rights = new Set(rules.filter(g => sources.has(g.group_id)).flatMap(g => g.actions));
+    if (!rights.has('request') && !rights.has('approve')) continue;
+    if (logins.get(user.subject).state !== 'SET') { waiting++; continue; }
+    if (rights.has('request')) writers.add(user.subject);
+    if (rights.has('approve')) reviewers.add(user.subject);
+  }
+  const pair = writers.size && reviewers.size && new Set([...writers, ...reviewers]).size >= 2;
+  return `${vrf} · 신청 ${writers.size}명 · 승인 ${reviewers.size}명` +
+    (waiting ? ` · 비밀번호 발급 또는 변경 필요 ${waiting}명` : '') +
+    (pair ? ' — 서로 다른 계정에 신청·승인 권한이 있습니다.' : ' — 신청자와 별도 승인자를 준비하세요.');
+}
+
 function index(data) {
   if (!Number.isSafeInteger(data.revision) || data.revision < 0 || data.groups.length > 64 ||
-      data.users.length > 128 || data.grants.length > 128) throw Error('Invalid snapshot');
+      data.users.length > 128 || data.grants.length > 128 || data.vrfs.length > 128 ||
+      data.departments.length > 256) throw Error('Invalid snapshot');
   const groups = data.groups.filter(g => g.protected === false && g.id !== 'access-admin');
   const byId = new Map(groups.map(g => [g.id, g]));
   const paths = new Map();
@@ -71,6 +96,8 @@ export function mountAccess(root, api, switchUser, manageAccount) {
   let model, groupId, subject, mode = 'groups';
   let logins, refreshPending = false;
   let retired = false, pending = false, sequence = 0;
+  const setup = el('details', {id: 'acl-setup', className: 'panel'});
+  let setupVrf, setupGroup, setupDept, setupCidr = '10.10.0.0/16';
   const reload = button('acl-reload', '새로고침', () => request());
   const meta = hint('');
   const status = el('p', {id: 'acl-status', role: 'status'});
@@ -135,9 +162,15 @@ export function mountAccess(root, api, switchUser, manageAccount) {
         return fail('이전 버전의 응답입니다.');
       }
       try {
+        if (!model) setup.open = !data.vrfs.length || !data.departments.length;
         model = index(data);
         logins = switchUser === null ? loginIndex(data.logins, model.users) : null;
-        if (payload?.op === 'create_group') groupId = payload.id;
+        if (payload?.op === 'create_vrf') {
+          setupVrf = payload.vrf;
+          setupCidr = '10.10.0.0/16';
+        }
+        if (payload?.op === 'create_department') setupDept = payload.code;
+        if (payload?.op === 'create_group') setupGroup = groupId = payload.id;
         if (payload?.op === 'create_user') subject = payload.subject;
         if (!model.byId.has(groupId)) groupId = model.groups.find(g => !g.parent_id)?.id;
         if (!model.users.some(u => u.subject === subject)) subject = model.users[0]?.subject;
@@ -158,6 +191,8 @@ export function mountAccess(root, api, switchUser, manageAccount) {
   }
 
   function targetOf(p) {
+    if (p.op === 'create_vrf') return model.vrfs.find(v => v === p.vrf);
+    if (p.op === 'create_department') return model.departments.get(p.code);
     if (p.op.endsWith('_user')) return model.users.find(u => u.subject === p.subject);
     if (p.op === 'revoke_grant') return model.grants.find(g => g.id === p.id);
     return model.byId.get(p.group_id ?? p.id);
@@ -174,7 +209,11 @@ export function mountAccess(root, api, switchUser, manageAccount) {
       return;
     }
     const field = id => dialog.querySelector('#acl-' + id);
-    if (p.op.endsWith('_user')) {
+    if (p.op === 'create_vrf' || p.op === 'create_department') {
+      register(p.op);
+      field('id').value = p.vrf ?? p.code;
+      if (p.name) field('name').value = p.name;
+    } else if (p.op.endsWith('_user')) {
       editUser(target);
       field('id').value = p.subject;
       field('name').value = p.name;
@@ -259,7 +298,25 @@ export function mountAccess(root, api, switchUser, manageAccount) {
     return {id, name, fields};
   }
 
-  function editGroup(group) {
+  function register(op) {
+    const vrf = op === 'create_vrf';
+    const id = el('input', {id: 'acl-id', required: true, maxLength: 32, placeholder: vrf ? '예: west-hq' : '예: HQ-ENG'});
+    const name = el('input', {id: 'acl-name', required: true, maxLength: 60});
+    const fields = [el('label', {}, vrf ? 'VRF ID' : '부서 코드', id),
+      hint(`${vrf ? '영문 소문자' : '영문자'}로 시작 · ${vrf ? '소문자' : '대소문자'}, 숫자, - 및 _ 사용 · 최대 32자`),
+      hint(vrf ? '주소 공간과 최초 정책만 만듭니다. IP 대역이나 권한을 자동 등록하지 않습니다.' :
+        '모든 VRF에서 사용할 공통 부서입니다. 저장 시점부터 부서 이력이 시작됩니다.')];
+    if (!vrf) fields.push(el('label', {}, '부서 이름', name));
+    editor(op, fields, () => {
+      const key = id.value.trim();
+      if (!(vrf ? /^[a-z][a-z0-9_-]{0,31}$/ : /^[A-Za-z][A-Za-z0-9_-]{0,31}$/).test(key)) return 'ID 형식을 확인하세요.';
+      if (vrf ? model.vrfs.includes(key) : model.departments.has(key)) return '이미 등록된 항목입니다.';
+      if (!vrf && !name.value.trim()) return '부서 이름을 입력하세요.';
+      return vrf ? {vrf: key} : {code: key, name: name.value.trim()};
+    });
+  }
+
+  function editGroup(group, topLevel = false) {
     const {id, name, fields} = identityFields(group, '그룹');
     // Account for the full moving subtree, not just its new root.
     const below = [...model.paths.values()].filter(path => path.includes(group?.id));
@@ -269,7 +326,7 @@ export function mountAccess(root, api, switchUser, manageAccount) {
       return !path.includes(group?.id) && path.length + height <= 8;
     });
     const parent = select('acl-parent', [['', '최상위 그룹'], ...parents.map(g => [g.id, identity(g)])]);
-    const initial = group ? group.parent_id : groupId;
+    const initial = group ? group.parent_id : topLevel ? null : groupId;
     if (parents.some(g => g.id === initial)) parent.value = initial;
     fields.push(el('label', {}, '상위 그룹', parent), hint('최대 8단계 · 이동하면 하위 그룹과 소속 사용자의 상속 권한도 바뀝니다.'));
     editor(group ? 'update_group' : 'create_group', fields, () => {
@@ -284,12 +341,12 @@ export function mountAccess(root, api, switchUser, manageAccount) {
     return el('label', {className: 'acl-check'}, input, el('span', {}, label));
   }
 
-  function editUser(user) {
+  function editUser(user, preferredGroup) {
     const {id, name, fields} = identityFields(user, '사용자');
     const enabled = el('input', {id: 'acl-enabled', type: 'checkbox', checked: user?.enabled ?? true});
     const count = el('legend', {});
     const memberships = el('fieldset', {id: 'acl-memberships'}, count,
-      ...model.groups.map(g => checkbox(g.id, identity(g), user?.groups.includes(g.id) ?? false)));
+      ...model.groups.map(g => checkbox(g.id, identity(g), user?.groups.includes(g.id) ?? (g.id === preferredGroup))));
     const selected = () => [...memberships.querySelectorAll('input:checked')].map(input => input.value);
     function limit() {
       const size = selected().length;
@@ -310,13 +367,18 @@ export function mountAccess(root, api, switchUser, manageAccount) {
     }, body => user?.enabled && !body.enabled ? `${identity(user)} 계정을 비활성화할까요?` : '');
   }
 
-  function addGrant(group) {
+  function addGrant(group, preset) {
     const vrf = select('acl-grant-vrf', model.vrfs.map(v => [v, v]));
     const department = select('acl-department', [['', '전체 부서'], ...model.departments]);
     const cidr = el('input', {id: 'acl-cidr', required: true, maxLength: 18, placeholder: '예: 10.10.10.0/24'});
     const choices = el('fieldset', {id: 'acl-actions'}, el('legend', {}, '허용 작업'),
       ...Object.entries(actions).map(([key, label]) => checkbox(key, label, key === 'read')));
     choices.querySelector('[value=read]').disabled = true;
+    if (preset) {
+      vrf.value = setupVrf;
+      cidr.value = '10.10.0.0/16';
+      choices.querySelector(`[value=${preset}]`).checked = true;
+    }
     editor('add_grant', [el('p', {}, `대상 그룹 · ${identity(group)}`), el('label', {}, 'VRF', vrf),
       el('label', {}, '대역 (CIDR)', cidr), hint('10.10.0.0/16 내의 네트워크 주소 · /16~32'),
       el('label', {}, '담당 부서', department), choices], () => {
@@ -399,6 +461,75 @@ export function mountAccess(root, api, switchUser, manageAccount) {
     }
   };
 
+  function renderSetup() {
+    const step = (label, ...nodes) => box('setup-step', el('h3', {}, label), ...nodes);
+    const row = (...nodes) => box('acl-row', ...nodes);
+    const add = (id, label, fn, blocked) => editButton('setup-' + id, label, fn, blocked);
+    const picker = (key, label, entries, selected) => {
+      const input = select('setup-' + key, entries.length ? entries : [['', '등록된 항목 없음']]);
+      input.disabled = !entries.length;
+      input.setAttribute('aria-label', label);
+      if (entries.some(([id]) => id === selected)) input.value = selected;
+      return input;
+    };
+    const vrfs = picker('vrf', '설정 VRF', model.vrfs.map(v => [v, v]), setupVrf);
+    const depts = picker('department', '등록 부서 목록', [...model.departments], setupDept);
+    const groups = picker('group', '대상 그룹', model.groups.map(g => [g.id, identity(g)]), setupGroup);
+    if (setupVrf !== vrfs.value) setupCidr = '10.10.0.0/16';
+    setupVrf = vrfs.value;
+    setupGroup = groups.value;
+    depts.onchange = () => { setupDept = depts.value; };
+    groups.onchange = () => { setupGroup = groups.value; };
+    const role = (action, label) => add(action, label, () => {
+      mode = 'groups';
+      groupId = setupGroup;
+      browse();
+      addGrant(model.byId.get(setupGroup), action);
+    }, !setupVrf || !setupGroup || model.grants.length >= 128);
+    const ready = el('p', {id: 'setup-readiness', role: 'status'});
+    const cidr = el('input', {id: 'setup-cidr', value: setupCidr, maxLength: 18, className: 'mono', disabled: !setupVrf});
+    const link = el('input', {id: 'setup-handoff', readOnly: true, ariaLabel: '신청자에게 전달할 링크'});
+    const feedback = el('small', {role: 'status'});
+    const copy = button('setup-copy', '링크 복사', async () => {
+      const address = link.value;
+      try {
+        await navigator.clipboard.writeText(address);
+        if (address === link.value) feedback.textContent = '링크를 복사했습니다.';
+      } catch {
+        if (address !== link.value || !link.isConnected) return;
+        link.select();
+        feedback.textContent = '선택된 링크를 직접 복사하세요.';
+      }
+    });
+    function updateLink() {
+      const valid = setupVrf && validNetwork(cidr.value) && Number(cidr.value.split('/')[1]) <= 24;
+      setupCidr = cidr.value;
+      link.value = valid ? `${location.origin}/?` + new URLSearchParams({view: 'pools', vrf: setupVrf, register: setupCidr}) : '';
+      copy.disabled = !valid;
+      feedback.textContent = !setupVrf ? 'VRF를 등록하세요.' : valid ? '신청자가 링크에서 내용을 검토한 뒤 직접 신청합니다.' :
+        '10.10.0.0/16 안에서 경계에 맞는 /16~24 대역을 입력하세요.';
+    }
+    cidr.oninput = updateLink;
+    vrfs.onchange = () => {
+      if (setupVrf !== vrfs.value) cidr.value = '10.10.0.0/16';
+      setupVrf = vrfs.value;
+      ready.textContent = readiness(model, logins, setupVrf);
+      updateLink();
+    };
+    vrfs.onchange();
+    const counts = `VRF ${model.vrfs.length}개 · 부서 ${model.departments.size}개 · 그룹 ${model.groups.length}개`;
+    setup.replaceChildren(el('summary', {}, '운영 초기 설정', hint(counts)), box('setup-grid',
+      step('01  주소 공간과 부서', row(vrfs, add('vrf-add', 'VRF 등록', () => register('create_vrf'), model.vrfs.length >= 128)),
+        row(depts, add('department-add', '부서 등록', () => register('create_department'), model.departments.size >= 256)),
+        hint('부서는 모든 VRF에서 공유합니다. 등록만으로 IP가 배정되지는 않습니다.')),
+      step('02  그룹별 권한과 사용자', row(groups, add('group-add', '그룹 생성', () => {
+        mode = 'groups'; browse(); editGroup(null, true);
+      }, model.groupCount >= 64)), row(role('request', '신청 권한'), role('approve', '승인 권한'),
+        add('user-add', '사용자 생성', () => { mode = 'users'; browse(); editUser(null, setupGroup); }, !setupGroup || model.userCount >= 128)),
+        hint('두 그룹에 각각 전체 부서 · /16 권한을 설정하세요. 사용자 생성 후 로그인 관리에서 임시 비밀번호를 발급하세요.')),
+      step('03  상위 대역 등록 요청', el('label', {}, '등록할 CIDR', cidr), row(link, copy), feedback)), ready);
+  }
+
   function render() {
     const audit = el('section', {id: 'acl-audit', className: 'panel'}, el('h2', {}, '최근 변경 기록'));
     if (!model.audit.length) audit.append(hint('아직 변경 기록이 없습니다.'));
@@ -410,7 +541,8 @@ export function mountAccess(root, api, switchUser, manageAccount) {
     content.replaceChildren(box('acl-workspace', sidebar, detail), audit);
     if (logins) {
       loginOverview();
-      content.prepend(overview);
+      renderSetup();
+      content.prepend(setup, overview);
     }
     browse();
   }

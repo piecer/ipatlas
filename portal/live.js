@@ -161,11 +161,26 @@ function restore() {
   for (const key of Object.keys(initial)) {
     if (params.has(key)) state[key] = params.get(key);
   }
+  // A setup link is only a draft. Never substitute another visible VRF or
+  // the entire /16 when the requested network is invalid or out of scope.
+  if (accountMode && params.has('register')) {
+    const target = params.get('register');
+    const eligible = params.size === 3 && params.has('vrf') && state.view === 'pools' &&
+      session.pool_vrfs?.includes(state.vrf) && session.grants.some(g => g.vrf === state.vrf &&
+        g.cidr === '10.10.0.0/16' && g.department_code === null && g.actions.includes('request')) &&
+      network(target)?.bits <= 24 && intersects('10.10.0.0/16', target);
+    if (!eligible) {
+      Object.assign(state, initial, {vrf: session.vrfs[0], view: 'invalid', ip: ''});
+      return load();
+    }
+  }
   if (!session.vrfs.includes(state.vrf)) state.vrf = session.vrfs.includes('core') ? 'core' : session.vrfs[0];
   if (state.view === 'pools' && session.pool_vrfs?.includes(state.vrf)) {
     Object.assign(state, initial, {vrf: state.vrf, view: 'pools', ip: ''});
-    save();
-    return load();
+    // Keep the original scope through reloads until a request is accepted.
+    const registration = accountMode ? params.get('register') : null;
+    if (!registration) save();
+    return load(registration);
   }
   if (state.view === 'followup') {
     const permitted = session.followup === true && state.vrf === 'lab';
@@ -565,12 +580,17 @@ function clearMap() {
   for (const id of ['map', 'summary', 'ip', 'evidence', 'as-of', 'scope-count', 'vrf-name', 'scope', 'codes', 'next', 'to-detail']) $(id).replaceChildren();
 }
 
-function load() {
+function load(registration = null) {
   if ($('change').open && !publishing) dismissChange();
   cancel('find');
   cancel('map');
   clearMap();
   showControls();
+  if (state.view === 'invalid') {
+    clearBlocks();
+    $('message').textContent = '상위 대역 등록 링크의 VRF, CIDR 및 신청 권한을 확인하세요. 메뉴에서 다시 시작할 수 있습니다.';
+    return;
+  }
   if (state.view === 'pools') {
     clearBlocks();
     const owner = session, vrf = state.vrf;
@@ -584,7 +604,7 @@ function load() {
     $('message').textContent = '대역 원장을 불러오고 있습니다.';
     import('./pools.js').then(({mountPools}) => {
       if (retired || owner !== session) return;
-      mountPools({vrf, session, api, cancel, stamp, node, network, intersects, numericIP, requireData,
+      mountPools({vrf, session, registration, api, cancel, stamp, node, network, intersects, numericIP, requireData,
         actions, previewPool, reviewPool, openMap: cidr => navigate({...initial, vrf, cidr, ip: ''})});
     }).catch(() => {
       if (!retired) $('message').textContent = 'IP 자원 관리 화면을 불러오지 못했습니다. 새로고침하세요.';
@@ -1217,7 +1237,10 @@ async function publish(approve) {
         $('submit-change').hidden = false;
       }
     }, body, approve ? undefined : preview.key);
-    if (applied) load();
+    if (applied) {
+      if (state.view === 'pools') save();
+      load();
+    }
   } finally {
     publishing = false;
     // Account expiry retires the document before this request settles.

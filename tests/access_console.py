@@ -67,6 +67,7 @@ def no_overflow(page):
 def inspect_rights(page):
     page.locator('[data-group="ops"]').click()
     assert not page.locator('#acl-login-overview').count()
+    assert not page.locator('#acl-setup').count()
     assert not page.locator('[data-group="access-admin"], [data-user="access"], img').count()
     assert UNTRUSTED in page.locator('#acl-audit').inner_text()
     assert '김담당' in page.locator('#acl-affected').inner_text()
@@ -297,6 +298,35 @@ def inspect_limits(page, data):
     assert not page.locator('#acl-edit-group').count() and '새로고침' in page.locator('#acl-status').inner_text()
 
 
+def inspect_setup(page):
+    page.evaluate('''async () => {
+        const {mountAccess} = await import('/access.js');
+        window.dispose = mountAccess(document.querySelector('section'),
+            (channel, path, params, done, fail, payload) => calls.push({done, fail, payload}), null);
+    }''')
+    data = snapshot()
+    data['write_enabled'] = False
+    data['logins'] = [{'subject': u['subject'], 'state': 'SET', 'active_sessions': 0, 'last_login_at': None}
+                      for u in data['users'] if u['subject'] != 'access']
+    data['grants'][0]['actions'] = ['read', 'request', 'approve']
+    reply(page, data)
+    page.locator('#acl-setup summary').click()
+    ready = page.locator('#setup-readiness')
+    assert '신청 1명 · 승인 1명' in ready.inner_text() and '별도 승인자' in ready.inner_text()
+    assert page.locator('#acl-setup button:enabled').evaluate_all('els => els.map(e=>e.id)') == ['setup-copy']
+    page.locator('#setup-vrf').select_option('lab')
+    assert '신청 0명 · 승인 0명' in ready.inner_text()
+    page.locator('#acl-reload').click()
+    data['grants'][1]['cidr'] = '10.10.0.0/16'
+    reply(page, data)
+    assert '신청 0명 · 승인 0명' in ready.inner_text()  # still department-restricted
+    for key, size in [('vrfs', 129), ('departments', 257)]:
+        page.locator('#acl-reload').click()
+        reply(page, {**data, key: [data[key][0]] * size})
+        assert not page.locator('#acl-setup').count(), key
+    page.evaluate('dispose()')
+
+
 def main():
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=os.getenv('IPATLAS_CHROMIUM'))
@@ -318,6 +348,7 @@ def main():
         page.evaluate('dispose()')
         reply(page, data)
         assert not page.locator('#access-console > *').count()
+        inspect_setup(page)
         assert not errors, errors
         browser.close()
     print('access_console: OK')

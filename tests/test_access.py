@@ -92,6 +92,8 @@ class AccessHTTP(Client):
     def test_access_is_separate_and_read_only_is_enforced(self):
         from ops.http_test import serve
         self.assertTrue(self.policy['write_enabled'])
+        self.edit('create_vrf', status=403, vrf='not-demo')
+        self.edit('create_department', status=403, code='NOP', name='시험')
         self.assertEqual(['manage_access'], self.call('session', role='access')['actions'])
         self.call('addresses', CORE, role='access', status=403)
         for role in ('manager', 'viewer', 'soc', 'security', 'approver'):
