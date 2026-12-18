@@ -8,6 +8,50 @@ from tests.test_observation_ops import event, interval, invoke, registration
 from tests.test_rollup_schedule import publication, scheduler
 
 
+def review_return(manager, approver, ip, release_id=None):
+    """Leave the linked request open in the separate reviewer's browser."""
+    from playwright.sync_api import expect
+
+    manager.locator('#request').click()
+    action = manager.locator('#action')
+    if release_id:
+        expect(action).to_have_value('')
+        expect(action.locator('[value=FINALIZE]')).to_be_disabled()
+        expect(manager.locator('#preview')).to_be_disabled()
+        action.select_option('COMPENSATE')
+        expect(manager.locator('#release-checks')).to_be_hidden()
+    else:
+        expect(action).to_have_value('RELEASE')
+        manager.locator('#release-checks').check()
+    manager.locator('#ticket').fill('NOC-39')
+    manager.locator('#reason').fill('원래 상태 복원' if release_id else '장비 교체')
+    manager.locator('#preview').click()
+    expect(manager.locator('#diff')).to_contain_text(ip)
+    manager.locator('#submit-change').click()
+    expect(manager.locator('#diff')).to_contain_text('본인 승인 불가')
+    ident = manager.locator('#receipt').inner_text()
+    manager.locator('#close').click()
+    approver.locator('#review').click()
+    approver.locator('#change-id').fill(ident)
+    approver.locator('#lookup').click()
+    expect(approver.locator('#diff')).to_contain_text(ip)
+    if release_id:
+        expect(approver.locator('#diff')).to_contain_text('원반납 요청 ' + release_id)
+    expect(approver.locator('#approve')).to_be_visible()
+    return ident
+
+
+def approve_return(approver, ident, note):
+    from playwright.sync_api import expect
+
+    with approver.expect_response(f'**/changes/{ident}/approve') as response:
+        approver.locator('#approve').click()
+    assert response.value.ok and response.value.json()['status'] == 'APPLIED'
+    expect(approver.locator('#diff')).to_contain_text(note)
+    approver.locator('#close').click()
+    return datetime.fromisoformat(response.value.json()['as_of'])
+
+
 def exercise(manager, approver, base, screenshots):
     import psycopg
     from playwright.sync_api import expect
@@ -201,10 +245,50 @@ def exercise(manager, approver, base, screenshots):
             manager.screenshot(path=str(Path(screenshots) / 'first-allocation.png'), full_page=True)
         print('PASS first IP: no scope → observed/quiet → outage refused → recovery → approved → published dashboard')
 
+        manager.locator('[data-host="8"]').click()
+        expect(manager.locator('#release-review')).to_contain_text('반납 검토')
+        release = review_return(manager, approver, ip)
+        released_at = approve_return(approver, release, '반납 유예를 시작했습니다')
+        with manager.expect_response('**/addresses?*review=true') as refreshed:
+            manager.locator('#refresh').click()
+        assert refreshed.value.ok
+        expect(manager.locator('#release-review')).to_contain_text('반납 유예 중')
+        held = point(ip)
+        assert held['allocation'] == 'BLOCKED' and held['release_hold']['release_id'] == release
+        assert datetime.fromisoformat(held['release_hold']['eligible_at']) == released_at + timedelta(hours=24)
+        if screenshots:
+            manager.locator('#details').screenshot(path=str(Path(screenshots) / 'return-hold.png'))
+        body = {k: held[k] for k in ('vrf', 'ip', 'address_version', 'policy_version')}
+        early = manager.request.post(api + 'changes/preview', headers=headers, data={
+            **body, 'action': 'FINALIZE', 'release_id': release, 'checks': 'ASSET_DNS_SECURITY',
+            'ticket': 'NOC-39', 'reason': '유예 검증'})
+        assert early.status == 409 and early.json()['code'] == 'RELEASE_GRACE'
+        restore = review_return(manager, approver, ip, release)
+        restored_at = approve_return(approver, restore, '반납 전 상태를 새 구간으로 복원했습니다')
+        restored = point(ip)
+        assert restored['allocation'] == 'ASSIGNED' and restored['purpose'] == row['purpose']
+        assert restored['address_version'] == row['address_version'] + 2 and 'release_hold' not in restored
+        history = '''SELECT l.state,l.valid_from,l.valid_to,l.department_code,l.purpose FROM ipam.allocation l
+                     JOIN ipam.address a ON l.address_id=a.id WHERE a.vrf=%s AND a.ip=%s ORDER BY l.valid_from'''
+        intervals = db.execute(history, (vrf, ip)).fetchall()
+        assert [entry[:3] for entry in intervals] == [
+            ('ASSIGNED', datetime.fromisoformat(row['valid_from']), released_at),
+            ('BLOCKED', released_at, restored_at), ('ASSIGNED', restored_at, None)]
+        assert intervals[0][3:] == intervals[-1][3:]
+        for ident in (release, restore):
+            assert db.execute(pending, (ident,)).fetchall() == [('dana', 'mina', False)]
+        manager.locator('#refresh').click()
+        expect(manager.locator('#release-review')).to_contain_text('반납 검토')
+        second_release = review_return(manager, approver, ip)
+        check_dashboard(final, 1, 252)
+        print('PASS HTTPS return: 24-hour hold → early finalization denied → linked compensation and history')
+
         # New evidence does not produce an approval/outbox row. A later scheduled tick must still pick it up.
         with scheduler() as worker:
             start = publication(worker)
             assert start['generation'] == final['generation'] + 1
+            for ident in (release, restore):
+                assert db.execute(pending, (ident,)).fetchall() == [('dana', 'mina', True)]
             path.write_text(json.dumps(event(clock(), 'fixture-32-8', ip)) + '\n', encoding='utf-8')
             preview = invoke('inspect-events', '--scope', scope, str(path))
             assert preview['would_accept'] == 1 and not preview['issues'] and point(ip)['activity'] == 'QUIET'
@@ -238,3 +322,22 @@ def exercise(manager, approver, base, screenshots):
         expect(manager.locator('#as-of')).to_contain_text(f"세대 {latest['generation']}")
         expect(manager.locator('[data-host="8"]')).to_have_attribute('data-state', 'assignedSeen')
         print('PASS scheduled dashboard: read-only inspection → digest checked → automatic generation → assigned and seen')
+
+        with approver.expect_response(f'**/changes/{second_release}/approve') as refused:
+            approver.locator('#approve').click()
+        assert refused.value.status == 409 and refused.value.json()['code'] == 'RECENT_EVIDENCE'
+        expect(approver.locator('#change-error')).to_contain_text('최근 30일 내 관측')
+        approver.locator('#close').click()
+        after = point(ip)
+        assert after['address_version'] == restored['address_version'] and after['allocation'] == 'ASSIGNED'
+        assert db.execute('SELECT audit_id FROM ipam.change_request WHERE change_id=%s',
+                          (second_release,)).fetchall() == [(None,)]
+        assert db.execute(history, (vrf, ip)).fetchall() == intervals
+        assert not db.execute("SELECT 1 FROM ipam.outbox WHERE event->>'trace_id'=%s", (second_release,)).fetchall()
+        manager.locator('[data-host="8"]').click()
+        expect(manager.locator('#release-review')).to_contain_text('반납 보류')
+        manager.locator('#request').click()
+        expect(manager.locator('#release-guide')).to_contain_text('최근 30일 내 관측')
+        expect(manager.locator('#preview')).to_be_disabled()
+        manager.locator('#close').click()
+        print('PASS HTTPS return: evidence during approval → refused without mutation → preview held')

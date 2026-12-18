@@ -2,6 +2,7 @@
 import os
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -389,7 +390,7 @@ class AccountView(unittest.TestCase):
         self.assertNotEqual(button.evaluate(bg), original)
         self.assertIn('내 계정', button.aria_snapshot())
 
-    def open_map(self, items):
+    def open_map(self, items, *, flags=None, requester=True, map_time=lambda: NOW):
         from api.signin import portal
 
         p = self.browser.new_page(offline=True, service_workers='block')
@@ -404,13 +405,22 @@ class AccountView(unittest.TestCase):
         p.route(origin + '/api/v2/auth/{me,touch}', lambda r: r.fulfill(json={
             'as_of': NOW, 'subject': 'operator', 'name': '담당자', 'admin': False, 'must_change': False,
             'csrf_token': '0' * 64, 'idle_at': '2026-12-17T17:00:00Z', 'expires_at': '2026-12-18T09:00:00Z'}))
-        actions = ['read', 'history', 'request']
+        actions = ['read', 'history'] + (['request'] if requester else [])
         p.route(origin + '/api/v2/session', lambda r: r.fulfill(json={
             'as_of': NOW, 'subject': 'operator', 'name': '담당자', 'actions': actions, 'vrfs': ['core'],
             'write_enabled': True, 'groups': [], 'grants': [{'vrf': 'core', 'cidr': '10.10.0.0/16',
                 'department_code': None, 'actions': actions, 'group_name': '운영팀', 'group_id': 'ops'}]}))
-        p.route(origin + '/api/v2/addresses?*', lambda r: r.fulfill(json={
-            'as_of': NOW, 'vrf': 'core', 'items': items, 'next_cursor': None}))
+
+        def addresses(route):
+            query = parse_qs(urlsplit(route.request.url).query)
+            data = {'as_of': map_time(), 'vrf': 'core', 'items': items, 'next_cursor': None}
+            if query.get('review') == ['true']:
+                assert requester and 'as_of' not in query
+                data['restrictions'] = flags if flags is not None else [
+                    {'ip': row['ip'], 'protected': False, 'scheduled': False} for row in items]
+            route.fulfill(json=data)
+
+        p.route(origin + '/api/v2/addresses?*', addresses)
         p.goto(origin + '/')
         expect(p.locator('#map button:enabled')).to_have_count(len(items))
         return p
@@ -465,6 +475,202 @@ class AccountView(unittest.TestCase):
         expect(p.locator('#as-of')).to_contain_text('과거 조회')
         expect(request).to_be_hidden()
         expect(notice).to_have_count(0)
+
+    def test_release_grace_uses_map_snapshot_and_never_defaults_to_compensation(self):
+        from tests.portal_browser import address, cell
+
+        release = {'release_id': CURRENT, 'eligible_at': '2026-12-17T16:00:00.000001Z'}
+        held = dict(address('core', 8), pool_managed=True, allocation='BLOCKED', release_hold=release)
+        as_of = NOW
+        p = self.open_map([held, dict(address('core', 7), pool_managed=True), address('core', 3)], map_time=lambda: as_of)
+        calls = []
+
+        def preview(route):
+            calls.append(route.request.post_data_json)
+            route.fulfill(status=409, json={'code': 'HOLD_MISMATCH', 'request_id': OTHER})
+
+        p.route('**/changes/preview', preview)
+        request, action, button = p.locator('#request'), p.locator('#action'), p.locator('#preview')
+        panel = p.locator('#release-review')
+        cell(p, 8).click()
+        expect(p.locator('#ip')).to_have_text(held['ip'])
+        expect(panel).to_contain_text('반납 유예 중', timeout=1000)
+        expect(panel).to_contain_text('2026-12-18 01:00:00.000001 KST')
+        expect(panel).to_contain_text('새로고침')
+        expect(request).to_have_accessible_description(panel.inner_text())
+        request.click()
+        expect(action).to_have_value('')
+        expect(p.locator('#action option[value=FINALIZE]')).to_be_disabled()
+        expect(p.locator('#action option:enabled')).to_have_text(['반납 취소 · 보상 변경'])
+        expect(p.locator('#release-guide')).to_contain_text('보상 변경')
+        expect(button).to_be_disabled()
+        expect(p.locator('#reason')).to_be_hidden()
+        p.locator('#draft').evaluate('form => form.requestSubmit()')
+        self.assertFalse(calls)
+        p.set_viewport_size({'width': 320, 'height': 740})
+        self.assertTrue(p.locator('#change').evaluate('el => el.scrollWidth <= el.clientWidth'))
+        action.select_option('COMPENSATE')
+        expect(p.locator('#release-checks')).to_be_hidden()
+        expect(button).to_be_enabled()
+        p.locator('#reason').fill('이전 상태 복원')
+        p.locator('#ticket').fill('S3-01')
+        button.click()
+        expect(p.locator('#change-error')).to_contain_text('HOLD_MISMATCH')
+        self.assertEqual([body['action'] for body in calls], ['COMPENSATE'])
+        self.assertEqual(calls[0]['release_id'], CURRENT)
+        self.assertNotIn('checks', calls[0])
+        p.keyboard.press('Escape')
+        p.set_viewport_size({'width': 1280, 'height': 840})
+
+        # Only a fresh ledger response can move the displayed hold past its boundary.
+        as_of = release['eligible_at']
+        request.click()
+        expect(action).to_have_value('')
+        p.keyboard.press('Escape')
+        p.locator('#refresh').click()
+        expect(panel).to_contain_text('반납 확정 검토')
+        request.click()
+        expect(action).to_have_value('FINALIZE')
+        expect(p.locator('#action option:enabled')).to_have_text(['반납 확정', '반납 취소 · 보상 변경'])
+        p.locator('#release-checks').check()
+        action.select_option('COMPENSATE')
+        action.select_option('FINALIZE')
+        expect(p.locator('#release-checks')).not_to_be_checked()
+        p.locator('#reason').fill('재검증')
+        p.locator('#ticket').fill('S3-02')
+        p.locator('#release-checks').check()
+        button.click()
+        expect(p.locator('#change-error')).to_contain_text('HOLD_MISMATCH')
+        self.assertEqual([body['action'] for body in calls], ['COMPENSATE', 'FINALIZE'])
+        self.assertEqual((calls[1]['release_id'], calls[1]['checks']), (CURRENT, 'ASSET_DNS_SECURITY'))
+        p.keyboard.press('Escape')
+        for index, expected in [(7, ['할당', '예약']), (3, ['할당', '예약', '반납', '대역 위임'])]:
+            cell(p, index).click()
+            expect(panel).to_have_count(0)
+            request.click()
+            expect(p.locator('#release-guide')).to_be_hidden()
+            expect(p.locator('#action option:enabled')).to_have_text(expected)
+            expect(button).to_be_enabled()
+            p.keyboard.press('Escape')
+
+    def test_managed_release_checks_one_snapshot_and_blocks_ineligible_previews(self):
+        from tests.portal_browser import address, cell
+
+        held = {'allocation': 'BLOCKED', 'release_hold': {'release_id': CURRENT, 'eligible_at': NOW}}
+        items: list[dict] = [dict(address('core', i), pool_managed=True, allocation='ASSIGNED') for i in range(10, 18)]
+        items[0].update(activity='SEEN', covered=False, coverage_reason='OUTAGE')
+        items[1].update(held, covered=False, activity='UNKNOWN', coverage_reason='STALE', reason='COVERAGE_GAP')
+        items[2].update(allocation='BLOCKED', release_hold={'release_id': OTHER, 'eligible_at': '2026-12-17T17:00:00Z'})
+        items[3].update(allocation='RESERVED')
+        items[4].update(held)
+        items[5].update(future_reserved=True)
+        items[7].update(allocation='RESERVED')
+        flags = [{'ip': row['ip'], 'protected': i == 2, 'scheduled': i == 3}
+                 for i, row in reversed(list(enumerate(items))) if i != 4]
+        p = self.open_map(items, flags=flags)
+        calls = []
+        p.on('request', lambda req: calls.append(req.method) if '/changes' in req.url else None)
+        panel = p.locator('#release-review')
+        for i, detail in [(10, '최근 30일 내 관측'), (11, '최근 수집 시각'), (12, '보호'),
+                          (13, '예정 구간'), (14, '보호 정보 미확인'), (15, '향후 예약')]:
+            cell(p, i).click()
+            expect(panel).to_contain_text('보류', timeout=1000)
+            expect(panel).to_contain_text(detail)
+            if i == 11:
+                expect(p.locator('#evidence')).to_contain_text('STALE')
+            p.locator('#request').click()
+            expect(p.locator('#release-guide')).to_contain_text(detail)
+            if i == 12:
+                for notice in (panel, p.locator('#release-guide')):
+                    expect(notice).to_contain_text('2026-12-18 02:00:00 KST')
+                    expect(notice).to_contain_text('새로고침', timeout=1000)
+                expect(p.locator('#action')).to_be_disabled()
+                expect(p.locator('#action option:enabled')).to_have_count(0)
+            expect(p.locator('#reason')).to_be_hidden()
+            expect(p.locator('#preview')).to_be_disabled()
+            p.locator('#draft').evaluate('form => form.requestSubmit()')
+            p.keyboard.press('Escape')
+            expect(p.locator('#release-guide')).to_be_empty()
+        self.assertFalse(calls)
+        for i in (16, 17):
+            cell(p, i).click()
+            expect(panel).to_contain_text('반납 검토')
+            p.locator('#request').click()
+            expect(p.locator('#action option:enabled')).to_have_text(['반납'])
+            expect(p.locator('#release-checks')).to_be_visible()
+            expect(p.locator('#preview')).to_be_enabled()
+            p.keyboard.press('Escape')
+        p.locator('#as-of-input').fill('2026-12-14T23:00:00')
+        p.get_by_role('button', name='필터 적용').click()
+        expect(p.locator('#as-of')).to_contain_text('과거 조회')
+        expect(panel).to_have_count(0)
+        expect(p.locator('#request')).to_be_hidden()
+
+    def test_clearing_a_blocker_during_grace_allows_compensation_review_without_waiting(self):
+        from tests.portal_browser import address
+
+        held = dict(address('core', 8), allocation='BLOCKED', pool_managed=True,
+                    release_hold={'release_id': CURRENT, 'eligible_at': '2026-12-17T17:00:00Z'})
+        flags = {'ip': held['ip'], 'protected': True, 'scheduled': False}
+        p = self.open_map([held], flags=[flags])
+        panel, request = p.locator('#release-review'), p.locator('#request')
+        request.click()
+        expect(p.locator('#action')).to_be_disabled()
+        notices = [notice.inner_text() for notice in (panel, p.locator('#release-guide'))]
+        p.keyboard.press('Escape')
+
+        # Only the blocker changes: the map snapshot is still an hour before eligibility.
+        flags['protected'] = False
+        p.locator('#refresh').click()
+        expect(panel).to_contain_text('반납 유예 중')
+        request.click()
+        expect(p.locator('#action')).to_have_value('')
+        expect(p.locator('#action option:enabled')).to_have_text(['반납 취소 · 보상 변경'])
+        expect(p.locator('#preview')).to_be_disabled()
+        p.locator('#action').select_option('COMPENSATE')
+        expect(p.locator('#preview')).to_be_enabled()
+        for notice in notices:
+            self.assertIn('보류 사유를 해소한 뒤 바로 새로고침', notice)
+            self.assertIn('유예 중에도 보상 변경을 검토', notice)
+            self.assertIn('반납 확정은 2026-12-18 02:00:00 KST 이후', notice)
+
+    def test_applied_return_receipt_describes_past_transition_not_current_availability(self):
+        from tests.portal_browser import address
+
+        p = self.open_map([address('core', 3)])
+        payload = {'ip': '10.10.10.3', 'vrf': 'core', 'address_version': 7, 'policy_version': 2,
+                   'action': 'FINALIZE', 'reason': '반납 확정', 'ticket': 'S3-04',
+                   'checks': 'ASSET_DNS_SECURITY', 'release_id': OTHER}
+        p.route('**/changes/' + CURRENT, lambda r: r.fulfill(json={
+            'as_of': NOW, 'status': 'APPLIED', 'change_id': CURRENT, 'requester': 'operator',
+            'diff_hash': 'a' * 64, 'affected_count': 1, 'audit_id': 17, 'payload': payload,
+            'expires_at': '2026-12-17T16:10:00Z'}))
+        p.locator('#review').click()
+        p.locator('#change-id').fill(CURRENT)
+        p.locator('#lookup').click()
+        expect(p.locator('#diff')).to_contain_text('승인 당시 미할당으로 전환했습니다', timeout=1000)
+        expect(p.locator('#diff')).to_contain_text('원반납 요청 ' + OTHER)
+        expect(p.locator('#diff')).to_contain_text('감사 번호 17')
+        expect(p.locator('#approve')).to_be_hidden()
+
+    def test_release_review_is_scoped_to_a_valid_requester_snapshot(self):
+        from tests.portal_browser import address
+
+        held = dict(address('core', 3), allocation='BLOCKED', reason=None, pool_managed=True,
+                    release_hold={'release_id': CURRENT, 'eligible_at': NOW})
+        viewer = self.open_map([held], requester=False)
+        expect(viewer.locator('#request')).to_be_hidden()
+        expect(viewer.locator('#release-review')).to_have_count(0)
+        expect(viewer.locator('#evidence')).to_contain_text('반납 유예')
+
+        flags = [{'ip': held['ip'], 'protected': False, 'scheduled': False}]
+        p = self.open_map([held], flags=flags)
+        expect(p.locator('#release-review')).to_contain_text('반납 확정 검토')
+        flags.append({**flags[0], 'protected': True})
+        p.locator('#refresh').click()
+        expect(p.locator('#message')).to_contain_text('응답을 확인하지 못했습니다')
+        expect(p.locator('#release-review')).to_have_count(0)
+        expect(p.locator('#request')).to_be_hidden()
 
     def test_unpublished_rollup(self):
         from tests.portal_browser import address

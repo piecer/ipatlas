@@ -3,7 +3,7 @@ import {mountAccess} from './access.js';
 import {mountOperations} from './operations.js';
 import {mountPlanning} from './planning.js';
 import {mountDashboard} from './dashboard.js';
-import {showPublication} from './inspection.js';
+import {reviewBlock, showPublication} from './inspection.js';
 import {renderFollowup} from './followup.js';
 import {aggregate, utc} from './metrics.js';
 
@@ -116,9 +116,13 @@ function canRequest(row) {
     permits('request', {ip: row.ip, department_code: row.managing_department_code});
 }
 
-// Only a managed FREE address has no other operation (such as delegation) to preview.
+// Never disable the whole editor when a delegation or return may need review.
 function assignmentHold(row) {
   if (!accountMode || row.pool_managed !== true || row.allocation !== 'FREE') return '';
+  return evidenceHold(row);
+}
+
+function evidenceHold(row) {
   if (row.activity === 'SEEN') return '최근 30일 내 관측 기록이 있습니다. 실제 사용 여부를 확인하세요.';
   if (!row.covered || row.activity !== 'QUIET') {
     if (row.coverage_reason === 'NO_SCOPE') return '필수 관측 범위가 없습니다. 운영자에게 범위 등록을 요청하세요.';
@@ -420,7 +424,37 @@ function facts(entries) {
 }
 
 const department = (name, code) => !code ? '미지정' : name ? `${name} · ${code}` : code;
-function evidence(row, hold = '') {
+// Evaluate only the selected, authorized address, using its own ledger snapshot.
+function releaseReview(row) {
+  if (!accountMode || row.pool_managed !== true || row.allocation === 'FREE') return null;
+  const issues = [evidenceHold(row)];
+  if (!row.flags) issues.push('보호 정보 미확인. 권한과 조회 범위를 확인하세요.');
+  if (row.flags?.protected) issues.push('보호 정책이나 의존 자산이 남아 있습니다.');
+  if (row.flags?.scheduled && !row.future_reserved) issues.push('예정 구간이 있습니다. 일정을 확인하세요.');
+  const blocked = issues.filter(Boolean).join(' ');
+  if (!row.release_hold) {
+    return {blocked, title: blocked ? '반납 보류' : '반납 검토',
+      note: blocked || '실제 사용 여부와 의존성을 확인하세요. 승인 후 최소 24시간은 재사용할 수 없습니다.'};
+  }
+  const eligible = row.release_hold.eligible_at;
+  // The DB emits UTC with optional microseconds. Date.parse loses the last three digits.
+  const key = iso => iso.slice(0, 19) + iso.slice(20, -1).padEnd(6, '0');
+  const early = key(row.mapAt) < key(eligible);
+  const when = stamp(eligible).replace(' KST', eligible.slice(19, -1) + ' KST');
+  if (blocked) return {early, blocked, title: '반납 확정·보상 보류',
+    note: early ? `${blocked} 보류 사유를 해소한 뒤 바로 새로고침하세요. 잘못 반납했다면 유예 중에도 보상 변경을 검토할 수 있습니다. 반납 확정은 ${when} 이후 새로고침해 검토하세요.` :
+      `${blocked} 확정 재검증 시각: ${when}. 보류 사유를 해소한 뒤 새로고침하세요.`};
+  return {early, title: early ? '반납 유예 중' : '반납 확정 검토',
+    note: early ? `${when} 이후 새로고침해 확정을 검토하세요. 자동 해제되지 않습니다. 잘못 반납했다면 보상 변경을 선택하세요.` :
+      `재검증 시각: ${when}. 확정 승인 전에는 재사용할 수 없습니다.`};
+}
+
+function showRelease(target, info) {
+  target.className = info.early || info.blocked ? 'release-step wait' : 'release-step';
+  target.replaceChildren(node('strong', info.title), node('p', info.note));
+}
+
+function evidence(row, hold = '', release = null) {
   const tags = node('div', '', 'tags');
   tags.append(node('span', allocation[row.allocation], row.allocation), node('span', activity[row.activity], row.activity));
   const parts = [tags];
@@ -429,10 +463,15 @@ function evidence(row, hold = '') {
     notice.id = 'assignment-hold';
     parts.push(notice);
   }
-  if (row.pool_managed) parts.push(node('p', '부서 배정 대역 · 개별 IP는 관리 부서에만 할당할 수 있습니다.', 'notice'));
-  if (row.release_hold) parts.push(node('p', `반납 유예 · ${stamp(row.release_hold.eligible_at)}부터 재검증 가능. ` +
+  if (release) {
+    const panel = node('div');
+    panel.id = 'release-review';
+    showRelease(panel, release);
+    parts.push(panel);
+  } else if (row.pool_managed) parts.push(node('p', '부서 배정 대역 · 개별 IP는 관리 부서에만 할당할 수 있습니다.', 'notice'));
+  if (row.release_hold && !release) parts.push(node('p', `반납 유예 · ${stamp(row.release_hold.eligible_at)}부터 재검증 가능. ` +
     '확정 승인 전에는 재사용할 수 없습니다.', 'notice'));
-  if (row.reason && !(hold && row.reason === 'COVERAGE_GAP')) parts.push(node('p', reasons[row.reason], 'notice'));
+  if (row.reason && !((hold || release) && row.reason === 'COVERAGE_GAP')) parts.push(node('p', reasons[row.reason], 'notice'));
   parts.push(node('h4', '담당 및 할당'), facts([
     ['담당 부서', department(row.department, row.department_code)],
     ['관리 부서', row.matched_prefix && !row.managing_department_code ? '비공개' :
@@ -490,13 +529,15 @@ function select(ip, focus = false, push = true) {
   $('vrf-name').textContent = 'VRF · ' + state.vrf;
   const permitted = canRequest(row);
   const hold = permitted && assignmentHold(row);
-  $('evidence').replaceChildren(...(row ? evidence(row, hold) : []));
+  const release = permitted && releaseReview(row);
+  $('evidence').replaceChildren(...(row ? evidence(row, hold, release) : []));
   $('to-detail').hidden = $('back').hidden = !row;
   $('to-detail').textContent = `${state.ip} · 상세 보기 ↓`;
   $('history').hidden = !row || !permits('history', row);
   $('request').hidden = !permitted;
   $('request').disabled = Boolean(hold);
   if (hold) $('request').setAttribute('aria-describedby', 'assignment-hold');
+  else if (release) $('request').setAttribute('aria-describedby', 'release-review');
   else $('request').removeAttribute('aria-describedby');
   if (!pilotMode && (allowed('audit') || (allowed('export') && !unmountOperations))) {
     clearOperations();
@@ -540,16 +581,13 @@ function mapActions() {
   return group;
 }
 
-function render(data) {
-  requireData(data.vrf === state.vrf && data.next_cursor === null && Array.isArray(data.items) && data.items.length <= 256);
+function render(data, query) {
+  const flags = reviewBlock({validateRow, inside}, data, query);
   const items = new Map();
   for (const row of data.items) {
-    validateRow(row, state.vrf);
-    requireData(inside(row.ip, state.cidr) && !items.has(row.ip));
-    for (const key of Object.keys(noFilter)) {
-      requireData(!state[key] || state[key] === (row[key] ?? '-'));
-    }
-    items.set(row.ip, row);
+    requireData(!query.department_code || query.department_code === (row.department_code ?? '-'));
+    if (query.review && row.release_hold) requireData(utc(data.as_of) && utc(row.release_hold.eligible_at));
+    items.set(row.ip, {...row, mapAt: data.as_of, flags: flags.get(row.ip)});
   }
   const grid = node('table');
   grid.setAttribute('aria-label', state.cidr + ' · IP 끝자리');
@@ -686,7 +724,9 @@ function load(registration = null) {
   if (state.group_by) return loadStats();
   $('message').textContent = '주소를 불러오고 있습니다.';
   const {vrf, cidr, department_code, allocation, activity, as_of} = state;
-  api('map', 'addresses', present({vrf, cidr, department_code, allocation, activity, as_of, limit: 500}), render, error => {
+  const query = present({vrf, cidr, department_code, allocation, activity, as_of, limit: 500});
+  if (accountMode && !as_of && permits('request')) query.review = 'true';
+  api('map', 'addresses', query, data => render(data, query), error => {
     clearBlocks();
     clearMap();
     $('message').textContent = error;
@@ -1041,9 +1081,14 @@ const actions = {ASSIGN: '할당', RESERVE: '예약', RELEASE: '반납', DELEGAT
   POOL_HOLD: '예비 지정', POOL_UNHOLD: '예비 해제', POOL_RECLAIM: '대역 회수', POOL_TRANSFER: '부서 이관', POOL_MOVE: '대역 재배치',
   FINALIZE: '반납 확정', COMPENSATE: '반납 취소 · 보상 변경'};
 const transitionNotes = {
-  RELEASE: '승인하면 기존 할당·예약을 종료하고 24시간 동안 재사용을 차단합니다. 유예 후 별도 검증과 확정 승인이 필요합니다.',
+  RELEASE: '승인하면 기존 할당·예약을 종료하고 최소 24시간 동안 재사용을 차단합니다. 유예 후 별도 검증과 확정 승인이 필요합니다.',
   FINALIZE: '유예 기간, 최근 관측과 의존성을 다시 확인하고 승인 시 미할당으로 전환합니다.',
   COMPENSATE: '기존 이력을 지우지 않고 반납 전 상태를 새 구간으로 복원합니다. 후속 변경이나 원래 기한이 지난 경우 거절됩니다.',
+};
+const appliedNotes = {
+  RELEASE: '반납 유예를 시작했습니다. 현재 상태와 재검증 시각은 주소 상세에서 확인하세요.',
+  FINALIZE: '승인 당시 미할당으로 전환했습니다. 재사용 전 현재 원장을 확인하세요.',
+  COMPENSATE: '반납 전 상태를 새 구간으로 복원했습니다. 이전 할당과 유예 이력은 그대로 남습니다.',
 };
 const statuses = {PREVIEW: '미리보기', PENDING: '승인 대기', APPLIED: '적용 완료'};
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -1128,18 +1173,37 @@ function dismissChange() {
   $('lookup-form').reset();
   $('editor').disabled = false;
   $('target').textContent = '';
+  $('release-guide').hidden = true;
+  $('release-guide').replaceChildren();
+  $('action').removeAttribute('aria-describedby');
   selected = null;
+}
+
+function draftActions(row) {
+  if (rehearsal) return ['ASSIGN'];
+  if (accountMode && row.pool_managed === true) {
+    if (row.release?.blocked) return [];
+    if (row.release_hold) return row.release.early ? ['COMPENSATE'] : ['FINALIZE', 'COMPENSATE'];
+    return row.allocation === 'FREE' ? ['ASSIGN', 'RESERVE'] : ['RELEASE'];
+  }
+  const options = ['ASSIGN', 'RESERVE', 'RELEASE'];
+  if (!row.pool_managed) options.push('DELEGATE');
+  if (row.release_hold) options.push('FINALIZE', 'COMPENSATE');
+  return options;
 }
 
 function actionFields() {
   const action = $('action').value;
-  const active = {delegate: action === 'DELEGATE', 'target-department': !Object.hasOwn(transitionNotes, action),
+  const ready = draftActions(selected).includes(action);
+  $('preview').disabled = !ready;
+  const active = {reason: true, ticket: true, delegate: action === 'DELEGATE',
+    'target-department': !Object.hasOwn(transitionNotes, action),
     purpose: ['ASSIGN', 'RESERVE'].includes(action), 'valid-to': action === 'RESERVE', 'valid-from': action === 'RESERVE',
     'release-checks': ['RELEASE', 'FINALIZE'].includes(action)};
   $('release-note').textContent = transitionNotes[action] ?? '';
-  $('release-note').hidden = !transitionNotes[action];
+  $('release-note').hidden = !ready || !transitionNotes[action];
   for (const [id, enabled] of Object.entries(active)) {
-    $(id).disabled = $(id).parentElement.hidden = !enabled;
+    $(id).disabled = $(id).parentElement.hidden = !ready || !enabled;
   }
 }
 
@@ -1150,34 +1214,37 @@ function openChange(isRequest) {
   if (isRequest) {
     const row = rows.find(item => item.ip === state.ip);
     if (!canRequest(row) || assignmentHold(row)) return;
-    selected = row;
+    selected = {...row, release: releaseReview(row)};
     const grants = session.grants?.filter(g => g.vrf === state.vrf && g.actions.includes('request') &&
       intersects(g.cidr, `${selected.ip}/32`)) || [];
     const codes = grants.some(g => g.department_code === null) ? ['IDC','SEC','DEV','NET','BIZ','LAB','QA'] :
       [...new Set(grants.map(g => g.department_code))];
     $('targets').replaceChildren(...codes.map(code => new Option(code, code)));
     const managed = selected.pool_managed === true;
-    const delegateOption = $('action').querySelector('[value="DELEGATE"]');
-    delegateOption.hidden = delegateOption.disabled = managed;
+    const options = draftActions(selected);
+    $('action').disabled = !options.length;
+    for (const option of $('action').options) {
+      option.disabled = !options.includes(option.value);
+      option.hidden = option.disabled && !(option.value === 'FINALIZE' && selected.release?.early);
+    }
+    if (selected.release) {
+      showRelease($('release-guide'), selected.release);
+      $('release-guide').hidden = false;
+      $('action').setAttribute('aria-describedby', 'release-guide');
+    }
     $('target-department').readOnly = managed;
     if (managed) $('target-department').value = selected.managing_department_code;
     $('target').textContent = `${selected.vrf} · ${selected.ip} · ${allocation[selected.allocation]} · ` +
       department(selected.department, selected.department_code);
     $('delegate').value = state.cidr;
-    for (const op of ['COMPENSATE', 'FINALIZE']) {
-      const option = $('action').querySelector(`[value="${op}"]`);
-      option.disabled = option.hidden = !selected.release_hold;
-    }
-    if (rehearsal) {
-      for (const option of $('action').options) option.disabled = option.hidden = option.value !== 'ASSIGN';
-    }
-    $('action').value = selected.release_hold ? 'FINALIZE' :
-      ['ASSIGNED', 'RESERVED'].includes(selected.allocation) ? 'RELEASE' : 'ASSIGN';
+    if (selected.release_hold) $('action').value = selected.release?.early ? '' : 'FINALIZE';
+    else $('action').value = ['ASSIGNED', 'RESERVED'].includes(selected.allocation) ? 'RELEASE' : 'ASSIGN';
     actionFields();
   } else $('change-id').value = lastId;
   $('change-title').textContent = isRequest ? '변경 미리보기' : '요청 확인 · 승인';
   $('change').showModal();
-  $(isRequest ? 'action' : 'change-id').focus();
+  const field = $(isRequest ? 'action' : 'change-id');
+  (field.disabled ? $('close') : field).focus();
 }
 
 function previewPool(payload) {
@@ -1217,7 +1284,8 @@ function showChange(result, timing) {
       ['차이 해시', result.diff_hash],
     ])];
   if (pool) parts.push(node('p', '대역 단위 변경입니다. 기존 원장은 보호되며 개인별 접근 권한과 개별 IP 할당은 별도입니다.', 'notice'));
-  if (transitionNotes[p.action]) parts.push(node('p', transitionNotes[p.action], 'notice'));
+  const note = (result.status === 'APPLIED' ? appliedNotes : transitionNotes)[p.action];
+  if (note) parts.push(node('p', note, 'notice'));
   if (p.checks === 'ASSET_DNS_SECURITY') parts.push(node('p', '의존 자산·DNS·보안 정책 확인 완료'));
   if (p.release_id) parts.push(node('p', `원반납 요청 ${p.release_id}`));
   if (result.change_id) {
@@ -1254,6 +1322,7 @@ $('draft').onsubmit = event => {
   clearDiff();
   const {vrf, ip, address_version, policy_version} = selected;
   const action = $('action').value;
+  if (!draftActions(selected).includes(action)) return;
   const payload = {action, vrf, policy_version, reason: $('reason').value.trim(), ticket: $('ticket').value.trim()};
   if (action === 'DELEGATE') {
     payload.cidr = $('delegate').value.trim();
