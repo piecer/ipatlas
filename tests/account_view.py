@@ -3,7 +3,7 @@ import os
 import unittest
 from pathlib import Path
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 PORTAL = Path(__file__).resolve().parents[1] / 'portal'
 NOW = '2026-12-17T16:00:00.000000Z'
@@ -389,6 +389,98 @@ class AccountView(unittest.TestCase):
         self.assertNotEqual(button.evaluate(bg), original)
         self.assertIn('내 계정', button.aria_snapshot())
 
+    def open_map(self, items):
+        from api.signin import portal
+
+        p = self.browser.new_page(offline=True, service_workers='block')
+        self.addCleanup(p.close)
+        errors = []
+        self.addCleanup(self.assertEqual, errors, [])
+        p.on('pageerror', lambda error: errors.append(error.name))
+        p.set_default_timeout(2000)
+        origin = 'https://atlas.invalid'
+        p.route(origin + '/', lambda r: r.fulfill(content_type='text/html; charset=utf-8', body=portal(PORTAL, False)))
+        p.route(origin + '/*.{css,js}', lambda r: r.fulfill(path=PORTAL / r.request.url.rsplit('/', 1)[-1]))
+        p.route(origin + '/api/v2/auth/{me,touch}', lambda r: r.fulfill(json={
+            'as_of': NOW, 'subject': 'operator', 'name': '담당자', 'admin': False, 'must_change': False,
+            'csrf_token': '0' * 64, 'idle_at': '2026-12-17T17:00:00Z', 'expires_at': '2026-12-18T09:00:00Z'}))
+        actions = ['read', 'history', 'request']
+        p.route(origin + '/api/v2/session', lambda r: r.fulfill(json={
+            'as_of': NOW, 'subject': 'operator', 'name': '담당자', 'actions': actions, 'vrfs': ['core'],
+            'write_enabled': True, 'groups': [], 'grants': [{'vrf': 'core', 'cidr': '10.10.0.0/16',
+                'department_code': None, 'actions': actions, 'group_name': '운영팀', 'group_id': 'ops'}]}))
+        p.route(origin + '/api/v2/addresses?*', lambda r: r.fulfill(json={
+            'as_of': NOW, 'vrf': 'core', 'items': items, 'next_cursor': None}))
+        p.goto(origin + '/')
+        expect(p.locator('#map button:enabled')).to_have_count(len(items))
+        return p
+
+    def test_managed_request_hold(self):
+        from tests.portal_browser import address, cell
+
+        gaps = [(10, 'NO_SCOPE', '필수 관측 범위'), (11, 'STALE', '최근 수집 시각'),
+                (12, 'INVALID', '유효하지'), (13, 'COVERAGE_GAP', '불완전')]
+        items = [
+            dict(address('core', i), pool_managed=True, covered=False, activity='UNKNOWN',
+                 reason='COVERAGE_GAP', coverage_reason=code) for i, code, _ in gaps
+        ] + [
+            dict(address('core', 4), pool_managed=True, covered=False, coverage_reason='NO_SCOPE', future_reserved=True),
+            dict(address('core', 5), pool_managed=True),
+            dict(address('core', 6), pool_managed=True, future_reserved=True),
+            dict(address('core', 7), pool_managed=True),
+            dict(address('core', 2), pool_managed=True),
+            dict(address('core', 8), pool_managed=True, allocation='BLOCKED',
+                 release_hold={'release_id': CURRENT, 'eligible_at': NOW}),
+            address('core', 112),
+        ]
+        p = self.open_map(items)
+        request, notice = p.locator('#request'), p.locator('#assignment-hold')
+        for i, code, reason in [*gaps, (4, 'NO_SCOPE', '최근 30일 내 관측'),
+                               (5, None, '최근 30일 내 관측'), (6, None, '향후 예약')]:
+            cell(p, i).click()
+            self.assertTrue(request.is_visible(), i)
+            self.assertTrue(request.is_disabled(), i)
+            self.assertTrue(notice.is_visible())
+            self.assertIn('예약·할당 보류', notice.inner_text())
+            self.assertIn(reason, notice.inner_text())
+            expect(request).to_have_accessible_description(notice.inner_text())
+            if code:
+                self.assertIn(code, p.locator('#evidence').inner_text())
+            if i == 10:
+                self.assertNotIn('장애나 범위 누락', p.locator('#evidence').inner_text())
+            request.dispatch_event('click')
+            self.assertFalse(p.locator('#change').is_visible())
+        for i, action in [(7, 'ASSIGN'), (2, 'RELEASE'), (8, 'FINALIZE'), (112, 'DELEGATE')]:
+            cell(p, i).click()
+            self.assertFalse(notice.is_visible())
+            request.click()
+            expect(p.locator('#change')).to_be_visible()
+            if action == 'DELEGATE':
+                p.locator('#action').select_option(action)
+            expect(p.locator('#action')).to_have_value(action)
+            p.keyboard.press('Escape')
+        cell(p, 10).click()
+        p.locator('#as-of-input').fill('2026-12-14T23:00:00')
+        p.get_by_role('button', name='필터 적용').click()
+        expect(p.locator('#as-of')).to_contain_text('과거 조회')
+        expect(request).to_be_hidden()
+        expect(notice).to_have_count(0)
+
+    def test_unpublished_rollup(self):
+        from tests.portal_browser import address
+
+        p = self.open_map([address('core', 2)])
+        p.route('**/rollups?*', lambda r: r.fulfill(status=503, json={'code': 'ROLLUP_NOT_READY', 'request_id': OTHER}))
+        p.locator('#up').click()
+        message = p.locator('#message')
+        expect(message).to_contain_text('ROLLUP_NOT_READY')
+        for text in [OTHER, '운영자', '집계 발행', '새로고침']:
+            self.assertIn(text, message.inner_text())
+        expect(p.locator('#rollups')).to_be_hidden()
+        expect(p.locator('#rollups tfoot')).to_be_empty()
+
 
 if __name__ == '__main__':
+    import sys
+    sys.path.insert(0, str(PORTAL.parent))
     unittest.main()

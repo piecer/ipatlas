@@ -28,7 +28,7 @@ const labels = {
   503: '서비스를 사용할 수 없습니다. 잠시 후 다시 시도하세요.',
   HISTORY_INCOMPLETE: '이력 불완전 · 해당 시점의 상태를 확인할 수 없습니다.',
   FOLLOWUP_NOT_READY: '전환 시작 기록이 없습니다. 전환 후 새로고침하세요.',
-  ROLLUP_NOT_READY: '비교할 집계가 아직 준비되지 않았습니다.',
+  ROLLUP_NOT_READY: '집계가 아직 준비되지 않았습니다. 운영자에게 집계 발행 여부를 확인한 뒤 새로고침하세요.',
   POLICY_STALE: '다른 변경이 먼저 저장됐습니다. 최신 권한을 다시 불러오세요.',
   POLICY_LIMIT: '정책의 등록 한도에 도달했습니다.',
   GROUP_IN_USE: '하위 그룹·소속 사용자·직접 권한이 남아 있는 그룹은 삭제할 수 없습니다.',
@@ -112,6 +112,19 @@ function canRequest(row) {
       row.activity !== 'QUIET' || row.future_reserved)) return false;
   return row && !state.as_of && permits('request', row) &&
     permits('request', {ip: row.ip, department_code: row.managing_department_code});
+}
+
+// Only a managed FREE address has no other operation (such as delegation) to preview.
+function assignmentHold(row) {
+  if (!accountMode || row.pool_managed !== true || row.allocation !== 'FREE') return '';
+  if (row.activity === 'SEEN') return '최근 30일 내 관측 기록이 있습니다. 실제 사용 여부를 확인하세요.';
+  if (!row.covered || row.activity !== 'QUIET') {
+    if (row.coverage_reason === 'NO_SCOPE') return '필수 관측 범위가 없습니다. 운영자에게 범위 등록을 요청하세요.';
+    if (row.coverage_reason === 'STALE') return '관측 자료가 오래됐습니다. 최근 수집 시각을 확인하세요.';
+    if (row.coverage_reason === 'INVALID') return '관측 자료가 유효하지 않습니다. 수집 오류를 확인하세요.';
+    return '관측 자료가 불완전합니다. 수집 공백을 확인하세요.';
+  }
+  return row.future_reserved ? '향후 예약이 있습니다. 예약 일정을 확인하세요.' : '';
 }
 
 function initialBlock(vrf, current) {
@@ -400,14 +413,19 @@ function facts(entries) {
 }
 
 const department = (name, code) => !code ? '미지정' : name ? `${name} · ${code}` : code;
-function evidence(row) {
+function evidence(row, hold = '') {
   const tags = node('div', '', 'tags');
   tags.append(node('span', allocation[row.allocation], row.allocation), node('span', activity[row.activity], row.activity));
   const parts = [tags];
+  if (hold) {
+    const notice = node('p', `예약·할당 보류: ${hold}`, 'notice');
+    notice.id = 'assignment-hold';
+    parts.push(notice);
+  }
   if (row.pool_managed) parts.push(node('p', '부서 배정 대역 · 개별 IP는 관리 부서에만 할당할 수 있습니다.', 'notice'));
   if (row.release_hold) parts.push(node('p', `반납 유예 · ${stamp(row.release_hold.eligible_at)}부터 재검증 가능. ` +
     '확정 승인 전에는 재사용할 수 없습니다.', 'notice'));
-  if (row.reason) parts.push(node('p', reasons[row.reason], 'notice'));
+  if (row.reason && !(hold && row.reason === 'COVERAGE_GAP')) parts.push(node('p', reasons[row.reason], 'notice'));
   parts.push(node('h4', '담당 및 할당'), facts([
     ['담당 부서', department(row.department, row.department_code)],
     ['관리 부서', row.matched_prefix && !row.managing_department_code ? '비공개' :
@@ -463,11 +481,16 @@ function select(ip, focus = false, push = true) {
   }
   $('ip').textContent = state.ip || '선택한 주소 없음';
   $('vrf-name').textContent = 'VRF · ' + state.vrf;
-  $('evidence').replaceChildren(...(row ? evidence(row) : []));
+  const permitted = canRequest(row);
+  const hold = permitted && assignmentHold(row);
+  $('evidence').replaceChildren(...(row ? evidence(row, hold) : []));
   $('to-detail').hidden = $('back').hidden = !row;
   $('to-detail').textContent = `${state.ip} · 상세 보기 ↓`;
   $('history').hidden = !row || !permits('history', row);
-  $('request').hidden = !canRequest(row);
+  $('request').hidden = !permitted;
+  $('request').disabled = Boolean(hold);
+  if (hold) $('request').setAttribute('aria-describedby', 'assignment-hold');
+  else $('request').removeAttribute('aria-describedby');
   if (!pilotMode && (allowed('audit') || (allowed('export') && !unmountOperations))) {
     clearOperations();
     unmountOperations = mountOperations($('operations'), {session, state: {...state}, api, download, stamp, jobs});
@@ -1055,7 +1078,7 @@ function openChange(isRequest) {
   $('lookup-form').hidden = isRequest;
   if (isRequest) {
     const row = rows.find(item => item.ip === state.ip);
-    if (!canRequest(row)) return;
+    if (!canRequest(row) || assignmentHold(row)) return;
     selected = row;
     const grants = session.grants?.filter(g => g.vrf === state.vrf && g.actions.includes('request') &&
       intersects(g.cidr, `${selected.ip}/32`)) || [];

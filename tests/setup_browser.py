@@ -149,6 +149,8 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
     manager.locator('#pool-explore').click()
     expect(manager.locator('#map button.FREE')).to_have_count(254)
     expect(manager.locator('#map button.BLOCKED')).to_have_count(2)
+    from tests.first_ip_browser import exercise as first_ip
+    first_ip(manager, approver, base, screenshots)
     for page, bad in [(approver, link), (manager, link.replace('west-hq', 'wrong-vrf')),
                       (manager, link.replace('10.10.32.0', '10.10.33.0')),
                       (manager, link.replace('10.10.32.0', '10.11.32.0')),
