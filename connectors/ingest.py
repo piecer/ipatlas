@@ -119,8 +119,12 @@ def _replay(scope, old, address_id, observed):
     return "duplicate"
 
 
-def _coverage(db, scope: Scope, row: dict):
+def _coverage_values(scope: Scope, row: dict, *, bound: bool):
     fields = {"start_at", "end_at", "completed_at", "quality", "reason"}
+    if bound:
+        if row.get("scope_id") != scope.scope_id:
+            raise Rejected("OUT_OF_SCOPE")
+        fields.add("scope_id")
     if row.keys() != fields:
         raise Rejected("INVALID_ROW")
     try:
@@ -136,19 +140,22 @@ def _coverage(db, scope: Scope, row: dict):
             or (quality == "COMPLETE") != (reason == "OK")
             or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", reason)):
         raise Rejected("INVALID_QUALITY")
+    return start, end, done, quality, reason
+
+
+def _coverage(db, scope: Scope, row: dict, *, bound: bool = False):
+    key = _coverage_values(scope, row, bound=bound)
     inserted = db.execute(
         """INSERT INTO ipam.coverage_interval
            (scope_id,start_at,end_at,completed_at,quality,reason,received_at)
            VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING scope_id""",
-        (scope.scope_id, start, end, done, quality, reason, scope.received_at),
+        (scope.scope_id, *key, scope.received_at),
     ).fetchone()
     return "accepted" if inserted else "duplicate"
 
 
 def _bound_coverage(db, scope: Scope, row: dict):
-    if row.pop("scope_id", None) != scope.scope_id:
-        raise Rejected("OUT_OF_SCOPE")
-    return _coverage(db, scope, row)
+    return _coverage(db, scope, row, bound=True)
 
 
 def _quarantine(db, scope: Scope, error: Rejected, number: int, raw: bytes):

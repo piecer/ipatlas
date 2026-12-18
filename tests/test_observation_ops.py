@@ -49,6 +49,7 @@ class Profile(unittest.TestCase):
             db.commit()
             self.assertEqual('INSTALL_REQUIRED', invoke('publish', '--ticket', 'NOC-10', status=1))
             self.assertEqual('INSTALL_REQUIRED', invoke('inspect-events', '--scope', 'test', 'absent', status=1))
+            self.assertEqual('INSTALL_REQUIRED', invoke('inspect-coverage', '--scope', 'test', 'absent', status=1))
             self.assertEqual('PROFILE_REQUIRED', invoke('install', status=1,
                              env={**os.environ, 'IPAM_DISPOSABLE': 'yes'}))
             self.assertEqual((None,), db.execute("SELECT to_regclass('ipam.observation_audit')").fetchone())
@@ -69,6 +70,8 @@ class Profile(unittest.TestCase):
             clean.pop('IPAM_DISPOSABLE')
             self.assertEqual('PROFILE_REQUIRED', invoke('install', status=1, env=clean))
             self.assertEqual('PROFILE_REQUIRED', invoke('inspect-events', '--scope', 'test', 'absent',
+                                                        status=1, env=clean))
+            self.assertEqual('PROFILE_REQUIRED', invoke('inspect-coverage', '--scope', 'test', 'absent',
                                                         status=1, env=clean))
 
 
@@ -326,6 +329,175 @@ class Intake(unittest.TestCase):
                 WHERE scope_id=%s GROUP BY reason ORDER BY reason''', (scope,)).fetchall(),
                              sorted((reason, info['count'], info['first_line']) for reason, info in result['issues'].items()))
 
+    def test_coverage_preview_matches_scoped_writer_and_reports_quality_without_raw_rows(self):
+        import psycopg
+
+        scope = 'inspect-intervals'
+        invoke(*registration(scope))
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as directory:
+            path = Path(directory, 'intervals.jsonl')
+            at = datetime.fromisoformat('2024-11-03T06:00:00Z')
+            old = interval(at, scope)
+            path.write_text(json.dumps(old), encoding='utf-8')
+            self.assertEqual(intake('coverage', scope, path)['accepted'], 1)
+            gap = interval(at, scope, 'OUTAGE')
+            missing = dict(old)
+            del missing['scope_id']
+            rows = [{**old, 'end_at': '2024-11-03T01:00:00-05:00'}, gap, gap,
+                    {**gap, 'reason': 'OTHER_PRIVATE_REASON'}, interval(at, scope, 'DELAYED'),
+                    interval(at, scope, 'INVALID'), interval(at, scope, 'SAMPLED'),
+                    missing, {**old, 'scope_id': 'foreign'}, {**gap, 'reason': 'OK'},
+                    {**old, 'completed_at': old['start_at']}, {**old, 'start_at': 'bad'},
+                    interval(datetime.fromisoformat('9999-01-01T00:00:00Z'), scope)]
+            raw = b'\r\n'.join([*(json.dumps(row).encode() for row in rows), b'\xff', b'x' * 4097])
+            path.write_bytes(raw)
+            query = '''SELECT (SELECT count(*) FROM ipam.coverage_interval),
+                              (SELECT count(*) FROM ipam.observation_quarantine),
+                              (SELECT count(*) FROM ipam.observation_audit),
+                              (SELECT last_value FROM ipam.observation_audit_id_seq)'''
+            before = db.execute(query).fetchone()
+            preview = invoke('inspect-coverage', '--scope', scope, str(path), status=2)
+            self.assertEqual(preview, {
+                'operation': 'inspect-coverage', 'sha256': sha256(raw).hexdigest(), 'scope_id': scope,
+                'vrf': 'west-hq', 'cidr': '10.10.32.0/24', 'source': 'branch-flow', 'evidence_type': 'FLOW_SRC',
+                'rows': 15, 'would_accept': 5, 'would_duplicate': 2, 'would_quarantine': 8,
+                'quality_counts': {'COMPLETE': 1, 'OUTAGE': 3, 'DELAYED': 1, 'INVALID': 1, 'SAMPLED': 1},
+                'issues': {'OUT_OF_SCOPE': {'count': 2, 'first_line': 8},
+                           'INVALID_QUALITY': {'count': 1, 'first_line': 10},
+                           'INVALID_INTERVAL': {'count': 1, 'first_line': 11},
+                           'INVALID_ROW': {'count': 2, 'first_line': 12},
+                           'FUTURE': {'count': 1, 'first_line': 13},
+                           'LINE_TOO_LONG': {'count': 1, 'first_line': 15}},
+            })
+            self.assertEqual(db.execute(query).fetchone(), before)
+            self.assertEqual(path.read_bytes(), raw)
+            receipt = intake('coverage', scope, path, status=2)
+            self.assertEqual((receipt['accepted'], receipt['duplicate'], receipt['quarantined']),
+                             (preview['would_accept'], preview['would_duplicate'], preview['would_quarantine']))
+            self.assertEqual(db.execute('''SELECT reason, count(*), min(line_no) FROM ipam.observation_quarantine
+                WHERE scope_id=%s GROUP BY reason ORDER BY reason''', (scope,)).fetchall(),
+                             sorted((key, v['count'], v['first_line']) for key, v in preview['issues'].items()))
+
+    def test_coverage_digest_guards_reviewed_outage_before_any_writes(self):
+        import psycopg
+
+        scope = 'checked-intervals'
+        invoke(*registration(scope))
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as folder:
+            path = Path(folder, 'report.jsonl')
+            (now,), = db.execute('SELECT clock_timestamp()').fetchall()
+            raw = json.dumps(interval(now, scope, 'OUTAGE')).encode() + b'\r\n'
+            path.write_bytes(raw)
+            preview = invoke('inspect-coverage', '--scope', scope, str(path))
+            self.assertEqual(preview['quality_counts'], {'OUTAGE': 1})
+            command = ('coverage', '--ticket', 'NOC-46', '--scope', scope, str(path), '--expect-sha256')
+            self.assertEqual(invoke(*command, 'x' * 64, status=1), 'INVALID_INPUT')
+            for data, code in [(b'', 'EMPTY_BATCH'), (b'\n' * 10001, 'FILE_TOO_LARGE'),
+                               (json.dumps(interval(now, scope)).encode(), 'FILE_CHANGED'),
+                               (raw.replace(b'\r\n', b'\n'), 'FILE_CHANGED')]:
+                path.write_bytes(data)
+                self.assertEqual(invoke(*command, preview['sha256'], status=1), code)
+            self.assertFalse(db.execute('SELECT FROM ipam.coverage_interval WHERE scope_id=%s', (scope,)).fetchall())
+            self.assertEqual(db.execute('SELECT operation FROM ipam.observation_audit WHERE scope_id=%s',
+                                        (scope,)).fetchall(), [('register',)])
+            path.write_bytes(raw)
+            receipt = invoke(*command, preview['sha256'])
+            self.assertEqual((receipt['accepted'], receipt['sha256']), (1, preview['sha256']))
+            self.assertEqual(db.execute('''SELECT operation,scope_id,sha256 FROM ipam.observation_audit
+                WHERE id=%s''', (receipt['audit_id'],)).fetchone(), ('coverage', scope, sha256(raw).digest()))
+            replay = invoke('inspect-coverage', '--scope', scope, str(path))
+            self.assertEqual(replay, {**preview, 'would_accept': 0, 'would_duplicate': 1})
+            self.assertEqual(invoke(*command, preview['sha256'])['duplicate'], 1)
+            self.assertEqual(db.execute('SELECT quality FROM ipam.coverage_interval WHERE scope_id=%s',
+                                        (scope,)).fetchall(), [('OUTAGE',)])
+
+    def test_coverage_preview_is_bounded_and_needs_only_interval_read_access(self):
+        from argparse import Namespace
+
+        import psycopg
+
+        from connectors.ingest import MAX_LINES
+        from ops import observations
+
+        scope, peer = 'interval-reader', 'other-intervals'
+        for key in (scope, peer):
+            invoke(*registration(key))
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as directory:
+            path = Path(directory, 'intervals.jsonl')
+            inspect = ('inspect-coverage', '--scope', scope, str(path))
+            self.assertEqual(invoke('inspect-coverage', '--scope', 'absent', str(path), status=1), 'UNKNOWN_SCOPE')
+            path.write_bytes(b'\n' * MAX_LINES)
+            bad = invoke(*inspect, status=2)
+            self.assertEqual((bad['would_quarantine'], bad['quality_counts']), (MAX_LINES, {}))
+            at = datetime.fromisoformat('2024-11-03T06:00:00Z')
+            for key, instant in [(scope, at), (peer, at + timedelta(seconds=1))]:
+                path.write_text(json.dumps(interval(instant, key)), encoding='utf-8')
+                self.assertEqual(intake('coverage', key, path)['accepted'], 1)
+            path.write_bytes(b''.join(json.dumps(interval(at + timedelta(seconds=i), scope)).encode() + b'\n'
+                                      for i in range(MAX_LINES)))
+            db.execute('CREATE ROLE interval_reader')
+            db.execute('GRANT USAGE ON SCHEMA ipam TO interval_reader')
+            db.execute('GRANT SELECT(version,local_only) ON ipam.login_profile TO interval_reader')
+            db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO interval_reader')
+            db.execute('GRANT SELECT(operation,scope_id) ON ipam.observation_audit TO interval_reader')
+            db.execute('GRANT SELECT ON ipam.observation_scope,ipam.coverage_interval TO interval_reader')
+            with db.transaction():
+                db.execute('SET LOCAL ROLE interval_reader')
+                db.execute("SET LOCAL TIME ZONE 'America/New_York'")
+                report = observations._execute(db, Namespace(operation='inspect-coverage', scope=scope, path=path))
+                self.assertEqual(db.execute('SHOW transaction_read_only').fetchone(), ('on',))
+                self.assertEqual(db.execute('SHOW transaction_isolation').fetchone(), ('repeatable read',))
+                self.assertEqual((report['would_accept'], report['would_duplicate']), (MAX_LINES - 1, 1))
+                self.assertEqual(report['quality_counts'], {'COMPLETE': MAX_LINES})
+                self.assertLess(len(json.dumps(report)), 1024)
+
+    def test_interrupted_and_continuous_exports_converge_at_the_same_cutoff(self):
+        import psycopg
+
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as folder:
+            path = Path(folder, 'batch.jsonl')
+            (at,), = db.execute('SELECT clock_timestamp()').fetchall()
+            earlier, later = at - timedelta(hours=3), at - timedelta(hours=1)
+
+            def checked(kind, scope, *rows):
+                path.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+                check = invoke('inspect-' + kind, '--scope', scope, str(path))
+                receipt = invoke(kind, '--scope', scope, '--ticket', 'NOC-47',
+                                 '--expect-sha256', check['sha256'], str(path))
+                self.assertEqual((receipt['accepted'], receipt['duplicate']),
+                                 (check['would_accept'], check['would_duplicate']))
+                return receipt
+
+            def evidence(vrf, cutoff):
+                return db.execute('''SELECT e.* FROM ipam.address a
+                    CROSS JOIN LATERAL ipam.evidence_at(a.id, %s) e WHERE a.vrf=%s ORDER BY a.ip''',
+                                  (cutoff, vrf)).fetchall()
+
+            for vrf in ('continuous', 'interrupted'):
+                db.execute('INSERT INTO ipam.vrf VALUES (%s)', (vrf,))
+                db.execute("INSERT INTO ipam.pool VALUES (%s,'10.10.32.0/24','test')", (vrf,))
+                db.execute('''INSERT INTO ipam.pool_leaf VALUES
+                    (%s,'10.10.32.0/24','10.10.32.0/24','DELEGATED','HQ-ENG')''', (vrf,))
+                db.execute('''INSERT INTO ipam.address(vrf,ip,pool_root) VALUES
+                    (%s,'10.10.32.4','10.10.32.0/24'), (%s,'10.10.32.8','10.10.32.0/24')''', (vrf, vrf))
+                invoke(*registration(vrf, vrf=vrf))
+                old = {**event(earlier, vrf + '-old'), 'vrf': vrf}
+                new = {**event(later, vrf + '-new'), 'vrf': vrf}
+                if vrf == 'continuous':
+                    checked('events', vrf, old, new)
+                else:
+                    checked('coverage', vrf, interval(at - timedelta(minutes=5), vrf, 'OUTAGE'))
+                    self.assertEqual(checked('events', vrf, new, old, new)['duplicate'], 1)
+                    self.assertEqual(evidence(vrf, at), [(later, 'branch-flow', False, 'SEEN', 'OUTAGE'),
+                                                        (None, None, False, 'UNKNOWN', 'OUTAGE')])
+                checked('coverage', vrf, interval(at, vrf))
+
+            for cutoff in (earlier, later, at):
+                expected = [(min(cutoff, later), 'branch-flow', True, 'SEEN', None),
+                            (None, None, True, 'QUIET', None)]
+                self.assertEqual(evidence('continuous', cutoff), expected)
+                self.assertEqual(evidence('interrupted', cutoff), expected)
+
     def test_registration_is_mandatory_fixed_and_audited(self):
         import psycopg
 
@@ -436,6 +608,11 @@ class Intake(unittest.TestCase):
                     path = Path(directory, 'batch.jsonl')
                     path.write_text(json.dumps(event(before[1], 'lost')) + '\n{}\n', encoding='utf-8')
                     self.assertEqual('AUDIT_UNAVAILABLE', intake('events', 'audit-32', path, status=1))
+                    path.write_text(json.dumps(interval(before[1], 'audit-32')), encoding='utf-8')
+                    preview = invoke('inspect-coverage', '--scope', 'audit-32', str(path))
+                    self.assertEqual(invoke('coverage', '--scope', 'audit-32', '--ticket', 'NOC-36',
+                                            '--expect-sha256', preview['sha256'], str(path), status=1),
+                                     'AUDIT_UNAVAILABLE')
                 self.assertIsNone(db.execute("SELECT FROM ipam.observation_event WHERE event_id='lost'").fetchone())
                 self.assertIsNone(db.execute("SELECT FROM ipam.coverage_interval WHERE scope_id='audit-32'").fetchone())
                 self.assertIsNone(db.execute("SELECT FROM ipam.observation_quarantine WHERE scope_id='audit-32'").fetchone())
