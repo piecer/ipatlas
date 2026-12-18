@@ -159,6 +159,13 @@ def check(config, browser):
         run(config, python, '-m', 'tests.pools_browser')
         run(config, python, '-m', 'unittest', '-v', 'tests.login_view', 'tests.account_view')
         run(config, python, '-m', 'tests.accounts_browser')
+        # Discovery can outlast the 300s seed window. Keep the live browser journeys
+        # on one new ledger in this private cluster, without extending stale evidence.
+        run(config, 'createdb', 'portal_check')
+        config = dict(config, PGDATABASE='portal_check')
+        install(config)
+        run(config, python, '-m', 'ops.seed')
+        run(config, python, '-m', 'projections.worker')
         run(config, python, '-m', 'ops.browser_test')
         run(config, python, 'tests/access_console.py')
         run(config, python, 'tests/operations_console.py')

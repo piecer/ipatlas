@@ -63,7 +63,7 @@ def _decode(raw: bytes) -> dict:
         raise Rejected("INVALID_ROW") from exc
 
 
-def _event(db, scope: Scope, row: dict):
+def _event_values(scope: Scope, row: dict):
     fields = {"vrf", "source", "event_id", "ip", "observed_at"}
     if row.keys() - {"evidence_type", "schema_version", "scope_id"} != fields:
         raise Rejected("INVALID_ROW")
@@ -80,6 +80,11 @@ def _event(db, scope: Scope, row: dict):
         raise Rejected("FUTURE")
     if ip not in scope.network:
         raise Rejected("OUT_OF_SCOPE")
+    return ip, observed
+
+
+def _event(db, scope: Scope, row: dict):
+    ip, observed = _event_values(scope, row)
     addr = db.execute(
         "SELECT id FROM ipam.address WHERE vrf=%s AND ip=%s", (scope.vrf, ip)
     ).fetchone()
@@ -103,8 +108,12 @@ def _event(db, scope: Scope, row: dict):
     ).fetchone()
     if not old:
         raise RuntimeError("MISSING_KEY_OWNER")
+    return _replay(scope, old, addr[0], observed)
+
+
+def _replay(scope, old, address_id, observed):
     old_observed = old[1].astimezone(UTC)
-    if (old[0] != addr[0] or old_observed != observed
+    if (old[0] != address_id or old_observed != observed
             or old[2] != scope.scope_id or old[3] != scope.evidence_type):
         raise Rejected("KEY_CONFLICT", old[2], min(observed, old_observed))
     return "duplicate"
@@ -205,6 +214,11 @@ def ingest_batch(db, data: bytes, *, scope_id: str, kind: str = "events",
     return _ingest(db, _checked_batch(data), scope_id, handler)
 
 
+def _lines(data: bytes):
+    for number, line in enumerate(io.BytesIO(data), 1):
+        yield number, line.removesuffix(b"\n").removesuffix(b"\r")
+
+
 def _ingest(db, data: bytes, scope_id: str, handler) -> dict[str, int]:
     counts = {"accepted": 0, "duplicate": 0, "quarantined": 0}
     with db.transaction():
@@ -219,8 +233,7 @@ def _ingest(db, data: bytes, scope_id: str, handler) -> dict[str, int]:
         if not registered:
             raise ValueError("UNKNOWN_SCOPE")
         scope = Scope(*registered)
-        for number, line in enumerate(io.BytesIO(data), 1):
-            raw = line.removesuffix(b"\n").removesuffix(b"\r")
+        for number, raw in _lines(data):
             try:
                 status = handler(db, scope, _decode(raw))
             except Rejected as error:

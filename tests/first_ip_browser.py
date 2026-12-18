@@ -152,7 +152,13 @@ def exercise(manager, approver, base, screenshots):
         with scheduler() as worker:
             start = publication(worker)
             assert start['generation'] == final['generation'] + 1
-            apply('events', event(clock(), 'fixture-32-8', ip))
+            path.write_text(json.dumps(event(clock(), 'fixture-32-8', ip)) + '\n', encoding='utf-8')
+            preview = invoke('inspect-events', '--scope', scope, str(path))
+            assert preview['would_accept'] == 1 and not preview['issues'] and point(ip)['activity'] == 'QUIET'
+            receipt = invoke('events', '--scope', scope, '--ticket', 'NOC-40',
+                             '--expect-sha256', preview['sha256'], str(path))
+            assert receipt['accepted'] == 1 and receipt['sha256'] == preview['sha256'] and not receipt['quarantined']
+            assert point(ip)['activity'] == 'SEEN'
             committed = clock()
             assert not db.execute('SELECT FROM ipam.outbox WHERE published_at IS NULL').fetchall()
             for _ in range(5):
@@ -171,4 +177,4 @@ def exercise(manager, approver, base, screenshots):
         expect(manager.locator('#as-of')).to_contain_text(f"세대 {latest['generation']}")
         expect(manager.locator('[data-signal=assignedQuiet] strong')).to_have_text('0')
         expect(manager.locator('[data-host="8"]')).to_have_attribute('data-state', 'assignedSeen')
-        print('PASS scheduled dashboard: new observation → automatic generation → assigned and seen')
+        print('PASS scheduled dashboard: read-only inspection → digest checked → automatic generation → assigned and seen')

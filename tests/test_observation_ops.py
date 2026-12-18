@@ -48,6 +48,7 @@ class Profile(unittest.TestCase):
             accounts.bootstrap(db, token_urlsafe(24))
             db.commit()
             self.assertEqual('INSTALL_REQUIRED', invoke('publish', '--ticket', 'NOC-10', status=1))
+            self.assertEqual('INSTALL_REQUIRED', invoke('inspect-events', '--scope', 'test', 'absent', status=1))
             self.assertEqual('PROFILE_REQUIRED', invoke('install', status=1,
                              env={**os.environ, 'IPAM_DISPOSABLE': 'yes'}))
             self.assertEqual((None,), db.execute("SELECT to_regclass('ipam.observation_audit')").fetchone())
@@ -67,6 +68,8 @@ class Profile(unittest.TestCase):
             clean = os.environ.copy()
             clean.pop('IPAM_DISPOSABLE')
             self.assertEqual('PROFILE_REQUIRED', invoke('install', status=1, env=clean))
+            self.assertEqual('PROFILE_REQUIRED', invoke('inspect-events', '--scope', 'test', 'absent',
+                                                        status=1, env=clean))
 
 
 def registration(scope, *, vrf='west-hq', cidr='10.10.32.0/24', freshness='300'):
@@ -168,6 +171,160 @@ class Intake(unittest.TestCase):
             self.assertEqual('FILE_FAILED', intake('events', scope, folder, status=1))
             self.assertEqual(db.execute('SELECT count(*) FROM ipam.observation_audit WHERE scope_id=%s',
                                         (scope,)).fetchone(), (5,))
+
+    def test_reviewed_bytes_only_and_late_replay_preserve_original_observation_time(self):
+        import psycopg
+
+        scope = 'checked-32'
+        invoke(*registration(scope))
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as directory:
+            path = Path(directory, 'export.jsonl')
+            (at,), = db.execute("SELECT clock_timestamp() - interval '1 day'").fetchall()
+            raw = json.dumps({**event(at, 'checked-late'), 'scope_id': scope}).encode() + b'\r\n'
+            path.write_bytes(raw)
+            check = invoke('inspect-events', '--scope', scope, str(path))
+            self.assertEqual((check['would_accept'], check['would_quarantine'], check['issues']), (1, 0, {}))
+            self.assertEqual(check['sha256'], sha256(raw).hexdigest())
+            command = ('events', '--ticket', 'NOC-40', '--scope', scope, str(path), '--expect-sha256')
+            for malformed in ('', 'f' * 63, 'G' * 64, check['sha256'] + '\n'):
+                self.assertEqual(invoke(*command, malformed, status=1), 'INVALID_INPUT')
+            path.write_bytes(raw.replace(b'\r\n', b'\n'))
+            self.assertEqual(invoke(*command, check['sha256'], status=1), 'FILE_CHANGED')
+            self.assertEqual(db.execute('SELECT operation FROM ipam.observation_audit WHERE scope_id=%s',
+                                        (scope,)).fetchall(), [('register',)])
+            self.assertFalse(db.execute('SELECT FROM ipam.observation_event WHERE scope_id=%s', (scope,)).fetchall())
+            path.write_bytes(raw)
+            first = invoke(*command, check['sha256'])
+            again = invoke(*command, check['sha256'])
+            self.assertEqual((first['accepted'], again['duplicate']), (1, 1))
+            self.assertEqual(db.execute('SELECT observed_at FROM ipam.observation_event WHERE scope_id=%s',
+                                        (scope,)).fetchall(), [(at,)])
+            self.assertEqual(db.execute('SELECT sha256 FROM ipam.observation_audit WHERE id=%s',
+                                        (first['audit_id'],)).fetchone(), (sha256(raw).digest(),))
+            self.assertFalse(db.execute('SELECT FROM ipam.coverage_interval WHERE scope_id=%s', (scope,)).fetchall())
+            after = invoke('inspect-events', '--scope', scope, str(path))
+            self.assertEqual(after, {**check, 'would_accept': 0, 'would_duplicate': 1})
+
+    def test_checked_bytes_do_not_bypass_a_later_cross_scope_conflict(self):
+        import psycopg
+
+        target, other = 'checked-target', 'checked-other'
+        invoke(*registration(target))
+        invoke(*registration(other))
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as directory:
+            path = Path(directory, 'batch.jsonl')
+            (at,), = db.execute('SELECT clock_timestamp()').fetchall()
+            row = event(at, 'quoted,"한글",{1}')
+            path.write_text(json.dumps({**row, 'scope_id': target}), encoding='utf-8')
+            check = invoke('inspect-events', '--scope', target, str(path))
+            self.assertEqual(check['would_accept'], 1)
+            peer = Path(directory, 'peer.jsonl')
+            peer.write_text(json.dumps({**row, 'scope_id': other}), encoding='utf-8')
+            self.assertEqual(intake('events', other, peer)['accepted'], 1)
+            changed = invoke('inspect-events', '--scope', target, str(path), status=2)
+            self.assertEqual(changed, {**check, 'would_accept': 0, 'would_quarantine': 1,
+                                       'issues': {'KEY_CONFLICT': {'count': 1, 'first_line': 1}}})
+            self.assertFalse(db.execute('SELECT FROM ipam.coverage_interval WHERE scope_id IN (%s,%s)',
+                                        (target, other)).fetchall())
+            result = invoke('events', '--scope', target, '--ticket', 'NOC-42', '--expect-sha256', check['sha256'],
+                            str(path), status=2)
+            self.assertEqual((result['accepted'], result['quarantined']), (0, 1))
+            self.assertEqual(db.execute('''SELECT scope_id,quality FROM ipam.coverage_interval
+                WHERE scope_id IN (%s,%s) ORDER BY scope_id''', (target, other)).fetchall(),
+                             [(other, 'INVALID'), (target, 'INVALID')])
+
+    def test_read_only_inspection_bounds_and_registered_scope(self):
+        from argparse import Namespace
+
+        import psycopg
+
+        from connectors.ingest import MAX_BYTES, MAX_LINES
+        from connectors.preview import inspect_events
+        from ops import observations
+
+        scope = 'large-32'
+        invoke(*registration(scope))
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as directory:
+            path = Path(directory, 'batch.jsonl')
+            command = ('inspect-events', '--scope', scope, str(path))
+            self.assertEqual(invoke(*command, status=1), 'FILE_FAILED')
+            self.assertEqual(invoke('inspect-events', '--scope', 'not registered', str(path), status=1), 'INVALID_INPUT')
+            self.assertEqual(invoke('inspect-events', '--scope', 'not-registered', str(path), status=1), 'UNKNOWN_SCOPE')
+            path.write_bytes(b'')
+            self.assertEqual(invoke(*command, status=1), 'EMPTY_BATCH')
+            for data in (b'x' * (MAX_BYTES + 1), b'\n' * (MAX_LINES + 1)):
+                path.write_bytes(data)
+                self.assertEqual(invoke(*command, status=1), 'FILE_TOO_LARGE')
+                with self.assertRaisesRegex(ValueError, 'FILE_TOO_LARGE'):
+                    inspect_events(None, data, scope_id=scope)
+            path.write_bytes(b'\n' * MAX_LINES)
+            invalid = invoke(*command, status=2)
+            self.assertEqual(invalid['issues'], {'INVALID_ROW': {'count': MAX_LINES, 'first_line': 1}})
+            self.assertEqual(invalid['would_quarantine'], MAX_LINES)
+            (at,), = db.execute('SELECT clock_timestamp()').fetchall()
+            raw = b''.join(json.dumps(event(at, f'large-{i}')).encode() + b'\n' for i in range(MAX_LINES))
+            path.write_bytes(raw)
+            db.execute('CREATE ROLE preview_reader')
+            db.execute('GRANT USAGE ON SCHEMA ipam TO preview_reader')
+            db.execute('GRANT SELECT(version,local_only) ON ipam.login_profile TO preview_reader')
+            db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO preview_reader')
+            db.execute('GRANT SELECT(operation,scope_id) ON ipam.observation_audit TO preview_reader')
+            db.execute('GRANT SELECT ON ipam.observation_scope,ipam.observation_event,ipam.address TO preview_reader')
+            with db.transaction():
+                db.execute('SET LOCAL ROLE preview_reader')
+                report = observations._execute(db, Namespace(operation='inspect-events', scope=scope, path=path))
+                self.assertEqual(db.execute('SHOW transaction_read_only').fetchone(), ('on',))
+                self.assertEqual(db.execute('SHOW transaction_isolation').fetchone(), ('repeatable read',))
+                self.assertEqual(report['would_accept'], MAX_LINES)
+                self.assertEqual(report['issues'], {})
+                self.assertLess(len(json.dumps(report)), 1024)
+                with self.assertRaisesRegex(ValueError, 'UNKNOWN_SCOPE'):
+                    inspect_events(db, raw, scope_id='missing')
+            self.assertEqual(db.execute('SELECT count(*) FROM ipam.observation_event WHERE scope_id=%s',
+                                        (scope,)).fetchone(), (0,))
+
+    def test_inspection_predicts_real_ingest_without_writing_or_disclosing_rows(self):
+        import psycopg
+
+        scope = 'inspect-32'
+        invoke(*registration(scope))
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as directory:
+            path = Path(directory, 'input.jsonl')
+            (at,), = db.execute('SELECT clock_timestamp()').fetchall()
+            old = event(at, 'inspect-old')
+            path.write_text(json.dumps(old), encoding='utf-8')
+            self.assertEqual(intake('events', scope, path)['accepted'], 1)
+            new = {**event(at - timedelta(days=1), 'inspect-new'), 'scope_id': scope}
+            different = (at - timedelta(days=3)).isoformat()
+            rows = [old, new, new, {**new, 'observed_at': different}, {**old, 'observed_at': different},
+                    {**new, 'ip': '10.10.32.29'}, {**new, 'vrf': 'other'}, interval(at, scope),
+                    event(at + timedelta(days=1), 'inspect-future'), {**new, 'scope_id': 'other'}]
+            raw = b'\r\n'.join([*(json.dumps(row).encode() for row in rows), b'\xff', b'x' * 4097])
+            path.write_bytes(raw)
+            query = '''SELECT (SELECT count(*) FROM ipam.observation_event),
+                              (SELECT count(*) FROM ipam.observation_quarantine),
+                              (SELECT count(*) FROM ipam.coverage_interval),
+                              (SELECT count(*) FROM ipam.observation_audit),
+                              (SELECT last_value FROM ipam.observation_audit_id_seq)'''
+            before = db.execute(query).fetchone()
+            result = invoke('inspect-events', '--scope', scope, str(path), status=2)
+            self.assertEqual(result, {
+                'operation': 'inspect-events', 'sha256': sha256(raw).hexdigest(), 'scope_id': scope,
+                'vrf': 'west-hq', 'cidr': '10.10.32.0/24', 'source': 'branch-flow', 'evidence_type': 'FLOW_SRC',
+                'rows': 12, 'would_accept': 1, 'would_duplicate': 2, 'would_quarantine': 9,
+                'issues': {'KEY_CONFLICT': {'count': 2, 'first_line': 4}, 'UNKNOWN_ADDRESS': {'count': 1, 'first_line': 6},
+                           'OUT_OF_SCOPE': {'count': 2, 'first_line': 7}, 'INVALID_ROW': {'count': 2, 'first_line': 8},
+                           'FUTURE': {'count': 1, 'first_line': 9}, 'LINE_TOO_LONG': {'count': 1, 'first_line': 12}},
+            })
+            self.assertEqual(db.execute(query).fetchone(), before)
+            self.assertEqual(path.read_bytes(), raw)
+            actual = intake('events', scope, path, status=2)
+            self.assertEqual((actual['accepted'], actual['duplicate'], actual['quarantined']),
+                             (result['would_accept'], result['would_duplicate'], result['would_quarantine']))
+            self.assertEqual(actual['sha256'], result['sha256'])
+            self.assertEqual(db.execute('''SELECT reason,count(*),min(line_no) FROM ipam.observation_quarantine
+                WHERE scope_id=%s GROUP BY reason ORDER BY reason''', (scope,)).fetchall(),
+                             sorted((reason, info['count'], info['first_line']) for reason, info in result['issues'].items()))
 
     def test_registration_is_mandatory_fixed_and_audited(self):
         import psycopg
