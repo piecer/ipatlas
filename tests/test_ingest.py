@@ -6,12 +6,47 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
+from unittest.mock import patch
 from uuid import uuid4
 
 HORIZON = timedelta(hours=720)
 TICK = timedelta(microseconds=1)
+
+
+class BatchTests(unittest.TestCase):
+    def test_read_batch_preserves_bytes_and_bounds_the_read(self):
+        from connectors import ingest
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "data.jsonl")
+            for data in (b"", b"\xff\r\n{}", b"x" * ingest.MAX_BYTES, b"\n" * ingest.MAX_LINES):
+                path.write_bytes(data)
+                self.assertEqual(ingest.read_batch(path), data)
+            path.write_bytes(b"\n" * ingest.MAX_LINES + b"x")
+            with self.assertRaisesRegex(ValueError, "FILE_TOO_LARGE"):
+                ingest.read_batch(path)
+
+        with BytesIO(b"x" * (ingest.MAX_BYTES + 2)) as stream:
+            with (patch.object(Path, "open", return_value=nullcontext(stream)),
+                  self.assertRaisesRegex(ValueError, "FILE_TOO_LARGE")):
+                ingest.read_batch("oversized.jsonl")
+            self.assertEqual(stream.tell(), ingest.MAX_BYTES + 1)
+
+    def test_ingest_batch_rechecks_input_before_opening_a_transaction(self):
+        from connectors import ingest
+
+        for data in (b"x" * (ingest.MAX_BYTES + 1), b"\n" * ingest.MAX_LINES + b"x"):
+            with self.assertRaisesRegex(ValueError, "FILE_TOO_LARGE"):
+                ingest.ingest_batch(None, data, scope_id="test")
+        for invalid in ("{}", bytearray(b"{}"), memoryview(b"{}")):
+            self.assertRaisesRegex(ValueError, "INVALID_BATCH", ingest.ingest_batch,
+                                   None, invalid, scope_id="test")
+        with self.assertRaisesRegex(ValueError, "INVALID_KIND"):
+            ingest.ingest_batch(None, b"", scope_id="test", kind="unknown")
 
 
 @unittest.skipUnless(os.getenv("IPAM_DISPOSABLE") == "yes", "needs disposable PostgreSQL")
@@ -81,6 +116,41 @@ class IngestTests(unittest.TestCase):
     def event(self, key, at, **changes):
         return dict({"source": self.source, "event_id": key, "vrf": self.vrf,
                      "ip": self.ip, "observed_at": at.isoformat()}, **changes)
+
+    def test_ingest_batch_leaves_events_and_quarantine_to_caller(self):
+        from connectors import ingest
+
+        self.register()
+        newest = self.event("new", self.now)
+        rows = [newest, self.event("old", self.now - HORIZON), newest,
+                self.event("new", self.now - TICK)]
+        data = b"\r\n".join(json.dumps(row).encode() for row in rows)
+        with self.db.transaction(force_rollback=True):
+            self.assertEqual(ingest.ingest_batch(self.db, data, scope_id=self.scope),
+                             {"accepted": 2, "duplicate": 1, "quarantined": 1})
+            self.assertEqual(self.evidence(self.now)[0], self.now)
+            self.assertEqual(self.one("SELECT reason FROM ipam.observation_quarantine WHERE scope_id=%s",
+                                      self.scope), "KEY_CONFLICT")
+        self.assertIsNone(self.evidence(self.now)[0])
+        self.assertEqual(self.one("SELECT count(*) FROM ipam.observation_quarantine WHERE scope_id=%s",
+                                  self.scope), 0)
+
+    def test_ingest_batch_failure_undoes_only_its_savepoint(self):
+        from psycopg.errors import DivisionByZero
+
+        from connectors import ingest
+
+        self.register()
+        data = json.dumps(self.event("first", self.now)).encode()
+
+        def fail_quarantine(db, *args):
+            self.assertEqual(self.evidence(self.now)[0], self.now)
+            db.execute("SELECT 1 / 0")
+
+        with patch.object(ingest, "_quarantine", fail_quarantine), self.assertRaises(DivisionByZero):
+            ingest.ingest_batch(self.db, data + b"\n{", scope_id=self.scope)
+        self.assertIsNone(self.evidence(self.now)[0])
+        self.assertEqual(ingest.ingest_batch(self.db, data, scope_id=self.scope)["accepted"], 1)
 
     def test_real_file_replays_late_and_equal_instants_monotonically(self):
         self.assertIsNotNone(self.one("SELECT to_regclass('ipam.observation_scope')"))
@@ -188,6 +258,34 @@ class IngestTests(unittest.TestCase):
         return dict({"start_at": start.isoformat(), "end_at": end.isoformat(),
                      "completed_at": (completed or end).isoformat(), "quality": quality,
                      "reason": "OK" if quality == "COMPLETE" else "COLLECTOR"}, **changes)
+
+    def test_bound_coverage_requires_exact_scope_and_strips_only_that_field(self):
+        from connectors.ingest import ingest_batch
+
+        self.register()
+        other = self.scope + "-other"
+        self.register(scope=other, source=self.source + "-other")
+        plain = self.interval(self.now - HORIZON, self.now)
+        bound = {**plain, "scope_id": self.scope}
+        rows = [plain, {**plain, "scope_id": other}, {**bound, "schema_version": 1}, bound, bound]
+        data = b"\n".join(json.dumps(row).encode() for row in rows)
+        self.assertEqual(ingest_batch(self.db, data, scope_id=self.scope, kind="coverage",
+                                      bound_coverage=True),
+                         {"accepted": 1, "duplicate": 1, "quarantined": 3})
+        faults = self.db.execute(
+            "SELECT line_no,reason FROM ipam.observation_quarantine WHERE scope_id=%s ORDER BY line_no",
+            (self.scope,),
+        ).fetchall()
+        self.assertEqual(faults, [(1, "OUT_OF_SCOPE"), (2, "OUT_OF_SCOPE"), (3, "INVALID_ROW")])
+        self.assertEqual(self.one("SELECT count(*) FROM ipam.coverage_interval WHERE scope_id=%s",
+                                  other), 0)
+        # The original five-field coverage format remains the default.
+        legacy = json.dumps(plain).encode() + b"\n" + json.dumps(bound).encode()
+        self.assertEqual(ingest_batch(self.db, legacy, scope_id=self.scope, kind="coverage"),
+                         {"accepted": 0, "duplicate": 1, "quarantined": 1})
+        event = json.dumps(self.event("unbound", self.now)).encode()
+        self.assertEqual(ingest_batch(self.db, event, scope_id=self.scope, bound_coverage=True),
+                         {"accepted": 1, "duplicate": 0, "quarantined": 0})
 
     def test_scope_cannot_lend_its_coverage_to_another_network(self):
         from psycopg.errors import CheckViolation

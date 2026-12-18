@@ -7,7 +7,7 @@ import json
 import os
 import re
 import sys
-from datetime import datetime
+from datetime import UTC, datetime
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from typing import NamedTuple
@@ -103,8 +103,10 @@ def _event(db, scope: Scope, row: dict):
     ).fetchone()
     if not old:
         raise RuntimeError("MISSING_KEY_OWNER")
-    if old != (addr[0], observed, scope.scope_id, scope.evidence_type):
-        raise Rejected("KEY_CONFLICT", old[2], min(observed, old[1]))
+    old_observed = old[1].astimezone(UTC)
+    if (old[0] != addr[0] or old_observed != observed
+            or old[2] != scope.scope_id or old[3] != scope.evidence_type):
+        raise Rejected("KEY_CONFLICT", old[2], min(observed, old_observed))
     return "duplicate"
 
 
@@ -134,6 +136,12 @@ def _coverage(db, scope: Scope, row: dict):
     return "accepted" if inserted else "duplicate"
 
 
+def _bound_coverage(db, scope: Scope, row: dict):
+    if row.pop("scope_id", None) != scope.scope_id:
+        raise Rejected("OUT_OF_SCOPE")
+    return _coverage(db, scope, row)
+
+
 def _quarantine(db, scope: Scope, error: Rejected, number: int, raw: bytes):
     # A damaged row may belong anywhere in the current evidence window. Keep
     # the original alert timestamp on retry. Do not persist the raw line.
@@ -158,15 +166,46 @@ def _quarantine(db, scope: Scope, error: Rejected, number: int, raw: bytes):
         )
 
 
-def ingest_file(db, path, *, scope_id: str, kind: str = "events") -> dict[str, int]:
-    """Atomic file or savepoint. Use a READ COMMITTED tuple-row connection."""
-    handler = {"events": _event, "coverage": _coverage}.get(kind)
-    if handler is None:
-        raise ValueError("INVALID_KIND")
-    with Path(path).open("rb") as stream:
-        data = stream.read(MAX_BYTES + 1)
+def _checked_batch(data: bytes) -> bytes:
+    if type(data) is not bytes:
+        raise ValueError("INVALID_BATCH")
     if len(data) > MAX_BYTES or data.count(b"\n") + int(not data.endswith(b"\n")) > MAX_LINES:
         raise ValueError("FILE_TOO_LARGE")
+    return data
+
+
+def read_batch(path) -> bytes:
+    """Read one bounded file without decoding or normalizing its rows."""
+    with Path(path).open("rb") as stream:
+        data = stream.read(MAX_BYTES + 1)
+    return _checked_batch(data)
+
+
+def _handler(kind: str, *, bound_coverage: bool = False):
+    coverage = _bound_coverage if bound_coverage else _coverage
+    handler = {"events": _event, "coverage": coverage}.get(kind)
+    if handler is None:
+        raise ValueError("INVALID_KIND")
+    return handler
+
+
+def ingest_file(db, path, *, scope_id: str, kind: str = "events") -> dict[str, int]:
+    """Atomic file or savepoint. Use a READ COMMITTED tuple-row connection."""
+    handler = _handler(kind)
+    return _ingest(db, read_batch(path), scope_id, handler)
+
+
+def ingest_batch(db, data: bytes, *, scope_id: str, kind: str = "events",
+                 bound_coverage: bool = False) -> dict[str, int]:
+    """Atomic batch or savepoint on a READ COMMITTED tuple-row connection.
+
+    With bound_coverage, each coverage row must name the registered scope.
+    """
+    handler = _handler(kind, bound_coverage=bound_coverage)
+    return _ingest(db, _checked_batch(data), scope_id, handler)
+
+
+def _ingest(db, data: bytes, scope_id: str, handler) -> dict[str, int]:
     counts = {"accepted": 0, "duplicate": 0, "quarantined": 0}
     with db.transaction():
         # Acquire before scope/quality locks, including when the first row is
@@ -203,6 +242,12 @@ def main() -> int:
         parser.error("IPAM_DISPOSABLE=yes required for synthetic imports")
     try:
         with psycopg.connect() as db:
+            # The disposable flag alone must not authorize unbound coverage
+            # against a dedicated account database, even before migration 017.
+            (audited, accounts), = db.execute("""SELECT to_regclass('ipam.observation_audit') IS NOT NULL,
+                    to_regclass('ipam.login_profile') IS NOT NULL""").fetchall()
+            if audited or (accounts and db.execute('SELECT local_only FROM ipam.login_profile').fetchall() != [(True,)]):
+                parser.error('Use ops.observations for dedicated account databases')
             result = ingest_file(db, args.path, scope_id=args.scope, kind=args.kind)
     except (OSError, ValueError, RuntimeError, psycopg.Error) as exc:
         code = str(exc) if str(exc) in {"FILE_TOO_LARGE", "UNKNOWN_SCOPE"} else "IMPORT_FAILED"

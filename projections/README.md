@@ -1,5 +1,7 @@
 # 블록·부서 집계 작업자
 
+관측 감사 원장(017)을 설치한 전용 DB는 아래 단독 CLI 대신 [티켓을 남기는 발행 명령](../docs/Observation-Intake.md) `python -m ops.observations publish --ticket NOC-38`을 사용한다. 대량 집계는 여기에 `--bulk`를 추가한다.
+
 PostgreSQL에 `db/005_read.sql`까지 적용하고 psycopg 3 및 libpq 접속 환경변수를 준비한다. 합성 시험 DB에서 다음을 실행한다. `006`은 최초 한 번만 적용한다.
 
 ```bash

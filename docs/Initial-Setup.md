@@ -36,6 +36,8 @@
 
 부서 배정은 개별 IP 할당도, 해당 부서 직원에게 조회 권한을 부여하는 작업도 아니다. 수집을 시작하기 전에는 관측 근거가 부족하므로 미할당을 즉시 사용 가능하다고 해석하지 않는다. 관측 수집과 대시보드 집계 발행은 초기 설정과 별개다. [대역 관리와 제약](IP-Resources.md)을 참고한다.
 
+다음 단계: [운영자가 관측 범위를 등록하고 검증한 수집 이력을 반입한 뒤 첫 IP를 신청·승인하고 대시보드에서 확인한다.](Observation-Intake.md)
+
 ## 검증 방법
 
 저장소 루트에서 시험 의존성, Docker, OpenSSL과 Chromium을 준비한다. `IPATLAS_TEST_DOCKER=yes python -m unittest tests.test_setup tests.test_access_contract`는 등록·중복·경합·읽기 전용·이력과 감사 실패 시 롤백을 확인한다. `python -m tests.accounts_browser`는 기존 합성 계정과 별개로 비어 있는 격리 PostgreSQL과 임시 인증서의 로컬 HTTPS 서버를 사용해 위 절차를 실행한다. 두 검사는 `python -m ops.local check --browser`에도 포함된다. 운영 인증서나 현장 배포를 검증하는 절차는 아니다.

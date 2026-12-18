@@ -1,0 +1,147 @@
+"""Continue the HTTPS account drill with explicit, operator-supplied test observations."""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from tests.test_observation_ops import event, intake, interval, invoke, registration
+
+
+def exercise(manager, approver, base, screenshots):
+    import psycopg
+    from playwright.sync_api import expect
+
+    ip, seen = '10.10.32.8', '10.10.32.4'
+    scope, vrf = 'branch-32', 'west-hq'
+    api = base + '/api/v2/'
+    proof = manager.request.get(api + 'auth/me').json()['csrf_token']
+    headers = {'Origin': base, 'X-CSRF-Token': proof}
+
+    def point(address):
+        reply = manager.request.get(api + 'addresses', params={'vrf': vrf, 'ip': address})
+        assert reply.ok
+        row, = reply.json()['items']
+        assert row['ip'] == address and row['vrf'] == vrf and row['pool_managed']
+        return row
+
+    def denied(row, reason):
+        # Direct requests must be refused even with a valid session and proof.
+        body = {k: row[k] for k in ('vrf', 'ip', 'address_version', 'policy_version', 'department_code')}
+        reply = manager.request.post(api + 'changes/preview', headers=headers,
+                                     data={**body, 'action': 'ASSIGN', 'purpose': '업무', 'reason': '확인', 'ticket': 'NOC-7'})
+        assert reply.status == 409 and reply.json()['code'] == reason
+
+    def select(address):
+        manager.locator(f'#map button[data-ip="{address}"]').click()
+        expect(manager.locator('#ip')).to_have_text(address)
+
+    def check_dashboard(published, assigned, quiet):
+        with manager.expect_response('**/api/v2/dashboard?*') as reply:
+            manager.locator('#show-dashboard').click()
+        data = reply.value.json()
+        assert reply.value.ok and data['generation'] == published['generation'] and data['total'] == 256
+        expect(manager.locator('#dash-total')).to_have_text('256')
+        expect(manager.locator('#dash-legend [data-tone=ASSIGNED] b')).to_have_text(str(assigned))
+        expect(manager.locator('[data-signal=freeQuiet] strong')).to_have_text(str(quiet))
+        expect(manager.locator('[data-signal=freeSeen] strong')).to_have_text('1')
+        expect(manager.locator('[data-signal=UNKNOWN] strong')).to_have_text('0')
+        expect(manager.locator('[data-host="4"]')).to_have_attribute('data-state', 'freeSeen')
+        expect(manager.locator('[data-host="8"]')).to_have_attribute('data-state', 'assignedQuiet' if assigned else 'check')
+
+    select(ip)
+    initial = point(ip)
+    assert initial['coverage_reason'] == 'NO_SCOPE' and not initial['covered']
+    denied(initial, 'COVERAGE_GAP')
+    expect(manager.locator('#request')).to_be_disabled()
+    expect(manager.locator('#details')).to_contain_text('필수 관측 범위')
+    expect(manager.locator('#details')).to_contain_text('할당 보류')
+    for width in (320, 1366):
+        manager.set_viewport_size({'width': width, 'height': 900})
+        assert manager.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        if screenshots:
+            manager.locator('#details').screenshot(path=str(Path(screenshots) / f'no-scope-{width}.png'))
+    with manager.expect_response('**/api/v2/dashboard?*') as missing:
+        manager.locator('#show-dashboard').click()
+    assert missing.value.status == 503 and missing.value.json()['code'] == 'ROLLUP_NOT_READY'
+    expect(manager.locator('#message')).to_contain_text('집계 발행')
+    expect(manager.locator('#dash-total')).not_to_be_visible()
+    manager.go_back()
+    expect(manager.locator('#ip')).to_have_text(ip)
+
+    with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as directory:
+        path = Path(directory, 'batch.jsonl')
+
+        def clock():
+            (now,), = db.execute('SELECT clock_timestamp()').fetchall()
+            return now
+
+        def apply(kind, row):
+            path.write_text(json.dumps(row) + '\n', encoding='utf-8')
+            receipt = intake(kind, scope, path)
+            assert receipt['accepted'] == 1 and not receipt['quarantined']
+
+        invoke('install')
+        invoke(*registration(scope))
+        assert point(ip)['coverage_reason'] == 'COVERAGE_GAP'
+        apply('events', event(clock(), 'fixture-32-4'))
+        denied(point(seen), 'RECENT_EVIDENCE')
+        assert not point(ip)['covered']
+        apply('coverage', interval(clock(), scope))
+        manager.reload()
+        expect(manager.locator('#ip')).to_have_text(ip)
+        expect(manager.locator('#request')).to_be_visible()
+        expect(manager.locator('#request')).to_be_enabled()
+        eligible = point(ip)
+        assert eligible['activity'] == 'QUIET' and eligible['covered']
+        assert not db.execute('SELECT FROM ipam.rollup_head').fetchall()
+        first = invoke('publish', '--ticket', 'NOC-34')
+        check_dashboard(first, 0, 253)
+        manager.locator('[data-host="4"]').click()
+        expect(manager.locator('#ip')).to_have_text(seen)
+        expect(manager.locator('#request')).to_be_disabled()
+        select(ip)
+        expect(manager.locator('#request')).to_be_enabled()
+        manager.locator('#request').click()
+        expect(manager.locator('#target-department')).to_have_value('HQ-ENG')
+        assert manager.locator('#target-department').evaluate('e=>e.readOnly')
+        for field, value in [('purpose', '본사 업무'), ('ticket', 'NOC-37'), ('reason', '사내 서비스')]:
+            manager.locator('#' + field).fill(value)
+        manager.locator('#preview').click()
+        expect(manager.locator('#diff')).to_contain_text(ip)
+        manager.locator('#submit-change').click()
+        expect(manager.locator('#diff')).to_contain_text('본인 승인 불가')
+        key = manager.locator('#receipt').inner_text()
+        manager.locator('#close').click()
+        approver.locator('#review').click()
+        approver.locator('#change-id').fill(key)
+        approver.locator('#lookup').click()
+        expect(approver.locator('#diff')).to_contain_text(ip)
+        apply('coverage', interval(clock(), scope, 'OUTAGE'))
+        with approver.expect_response(f'**/changes/{key}/approve') as refused:
+            approver.locator('#approve').click()
+        assert refused.value.status == 409 and refused.value.json()['code'] == 'COVERAGE_GAP'
+        expect(approver.locator('#change-error')).to_contain_text('수집 공백')
+        blocked = point(ip)
+        assert blocked['allocation'] == 'FREE' and blocked['address_version'] == initial['address_version']
+        assert blocked['coverage_reason'] == 'OUTAGE'
+        assert db.execute('SELECT audit_id FROM ipam.change_request WHERE change_id=%s', (key,)).fetchone() == (None,)
+        # The fixture has no missing positive events. Only a later verified interval clears the fault.
+        apply('coverage', interval(clock(), scope))
+        approver.locator('#lookup').click()
+        with approver.expect_response(f'**/changes/{key}/approve') as applied:
+            approver.locator('#approve').click()
+        assert applied.value.ok and applied.value.json()['status'] == 'APPLIED'
+        expect(approver.locator('#diff')).to_contain_text('적용 완료')
+        approver.locator('#close').click()
+        row = point(ip)
+        assert row['allocation'] == 'ASSIGNED' and row['using_department_code'] == 'HQ-ENG'
+        assert row['address_version'] == initial['address_version'] + 1
+        pending = '''SELECT requester,approver,published_at IS NOT NULL FROM ipam.change_request
+                     JOIN ipam.outbox USING(audit_id) WHERE change_id=%s'''
+        assert db.execute(pending, (key,)).fetchall() == [('dana', 'mina', False)]
+        final = invoke('publish', '--ticket', 'NOC-38')
+        assert final['generation'] == first['generation'] + 1
+        assert db.execute(pending, (key,)).fetchall() == [('dana', 'mina', True)]
+        check_dashboard(final, 1, 252)
+        if screenshots:
+            manager.screenshot(path=str(Path(screenshots) / 'first-allocation.png'), full_page=True)
+        print('PASS first IP: no scope → observed/quiet → outage refused → recovery → approved → published dashboard')
