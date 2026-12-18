@@ -35,7 +35,7 @@ python -m ops.observations inspect-events --scope branch-32 events.jsonl
 - 결과의 `source`, `vrf`, `cidr`, `evidence_type`, `scope_id`를 원천과 대조한다. `rows`는 `would_accept`(신규), `would_duplicate`(중복), `would_quarantine`(격리 예상)의 합이다. 파일 내에서는 같은 원천 키로 먼저 들어갈 수 있는 유효 행을 기준으로 이후 행을 판단한다. `issues`에는 사유별 건수(`count`)와 첫 행 번호(`first_line`, 1부터)만 남기며 원문이나 이벤트 ID는 출력하지 않는다.
 - 종료 코드 0은 격리 예상 없음, 1은 검사 실패, 2와 JSON 결과는 격리 예상이다. 이상이 있으면 원천을 확인하고 영향을 받는 구간의 장애 보고를 별도로 처리한다. 잘못된 행을 지우고 완료 보고로 덮지 않는다.
 
-### 검사한 파일 반입
+### 검사한 이벤트 반입
 
 검사와 같은 DB·범위를 사용한다. 아래 `REVIEWED_SHA256`은 담당자가 검토한 결과의 `sha256`(소문자 16진수 64자리)으로 설정한다. 반입 직전에 다시 계산한 값으로 대체하지 않는다.
 
@@ -44,13 +44,28 @@ python -m ops.observations events --ticket NOC-33 --scope branch-32 \
   --expect-sha256 "${REVIEWED_SHA256:?검사 결과의 sha256을 먼저 설정하세요}" events.jsonl
 ```
 
-`--expect-sha256`을 지정하면 줄바꿈을 포함한 바이트가 다를 때 `FILE_CHANGED`로 중단하고 반입하지 않는다. 옵션을 생략한 기존 `events` 명령은 파일 일치 여부를 확인하지 않는다. 해시는 **파일만** 대조한다. 원천 인증, 범위 선택, 검사 결과를 보증하지 않는다. 검사 후 다른 작업자가 같은 키를 반입하거나 시각이 달라지면 결과가 바뀔 수 있다. 실제 반입 시 모든 행을 다시 판정하고 결과와 감사 기록을 확인한다.
+`events`와 `coverage`는 빈 파일(`EMPTY_BATCH`)과 용량·행 수 초과(`FILE_TOO_LARGE`)를 먼저 거절한다. `--expect-sha256`을 지정하면 그다음에 줄바꿈을 포함한 바이트를 대조한다. 다르면 `FILE_CHANGED`로 중단하며 반입·격리·감사 기록을 남기지 않는다. 옵션을 생략하면 기존처럼 파일 일치 여부를 확인하지 않는다. 해시는 **파일만** 대조한다. 원천 인증, 범위 선택, 검사 결과를 보증하지 않는다. 검사 후 다른 작업자가 같은 키를 반입하거나 시각이 달라지면 결과가 바뀔 수 있다. 실제 반입 시 모든 행을 다시 판정하고 결과와 감사 기록을 확인한다.
 
-구간은 모든 관련 파일과 원천을 대조한 뒤 별도로 반입한다. `inspect-events`에는 구간 파일을 넣지 않는다.
+### 수집 구간 검사와 반입
+
+이벤트와 구간은 별도 파일이다. 장애는 확인 즉시 보고하고, 완료 보고는 관련 이벤트·격리 내역을 원천과 대조한 뒤에만 반입한다. 먼저 해당 범위의 구간 파일을 읽기 전용으로 검사한다.
 
 ```sh
-python -m ops.observations coverage --ticket NOC-34 --scope branch-32 coverage.jsonl
+python -m ops.observations inspect-coverage --scope branch-32 coverage.jsonl
 ```
+
+- 이벤트 검사와 같은 건수·사유·종료 코드에 `quality_counts`가 추가된다. 이 값은 **중복을 포함한 유효 입력 행**의 품질별 건수다. 격리 예상 행은 제외하고 0건인 품질은 생략한다. 합계는 `would_accept + would_duplicate`와 같다.
+- 같은 `scope_id`에서 시작·종료·완료 시각과 품질·사유가 모두 같으면 중복이다. 시간대 표기가 달라도 같은 순간이면 같은 시각이다. DB에 없는 구간이 파일에서 반복되면 첫 행만 신규다.
+- **종료 코드 0은 복구 판정이 아니다.** 예를 들어 유효한 장애 보고 한 줄도 `quality_counts`가 `{"OUTAGE": 1}`로 나오며 0으로 종료한다. `COMPLETE` 건수만으로는 30일 연속성, 다른 필수 원천의 공백, 지연 한도나 할당 가능 여부를 알 수 없다. 검사는 장애를 등록하거나 해제하지 않는다.
+
+원천과 구간을 확인한 뒤 `REVIEWED_COVERAGE_SHA256`에 **구간 검사 결과**의 `sha256`을 설정한다. 이벤트 파일의 해시를 재사용하지 않는다.
+
+```sh
+python -m ops.observations coverage --ticket NOC-34 --scope branch-32 \
+  --expect-sha256 "${REVIEWED_COVERAGE_SHA256:?구간 검사 결과의 sha256을 먼저 설정하세요}" coverage.jsonl
+```
+
+장애 복구 시 지연된 이벤트를 원래 관측 시각과 ID로 재생하고 반입 결과를 대조한다. 같은 이벤트나 과거 완료 파일을 다시 넣어도 장애는 해제되지 않는다. 실제 복구 구간이 확인되면 더 늦은 완료 시각의 구간 파일을 새로 검사·반입하고 주소 탐색에서 갱신된 수집 상태와 관측 기록을 함께 확인한다.
 
 UTF-8 JSONL, 한 파일 최대 8 MiB·10,000행, 줄바꿈을 제외하고 행당 4,096바이트다. 빈 파일은 거절한다. 시간은 초와 시간대(`Z` 또는 `±hh:mm`)를 포함하며 소수 초는 최대 6자리다. [파일 검증과 장애 구간 처리](../connectors/README.md)를 적용하되, **전용 DB의 구간 행에는 `scope_id`가 필수**다.
 
@@ -106,7 +121,9 @@ python -m ops.observations status
 
 이 명령은 웹 권한이 아니라 DB 접속 권한으로 실행한다. 설치 역할과 일상 작업 역할을 분리하고 개인별 DB 계정을 사용한다. 반입 역할에 암호 해시·세션 열람 권한을 주지 않는다. 프로필 검사는 `login_profile`의 `version`, `local_only`와 `login_user`의 `subject`, `must_change` 열만 읽는다.
 
-**기존 운영 역할도 업그레이드 전에 확인한다.** 설치·등록·반입·발행 트랜잭션은 전용 프로필 행을 `FOR SHARE`로 다시 확인하고 커밋까지 잠근다. PostgreSQL 행 잠금을 위해 위 조회 권한 외에 `ipam.login_profile`의 `UPDATE (version)` 열 권한이 필요하다. 016에서 `version`은 1로 고정된다. `local_only` 변경 권한이나 테이블 전체 수정 권한은 주지 않는다. `status`와 `inspect-events`는 행 잠금용 수정 권한이 필요 없다. 검사 역할에는 프로필 조회 외에 등록 이력(`observation_audit.operation`, `scope_id`), `observation_scope`, `address`, `observation_event`의 대조에 필요한 조회 권한만 준다. 직접 SQL을 실행할 수 있는 계정의 변경까지 차단하는 장치는 아니므로 DB 권한과 감사 기록 보존을 별도로 통제한다.
+**기존 운영 역할도 업그레이드 전에 확인한다.** 설치·등록·반입·발행 트랜잭션은 전용 프로필 행을 `FOR SHARE`로 다시 확인하고 커밋까지 잠근다. PostgreSQL 행 잠금을 위해 위 조회 권한 외에 `ipam.login_profile`의 `UPDATE (version)` 열 권한이 필요하다. 016에서 `version`은 1로 고정된다. `local_only` 변경 권한이나 테이블 전체 수정 권한은 주지 않는다.
+
+`status`, `inspect-events`, `inspect-coverage`는 행 잠금용 수정 권한이 필요 없다. 두 파일 검사 역할에는 프로필 조회 외에 등록 이력(`observation_audit.operation`, `scope_id`)과 `observation_scope` 조회가 필요하다. 이벤트 검사는 `address`와 `observation_event`, 구간 검사는 `coverage_interval`의 대조에 필요한 조회 권한만 추가한다. 직접 SQL을 실행할 수 있는 계정의 변경까지 차단하는 장치는 아니므로 DB 권한과 감사 기록 보존을 별도로 통제한다.
 
 ## 범위와 인수 기준
 

@@ -1,10 +1,10 @@
 """Continue the HTTPS account drill with explicit, operator-supplied test observations."""
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from tests.test_observation_ops import event, intake, interval, invoke, registration
+from tests.test_observation_ops import event, interval, invoke, registration
 from tests.test_rollup_schedule import publication, scheduler
 
 
@@ -76,18 +76,30 @@ def exercise(manager, approver, base, screenshots):
             (now,), = db.execute('SELECT clock_timestamp()').fetchall()
             return now
 
-        def apply(kind, row):
+        def apply(kind, row, *, duplicate=False):
             path.write_text(json.dumps(row) + '\n', encoding='utf-8')
-            receipt = intake(kind, scope, path)
-            assert receipt['accepted'] == 1 and not receipt['quarantined']
+            address = row.get('ip', ip)
+            before = point(address)
+            preview = invoke('inspect-' + kind, '--scope', scope, str(path))
+            assert not preview['issues'] and preview['rows'] == 1
+            assert preview['would_duplicate'] == int(duplicate)
+            if kind == 'coverage':
+                assert preview['quality_counts'] == {row['quality']: 1}
+            after = point(address)
+            assert all(before[k] == after[k] for k in ('covered', 'coverage_reason', 'activity', 'last_seen'))
+            receipt = invoke(kind, '--scope', scope, '--ticket', 'NOC-33',
+                             '--expect-sha256', preview['sha256'], str(path))
+            assert receipt['accepted'] == int(not duplicate) and receipt['duplicate'] == int(duplicate)
+            assert not receipt['quarantined'] and receipt['sha256'] == preview['sha256']
 
         invoke('install')
         invoke(*registration(scope))
         assert point(ip)['coverage_reason'] == 'COVERAGE_GAP'
-        apply('events', event(clock(), 'fixture-32-4'))
+        apply('events', event(clock() - timedelta(hours=2), 'fixture-32-4'))
         denied(point(seen), 'RECENT_EVIDENCE')
         assert not point(ip)['covered']
-        apply('coverage', interval(clock(), scope))
+        baseline = interval(clock(), scope)
+        apply('coverage', baseline)
         manager.reload()
         expect(manager.locator('#ip')).to_have_text(ip)
         expect(manager.locator('#request')).to_be_visible()
@@ -126,8 +138,21 @@ def exercise(manager, approver, base, screenshots):
         assert blocked['allocation'] == 'FREE' and blocked['address_version'] == initial['address_version']
         assert blocked['coverage_reason'] == 'OUTAGE'
         assert db.execute('SELECT audit_id FROM ipam.change_request WHERE change_id=%s', (key,)).fetchone() == (None,)
-        # The fixture has no missing positive events. Only a later verified interval clears the fault.
+        # Delayed evidence retains its observation time. Neither replay clears the outage.
+        late_at = clock() - timedelta(hours=1)
+        late = event(late_at, 'fixture-32-4-late', seen)
+        apply('events', late)
+        apply('events', late, duplicate=True)
+        apply('coverage', baseline, duplicate=True)
+        replayed = point(seen)
+        assert replayed['activity'] == 'SEEN' and not replayed['covered']
+        assert datetime.fromisoformat(replayed['last_seen']) == late_at
+        assert point(ip)['coverage_reason'] == 'OUTAGE'
+        denied(point(ip), 'COVERAGE_GAP')
         apply('coverage', interval(clock(), scope))
+        assert point(seen)['covered'] and point(ip)['activity'] == 'QUIET'
+        denied(point(seen), 'RECENT_EVIDENCE')
+        print('PASS coverage: reviewed outage → late event → stale report still blocked → checked recovery')
         approver.locator('#lookup').click()
         with approver.expect_response(f'**/changes/{key}/approve') as applied:
             approver.locator('#approve').click()

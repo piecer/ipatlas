@@ -19,7 +19,8 @@ from projections.worker import refresh
 MIGRATION = Path(__file__).resolve().parents[1] / 'db' / '017_observation_audit.sql'
 LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}')
 SCHEDULER_LOCK = (0x4950414D, 17)  # PostgreSQL two-int advisory key: IPAM, audited rollups
-READ_ONLY = ('status', 'inspect-events')
+INSPECTIONS = ('inspect-events', 'inspect-coverage')
+READ_ONLY = ('status', *INSPECTIONS)
 
 
 class Refused(Exception):
@@ -92,7 +93,7 @@ def _ingest(db, args):
 
     if not LABEL.fullmatch(args.scope):
         raise Refused('INVALID_INPUT')
-    expected = args.expect_sha256 if args.operation == 'events' else None
+    expected = None if args.operation in INSPECTIONS else args.expect_sha256
     if expected is not None and not re.fullmatch(r'[0-9a-f]{64}', expected):
         raise Refused('INVALID_INPUT')
     # A legacy or manually inserted scope has no operator registration receipt.
@@ -113,10 +114,11 @@ def _ingest(db, args):
     digest = sha256(raw).hexdigest()
     if expected is not None and digest != expected:
         raise Refused('FILE_CHANGED')
-    if args.operation == 'inspect-events':
-        from connectors.preview import inspect_events
+    if args.operation in INSPECTIONS:
+        from connectors.preview import inspect_coverage, inspect_events
 
-        counts = inspect_events(db, raw, scope_id=args.scope)
+        inspect = inspect_events if args.operation == 'inspect-events' else inspect_coverage
+        counts = inspect(db, raw, scope_id=args.scope)
     else:
         counts = ingest_batch(db, raw, scope_id=args.scope, kind=args.operation, bound_coverage=True)
     return {'scope_id': args.scope, 'sha256': digest, **counts}
@@ -148,7 +150,7 @@ def _execute(db, args):
         return {'installed': True}
     if args.operation == 'status':
         return _status(db)
-    if args.operation == 'inspect-events':
+    if args.operation in INSPECTIONS:
         return {'operation': args.operation, **_ingest(db, args)}
     if not LABEL.fullmatch(args.ticket) or (args.operation == 'register' and not LABEL.fullmatch(args.scope)):
         raise Refused('INVALID_INPUT')
@@ -227,17 +229,19 @@ def main():
     schedule = commands.add_parser('schedule', allow_abbrev=False, help='Publish periodically in the foreground')
     schedule.add_argument('--interval-seconds', required=True, type=int, help='Delay after each pass (1..86400)')
     events = commands.add_parser('events', allow_abbrev=False, help='Import verified positive observations (JSONL)')
-    events.add_argument('--expect-sha256', help='Require the exact file digest reviewed with inspect-events')
-    inspect = commands.add_parser('inspect-events', allow_abbrev=False, help='Check an event file without writing')
     coverage = commands.add_parser('coverage', allow_abbrev=False, help='Import scoped collection intervals (JSONL)')
-    for command in (register, publish, schedule, events, inspect, coverage):
-        if command is not inspect:
-            command.add_argument('--ticket', required=True)
+    for operation in INSPECTIONS:
+        inspect = commands.add_parser(operation, allow_abbrev=False, help='Check a scoped JSONL file without writing')
+        inspect.add_argument('--scope', required=True)
+        inspect.add_argument('path', type=Path)
+    for command in (register, publish, schedule, events, coverage):
+        command.add_argument('--ticket', required=True)
         if command in (publish, schedule):
             command.add_argument('--bulk', action='store_true', help='Use dense inventory aggregation')
         else:
             command.add_argument('--scope', required=True)
-        if command in (events, inspect, coverage):
+        if command in (events, coverage):
+            command.add_argument('--expect-sha256', help='Require the exact SHA-256 from the reviewed file')
             command.add_argument('path', type=Path)
     args = parser.parse_args()
     if args.operation == 'schedule' and not 1 <= args.interval_seconds <= 86400:

@@ -1,8 +1,11 @@
-"""Predict normalized event intake against one caller-owned, read-only database snapshot."""
+"""Predict normalized observation intake against one caller-owned, read-only database snapshot."""
+from collections import Counter
+
 from connectors.ingest import (
     Rejected,
     Scope,
     _checked_batch,
+    _coverage_values,
     _decode,
     _event_values,
     _lines,
@@ -10,20 +13,31 @@ from connectors.ingest import (
 )
 
 
-def inspect_events(db, data: bytes, *, scope_id: str):
-    """No speculative writes, even rolled-back ones. Return no record values or foreign scope IDs."""
+def _scope(db, data, scope_id):
     _checked_batch(data)
     registered = db.execute('''SELECT scope_id,source,vrf,evidence_type,network,clock_timestamp()
                             FROM ipam.observation_scope WHERE scope_id=%s''', (scope_id,)).fetchone()
     if not registered:
         raise ValueError('UNKNOWN_SCOPE')
-    scope = Scope(*registered)
+    return Scope(*registered)
+
+
+def _reject(issues, number, reason):
+    issue = issues.setdefault(reason, {'count': 0, 'first_line': number})
+    issue['count'] += 1
+
+
+def _summary(scope, issues, new, duplicate):
+    rejected = sum(item['count'] for item in issues.values())
+    return {'source': scope.source, 'vrf': scope.vrf, 'evidence_type': scope.evidence_type, 'cidr': str(scope.network),
+            'rows': new + duplicate + rejected, 'would_accept': new, 'would_duplicate': duplicate,
+            'would_quarantine': rejected, 'issues': issues}
+
+
+def inspect_events(db, data: bytes, *, scope_id: str):
+    """No speculative writes, even rolled-back ones. Return no record values or foreign scope IDs."""
+    scope = _scope(db, data, scope_id)
     issues = {}
-
-    def reject(number, reason):
-        issue = issues.setdefault(reason, {'count': 0, 'first_line': number})
-        issue['count'] += 1
-
     # Keep only validated key material, bounded by the same byte and row limits as the writer.
     candidates = []
     for number, raw in _lines(data):
@@ -31,7 +45,7 @@ def inspect_events(db, data: bytes, *, scope_id: str):
             row = _decode(raw)
             ip, observed = _event_values(scope, row)
         except Rejected as error:
-            reject(number, str(error))
+            _reject(issues, number, str(error))
         else:
             candidates.append((number, row['event_id'], ip, observed))
 
@@ -45,7 +59,7 @@ def inspect_events(db, data: bytes, *, scope_id: str):
     for number, key, ip, observed in candidates:
         address = addresses.get(ip)
         if address is None:
-            reject(number, 'UNKNOWN_ADDRESS')
+            _reject(issues, number, 'UNKNOWN_ADDRESS')
         elif key not in owners:
             # Only a successful insertion binds an ID. Later rows see the first winner, even on conflict.
             owners[key] = [address, observed, scope.scope_id, scope.evidence_type]
@@ -54,10 +68,36 @@ def inspect_events(db, data: bytes, *, scope_id: str):
             try:
                 _replay(scope, owners[key], address, observed)
             except Rejected as error:
-                reject(number, str(error))
+                _reject(issues, number, str(error))
             else:
                 duplicate += 1
-    rejected = sum(item['count'] for item in issues.values())
-    return {'source': scope.source, 'vrf': scope.vrf, 'evidence_type': scope.evidence_type, 'cidr': str(scope.network),
-            'rows': new + duplicate + rejected, 'would_accept': new, 'would_duplicate': duplicate,
-            'would_quarantine': rejected, 'issues': issues}
+    return _summary(scope, issues, new, duplicate)
+
+
+def inspect_coverage(db, data: bytes, *, scope_id: str):
+    """Count valid input qualities, not effective coverage or assignment eligibility."""
+    scope = _scope(db, data, scope_id)
+    issues = {}
+    qualities = Counter()
+    keys = set()
+    for number, raw in _lines(data):
+        try:
+            key = _coverage_values(scope, _decode(raw), bound=True)
+        except Rejected as error:
+            _reject(issues, number, str(error))
+        else:
+            qualities[key[3]] += 1
+            keys.add(key)
+
+    # Match distinct, normalized primary keys in one lookup. Keep the fields paired:
+    # a later completion or a different quality/reason is an independent report.
+    existing = 0
+    if keys:
+        columns = [list(column) for column in zip(*keys)]
+        (existing,) = db.execute('''SELECT count(*) FROM ipam.coverage_interval c
+            JOIN unnest(%s::timestamptz[], %s::timestamptz[], %s::timestamptz[], %s::text[], %s::text[])
+                AS batch(start_at,end_at,completed_at,quality,reason)
+                USING (start_at,end_at,completed_at,quality,reason)
+            WHERE c.scope_id=%s''', (*columns, scope_id)).fetchone()
+    new = len(keys) - existing
+    return {**_summary(scope, issues, new, qualities.total() - new), 'quality_counts': dict(qualities)}
