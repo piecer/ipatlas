@@ -76,6 +76,26 @@ UTF-8 JSONL, 한 파일 최대 8 MiB·10,000행, 줄바꿈을 제외하고 행�
 
 실제 `events`·`coverage` 반입의 종료 코드 0은 정상, 1은 작업 실패, 2와 JSON 결과는 격리가 있는 커밋이다(인자 오류도 2이나 결과 JSON이 없다). `accepted`, `duplicate`, `quarantined`를 확인한다. 격리된 행이 있으면 같은 파일의 유효 행과 격리 기록이 함께 남는다. 장애 시 누락 이벤트 재생과 원천 대조를 마친 후에만 해당 구간 전체를 덮는 **더 늦은 완료 보고**를 반입한다. 과거 완료 보고를 반복해도 복구되지 않는다.
 
+### 반입 후 범위별 수집 상태와 복구 확인
+
+`inspect-coverage`는 파일을 검사한다. **`scope-status`는 이미 반입된 구간으로 현재 수집 상태를 판정한다.** 티켓이나 파일 없이 전용 DB에서 실행하며 집계 발행을 기다릴 필요가 없다. 수집기나 장비에 접속하지 않고, 새 구간이나 감사 기록을 남기지 않는다.
+
+```sh
+python -m ops.observations scope-status --scope branch-32
+```
+
+먼저 `scope_id`, `source`, `vrf`, `cidr`, `evidence_type`을 확인한다. 결과는 등록 이력이 있는 **필수 범위 하나**의 읽기 전용 스냅샷이다. `window_start`부터 DB 기준 시각 `as_of`까지 UTC 기준 720시간을 양끝 포함해 검사한다. 조회 중 커밋된 보고는 다시 조회해야 반영된다.
+
+| 결과 | 다음 조치 |
+|---|---|
+| 종료 0, `covered=true`, `coverage_reason=null` | 해당 범위의 수집 요건을 충족한다. 같은 주소의 다른 필수 범위, 실제 사용 기록, 할당 가능 여부는 별도다. 주소 탐색에서 새로고침한다. |
+| 종료 2, `covered=false`, `COVERAGE_GAP` | 완료 보고가 없거나 구간이 이어지지 않는다. 내부 공백에는 전송 지연 허용치를 적용하지 않는다. |
+| 종료 2, `covered=false`, `STALE` | 마지막 완료 구간의 종료 시각에서 `freshness_seconds`를 초과했다. 수집·전송 지연을 확인한다. |
+| 종료 2, `covered=false`, `OUTAGE`·`DELAYED`·`SAMPLED`·`INVALID` | 미복구 보고가 공백·지연보다 우선한다. 지연 이벤트와 격리 내역을 대조하고 실제 복구가 확인된 구간을 반입한 뒤 다시 조회한다. |
+| 결과 JSON 없음 | 종료 1은 작업 실패, 종료 2는 명령 인자 오류다. `UNKNOWN_SCOPE`이면 ID와 등록 이력을 확인한다. |
+
+`last_complete_end`는 검사 기간과 겹치는 `COMPLETE` 구간 중 가장 늦은 종료 시각이다. 없으면 `null`이며, 값이 최근이어도 공백이나 장애가 남을 수 있다. `fault`는 미복구 보고 중 완료 시각이 가장 늦은 한 건의 원래 `start_at`, `end_at`, `completed_at`이다. 남은 공백만을 잘라낸 구간이 아니다. 같은 범위에서 그 보고보다 **더 늦게 완료**된 정상 구간들이 검사 기간과 겹치는 장애 부분을 모두 덮어야 해소된다. 한 건을 복구한 후 다른 장애가 드러날 수 있다. 미복구 보고가 없으면 `fault=null`이다.
+
 ## 3. 신청자와 승인자: 첫 IP 할당
 
 1. 신청자는 **IP 자원 관리 → 부서 배정 구간 → 주소 탐색**에서 새로고침 후 주소를 선택한다. `NO_SCOPE`는 필수 범위 미등록, `COVERAGE_GAP`은 구간 부족, `STALE`은 전송 지연 한도 초과다. 관측된 주소, 수집 공백, 향후 예약은 할당 대상에서 제외한다. 미관측만으로 안전한 주소라고 단정하지 않는다.
@@ -123,7 +143,7 @@ python -m ops.observations status
 
 **기존 운영 역할도 업그레이드 전에 확인한다.** 설치·등록·반입·발행 트랜잭션은 전용 프로필 행을 `FOR SHARE`로 다시 확인하고 커밋까지 잠근다. PostgreSQL 행 잠금을 위해 위 조회 권한 외에 `ipam.login_profile`의 `UPDATE (version)` 열 권한이 필요하다. 016에서 `version`은 1로 고정된다. `local_only` 변경 권한이나 테이블 전체 수정 권한은 주지 않는다.
 
-`status`, `inspect-events`, `inspect-coverage`는 행 잠금용 수정 권한이 필요 없다. 두 파일 검사 역할에는 프로필 조회 외에 등록 이력(`observation_audit.operation`, `scope_id`)과 `observation_scope` 조회가 필요하다. 이벤트 검사는 `address`와 `observation_event`, 구간 검사는 `coverage_interval`의 대조에 필요한 조회 권한만 추가한다. 직접 SQL을 실행할 수 있는 계정의 변경까지 차단하는 장치는 아니므로 DB 권한과 감사 기록 보존을 별도로 통제한다.
+`status`, `scope-status`, `inspect-events`, `inspect-coverage`는 행 잠금용 수정 권한이 필요 없다. 범위 상태와 두 파일 검사 역할에는 프로필 조회 외에 등록 이력(`observation_audit.operation`, `scope_id`)과 `observation_scope` 조회가 필요하다. `scope-status`는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality` 열 조회만 추가한다. 주소·이벤트·격리 원문이나 티켓은 필요 없다. 이벤트 검사는 `address`와 `observation_event`, 구간 검사는 `coverage_interval`의 대조에 필요한 조회 권한만 추가한다. 직접 SQL을 실행할 수 있는 계정의 변경까지 차단하는 장치는 아니므로 DB 권한과 감사 기록 보존을 별도로 통제한다.
 
 ## 범위와 인수 기준
 

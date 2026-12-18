@@ -4,7 +4,7 @@ import os
 import subprocess
 import sys
 import unittest
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from secrets import token_urlsafe
@@ -50,6 +50,7 @@ class Profile(unittest.TestCase):
             self.assertEqual('INSTALL_REQUIRED', invoke('publish', '--ticket', 'NOC-10', status=1))
             self.assertEqual('INSTALL_REQUIRED', invoke('inspect-events', '--scope', 'test', 'absent', status=1))
             self.assertEqual('INSTALL_REQUIRED', invoke('inspect-coverage', '--scope', 'test', 'absent', status=1))
+            self.assertEqual('INSTALL_REQUIRED', invoke('scope-status', '--scope', 'test', status=1))
             self.assertEqual('PROFILE_REQUIRED', invoke('install', status=1,
                              env={**os.environ, 'IPAM_DISPOSABLE': 'yes'}))
             self.assertEqual((None,), db.execute("SELECT to_regclass('ipam.observation_audit')").fetchone())
@@ -73,6 +74,7 @@ class Profile(unittest.TestCase):
                                                         status=1, env=clean))
             self.assertEqual('PROFILE_REQUIRED', invoke('inspect-coverage', '--scope', 'test', 'absent',
                                                         status=1, env=clean))
+            self.assertEqual('PROFILE_REQUIRED', invoke('scope-status', '--scope', 'test', status=1, env=clean))
 
 
 def registration(scope, *, vrf='west-hq', cidr='10.10.32.0/24', freshness='300'):
@@ -113,6 +115,130 @@ class Intake(unittest.TestCase):
                 ('west-hq','10.10.32.0/20','10.10.33.0/24','FREE',NULL)''')
         invoke('install')
 
+    def test_scope_status_reads_only_the_registered_scope_and_does_not_publish(self):
+        import psycopg
+
+        scope = 'status-32'
+        invoke(*registration(scope))
+        command = ('scope-status', '--scope', scope)
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as folder:
+            db.execute("SET TIME ZONE 'Asia/Seoul'")
+            (before,), = db.execute('SELECT clock_timestamp()').fetchall()
+            report = invoke(*command, status=2)
+            (after,), = db.execute('SELECT clock_timestamp()').fetchall()
+            at = datetime.fromisoformat(report['as_of'])
+            self.assertLessEqual(before, at)
+            self.assertLessEqual(at, after)
+            self.assertEqual(report, {
+                'operation': 'scope-status', 'scope_id': scope, 'vrf': 'west-hq', 'cidr': '10.10.32.0/24',
+                'source': 'branch-flow', 'evidence_type': 'FLOW_SRC', 'freshness_seconds': 300,
+                'as_of': at.isoformat(), 'window_start': (at - timedelta(hours=720)).isoformat(),
+                'last_complete_end': None, 'covered': False, 'coverage_reason': 'COVERAGE_GAP', 'fault': None})
+            path = Path(folder, 'status.jsonl')
+            path.write_text(json.dumps(interval(after, scope)), encoding='utf-8')
+            intake('coverage', scope, path)
+            peer = 'status-overlap'
+            invoke(*registration(peer))
+            path.write_text(json.dumps(interval(after, peer, 'OUTAGE')), encoding='utf-8')
+            intake('coverage', peer, path)
+            # A later full replay for a different scope on the same network cannot repair this outage.
+            (later,), = db.execute('SELECT clock_timestamp()').fetchall()
+            path.write_text(json.dumps({**interval(after, scope), 'completed_at': later.isoformat()}), encoding='utf-8')
+            intake('coverage', scope, path)
+            rollup = invoke('status')
+            good = invoke(*command)
+            self.assertEqual((good['covered'], good['coverage_reason'], good['last_complete_end'], good['fault']),
+                             (True, None, after.astimezone(UTC).isoformat(), None))
+            self.assertEqual(invoke('scope-status', '--scope', peer, status=2)['coverage_reason'], 'OUTAGE')
+            self.assertEqual(invoke('status')['generation'], rollup['generation'])
+            self.assertEqual(db.execute('''SELECT operation FROM ipam.observation_audit
+                WHERE scope_id=%s ORDER BY id''', (scope,)).fetchall(), [('register',), ('coverage',), ('coverage',)])
+
+    def test_scope_status_requires_a_receipt_and_only_coverage_read_privileges(self):
+        from argparse import Namespace
+
+        import psycopg
+
+        from ops import observations
+
+        scope = 'status-reader'
+        invoke(*registration(scope))
+        with psycopg.connect(autocommit=True) as db:
+            db.execute('''INSERT INTO ipam.observation_scope(scope_id,source,vrf,network)
+                VALUES ('unregistered','legacy','west-hq','10.10.32.0/24')''')
+            for name, error in [('unregistered', 'UNKNOWN_SCOPE'), ('missing', 'UNKNOWN_SCOPE'),
+                                ('x' * 65, 'INVALID_INPUT'), ('a\n', 'INVALID_INPUT')]:
+                self.assertEqual(invoke('scope-status', '--scope', name, status=1), error)
+            self.assertEqual(invoke('scope-status', '--scope', scope, status=1,
+                                    env={**os.environ, 'IPAM_DISPOSABLE': 'yes'}), 'PROFILE_REQUIRED')
+            db.execute('CREATE ROLE scope_reader')
+            db.execute('GRANT USAGE ON SCHEMA ipam TO scope_reader')
+            db.execute('GRANT SELECT(version,local_only) ON ipam.login_profile TO scope_reader')
+            db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO scope_reader')
+            db.execute('GRANT SELECT(operation,scope_id) ON ipam.observation_audit TO scope_reader')
+            db.execute('GRANT SELECT ON ipam.observation_scope TO scope_reader')
+            db.execute('''GRANT SELECT(scope_id,start_at,end_at,completed_at,quality)
+                          ON ipam.coverage_interval TO scope_reader''')
+            with db.transaction():
+                db.execute('SET LOCAL ROLE scope_reader')
+                db.execute("SET LOCAL TIME ZONE 'America/New_York'")
+                report = observations._execute(db, Namespace(operation='scope-status', scope=scope))
+                self.assertEqual(db.execute('SHOW transaction_read_only').fetchone(), ('on',))
+                self.assertEqual(db.execute('SHOW transaction_isolation').fetchone(), ('repeatable read',))
+                self.assertEqual(report['coverage_reason'], 'COVERAGE_GAP')
+                self.assertTrue(report['as_of'].endswith('+00:00'))
+
+    def test_scope_status_matches_evidence_across_gaps_faults_and_partial_replays(self):
+        import psycopg
+
+        scope = 'status-only'
+        with psycopg.connect(autocommit=True) as db:
+            db.execute("SET TIME ZONE 'Asia/Seoul'")
+            # Exactly one required scope for this address: compare at the CLI's actual DB timestamp.
+            db.execute('INSERT INTO ipam.vrf VALUES (%s)', (scope,))
+            db.execute("INSERT INTO ipam.pool VALUES (%s,'10.10.32.0/24','test')", (scope,))
+            db.execute('''INSERT INTO ipam.pool_leaf VALUES
+                (%s,'10.10.32.0/24','10.10.32.0/24','DELEGATED','HQ-ENG')''', (scope,))
+            (address,), = db.execute('''INSERT INTO ipam.address(vrf,ip,pool_root)
+                VALUES (%s,'10.10.32.4','10.10.32.0/24') RETURNING id''', (scope,)).fetchall()
+            invoke(*registration(scope, vrf=scope))
+            (now,), = db.execute('SELECT clock_timestamp()').fetchall()
+            start = now - timedelta(days=31)
+            split, end = now - timedelta(hours=4), now - timedelta(hours=2)
+            tick = timedelta(microseconds=1)
+
+            def add(lo, hi, done, quality='COMPLETE'):
+                db.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                    VALUES (%s,%s,%s,%s,%s,%s)''',
+                           (scope, lo, hi, done, quality, 'OK' if quality == 'COMPLETE' else 'PRIVATE_NOTE'))
+
+            def check(reason, fault=None):
+                report = invoke('scope-status', '--scope', scope, status=2 if reason else 0)
+                expected = db.execute('SELECT covered,coverage_reason FROM ipam.evidence_at(%s,%s)',
+                                      (address, datetime.fromisoformat(report['as_of']))).fetchone()
+                self.assertEqual(expected, (reason is None, reason))
+                self.assertEqual((report['covered'], report['coverage_reason']), expected)
+                self.assertEqual(report['fault'], fault)
+                self.assertNotIn('PRIVATE_NOTE', json.dumps(report))
+
+            add(start, start, start, 'INVALID')  # Outside the window.
+            add(start, split, split)
+            check('STALE')
+            add(split + tick, now, now)
+            check('COVERAGE_GAP')  # Fresh tail, but an interior hole even at 1µs.
+            add(split, split + tick, end)
+            check(None)
+            add(start, end, end, 'OUTAGE')
+            fault = {'start_at': start.astimezone(UTC).isoformat(),
+                     'end_at': end.astimezone(UTC).isoformat(),
+                     'completed_at': end.astimezone(UTC).isoformat()}
+            add(start, end, end)  # Equal completion does not repair the outage.
+            check('OUTAGE', fault)
+            add(start, split - tick, end + tick)
+            check('OUTAGE', fault)
+            add(split - tick, split + tick, now)  # Together with the fresh tail, later reports span the fault.
+            check(None)
+
     def test_replay_across_the_repeated_local_hour_preserves_coverage(self):
         import psycopg
 
@@ -138,6 +264,10 @@ class Intake(unittest.TestCase):
                 self.assertEqual(intake('events', scope, path, status=2)['quarantined'], 1)
                 self.assertEqual(db.execute('SELECT quality,reason FROM ipam.coverage_interval WHERE scope_id=%s',
                                             (scope,)).fetchall(), [('INVALID', 'KEY_CONFLICT')])
+                invalid = invoke('scope-status', '--scope', scope, status=2)
+                self.assertEqual(invalid['coverage_reason'], 'INVALID')
+                self.assertIsNotNone(invalid['fault'])
+                self.assertNotIn('KEY_CONFLICT', json.dumps(invalid))
             finally:
                 db.execute('ALTER DATABASE ipatlas RESET timezone')
 

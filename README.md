@@ -8,7 +8,7 @@ IPAtlas는 관리 부서·사용 부서·할당 이력과 관측 근거를 구�
 
 빈 DB에서는 `access`로 로그인해 **접근 권한 관리 → 운영 초기 설정**에서 VRF와 부서를 등록하고 신청자와 승인자를 준비한다. [첫 대역 등록과 부서 배정](docs/Initial-Setup.md)은 두 업무 계정이 별도로 진행한다. 현재 관리 범위는 VRF마다 `10.10.0.0/16` 안이다.
 
-부서 배정 후에는 [관측 근거 반입과 첫 IP 할당](docs/Observation-Intake.md)을 따른다. DB 운영자가 `python -m ops.observations`로 검증한 자료를 반입하고 대시보드 집계를 한 번(`publish`) 또는 주기적으로(`schedule`) 발행한다. `status`로 최신 세대와 발행 대기를 확인한다. 집계는 관측 자료를 생성하지 않으며 미할당이 곧 사용 가능을 뜻하지 않는다.
+부서 배정 후에는 [관측 근거 반입과 첫 IP 할당](docs/Observation-Intake.md)을 따른다. DB 운영자가 `python -m ops.observations`로 검증한 자료를 반입하고 `scope-status --scope 범위ID`로 해당 범위의 30일 수집 공백과 미복구 장애를 확인한다. 대시보드 집계는 한 번(`publish`) 또는 주기적으로(`schedule`) 발행하며 `status`로 최신 세대와 발행 대기를 확인한다. 집계는 관측 자료를 생성하지 않으며 미할당이 곧 사용 가능을 뜻하지 않는다.
 
 아래 의존성을 설치한 뒤 **합성 데이터로 로그인 절차만** 확인하려면 `python -m ops.local demo --accounts --integrated --enable-writes --port 18769`를 대화형 터미널에서 실행한다. 터미널에서 시험 전용 비밀번호를 설정한 다음 `http://127.0.0.1:18769/`에 `access`로 로그인한다. 이 DB는 종료 시 삭제된다. `--accounts` 없는 체험 사용자 모드는 운영용 인증이 아니다.
 
