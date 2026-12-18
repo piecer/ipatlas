@@ -2,14 +2,15 @@
 import unittest
 from collections import Counter
 
-from tests.test_live_read import CORE, LIVE, Client
+from tests.test_live_read import CORE, LIVE, SeededHTTP
 
 
 @unittest.skipUnless(LIVE, 'requires isolated seeded v2 server')
-class PlanningRollups(Client):
+class PlanningRollups(SeededHTTP):
     @classmethod
     def setUpClass(cls):
         from ops.http_test import serve
+        super().setUpClass()
         cls.url = cls.enterClassContext(serve())
 
     def test_names_only_for_returned_visible_keys(self):

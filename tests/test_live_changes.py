@@ -8,14 +8,15 @@ import unittest
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from .test_live_read import Client, LIVE, CORE
+from .test_live_read import CORE, LIVE, SeededHTTP
 
 
 @unittest.skipUnless(LIVE, 'requires isolated seeded v2 server')
-class LiveChanges(Client):
+class LiveChanges(SeededHTTP):
     @classmethod
     def setUpClass(cls):
         from ops.http_test import serve
+        super().setUpClass()
         cls.url = cls.enterClassContext(serve(writes=True))
 
     def test_preview(self):
