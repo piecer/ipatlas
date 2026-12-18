@@ -120,6 +120,15 @@ def exercise(manager, approver, base, screenshots):
             (now,), = db.execute('SELECT clock_timestamp()').fetchall()
             return now
 
+        def check_scope(reason):
+            # This fixture has exactly one mandatory scope. Compare the independent operator and HTTPS views.
+            status = invoke('scope-status', '--scope', scope, status=2 if reason else 0)
+            current = point(ip)
+            assert status['vrf'] == vrf and status['cidr'] == '10.10.32.0/24'
+            assert status['covered'] == current['covered'] == (reason is None)
+            assert status['coverage_reason'] == current['coverage_reason'] == reason
+            return status['fault']
+
         def apply(kind, row, *, duplicate=False):
             path.write_text(json.dumps(row) + '\n', encoding='utf-8')
             address = row.get('ip', ip)
@@ -139,11 +148,13 @@ def exercise(manager, approver, base, screenshots):
         invoke('install')
         invoke(*registration(scope))
         assert point(ip)['coverage_reason'] == 'COVERAGE_GAP'
+        assert check_scope('COVERAGE_GAP') is None
         apply('events', event(clock() - timedelta(hours=2), 'fixture-32-4'))
         denied(point(seen), 'RECENT_EVIDENCE')
         assert not point(ip)['covered']
         baseline = interval(clock(), scope)
         apply('coverage', baseline)
+        assert check_scope(None) is None
         manager.reload()
         expect(manager.locator('#ip')).to_have_text(ip)
         expect(manager.locator('#request')).to_be_visible()
@@ -208,6 +219,8 @@ def exercise(manager, approver, base, screenshots):
         blocked = point(ip)
         assert blocked['allocation'] == 'FREE' and blocked['address_version'] == initial['address_version']
         assert blocked['coverage_reason'] == 'OUTAGE'
+        fault = check_scope('OUTAGE')
+        assert fault is not None
         assert db.execute('SELECT audit_id FROM ipam.change_request WHERE change_id=%s', (key,)).fetchone() == (None,)
         # Delayed evidence retains its observation time. Neither replay clears the outage.
         late_at = clock() - timedelta(hours=1)
@@ -219,10 +232,13 @@ def exercise(manager, approver, base, screenshots):
         assert replayed['activity'] == 'SEEN' and not replayed['covered']
         assert datetime.fromisoformat(replayed['last_seen']) == late_at
         assert point(ip)['coverage_reason'] == 'OUTAGE'
+        assert check_scope('OUTAGE') == fault
         denied(point(ip), 'COVERAGE_GAP')
         apply('coverage', interval(clock(), scope))
+        assert check_scope(None) is None
         assert point(seen)['covered'] and point(ip)['activity'] == 'QUIET'
         denied(point(seen), 'RECENT_EVIDENCE')
+        print('PASS scope-status: committed single-scope coverage matches HTTPS through outage, replay and recovery')
         print('PASS coverage: reviewed outage → late event → stale report still blocked → checked recovery')
         approver.locator('#lookup').click()
         with approver.expect_response(f'**/changes/{key}/approve') as applied:

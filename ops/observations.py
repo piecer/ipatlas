@@ -20,7 +20,7 @@ MIGRATION = Path(__file__).resolve().parents[1] / 'db' / '017_observation_audit.
 LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}')
 SCHEDULER_LOCK = (0x4950414D, 17)  # PostgreSQL two-int advisory key: IPAM, audited rollups
 INSPECTIONS = ('inspect-events', 'inspect-coverage')
-READ_ONLY = ('status', *INSPECTIONS)
+READ_ONLY = ('status', 'scope-status', *INSPECTIONS)
 
 
 class Refused(Exception):
@@ -88,6 +88,56 @@ def _status(db):
             'pending': min(pending, 1024), 'pending_more': pending > 1024, 'scheduler_locked': locked}
 
 
+def _scope_status(db, scope):
+    """The single-scope check from ipam.evidence_at, not a decision about any address."""
+    if not LABEL.fullmatch(scope):
+        raise Refused('INVALID_INPUT')
+    db.execute("SET LOCAL TIME ZONE 'UTC'")
+    row = db.execute('''
+        WITH target AS (
+            SELECT s.scope_id, s.source, s.vrf, s.network, s.evidence_type, s.freshness_seconds,
+                   statement_timestamp() AS at, statement_timestamp() - interval '720 hours' AS since
+            FROM ipam.observation_scope s JOIN ipam.observation_audit a USING (scope_id)
+            WHERE s.scope_id=%s AND s.mandatory AND a.operation='register'
+        )
+        SELECT s.source, s.vrf, s.network, s.evidence_type, s.freshness_seconds, s.at, s.since,
+               good.through_at, fault.start_at, fault.end_at, fault.completed_at,
+               CASE WHEN fault.quality IS NOT NULL THEN fault.quality
+                    WHEN good.through_at IS NULL OR NOT (good.spans @>
+                         tstzrange(s.since, least(s.at, good.through_at), '[]')) THEN 'COVERAGE_GAP'
+                    WHEN s.at > good.through_at + make_interval(secs => s.freshness_seconds) THEN 'STALE'
+               END
+        FROM target s
+        CROSS JOIN LATERAL (
+            SELECT range_agg(tstzrange(c.start_at, c.end_at, '[]')) AS spans, max(c.end_at) AS through_at
+            FROM ipam.coverage_interval c
+            WHERE c.scope_id=s.scope_id AND c.quality='COMPLETE' AND c.start_at<=s.at AND c.end_at>=s.since
+        ) good
+        LEFT JOIN LATERAL (
+            SELECT bad.quality, bad.start_at, bad.end_at, bad.completed_at
+            FROM ipam.coverage_interval bad
+            WHERE bad.scope_id=s.scope_id AND bad.quality<>'COMPLETE'
+              AND bad.start_at<=s.at AND bad.end_at>=s.since
+              AND NOT coalesce((
+                  SELECT range_agg(tstzrange(r.start_at, r.end_at, '[]')) @>
+                         (tstzrange(bad.start_at, bad.end_at, '[]') * tstzrange(s.since, s.at, '[]'))
+                  FROM ipam.coverage_interval r
+                  WHERE r.scope_id=bad.scope_id AND r.quality='COMPLETE' AND r.completed_at>bad.completed_at
+                    AND r.start_at<=bad.end_at AND r.end_at>=bad.start_at
+              ), false)
+            ORDER BY bad.completed_at DESC, bad.quality, bad.start_at, bad.end_at LIMIT 1
+        ) fault ON true''', (scope,)).fetchone()
+    if not row:
+        raise Refused('UNKNOWN_SCOPE')
+    source, vrf, network, kind, freshness, at, since, through, start, end, done, issue = row
+    fault = None if done is None else {
+        'start_at': start.isoformat(), 'end_at': end.isoformat(), 'completed_at': done.isoformat()}
+    return {'operation': 'scope-status', 'scope_id': scope, 'source': source, 'vrf': vrf, 'cidr': str(network),
+            'evidence_type': kind, 'freshness_seconds': freshness, 'as_of': at.isoformat(),
+            'window_start': since.isoformat(), 'last_complete_end': through.isoformat() if through else None,
+            'covered': issue is None, 'coverage_reason': issue, 'fault': fault}
+
+
 def _ingest(db, args):
     from connectors.ingest import ingest_batch, read_batch
 
@@ -150,6 +200,8 @@ def _execute(db, args):
         return {'installed': True}
     if args.operation == 'status':
         return _status(db)
+    if args.operation == 'scope-status':
+        return _scope_status(db, args.scope)
     if args.operation in INSPECTIONS:
         return {'operation': args.operation, **_ingest(db, args)}
     if not LABEL.fullmatch(args.ticket) or (args.operation == 'register' and not LABEL.fullmatch(args.scope)):
@@ -219,6 +271,9 @@ def main():
     commands = parser.add_subparsers(dest='operation', required=True)
     commands.add_parser('install', help='Install the operator receipt ledger once after account bootstrap')
     commands.add_parser('status', help='Read the rollup head, scheduler lock and pending outbox count (up to 1024)')
+    scope_status = commands.add_parser('scope-status', allow_abbrev=False,
+                                       help='Check 30-day coverage for one registered scope (exit 2 if incomplete)')
+    scope_status.add_argument('--scope', required=True)
     register = commands.add_parser('register', allow_abbrev=False, help='Register a fixed mandatory scope')
     register.add_argument('--vrf', required=True)
     register.add_argument('--cidr', required=True)
@@ -261,6 +316,8 @@ def main():
         print('OPERATION_FAILED', file=sys.stderr)
         return 1
     print(json.dumps(result, sort_keys=True))
+    if args.operation == 'scope-status':
+        return 0 if result['covered'] else 2
     return 2 if result.get('quarantined') or result.get('would_quarantine') else 0
 
 
