@@ -23,8 +23,32 @@ python -m ops.observations register --ticket NOC-32 --scope branch-32 \
 
 운영자가 출처·VRF·시각·누락 여부를 확인한 로컬 일반 파일만 사용한다. 이벤트를 먼저 넣고, 해당 구간의 모든 파일과 격리 내역을 대조한 뒤에만 완료 구간을 넣는다. **입력 파일이 없다는 이유로 완료 구간을 생성하지 않는다.** 시각을 현재로 덮어쓰거나 30일을 임의로 채우지 않는다. CLI는 원천의 진위나 수집 완전성을 대신 보증하지 않는다.
 
+### 원천 연동 전 읽기 전용 검사
+
+원천 담당자와 먼저 제품·내보내기 형식, VRF·CIDR, 증거 종류와 방향, 수집 주기, 누락·표본 수집 여부 및 재생 방법을 확정한다. 승인된 수집기에서 내보낸 **정규화 이벤트 JSONL** 한 파일을 닫은 뒤 검사한다. 원본 패킷이나 장비별 로그를 자동 변환하지 않는다. 발신 기록은 관리망 내부 발신과 VRF를 원천에서 확인한다. 고객 식별자를 이벤트 ID로 쓰지 않는다.
+
 ```sh
-python -m ops.observations events --ticket NOC-33 --scope branch-32 events.jsonl
+python -m ops.observations inspect-events --scope branch-32 events.jsonl
+```
+
+- 017에 등록 이력이 있는 범위만 검사한다. 티켓 없이 DB의 한 읽기 전용 스냅샷에서 원장과 기존 관측을 대조한다. 파일·관측·격리·수집 구간·감사 기록은 변경하지 않는다. 이 검사는 수집 장애 신고나 실제 반입을 대신하지 않는다.
+- 결과의 `source`, `vrf`, `cidr`, `evidence_type`, `scope_id`를 원천과 대조한다. `rows`는 `would_accept`(신규), `would_duplicate`(중복), `would_quarantine`(격리 예상)의 합이다. 파일 내에서는 같은 원천 키로 먼저 들어갈 수 있는 유효 행을 기준으로 이후 행을 판단한다. `issues`에는 사유별 건수(`count`)와 첫 행 번호(`first_line`, 1부터)만 남기며 원문이나 이벤트 ID는 출력하지 않는다.
+- 종료 코드 0은 격리 예상 없음, 1은 검사 실패, 2와 JSON 결과는 격리 예상이다. 이상이 있으면 원천을 확인하고 영향을 받는 구간의 장애 보고를 별도로 처리한다. 잘못된 행을 지우고 완료 보고로 덮지 않는다.
+
+### 검사한 파일 반입
+
+검사와 같은 DB·범위를 사용한다. 아래 `REVIEWED_SHA256`은 담당자가 검토한 결과의 `sha256`(소문자 16진수 64자리)으로 설정한다. 반입 직전에 다시 계산한 값으로 대체하지 않는다.
+
+```sh
+python -m ops.observations events --ticket NOC-33 --scope branch-32 \
+  --expect-sha256 "${REVIEWED_SHA256:?검사 결과의 sha256을 먼저 설정하세요}" events.jsonl
+```
+
+`--expect-sha256`을 지정하면 줄바꿈을 포함한 바이트가 다를 때 `FILE_CHANGED`로 중단하고 반입하지 않는다. 옵션을 생략한 기존 `events` 명령은 파일 일치 여부를 확인하지 않는다. 해시는 **파일만** 대조한다. 원천 인증, 범위 선택, 검사 결과를 보증하지 않는다. 검사 후 다른 작업자가 같은 키를 반입하거나 시각이 달라지면 결과가 바뀔 수 있다. 실제 반입 시 모든 행을 다시 판정하고 결과와 감사 기록을 확인한다.
+
+구간은 모든 관련 파일과 원천을 대조한 뒤 별도로 반입한다. `inspect-events`에는 구간 파일을 넣지 않는다.
+
+```sh
 python -m ops.observations coverage --ticket NOC-34 --scope branch-32 coverage.jsonl
 ```
 
@@ -35,7 +59,7 @@ UTF-8 JSONL, 한 파일 최대 8 MiB·10,000행, 줄바꿈을 제외하고 행�
 | 이벤트 | `vrf`, `source`, `event_id`, `ip`, `observed_at`. 선택 필드 `scope_id`, `evidence_type`, `schema_version`은 등록값 및 버전 1과 일치해야 한다. 원천별 이벤트 ID를 재사용하지 않는다. 동일 내용 재전송은 중복으로 센다. |
 | 구간 | `scope_id`, `start_at`, `end_at`, `completed_at`, `quality`, `reason`. 시작 ≤ 종료 ≤ 완료 ≤ 수신. `COMPLETE`와 `OK` 조합만 정상이다. `OUTAGE`, `DELAYED`, `SAMPLED`, `INVALID`에는 실제 장애 사유 코드를 쓴다. |
 
-종료 코드 0은 정상, 1은 작업 실패, 2와 JSON 결과는 격리가 있는 커밋이다(인자 오류도 2이나 결과 JSON이 없다). `accepted`, `duplicate`, `quarantined`를 확인한다. 격리된 행이 있으면 같은 파일의 유효 행과 격리 기록이 함께 남는다. 장애 시 누락 이벤트 재생과 원천 대조를 마친 후에만 해당 구간 전체를 덮는 **더 늦은 완료 보고**를 반입한다. 과거 완료 보고를 반복해도 복구되지 않는다.
+실제 `events`·`coverage` 반입의 종료 코드 0은 정상, 1은 작업 실패, 2와 JSON 결과는 격리가 있는 커밋이다(인자 오류도 2이나 결과 JSON이 없다). `accepted`, `duplicate`, `quarantined`를 확인한다. 격리된 행이 있으면 같은 파일의 유효 행과 격리 기록이 함께 남는다. 장애 시 누락 이벤트 재생과 원천 대조를 마친 후에만 해당 구간 전체를 덮는 **더 늦은 완료 보고**를 반입한다. 과거 완료 보고를 반복해도 복구되지 않는다.
 
 ## 3. 신청자와 승인자: 첫 IP 할당
 
@@ -82,7 +106,7 @@ python -m ops.observations status
 
 이 명령은 웹 권한이 아니라 DB 접속 권한으로 실행한다. 설치 역할과 일상 작업 역할을 분리하고 개인별 DB 계정을 사용한다. 반입 역할에 암호 해시·세션 열람 권한을 주지 않는다. 프로필 검사는 `login_profile`의 `version`, `local_only`와 `login_user`의 `subject`, `must_change` 열만 읽는다.
 
-**기존 운영 역할도 업그레이드 전에 확인한다.** 설치·등록·반입·발행 트랜잭션은 전용 프로필 행을 `FOR SHARE`로 다시 확인하고 커밋까지 잠근다. PostgreSQL 행 잠금을 위해 위 조회 권한 외에 `ipam.login_profile`의 `UPDATE (version)` 열 권한이 필요하다. 016에서 `version`은 1로 고정된다. `local_only` 변경 권한이나 테이블 전체 수정 권한은 주지 않는다. `status`는 행 잠금용 수정 권한이 필요 없다. 직접 SQL을 실행할 수 있는 계정의 변경까지 차단하는 장치는 아니므로 DB 권한과 감사 기록 보존을 별도로 통제한다.
+**기존 운영 역할도 업그레이드 전에 확인한다.** 설치·등록·반입·발행 트랜잭션은 전용 프로필 행을 `FOR SHARE`로 다시 확인하고 커밋까지 잠근다. PostgreSQL 행 잠금을 위해 위 조회 권한 외에 `ipam.login_profile`의 `UPDATE (version)` 열 권한이 필요하다. 016에서 `version`은 1로 고정된다. `local_only` 변경 권한이나 테이블 전체 수정 권한은 주지 않는다. `status`와 `inspect-events`는 행 잠금용 수정 권한이 필요 없다. 검사 역할에는 프로필 조회 외에 등록 이력(`observation_audit.operation`, `scope_id`), `observation_scope`, `address`, `observation_event`의 대조에 필요한 조회 권한만 준다. 직접 SQL을 실행할 수 있는 계정의 변경까지 차단하는 장치는 아니므로 DB 권한과 감사 기록 보존을 별도로 통제한다.
 
 ## 범위와 인수 기준
 

@@ -1,6 +1,6 @@
 # 합성 관측 파일 반입
 
-계정 전용 DB는 아래 체험 명령 대신 [운영 관측 반입](../docs/Observation-Intake.md)을 사용한다. 전용 DB의 수집 구간 파일은 각 행에 `scope_id`가 추가로 필요하다.
+계정 전용 DB는 아래 체험 명령 대신 [운영 관측 반입](../docs/Observation-Intake.md)을 사용한다. `python -m ops.observations inspect-events --scope branch-32 events.jsonl`로 이벤트의 중복과 격리 예상을 읽기 전용으로 검사하고, 실제 반입 시 `events --expect-sha256`으로 검토한 파일인지 대조할 수 있다. 전용 DB의 수집 구간 파일은 각 행에 `scope_id`가 추가로 필요하다.
 
 PostgreSQL 16+의 **폐기 가능한 전용 DB**와 psycopg 3을 사용한다. 네트워크 장비나 외부 서비스에 연결하는 수집기가 아니다. 운영자가 원본에서 발신 방향·세션·시각을 확인한 양성 근거만 정규화해 넣는다. 이 예제는 할당·조직 이력을 만들지 않는다.
 
