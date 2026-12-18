@@ -5,6 +5,116 @@ import re
 from playwright.sync_api import expect, sync_playwright
 
 
+def check_publication_age(page, base):
+    """Use real scoped responses with controlled lag and a paused browser clock."""
+    requests, errors = [], []
+    page.on('pageerror', errors.append)
+    page.on('request', lambda req: requests.append(req.url) if '/api/v2/' in req.url else None)
+    page.clock.install(time='2026-01-02T03:04:00Z')
+    page.clock.pause_at('2026-01-02T03:04:10Z')
+    lag = 299
+
+    def boundary(route):
+        response = route.fetch()
+        assert response.ok
+        route.fulfill(response=response, json={**response.json(), 'lag_seconds': lag})
+
+    def cross_limit(selector):
+        clock = page.locator(selector)
+        expect(clock).to_contain_text('세대')
+        before = len(requests)
+        page.clock.run_for(1000)
+        expect(clock).to_contain_text('300초', timeout=1000)
+        expect(clock).not_to_contain_text('5분 초과')
+        page.clock.run_for(1000)
+        alert = clock.get_by_role('status')
+        expect(alert).to_contain_text('5분 초과')
+        expect(alert).to_contain_text('새로고침')
+        announcement = alert.evaluate_handle('el => el.firstChild')
+        page.clock.fast_forward(60000)
+        expect(clock).to_contain_text('361초')
+        assert announcement.evaluate('text => text.isConnected'), 'warning was announced again'
+        announcement.dispose()
+        assert len(requests) == before, requests[before:]
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+    page.route('**/api/v2/rollups?*', boundary)
+    page.route('**/api/v2/dashboard?*', boundary)
+    page.goto(base)
+    expect(page.locator('#ip')).to_have_text('10.10.10.2')
+    cross_limit('#block-info')
+    # Reuse of the native selector within this VRF must not reset its age.
+    page.locator('#block').select_option('10.10.11.0/24')
+    expect(page.locator('#scope')).to_have_text('10.10.11.0/24')
+    expect(page.locator('#block-info')).to_contain_text('361초')
+    expect(page.locator('#as-of')).not_to_contain_text('세대')
+    page.locator('#up').click()
+    expect(page.locator('#rollups')).to_be_visible()
+    cross_limit('#generation')
+    expect(page.locator('#block-info')).to_be_empty()
+    page.locator('#show-dashboard').click()
+    expect(page.locator('[data-host]')).to_have_count(256)
+    page.set_viewport_size({'width': 320, 'height': 820})
+    cross_limit('#as-of')
+    expect(page.locator('#generation')).to_be_empty()
+    expect(page.locator('#dash-total')).to_have_text('2,341')
+    expect(page.locator('#dash-live')).to_contain_text('현재 원장')
+    page.locator('[data-team]').first.click()
+    expect(page.locator('#plan-addresses button').first).to_be_visible()
+    expect(page.locator('#plan-snapshot')).not_to_contain_text('5분 초과')
+    cross_limit('#plan-snapshot')
+    retired = page.locator('#plan-snapshot').get_by_text('361초', exact=True).element_handle()
+    page.keyboard.press('Escape')
+    expect(page.locator('#plan-inspection')).to_have_count(0)
+    page.locator('#show-plan').click()
+    expect(page.locator('#plan-total')).to_have_text('2,341')
+    cross_limit('#plan-time')
+    page.evaluate('document.dispatchEvent(new Event("visibilitychange"))')
+    assert retired.text_content() == '361초', 'closed inspection continued ticking'
+    retired.dispose()
+    expect(page.locator('#as-of')).to_be_empty()
+    # A manual refresh deactivates the old clock even when the new read fails.
+    lag = -1
+    page.locator('#refresh').click()
+    expect(page.locator('#message')).to_contain_text('집계를 표시하지 못했습니다')
+    page.clock.fast_forward(10000)
+    expect(page.locator('#plan-time')).to_be_empty()
+    lag = 1
+    page.locator('#show-dashboard').click()
+    expect(page.locator('[data-host]')).to_have_count(256)
+    page.clock.fast_forward(2000)
+    expect(page.locator('#as-of')).to_contain_text('3초')
+    expect(page.locator('#as-of')).not_to_contain_text('5분 초과')
+    # Time spent consuming a slow body belongs to the newly displayed snapshot.
+    page.evaluate('''() => {
+        const consume = Response.prototype.json;
+        Response.prototype.json = async function() {
+            const data = await consume.call(this);
+            if (!this.url.includes('/api/v2/dashboard?')) return data;
+            Response.prototype.json = consume;
+            return new Promise(resolve => {
+                window.releaseRollup = () => resolve(data);
+                document.body.dataset.held = 'publication';
+            });
+        };
+    }''')
+    lag = 299
+    page.locator('#refresh').click()
+    expect(page.locator('body')).to_have_attribute('data-held', 'publication')
+    expect(page.locator('#as-of')).to_be_empty()
+    page.clock.run_for(1200)
+    page.evaluate('releaseRollup()')
+    expect(page.locator('#as-of')).to_contain_text('5분 초과')
+    expect(page.locator('[data-host]')).to_have_count(256)
+    page.locator('#actor').select_option('access')
+    expect(page.locator('#dashboard')).to_be_empty()
+    page.clock.fast_forward(301000)
+    for selector in ('#block-info', '#generation', '#as-of', '#plan-time'):
+        expect(page.locator(selector)).to_be_empty()
+    assert not errors, errors
+    print('PASS publication age: 300s boundary, no polling, modal, mobile, failed refresh and actor change')
+
+
 def exercise(base, *, after_approval=False):
     if not __debug__ or os.getenv('IPAM_DISPOSABLE') != 'yes' or not re.fullmatch(r'http://127\.0\.0\.1:\d{1,5}', base):
         raise RuntimeError('requires the local synthetic server')
@@ -154,5 +264,6 @@ def exercise(base, *, after_approval=False):
             expect(tab).to_be_hidden()
             expect(root).to_be_empty()
             assert not errors and not mutations, (errors, mutations)
+            check_publication_age(browser.new_page(), base)
         finally:
             browser.close()

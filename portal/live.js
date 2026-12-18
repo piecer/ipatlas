@@ -3,6 +3,7 @@ import {mountAccess} from './access.js';
 import {mountOperations} from './operations.js';
 import {mountPlanning} from './planning.js';
 import {mountDashboard} from './dashboard.js';
+import {showPublication} from './inspection.js';
 import {renderFollowup} from './followup.js';
 import {aggregate} from './metrics.js';
 
@@ -329,6 +330,7 @@ async function api(channel, path, params, done, onError, payload, key) {
     }
     const url = '/api/v2/' + path + (params ? '?' + new URLSearchParams(params) : '');
     const response = await fetch(url, options);
+    const receivedAt = performance.now();
     const body = await response.json();
     if (channels.get(channel) !== owner) return;
     if (identity?.refused(response.status, body.code)) return;
@@ -355,7 +357,8 @@ async function api(channel, path, params, done, onError, payload, key) {
       throw new Error('API error');
     }
     requireData(validTime(body.as_of));
-    done(body);
+    if (path === 'rollups' || path === 'dashboard') done(body, receivedAt);
+    else done(body);
   } catch {
     if (channels.get(channel) === owner) onError(error, code);
   } finally {
@@ -593,6 +596,8 @@ function clearMap() {
   clearOperations();
   clearHistory();
   cancel('stats');
+  stopStatsClock?.();
+  stopStatsClock = null;
   $('stats').hidden = $('rollups').hidden = true;
   $('rollups').tBodies[0].replaceChildren();
   $('rollups').tFoot.replaceChildren();
@@ -898,9 +903,11 @@ function statsRow(key, totals, footer = false) {
 }
 
 // Keep the native selector (and keyboard focus) across map reads within one VRF.
-let blockVrf;
+let blockVrf, stopBlockClock, stopStatsClock;
 function clearBlocks() {
   cancel('blocks');
+  stopBlockClock?.();
+  stopBlockClock = null;
   blockVrf = null;
   $('blocks').hidden = true;
   $('block').replaceChildren();
@@ -917,7 +924,7 @@ function syncBlocks() {
   }
   clearBlocks();
   blockVrf = state.vrf;
-  api('blocks', 'rollups', {vrf: blockVrf, cidr: '10.10.0.0/16', group_by: 'block'}, data => {
+  api('blocks', 'rollups', {vrf: blockVrf, cidr: '10.10.0.0/16', group_by: 'block'}, (data, receivedAt) => {
     const {keys, groups} = aggregate(data, state.vrf, 'block');
     requireData(keys.length);
     const options = keys.map(key => {
@@ -927,8 +934,8 @@ function syncBlocks() {
     });
     $('block').replaceChildren(...options);
     $('block').value = state.cidr;
-    $('block-info').textContent = `필터 적용 전 · ${stamp(data.as_of)} 기준 · 세대 ${data.generation}` +
-      (data.lag_seconds > 300 ? ' · 집계 지연 5분 초과' : '');
+    stopBlockClock = showPublication($('block-info'), `필터 적용 전 · ${stamp(data.as_of)} 기준 · 세대 ${data.generation}`,
+      data.lag_seconds, receivedAt);
     $('blocks').hidden = false;
   }, clearBlocks);
 }
@@ -936,15 +943,13 @@ $('block').onchange = () => {
   if ($('block').value && blockVrf === state.vrf) navigate({cidr: $('block').value, ip: '', group_by: ''});
 };
 
-function renderStats(data) {
+function renderStats(data, receivedAt) {
   const {keys, groups, totals} = aggregate(data, state.vrf, state.group_by);
   $('rollups').tBodies[0].replaceChildren(...keys.map(key => statsRow(key, groups.get(key))));
   $('rollups').tFoot.replaceChildren(statsRow(null, totals, true));
   $('rollups').hidden = !groups.size;
-  const late = data.lag_seconds > 300;
-  $('generation').className = late ? 'notice' : '';
-  $('generation').textContent = `${stamp(data.as_of)} 기준 · 세대 ${data.generation} · 지연 ${Math.ceil(data.lag_seconds)}초` +
-    (late ? ' · 5분 초과: 최신 상태는 주소 지도에서 확인하세요.' : '');
+  stopStatsClock = showPublication($('generation'), `${stamp(data.as_of)} 기준 · 세대 ${data.generation}`,
+    data.lag_seconds, receivedAt, '새로고침 후 최신 상태는 주소 지도에서 확인하세요.');
   $('message').textContent = groups.size ? '' : '조회 결과가 없습니다. 대역과 필터를 확인하세요.';
 }
 

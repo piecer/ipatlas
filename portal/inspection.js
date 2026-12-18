@@ -15,6 +15,28 @@ const reasons = {
 const $ = id => document.getElementById(id);
 const fmt = n => n.toLocaleString('ko-KR');
 
+// Age only the displayed generation. A timer is not a server read or a session renewal.
+export function showPublication(target, label, lagSeconds, receivedAt, advice = '새로고침 후 세대를 확인하세요.') {
+  const age = document.createElement('span'), warning = document.createElement('strong');
+  warning.className = 'publication-warning';
+  warning.setAttribute('role', 'status');
+  target.replaceChildren(label + ' · 집계 지연 약 ', age, warning);
+  function update() {
+    const lag = lagSeconds + (performance.now() - receivedAt) / 1000;
+    age.textContent = `${fmt(Math.ceil(lag))}초`;
+    // Announce the transition once, not every second.
+    if (lag > 300 && !warning.textContent) warning.textContent = `5분 초과 · ${advice}`;
+  }
+  update();
+  const timer = setInterval(update, 1000);
+  document.addEventListener('visibilitychange', update);
+  return () => {
+    clearInterval(timer);
+    document.removeEventListener('visibilitychange', update);
+    if (age.parentNode === target) target.replaceChildren();
+  };
+}
+
 function evidence(row, flags, stamp) {
   const notes = [];
   if (row.release_hold) notes.push('유예 · ' + stamp(row.release_hold.eligible_at) + '부터 재검증');
@@ -85,7 +107,9 @@ export function openInspection(context, {vrf, basis, range, key, label, snapshot
   const dialog = $('inspection-template').content.firstElementChild.cloneNode(true);
   (context.root ?? $('planning')).append(dialog);
   const reason = $('plan-reason'), blocks = $('plan-block'), status = $('plan-live-time');
+  let stopClock;
   function close() {
+    stopClock?.();
     if (!dialog.isConnected) return;
     cancel('plan-blocks');
     cancel('plan-ips');
@@ -98,15 +122,16 @@ export function openInspection(context, {vrf, basis, range, key, label, snapshot
   status.textContent = '조건별 대역을 확인하고 있습니다.';
   dialog.showModal();
   const fail = message => { status.textContent = message; };
-  api('plan-blocks', 'rollups', {vrf, cidr: range, group_by: 'block', filter_role: basis, department_code: key ?? '-'}, data => {
+  api('plan-blocks', 'rollups', {vrf, cidr: range, group_by: 'block', filter_role: basis, department_code: key ?? '-'}, (data, receivedAt) => {
     const {keys, groups, totals} = aggregate(data, vrf, 'block');
     const latest = data.generation !== snapshot.generation;
     if (keys.some(cidr => !cidr.startsWith(range.split('.').slice(0, 2).join('.') + '.')) ||
         data.generation < snapshot.generation || (!latest && (data.as_of !== snapshot.as_of ||
           Object.keys(group).some(field => group[field] !== totals[field])))) throw new Error('Inconsistent rollup');
-    $('plan-snapshot').textContent = `${range} · ${stamp(data.as_of)} · 세대 ${data.generation}` +
-      (latest ? ' · 비교표 이후 새 집계입니다. 이 창은 새 집계 기준입니다.' : '') +
-      (data.lag_seconds > 300 ? ' · 집계 지연 5분 초과' : '');
+    const label = `${range} · ${stamp(data.as_of)} · 세대 ${data.generation}` +
+      (latest ? ' · 비교표 이후 새 집계입니다. 이 창은 새 집계 기준입니다.' : '');
+    stopClock = showPublication($('plan-snapshot'), label, data.lag_seconds, receivedAt,
+      '창을 닫고 비교표를 새로고침하세요.');
     if (!totals.total) return fail('새 집계에 이 부서의 주소가 없습니다. 비교표를 새로고침하세요.');
     for (const [field, [title]] of Object.entries(reasons)) {
       if (totals[field]) reason.add(new Option(`${title} · ${fmt(totals[field])}개`, field));

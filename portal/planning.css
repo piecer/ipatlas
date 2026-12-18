@@ -12,7 +12,10 @@
 #plan-basis [aria-pressed=true] { background: var(--navy); color: white; }
 #plan-time { color: var(--dim); font-size: 13px; word-break: keep-all; text-wrap: balance; }
 .updated:has(#plan-time:not([hidden])) #as-of { display: none; }
-#plan-time.plan-stale { color: #933209; background: #ffedcf; padding: 6px 10px; border-radius: 6px; font-weight: 650; }
+.publication-warning:not(:empty) {
+  display: block; width: fit-content; max-width: 100%; margin-top: 4px; padding: 4px 8px;
+  color: #933209; background: #ffedcf; border-radius: 6px; font-weight: 650; word-break: keep-all; overflow-wrap: anywhere;
+}
 #planning {
   --assigned: #3c82ed; --reserved: #efac4d; --blocked: #7587a1; --free: #6be2cc;
   --seen: #0a9983; --quiet: #efa236; --unknown: #8866c7; --risk: #c44251;
