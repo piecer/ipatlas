@@ -40,11 +40,25 @@ class Client(unittest.TestCase):
             return data
 
 
+class SeededHTTP(Client):
+    """Keep time-sensitive discovery tests independent of earlier tests' runtime."""
+
+    @classmethod
+    def setUpClass(cls):
+        # Full discovery may outlast the seed's 300s evidence window. Start a
+        # private ledger before the class opens any server or DB connection.
+        # Standalone and mixed-ledger runs keep their supplied database.
+        if os.getenv('IPATLAS_TEST_DOCKER') == 'yes':
+            from tests.test_pools import sandbox
+            cls.enterClassContext(sandbox())
+
+
 @unittest.skipUnless(LIVE, 'requires isolated seeded v2 server')
-class LiveRead(Client):
+class LiveRead(SeededHTTP):
     @classmethod
     def setUpClass(cls):
         from ops.http_test import serve
+        super().setUpClass()
         cls.url = cls.enterClassContext(serve())
 
     def test_auth_scope_and_no_identity_injection(self):

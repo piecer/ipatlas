@@ -8,11 +8,11 @@ from time import monotonic, sleep
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from .test_live_read import Client, LIVE, CORE
+from .test_live_read import CORE, LIVE, SeededHTTP
 
 
 @unittest.skipUnless(LIVE, 'requires isolated seeded v2 server')
-class S3HTTP(Client):
+class S3HTTP(SeededHTTP):
     def start(self, writes=True):
         from ops.http_test import serve
         self.url = self.enterContext(serve(writes=writes))

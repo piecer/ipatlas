@@ -3,16 +3,17 @@ import unittest
 from itertools import groupby
 from unittest.mock import patch
 
-from tests.test_live_read import CORE, LIVE, Client
+from tests.test_live_read import CORE, LIVE, SeededHTTP
 
 AREA = {'vrf': 'core', 'cidr': '10.10.0.0/16'}
 
 
 @unittest.skipUnless(LIVE, 'requires isolated seeded v2 server')
-class Dashboard(Client):
+class Dashboard(SeededHTTP):
     @classmethod
     def setUpClass(cls):
         from ops.http_test import serve
+        super().setUpClass()
         cls.url = cls.enterClassContext(serve())
 
     def test_same_generation_two_axes_and_visible_sequence(self):

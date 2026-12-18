@@ -6,7 +6,7 @@ import unittest
 from time import monotonic, sleep
 from uuid import uuid4
 
-from tests.test_live_read import Client, CORE, LIVE
+from tests.test_live_read import CORE, LIVE, Client, SeededHTTP
 
 
 @unittest.skipUnless(LIVE, 'requires synthetic access seed')
@@ -59,10 +59,11 @@ class AccessPolicy(unittest.TestCase):
 
 
 @unittest.skipUnless(LIVE, 'requires synthetic access seed')
-class AccessHTTP(Client):
+class AccessHTTP(SeededHTTP):
     @classmethod
     def setUpClass(cls):
         from ops.http_test import serve
+        super().setUpClass()
         cls.url = cls.enterClassContext(serve(writes=True))
 
     def setUp(self):
