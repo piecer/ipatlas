@@ -376,12 +376,14 @@
     <div class="head"><h2 id="change-title"></h2><button id="close">닫기</button></div>
     <form id="draft" autocomplete="off" hidden>
       <p id="target"></p>
+      <div id="release-guide" hidden></div>
       <fieldset id="editor">
         <label>작업
           <select id="action">
             <option value="ASSIGN">할당</option><option value="RESERVE">예약</option>
             <option value="RELEASE">반납</option><option value="DELEGATE">대역 위임</option>
             <option value="FINALIZE">반납 확정</option><option value="COMPENSATE">반납 취소 · 보상 변경</option>
+            <option value="" disabled hidden>작업을 선택하세요</option>
           </select>
         </label>
         <label>위임 대역 <input id="delegate" required maxlength="18" placeholder="선택 IP를 포함한 /24~32"></label>
