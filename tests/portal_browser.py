@@ -62,7 +62,8 @@ class Fixture:
         vrf = args.get("vrf")
 
         def reply(http=200, **fields):
-            route.fulfill(status=http, json={"as_of": NOW, **fields})
+            headers = {'X-Approval-Remaining-Ms': '840000'} if fields.get('status') == 'PENDING' else {}
+            route.fulfill(status=http, headers=headers, json={"as_of": NOW, **fields})
 
         if url.path == "/api/v2/session":
             actions = ["read"]
@@ -147,7 +148,7 @@ class Fixture:
                     return reply(503, code="UNAVAILABLE", request_id=change_id)
                 assert self.retry_key == key
                 self.change = {**result, "change_id": change_id, "status": "PENDING",
-                               "expires_at": "2026-12-15T23:30:00Z"}
+                               "expires_at": "2026-12-15T23:15:00Z"}
                 return reply(202, **self.change)
             assert self.change
             if path == f"/{change_id}/approve":
@@ -392,6 +393,150 @@ def check_changes(page, fixture, write_ip, delegation):
     expect(page.locator("#details")).to_contain_text("IPAtlas 브라우저 검증")
 
 
+def check_approval_time(browser):
+    page = browser.new_page(viewport={'width': 320, 'height': 800})
+    page.set_default_timeout(4000)
+    page.clock.install(time='2031-05-01T00:00:00Z')  # Deliberately not the server's clock.
+    page.clock.pause_at('2031-05-01T00:00:10Z')
+    calls, errors = [], []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    page.route('**/*', Fixture())
+    key = '617157b7-3c5c-4e79-970e-f01fa711071f'
+    receipt = {'as_of': NOW, 'change_id': key, 'requester': 'manager', 'expires_at': '2026-12-15T23:15:00Z',
+               'status': 'PENDING', 'diff_hash': 'a' * 64, 'affected_count': 1, 'audit_id': None,
+               'payload': {'action': 'RELEASE', 'vrf': 'core', 'ip': '10.10.10.3', 'address_version': 7,
+                           'policy_version': 2, 'reason': '시험 반납', 'ticket': 'IP-27', 'checks': 'ASSET_DNS_SECURITY'}}
+    remaining = '1250'
+
+    def respond(route):
+        calls.append(route.request.method)
+        if route.request.method == 'POST':
+            return route.fulfill(status=409, json={'as_of': NOW, 'code': 'APPROVAL_EXPIRED', 'request_id': key})
+        headers = {} if remaining is None else {'X-Approval-Remaining-Ms': remaining}
+        route.fulfill(headers=headers, json=receipt)
+
+    page.route('**/api/v2/changes/**', respond)
+    page.goto('http://127.0.0.1/')
+    expect(page.locator('#ip')).to_have_text('10.10.10.2')
+    page.locator('#actor').select_option('approver')
+    expect(page.locator('#ip')).to_have_text('10.10.10.2')
+    page.locator('#review').click()
+    page.locator('#change-id').fill(key)
+    lookup = page.locator('#lookup')
+    approve = page.locator('#approve')
+    clock = page.locator('#approval-time')
+    lookup.click()
+    expect(page.locator('#receipt')).to_have_text(key)
+    expect(clock).to_contain_text('00:02', timeout=1200)
+    expect(clock).to_have_attribute('data-state', 'soon')
+    expect(approve).to_be_visible()
+    assert page.locator('#change').evaluate('el => el.scrollWidth <= el.clientWidth')
+    page.clock.run_for(1249)
+    expect(clock).to_contain_text('00:01')
+    expect(approve).to_be_visible()
+    page.clock.run_for(1)
+    expect(approve).to_be_hidden()
+    expect(clock).to_contain_text('다시 조회')
+    expect(page.locator('#receipt')).to_have_text(key)
+    assert calls == ['GET']
+
+    remaining = '0'
+    lookup.click()
+    expect(clock).to_contain_text('승인 기한 만료')
+    expect(approve).to_be_hidden()
+    expect(page.locator('#diff')).not_to_contain_text('승인 대기')
+    for remaining in (None, '1e3', '-1', '2, 3', '900001'):
+        page.locator('#change-id').fill(key)
+        expect(clock).to_have_count(0)
+        lookup.click()
+        expect(clock).to_contain_text('기한을 확인할 수 없습니다')
+        expect(approve).to_be_hidden()
+        expect(page.locator('#receipt')).to_have_text(key)
+
+    # Hold the body past the entire budget. Rendering must not start a new clock.
+    page.evaluate('''() => {
+        const consume = Response.prototype.json;
+        Response.prototype.json = async function() {
+            const data = await consume.call(this);
+            if (!this.url.includes('/api/v2/changes/')) return data;
+            Response.prototype.json = consume;
+            return new Promise(resolve => {
+                window.finishReview = () => resolve(data);
+                document.body.dataset.held = 'approval';
+            });
+        };
+    }''')
+    remaining = '500'
+    lookup.click()
+    expect(page.locator('body')).to_have_attribute('data-held', 'approval')
+    page.clock.run_for(500)
+    page.evaluate('finishReview()')
+    expect(clock).to_contain_text('다시 조회')
+    expect(approve).to_be_hidden()
+
+    # Simulate a suspended process: no timer tick or visibility event before click.
+    remaining = '30000'
+    lookup.click()
+    expect(approve).to_be_visible()
+    page.clock.set_system_time('2031-05-01T00:40:00Z')
+    approve.evaluate('button => button.click()')
+    expect(clock).to_contain_text('다시 조회', timeout=1000)
+    expect(approve).to_be_hidden()
+
+    # A clock rollback observed on one tick must not mask sleep before the next click.
+    lookup.click()
+    expect(clock).to_contain_text('00:30')
+    page.clock.set_system_time('2031-04-30T23:40:00Z')
+    page.clock.run_for(1000)
+    expect(clock).to_contain_text('00:29')
+    expect(approve).to_be_visible()
+    page.clock.set_system_time('2031-04-30T23:40:32Z')
+    approve.evaluate('button => button.click()')
+    expect(clock).to_contain_text('다시 조회', timeout=1000)
+    expect(approve).to_be_hidden()
+    assert 'POST' not in calls
+
+    remaining = '900000'
+    lookup.click()
+    expect(clock).to_contain_text('15:00')
+    expect(clock).to_have_attribute('data-state', 'open')
+    page.clock.set_system_time('2030-01-01T01:00:00Z')
+    page.clock.run_for(1000)
+    expect(clock).to_contain_text('14:59')
+    expect(approve).to_be_visible()
+    assert 'POST' not in calls
+    approve.click()
+    expect(page.locator('#change-error')).to_contain_text('APPROVAL_EXPIRED')
+    expect(clock).to_contain_text('승인 기한 만료')
+    page.clock.fast_forward(1000)
+    expect(approve).to_be_hidden()
+    assert calls.count('POST') == 1
+    remaining = '1250'
+    lookup.click()
+    expect(approve).to_be_visible()
+    page.keyboard.press('Escape')
+    expect(clock).to_have_count(0)
+    expect(page.locator('#diff')).to_be_empty()
+    remaining = '30000'
+    receipt['change_id'] = 'af5cfb6c-acba-4007-b47a-495bfbcedbde'
+    page.locator('#review').click()
+    page.locator('#change-id').fill(receipt['change_id'])
+    lookup.click()
+    expect(page.locator('#receipt')).to_have_text(receipt['change_id'])
+    page.clock.run_for(2000)
+    expect(clock).to_contain_text('00:28')
+    expect(approve).to_be_visible()
+    page.keyboard.press('Escape')
+    page.locator('#actor').select_option('viewer')
+    expect(page.locator('#review')).to_be_hidden()
+    page.clock.fast_forward(901000)
+    expect(clock).to_have_count(0)
+    expect(page.locator('#diff')).to_be_empty()
+    assert not errors, errors
+    page.close()
+    print('PASS approval clock: skewed browser, exact deadline, missing metadata, server refusal, cleanup')
+
+
 def check_mobile(page, fixture):
     expect(page.locator("#map button")).to_have_count(256)
     expect(page.locator("#map tr")).to_have_count(16)
@@ -474,6 +619,8 @@ def main():
                     check(page, not base)
             if args.only in (None, "changes") and (not base or args.preview_delegation or args.write_ip):
                 check_changes(page, not base, args.write_ip, args.preview_delegation)
+                if not base:
+                    check_approval_time(browser)
             assert not errors, errors
             print("PASS", "real v2" if base else "route fixtures", "Chromium", browser.version)
         finally:

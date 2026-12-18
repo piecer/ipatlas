@@ -3,7 +3,7 @@ const integer = n => Number.isSafeInteger(n) && n >= 0;
 const text = s => typeof s === 'string' && /^[\p{L}\p{M}\p{N}\p{P}\p{S} ]{1,128}$/u.test(s) && s.trim() === s;
 const block = s => typeof s === 'string' && /^(?:(?:0|[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])\.){3}0\/24$/.test(s);
 
-function utc(s) {
+export function utc(s) {
   if (typeof s !== 'string' || !/^(?!0000)\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z$/.test(s)) return false;
   const seconds = s.slice(0, 19);
   return new Date(seconds + 'Z').toJSON() === seconds + '.000Z';
