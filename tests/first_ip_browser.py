@@ -194,12 +194,19 @@ def exercise(manager, approver, base, screenshots):
                 raise AssertionError('scheduled generation did not reach the committed event')
         latest = invoke('status')
         assert not latest['scheduler_locked'] and latest['generation'] >= tick['generation'] > start['generation']
+        # The open view stays on one generation until a user requests a fresh read.
+        expect(manager.locator('#as-of')).to_contain_text(f"세대 {final['generation']}")
+        expect(manager.locator('#as-of')).to_contain_text('집계 지연')
+        expect(manager.locator('[data-signal=assignedQuiet] strong')).to_have_text('1')
         with manager.expect_response('**/api/v2/dashboard?*') as refreshed:
-            manager.reload()
+            manager.locator('#refresh').click()
         data = refreshed.value.json()
         assert refreshed.value.ok and data['generation'] == latest['generation'] and data['total'] == 256
         assert [(r['activity'], r['count']) for r in data['blocks'] if r['allocation'] == 'ASSIGNED'] == [('SEEN', 1)]
         expect(manager.locator('#as-of')).to_contain_text(f"세대 {latest['generation']}")
         expect(manager.locator('[data-signal=assignedQuiet] strong')).to_have_text('0')
+        expect(manager.locator('[data-host="8"]')).to_have_attribute('data-state', 'assignedSeen')
+        manager.reload()
+        expect(manager.locator('#as-of')).to_contain_text(f"세대 {latest['generation']}")
         expect(manager.locator('[data-host="8"]')).to_have_attribute('data-state', 'assignedSeen')
         print('PASS scheduled dashboard: read-only inspection → digest checked → automatic generation → assigned and seen')

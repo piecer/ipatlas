@@ -1,6 +1,6 @@
 // Published counts and one current /24. No client-side enumeration of a /16.
 import {candidateRuns, dashboardModel} from './metrics.js';
-import {openInspection, reviewBlock} from './inspection.js';
+import {openInspection, reviewBlock, showPublication} from './inspection.js';
 
 const $ = id => document.getElementById(id);
 const fmt = n => n.toLocaleString('ko-KR');
@@ -327,13 +327,13 @@ export function mountDashboard(context) {
   selector.replaceChildren(...Array.from(ranges, value => new Option(value, value)));
   selector.value = cidr || '';
   selector.onchange = () => navigate({range: selector.value});
-  let close;
+  let close, stopClock;
   $('message').textContent = cidr ? '할당과 관측 정보를 비교하고 있습니다.' : '분석할 수 있는 대역이 없습니다.';
-  if (cidr) api('dashboard', 'dashboard', {vrf, cidr}, data => {
+  if (cidr) api('dashboard', 'dashboard', {vrf, cidr}, (data, receivedAt) => {
     const model = dashboardModel(data, vrf, cidr);
     const {blocks, totals, departments} = model;
-    $('as-of').textContent = `조회 권한 내 · ${stamp(data.as_of)} · 세대 ${data.generation} · 조회 시 지연 ${fmt(Math.ceil(data.lag_seconds))}초` +
-      (data.lag_seconds > 300 ? ' · 5분 초과' : '');
+    stopClock = showPublication($('as-of'), `조회 권한 내 · ${stamp(data.as_of)} · 세대 ${data.generation}`,
+      data.lag_seconds, receivedAt);
     if (!totals.total) {
       $('message').textContent = '집계된 관리 주소가 없습니다. 범위나 VRF를 바꿔 보세요.';
       return;
@@ -350,12 +350,14 @@ export function mountDashboard(context) {
     $('message').textContent = '';
     root.hidden = false;
   }, error => {
+    stopClock?.();
     root.replaceChildren();
     $('message').textContent = `대시보드를 표시하지 못했습니다. ${error}`;
   });
   return () => {
     cancel('dashboard');
     cancel('dash-live');
+    stopClock?.();
     close?.();
     selector.onchange = null;
     selector.replaceChildren();

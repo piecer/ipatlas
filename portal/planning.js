@@ -1,6 +1,6 @@
 // One authorized rollup supplies all KPIs, rankings and scenarios on this screen.
 import {aggregate, project} from './metrics.js';
-import {openInspection} from './inspection.js';
+import {openInspection, showPublication} from './inspection.js';
 
 const $ = id => document.getElementById(id);
 const fmt = n => n.toLocaleString('ko-KR');
@@ -191,26 +191,17 @@ export function mountPlanning(context) {
     button.setAttribute('aria-pressed', String(button.dataset.basis === basis));
     button.onclick = () => { if (button.dataset.basis !== basis) navigate({basis: button.dataset.basis}); };
   }
-  let timer, closeInspection;
+  let stopClock, closeInspection;
   function clear() {
     closeInspection?.();
-    clearInterval(timer);
+    stopClock?.();
     root.hidden = true;
     root.replaceChildren();
-    clock.textContent = '';
-    clock.className = '';
   }
   $('message').textContent = '부서별 현황을 불러오고 있습니다.';
-  api('plan', 'rollups', {vrf, group_by: basis, names: 'true', ...(range ? {cidr: range} : {})}, data => {
+  api('plan', 'rollups', {vrf, group_by: basis, names: 'true', ...(range ? {cidr: range} : {})}, (data, receivedAt) => {
     const model = aggregate(data, vrf, basis);
-    const start = performance.now();
-    const age = () => {
-      const lag = Math.ceil(data.lag_seconds + (performance.now() - start) / 1000);
-      clock.textContent = `${stamp(data.as_of)} · 세대 ${data.generation} · 지연 ${fmt(lag)}초` + (lag > 300 ? ' · 5분 초과' : '');
-      clock.className = lag > 300 ? 'plan-stale' : '';
-    };
-    age();
-    timer = setInterval(age, 1000);
+    stopClock = showPublication(clock, `${stamp(data.as_of)} · 세대 ${data.generation}`, data.lag_seconds, receivedAt);
     if (!model.totals.total) {
       $('message').textContent = '이 범위에 집계된 관리 주소가 없습니다. 다른 범위나 VRF를 선택하세요.';
       return;
