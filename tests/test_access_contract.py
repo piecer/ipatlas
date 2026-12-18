@@ -80,7 +80,8 @@ class AccessContractTest(unittest.TestCase):
                        dict(audit=[audit | dict(at="2026-12-15T23:00:00+00:00")]), dict(audit=[audit | dict(revision=0)])):
             with self.subTest(change=change), self.assertRaises(ValidationError):
                 validate(ACCESS, "get", 200, state | change)
-        for key, limit in (("groups", 64), ("users", 128), ("grants", 128), ("audit", 20)):
+        for key, limit in (("groups", 64), ("users", 128), ("grants", 128), ("audit", 20),
+                           ("vrfs", 128), ("departments", 256)):
             with self.subTest(key=key), self.assertRaises(ValidationError):
                 validate(ACCESS, "get", 200, state | {key: state[key] * (limit + 1)})
 
@@ -105,7 +106,8 @@ class AccessContractTest(unittest.TestCase):
         common = dict(revision=1, reason="조직 개편")
         group = GROUP | dict(parent_id=None)
         user = dict(subject="user_1", name="사용자", enabled=True, groups=[GROUP["id"]])
-        cases = {"create_group": group, "update_group": group | dict(parent_id="ops"),
+        cases = {"create_vrf": {"vrf": "west-hq"}, "create_department": {"code": "HQ-ENG", "name": "개발팀"},
+                 "create_group": group, "update_group": group | dict(parent_id="ops"),
                  "delete_group": dict(id=GROUP["id"]), "create_user": user,
                  "update_user": user | dict(enabled=False, groups=[]), "add_grant": GRANT,
                  "revoke_grant": dict(id=1)}

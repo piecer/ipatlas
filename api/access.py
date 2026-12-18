@@ -1,14 +1,17 @@
 """Bounded group directory and one-operation policy edits under the access_state lock."""
+import re
 from ipaddress import IPv4Network
 
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from auth import ADMIN_GROUP, DATA_ACTIONS, IDENTIFIER, INVENTORY, Group, ancestors
+
 from .inputs import Problem, network
 from .inventory import utc
 
 FIELDS = {
+    'create_vrf': {'vrf'}, 'create_department': {'code', 'name'},
     'create_group': {'id', 'name', 'parent_id'}, 'update_group': {'id', 'name', 'parent_id'},
     'delete_group': {'id'},
     'create_user': {'subject', 'name', 'enabled', 'groups'},
@@ -179,7 +182,36 @@ def _grant(db, data, op, p):
     return 'grants', 'id', gid
 
 
-def update(db, actor, payload, request_id):
+def _register(db, data, payload):
+    if payload['op'] == 'create_department':
+        code, name = payload['code'], payload['name']
+        _check(type(code) is str and re.fullmatch('[A-Za-z][A-Za-z0-9_-]{0,31}', code))
+        _text(name, 60)
+        _expect(data['departments'], 'code', code, True, 256)
+        added = db.execute('''INSERT INTO ipam.department(code,name) VALUES (%s,%s)
+                              ON CONFLICT DO NOTHING RETURNING code''', (code, name))
+        if added.fetchone() is None:
+            raise Problem(409, 'ALREADY_EXISTS')
+        history = db.execute('''INSERT INTO ipam.department_history(code,name,valid_from)
+                                VALUES (%s,%s,clock_timestamp()) RETURNING code,name''', (code, name))
+        if history.fetchone() != (code, name):
+            raise Problem(503, 'WRITE_FAILED')
+        return code, {'code': code, 'name': name}
+
+    vrf = payload['vrf']
+    _identifier(vrf)
+    if len(data['vrfs']) >= 128:
+        raise Problem(409, 'POLICY_LIMIT')
+    if not db.execute('INSERT INTO ipam.vrf(vrf) VALUES (%s) ON CONFLICT DO NOTHING RETURNING vrf', (vrf,)).fetchone():
+        raise Problem(409, 'ALREADY_EXISTS')
+    history = db.execute('''INSERT INTO ipam.policy_history(vrf,version,valid_from)
+                            VALUES (%s,1,clock_timestamp()) RETURNING version''', (vrf,)).fetchone()
+    if history != (1,):
+        raise Problem(503, 'WRITE_FAILED')
+    return vrf, {'vrf': vrf, 'policy_version': 1}
+
+
+def update(db, actor, payload, request_id, *, setup=False):
     """Called after exclusive resolution. Any failed write, including audit, aborts the edit."""
     op = payload.get('op')
     _check(type(op) is str and op in FIELDS and payload.keys() == FIELDS[op] | {'op', 'revision', 'reason'})
@@ -188,10 +220,16 @@ def update(db, actor, payload, request_id):
     if payload['revision'] != actor.revision:
         raise Problem(409, 'POLICY_STALE')
     data = catalog(db, True)
-    apply = {'group': _group, 'user': _user, 'grant': _grant}[op.split('_')[1]]
-    table, key, target = apply(db, data, op, payload)
-    before = _lookup(data[table], key, target)
-    after = _lookup(catalog(db, True)[table], key, target)
+    if op in ('create_vrf', 'create_department'):
+        if not setup or 'manage_access' not in actor.actions:
+            raise Problem(403, 'FORBIDDEN')
+        before = None
+        target, after = _register(db, data, payload)
+    else:
+        apply = {'group': _group, 'user': _user, 'grant': _grant}[op.split('_')[1]]
+        table, key, target = apply(db, data, op, payload)
+        before = _lookup(data[table], key, target)
+        after = _lookup(catalog(db, True)[table], key, target)
     if before == after:
         raise Problem(409, 'NO_CHANGE')
     changed = db.execute('UPDATE ipam.access_state SET revision=revision+1 WHERE revision=%s RETURNING revision',

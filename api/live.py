@@ -332,7 +332,7 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None):
     def edit_directory(request: Request):
         with authorized(request, 'manage_access', mutate=True) as (db, actor):
             payload = body(request, policy=True)
-            data = access.update(db, actor, payload, request.state.request_id)
+            data = access.update(db, actor, payload, request.state.request_id, setup=accounts is not None)
             if accounts:
                 from auth.accounts import invalidate
                 invalidate(db, payload, request.state.request_id, actor)

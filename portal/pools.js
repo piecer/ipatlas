@@ -273,8 +273,14 @@ export function mountPools(ctx) {
     const highlight = renderTree(el('tree'), data, item => select(item));
     const leaves = data.pools.flatMap(r => r.leaves);
     const first = leaves.find(l => l.state === 'FREE') || leaves[0];
-    if (first) highlight(first.cidr);
-    select(first, null, false);
+    if (canRequest && ctx.registration) {
+      highlight(null);
+      select(null, ctx.registration, false);
+      el('info').textContent = `등록 링크에서 가져온 초안입니다. ${vrf} · ${ctx.registration} 범위를 확인하세요.`;
+    } else {
+      if (first) highlight(first.cidr);
+      select(first, null, false);
+    }
     el('add').hidden = !canRequest || data.pools.reduce((sum, r) => sum + size(r.cidr), 0) === size(data.scope);
     el('add').onclick = () => { highlight(null); select(null); };
     calculator(ctx, data, (source, target) => { highlight(source.cidr); select(source, target); }, canRequest);

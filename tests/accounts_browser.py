@@ -146,6 +146,8 @@ def exercise(base, password, *, screenshots=None, tls=False):
             expect(admin.locator('#acl-login-overview [data-state="ALL"] strong')).to_have_text('0')
             admin.locator('#acl-users').click()
             expect(admin.locator('.acl-detail')).to_contain_text('등록된 사용자가 없습니다')
+            from tests.setup_browser import exercise as setup
+            setup(admin, browser, base, errors, first_login, screenshots)
             # Keep the real HTTPS identity; fail only the initial grants request.
             tab = admin.context.new_page()
             tab.on('pageerror', lambda exc: errors.append(type(exc).__name__))
@@ -328,7 +330,7 @@ def main(screenshots=None):
         accounts.bootstrap(db, secret)
         db.commit()
         with server(tls=tls) as base:
-            exercise(base, secret, tls=True)
+            exercise(base, secret, screenshots=screenshots, tls=True)
     print('PASS: login status, filters, scoped viewer, session revocation, disable, IP approval and HTTPS logout')
 
 
