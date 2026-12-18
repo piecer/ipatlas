@@ -13,14 +13,18 @@ from tempfile import TemporaryDirectory
 from tests.test_accounts import DOCKER, private_db
 
 
-def invoke(*args, status=0, env=None):
+def operator_env(env=None):
     from ops.recovery import _private_container
     # Test commands must not target an arbitrary account DB from inherited libpq settings.
-    settings = os.environ if env is None else env
+    settings = dict(os.environ if env is None else env)
     _private_container({**settings, 'IPAM_DISPOSABLE': 'yes'})
     if any(k.startswith('PG') and k not in {'PGHOST', 'PGPORT', 'PGDATABASE', 'PGUSER'} for k in settings):
         raise RuntimeError('unexpected libpq override in test cluster')
-    proc = subprocess.run([sys.executable, '-B', '-m', 'ops.observations', *args], env=env,
+    return settings
+
+
+def invoke(*args, status=0, env=None):
+    proc = subprocess.run([sys.executable, '-B', '-m', 'ops.observations', *args], env=operator_env(env),
                           capture_output=True, text=True, timeout=30, check=False)
     if proc.returncode != status:
         raise AssertionError((proc.returncode, status, proc.stderr[:200]))

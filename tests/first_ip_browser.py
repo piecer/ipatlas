@@ -1,9 +1,11 @@
 """Continue the HTTPS account drill with explicit, operator-supplied test observations."""
 import json
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from tests.test_observation_ops import event, intake, interval, invoke, registration
+from tests.test_rollup_schedule import publication, scheduler
 
 
 def exercise(manager, approver, base, screenshots):
@@ -145,3 +147,28 @@ def exercise(manager, approver, base, screenshots):
         if screenshots:
             manager.screenshot(path=str(Path(screenshots) / 'first-allocation.png'), full_page=True)
         print('PASS first IP: no scope → observed/quiet → outage refused → recovery → approved → published dashboard')
+
+        # New evidence does not produce an approval/outbox row. A later scheduled tick must still pick it up.
+        with scheduler() as worker:
+            start = publication(worker)
+            assert start['generation'] == final['generation'] + 1
+            apply('events', event(clock(), 'fixture-32-8', ip))
+            committed = clock()
+            assert not db.execute('SELECT FROM ipam.outbox WHERE published_at IS NULL').fetchall()
+            for _ in range(5):
+                tick = publication(worker)
+                if datetime.fromisoformat(tick['as_of']) >= committed:
+                    break
+            else:
+                raise AssertionError('scheduled generation did not reach the committed event')
+        latest = invoke('status')
+        assert not latest['scheduler_locked'] and latest['generation'] >= tick['generation'] > start['generation']
+        with manager.expect_response('**/api/v2/dashboard?*') as refreshed:
+            manager.reload()
+        data = refreshed.value.json()
+        assert refreshed.value.ok and data['generation'] == latest['generation'] and data['total'] == 256
+        assert [(r['activity'], r['count']) for r in data['blocks'] if r['allocation'] == 'ASSIGNED'] == [('SEEN', 1)]
+        expect(manager.locator('#as-of')).to_contain_text(f"세대 {latest['generation']}")
+        expect(manager.locator('[data-signal=assignedQuiet] strong')).to_have_text('0')
+        expect(manager.locator('[data-host="8"]')).to_have_attribute('data-state', 'assignedSeen')
+        print('PASS scheduled dashboard: new observation → automatic generation → assigned and seen')

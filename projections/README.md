@@ -1,6 +1,6 @@
 # 블록·부서 집계 작업자
 
-관측 감사 원장(017)을 설치한 전용 DB는 아래 단독 CLI 대신 [티켓을 남기는 발행 명령](../docs/Observation-Intake.md) `python -m ops.observations publish --ticket NOC-38`을 사용한다. 대량 집계는 여기에 `--bulk`를 추가한다.
+관측 감사 원장(017)을 설치한 전용 DB는 아래 단독 CLI 대신 [티켓을 남기는 발행 명령](../docs/Observation-Intake.md)을 사용한다. `python -m ops.observations publish --ticket NOC-38`은 한 번 발행하고, `python -m ops.observations schedule --ticket NOC-AUTO --interval-seconds 60`은 포그라운드에서 발행 후 60초씩 기다린다. 둘 다 `--bulk`를 지원한다. 별도 터미널에서 `python -m ops.observations status`로 확인한다.
 
 PostgreSQL에 `db/005_read.sql`까지 적용하고 psycopg 3 및 libpq 접속 환경변수를 준비한다. 합성 시험 DB에서 다음을 실행한다. `006`은 최초 한 번만 적용한다.
 
@@ -10,7 +10,7 @@ python -m projections.worker
 IPAM_DISPOSABLE=yes python -m unittest -v tests.test_projections
 ```
 
-- CLI는 DB 시각을 기준으로 한 세대를 커밋한 뒤 `generation`, `as_of`를 출력하고 종료한다. 만료 반영을 위해 미발행 이벤트가 없어도 주기적으로 실행한다. 스케줄러는 포함하지 않는다.
+- 합성 시험용 `projections.worker` CLI는 DB 시각을 기준으로 한 세대를 커밋한 뒤 `generation`, `as_of`를 출력하고 종료한다. 만료 반영을 위해 미발행 이벤트가 없어도 주기적으로 실행한다. 이 단독 CLI에는 스케줄러가 없다.
 - Python에서는 전용 psycopg 연결과 시간대가 있는 `datetime`으로 `projections.worker.refresh(db, as_of)`를 호출한다. 반환값은 세대 번호다. 호출자가 트랜잭션을 커밋하거나 롤백한다. DB 함수는 호출자 권한으로 실행하며 기본 공개 실행 권한은 없다.
 - 모든 VRF에서 원장에 존재하는 `/24`마다 `ipam.inventory_at`을 같은 SQL 스냅샷으로 읽는다. 이력이 불완전한 행만 제외한다. 관리·사용·화면 담당 부서의 미지정 값은 `NULL`로 유지한다. 예약과 관측 만료, 대역 이동, 소급 정정도 다음 실행에서 다시 계산한다. 같은 시각에 재실행해도 새 세대로 교체하며 기존 합계에 더하지 않는다.
 - 읽을 때는 한 SQL 문 또는 한 REPEATABLE READ 트랜잭션에서 헤드와 동일한 `generation`만 조회한다. 최초 발행 전에는 헤드가 없고, 대상이 없는 세대는 헤드만 있을 수 있다. 허용된 VRF·블록·부서를 필터링한 뒤 `sum(count)`를 사용한다. `/24`보다 좁은 권한은 같은 세대의 `members` 비트맵에서 허용된 끝자리만 합산한다. 비트맵 자체와 건수 0인 그룹은 외부에 노출하지 않는다.

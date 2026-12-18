@@ -3,10 +3,12 @@ import argparse
 import json
 import os
 import re
+import signal
 import sys
 from hashlib import sha256
 from ipaddress import IPv4Network
 from pathlib import Path
+from time import monotonic, sleep
 
 import psycopg
 
@@ -16,6 +18,7 @@ from projections.worker import refresh
 
 MIGRATION = Path(__file__).resolve().parents[1] / 'db' / '017_observation_audit.sql'
 LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}')
+SCHEDULER_LOCK = (0x4950414D, 17)  # PostgreSQL two-int advisory key: IPAM, audited rollups
 
 
 class Refused(Exception):
@@ -61,11 +64,26 @@ def _register(db, args):
 
 
 def _publish(db, bulk):
+    db.execute('LOCK TABLE ipam.rollup_head IN SHARE ROW EXCLUSIVE MODE NOWAIT')
     (at,), = db.execute('SELECT statement_timestamp()').fetchall()
     generation = refresh(db, at, bulk=bulk)
     if db.execute('SELECT generation,as_of FROM ipam.rollup_head').fetchall() != [(generation, at)]:
         raise Refused('PUBLISH_FAILED')
     return {'generation': generation, 'as_of': at.isoformat()}
+
+
+def _status(db):
+    # One snapshot for the committed head and outbox. The lock is a live sample, not a health check.
+    generation, at, lag, pending, locked = db.execute('''
+        SELECT generation, as_of, floor(extract(epoch FROM statement_timestamp() - as_of))::bigint,
+               backlog.n, EXISTS (SELECT FROM pg_locks WHERE locktype='advisory' AND granted
+                   AND mode='ExclusiveLock' AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                   AND classid=%s AND objid=%s AND objsubid=2)
+        FROM (SELECT count(*) AS n FROM (SELECT 1 FROM ipam.outbox
+              WHERE published_at IS NULL ORDER BY audit_id LIMIT 1025) pending) backlog
+        LEFT JOIN ipam.rollup_head ON true''', SCHEDULER_LOCK).fetchone()
+    return {'generation': generation, 'as_of': at.isoformat() if at else None, 'lag_seconds': lag,
+            'pending': min(pending, 1024), 'pending_more': pending > 1024, 'scheduler_locked': locked}
 
 
 def _ingest(db, args):
@@ -90,18 +108,32 @@ def _ingest(db, args):
     return {'scope_id': args.scope, 'sha256': sha256(raw).hexdigest(), **counts}
 
 
-def _execute(db, args):
-    db.execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
+def _begin(db, operation):
+    if operation == 'status':
+        db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+        db.execute("SET LOCAL statement_timeout='10s'")
+    else:
+        db.execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
     db.execute("SET LOCAL lock_timeout='5s'")
     _check_profile(db)
+    if operation not in ('status', 'schedule'):
+        profile = db.execute('SELECT version,local_only FROM ipam.login_profile FOR SHARE').fetchall()
+        if profile != [(1, False)]:
+            raise Refused('PROFILE_REQUIRED')
     (installed,), = db.execute("SELECT to_regclass('ipam.observation_audit') IS NOT NULL").fetchall()
+    if operation == 'install' and installed:
+        raise Refused('ALREADY_INSTALLED')
+    if operation != 'install' and not installed:
+        raise Refused('INSTALL_REQUIRED')
+
+
+def _execute(db, args):
+    _begin(db, args.operation)
     if args.operation == 'install':
-        if installed:
-            raise Refused('ALREADY_INSTALLED')
         db.execute(MIGRATION.read_text(encoding='utf-8'))
         return {'installed': True}
-    if not installed:
-        raise Refused('INSTALL_REQUIRED')
+    if args.operation == 'status':
+        return _status(db)
     if not LABEL.fullmatch(args.ticket) or (args.operation != 'publish' and not LABEL.fullmatch(args.scope)):
         raise Refused('INVALID_INPUT')
     if args.operation == 'publish':
@@ -121,10 +153,54 @@ def _execute(db, args):
     return {'operation': args.operation, 'audit_id': receipt[0], **result}
 
 
+def _schedule(args):
+    """One dedicated session owns the lock; each publication owns a fresh transaction."""
+    if not LABEL.fullmatch(args.ticket):
+        raise Refused('INVALID_INPUT')
+    publish = argparse.Namespace(operation='publish', ticket=args.ticket, bulk=args.bulk)
+    stopped = False
+
+    def stop(signum, frame):
+        nonlocal stopped
+        stopped = True
+
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        for sig in previous:
+            signal.signal(sig, stop)
+        with psycopg.connect(autocommit=True, connect_timeout=5, application_name='ipatlas-rollup-scheduler') as db:
+            db.execute("SET statement_timeout='5min'")
+            with db.transaction():
+                _begin(db, 'schedule')
+                if db.execute('SELECT pg_try_advisory_lock(%s,%s)', SCHEDULER_LOCK).fetchone() != (True,):
+                    raise Refused('SCHEDULER_ACTIVE')
+            busy = 0
+            while not stopped:
+                try:
+                    with db.transaction():
+                        result = _execute(db, publish)
+                except psycopg.errors.LockNotAvailable as exc:
+                    busy += 1
+                    if busy >= 3:
+                        raise Refused('PUBLISH_BUSY_LIMIT') from exc
+                    print('PUBLISH_BUSY', file=sys.stderr, flush=True)
+                else:
+                    busy = 0
+                    print(json.dumps(result, sort_keys=True), flush=True)
+                # Fixed delay: no backlog of timer ticks and no transaction held during the wait.
+                due = monotonic() + args.interval_seconds
+                while not stopped and (remaining := due - monotonic()) > 0:
+                    sleep(min(remaining, 0.2))
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest='operation', required=True)
     commands.add_parser('install', help='Install the operator receipt ledger once after account bootstrap')
+    commands.add_parser('status', help='Read the rollup head, scheduler lock and pending outbox count (up to 1024)')
     register = commands.add_parser('register', allow_abbrev=False, help='Register a fixed mandatory scope')
     register.add_argument('--vrf', required=True)
     register.add_argument('--cidr', required=True)
@@ -132,19 +208,27 @@ def main():
     register.add_argument('--evidence-type', choices=['FLOW_SRC', 'ARP', 'LEASE', 'SESSION'], required=True)
     register.add_argument('--freshness-seconds', type=int, required=True, help='Trailing delivery delay (0..300)')
     publish = commands.add_parser('publish', allow_abbrev=False, help='Publish one generation for all VRFs')
-    publish.add_argument('--bulk', action='store_true', help='Use dense inventory aggregation')
+    schedule = commands.add_parser('schedule', allow_abbrev=False, help='Publish periodically in the foreground')
+    schedule.add_argument('--interval-seconds', required=True, type=int, help='Delay after each pass (1..86400)')
     events = commands.add_parser('events', allow_abbrev=False, help='Import verified positive observations (JSONL)')
     coverage = commands.add_parser('coverage', allow_abbrev=False, help='Import scoped collection intervals (JSONL)')
-    for command in (register, publish, events, coverage):
+    for command in (register, publish, schedule, events, coverage):
         command.add_argument('--ticket', required=True)
-        if command is not publish:
+        if command in (publish, schedule):
+            command.add_argument('--bulk', action='store_true', help='Use dense inventory aggregation')
+        else:
             command.add_argument('--scope', required=True)
         if command in (events, coverage):
             command.add_argument('path', type=Path)
     args = parser.parse_args()
+    if args.operation == 'schedule' and not 1 <= args.interval_seconds <= 86400:
+        schedule.error('--interval-seconds must be in 1..86400')
     try:
         if os.getenv('IPAM_DISPOSABLE') == 'yes':
             raise Refused('PROFILE_REQUIRED')
+        if args.operation == 'schedule':
+            _schedule(args)
+            return 0
         with psycopg.connect() as db:
             result = _execute(db, args)
     except Refused as exc:
