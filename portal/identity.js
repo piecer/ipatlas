@@ -6,6 +6,7 @@ export async function identify(clear) {
   const lifetime = new AbortController();
   const bus = typeof BroadcastChannel === 'function' ? new BroadcastChannel('ipatlas-session') : null;
   const me = {};
+  const account = {me, request, end, writes: false, ending: false};
   const headers = () => {
     if (retired || !me.csrf_token) throw new Error('세션 종료');
     return {'X-CSRF-Token': me.csrf_token};
@@ -15,7 +16,8 @@ export async function identify(clear) {
     retired = true;
     clearTimeout(timer);
     lifetime.abort();
-    if (notify) bus?.postMessage('recheck');
+    // A concurrent read or activity update can observe expiry before logout returns.
+    if (notify || account.ending) bus?.postMessage('recheck');
     bus?.close();
     clear();
     document.body.replaceChildren();
@@ -79,10 +81,9 @@ export async function identify(clear) {
   window.addEventListener('pagehide', () => { document.body.hidden = true; });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) recheck(); });
   // Logout and self-service must work even if the grants endpoint is unavailable.
-  const options = {me, request, end, writes: false};
-  const manage = mountAccount(document.getElementById('account-menu'), options);
+  const manage = mountAccount(document.getElementById('account-menu'), account);
   return {subject: me.subject, headers, refused, setWritable(writes) {
-    options.writes = writes === true;
-    return options.writes ? manage : null;
+    account.writes = writes === true;
+    return account.writes ? manage : null;
   }};
 }

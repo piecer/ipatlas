@@ -92,10 +92,13 @@ export function mountAccount(container, options) {
     controls.querySelector('form')?.reset();
     if (owner === logout) feedback.textContent = '로그아웃 중입니다…';
     else notice('처리 중입니다…');
+    // Logout, password change and revoking this session finish by retiring the document.
+    options.ending = !complete;
     try {
       const result = await request(path, data);
       if (result?.ok !== true) throw Error();
     } catch (error) {
+      options.ending = false;
       busy = controls.disabled = logout.disabled = false;
       if (current(owner)) notice(problem(error), true);
       else if (owner === logout && mounted()) feedback.textContent = problem(error);

@@ -110,8 +110,32 @@ def concurrent_tabs(pw, browser, base, password):
         with second.expect_response('**/auth/login') as login:
             sign_in(second, 'access', password)
         assert login.value.status == 200, login.value.status
-        second.locator('#account-logout').click()
+        expect(second.locator('#acl-users')).to_be_visible()
+        first.reload()
+        expect(first.locator('#acl-users')).to_be_visible()
+        # The pointerdown touch can finish after logout commits but before its
+        # response is consumed. Keep both responses real; only order delivery.
+        touches = []
+        second.route('**/auth/touch', lambda route: touches.append(route), times=1)
+        second.evaluate('''() => {
+            const consume = Response.prototype.json;
+            Response.prototype.json = async function() {
+                const data = await consume.call(this);
+                if (!this.url.endsWith('/auth/logout')) return data;
+                Response.prototype.json = consume;
+                // This document must retire on the concurrent 401 alone.
+                return new Promise(() => {});
+            };
+        }''')
+        with second.expect_response('**/auth/logout') as signed_out:
+            second.locator('#account-logout').click()
+        assert signed_out.value.status == 200
+        with second.expect_response('**/auth/touch') as activity:
+            touch, = touches
+            touch.continue_()
+        assert activity.value.status == 401
         expect(second.locator('#login-submit')).to_be_enabled()
+        expect(first.locator('#login-submit')).to_be_enabled()
 
 
 def exercise(base, password, *, screenshots=None, tls=False):
