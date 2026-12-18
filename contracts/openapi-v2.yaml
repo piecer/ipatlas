@@ -876,6 +876,10 @@ components:
           schema: {$ref: '#/components/schemas/AccessState'}
     Change:
       description: 변경안과 영향 주소 수. 미리보기는 change_id가 없고 적용 전에는 audit_id가 없다.
+      headers:
+        X-Approval-Remaining-Ms:
+          description: PENDING 응답에만 포함한다. 원본 as_of는 신청 시각이고 이 값은 DB 확인 시점에 남은 승인 시간을 밀리초 단위로 내림한 값이다. 0이면 승인 시도를 중지한다. 재조회나 재전송은 기한을 연장하지 않는다.
+          schema: {type: integer, minimum: 0, maximum: 900000}
       content:
         application/json:
           schema: {$ref: '#/components/schemas/Change'}

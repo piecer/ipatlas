@@ -5,7 +5,7 @@ import {mountPlanning} from './planning.js';
 import {mountDashboard} from './dashboard.js';
 import {showPublication} from './inspection.js';
 import {renderFollowup} from './followup.js';
-import {aggregate} from './metrics.js';
+import {aggregate, utc} from './metrics.js';
 
 const $ = id => document.getElementById(id);
 const allocation = {ASSIGNED: '할당', RESERVED: '예약', BLOCKED: '할당 제외', FREE: '미할당'};
@@ -36,6 +36,7 @@ const labels = {
   ALREADY_EXISTS: '동일한 ID 또는 권한이 이미 등록되어 있습니다.',
   NO_CHANGE: '기존 설정과 같습니다. 변경할 항목을 확인하세요.',
   REQUESTER_REVOKED: '신청자의 현재 권한으로는 적용할 수 없습니다. 새로 신청하세요.',
+  APPROVAL_EXPIRED: '승인 기한이 지났습니다. 적용하려면 새로 신청하세요.',
   RELEASE_GRACE: '반납 유예 중입니다. 주소 상세의 재검증 가능 시각을 확인하세요.',
   HOLD_MISMATCH: '원래 반납 기록과 현재 상태가 다릅니다. 주소와 위임 이력을 확인하세요.',
   ORIGINAL_EXPIRED: '기존 할당·예약 기간이 끝나 복원할 수 없습니다.',
@@ -329,6 +330,8 @@ async function api(channel, path, params, done, onError, payload, key) {
       options.body = JSON.stringify(payload);
     }
     const url = '/api/v2/' + path + (params ? '?' + new URLSearchParams(params) : '');
+    const timing = channel === 'change' || channel === 'publish' ?
+      {startedAt: performance.now(), wallStart: Date.now()} : null;
     const response = await fetch(url, options);
     const receivedAt = performance.now();
     const body = await response.json();
@@ -358,6 +361,7 @@ async function api(channel, path, params, done, onError, payload, key) {
     }
     requireData(validTime(body.as_of));
     if (path === 'rollups' || path === 'dashboard') done(body, receivedAt);
+    else if (timing) done(body, {...timing, remaining: response.headers.get('X-Approval-Remaining-Ms')});
     else done(body);
   } catch {
     if (channels.get(channel) === owner) onError(error, code);
@@ -1044,9 +1048,71 @@ const transitionNotes = {
 const statuses = {PREVIEW: '미리보기', PENDING: '승인 대기', APPLIED: '적용 완료'};
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 let selected, preview, review, lastId = '', publishing = false;
+let approvalClock;
+
+function stopApprovalClock() {
+  approvalClock?.stop();
+  approvalClock = null;
+  $('approve').hidden = true;
+}
+
+function trackApproval(result, timing, title, impact) {
+  const panel = node('div'), counter = node('strong'), notice = node('span');
+  panel.id = 'approval-time';
+  counter.setAttribute('role', 'timer');
+  notice.setAttribute('role', 'status');
+  panel.append(counter, notice);
+  title.after(panel);
+  const own = result.requester === session.subject;
+  const duration = Date.parse(result.expires_at) - Date.parse(result.as_of);
+  const raw = timing.remaining;
+  let timer, left;
+  let lastNow = timing.startedAt, lastWall = timing.wallStart;
+  function stop() {
+    clearTimeout(timer);
+    document.removeEventListener('visibilitychange', update);
+  }
+  function block(status, text) {
+    stopApprovalClock();
+    title.textContent = `${status} · ${impact}`;
+    panel.dataset.state = 'blocked';
+    counter.remove();
+    notice.textContent = text;
+  }
+  // Count each interval once, starting with the round trip. Reset both
+  // checkpoints even on rollback so it cannot mask a later suspension.
+  function update() {
+    clearTimeout(timer);
+    const now = performance.now(), wall = Date.now();
+    left -= Math.max(0, now - lastNow, wall - lastWall);
+    lastNow = now;
+    lastWall = wall;
+    if (left <= 0) {
+      block('기한 재확인', '표시 시간이 끝났습니다. 요청 ID로 처리 상태를 다시 조회하세요.');
+      return false;
+    }
+    const seconds = Math.ceil(left / 1000);
+    const digits = n => String(n).padStart(2, '0');
+    counter.textContent = `승인 기한까지 남은 시간 약 ${digits(Math.floor(seconds / 60))}:${digits(seconds % 60)}`;
+    panel.dataset.state = seconds <= 60 ? 'soon' : 'open';
+    timer = setTimeout(update, Math.ceil(left - (seconds - 1) * 1000));
+    return true;
+  }
+  if (!utc(result.as_of) || !utc(result.expires_at) || duration < 0 || duration > 900000 ||
+      !/^(0|[1-9]\d{0,5})$/.test(raw) || Number(raw) > duration) {
+    return block('기한 미확인', '승인 기한을 확인할 수 없습니다. 요청 ID로 다시 조회하세요.');
+  }
+  if (raw === '0') return block('기한 만료', '승인 기한 만료 · 적용하려면 새로 신청하세요.');
+  if (own) notice.textContent = '본인 승인 불가 · 요청 ID를 복사해 다른 승인자에게 전달하세요.';
+  left = Number(raw);
+  approvalClock = {stop, update};
+  document.addEventListener('visibilitychange', update);
+  if (update() && !own && session.write_enabled && allowed('approve') && review === result) $('approve').hidden = false;
+}
 
 function clearDiff() {
   cancel('change');
+  stopApprovalClock();
   preview = review = null;
   $('diff').replaceChildren();
   $('change-error').textContent = '';
@@ -1129,14 +1195,17 @@ function reviewPool(id) {
   $('lookup-form').requestSubmit();
 }
 
-function showChange(result) {
+function showChange(result, timing) {
+  stopApprovalClock();
   const p = result.payload;
   requireData(Object.hasOwn(actions, p.action) && Object.hasOwn(statuses, result.status) &&
     integer(result.affected_count) && typeof result.diff_hash === 'string' && result.diff_hash.length &&
     (result.status === 'PREVIEW' || uuid.test(result.change_id)));
   const pool = p.action.startsWith('POOL_');
-  const parts = [node('h3', `${statuses[result.status]} · ${pool ? '대역 크기' : '영향'} ${result.affected_count}개`),
-    node('p', `${stamp(result.as_of)} 기준`), facts([
+  const impact = `${pool ? '대역 크기' : '영향'} ${result.affected_count}개`;
+  const title = node('h3', `${statuses[result.status]} · ${impact}`);
+  const times = {PREVIEW: '미리보기', PENDING: '신청', APPLIED: '적용'};
+  const parts = [title, node('p', `${times[result.status]} 시각 · ${stamp(result.as_of)}`), facts([
       ['작업', actions[p.action]], ['대상', `${p.vrf} · ${p.cidr || p.ip}`],
       ...(pool ? [['이름', p.name ?? '—'], ['기존 부서', p.from_department ?? '—'], ['이동 위치', p.destination ?? '—']]
         : [['용도', p.purpose ?? '—'], ['주소 버전', p.address_version ?? '—']]),
@@ -1144,7 +1213,7 @@ function showChange(result) {
       ['시작', p.valid_from ? stamp(p.valid_from) : '승인 시'], ['종료', p.valid_to ? stamp(p.valid_to) : '—'],
       ['정책 버전', p.policy_version],
       ['사유', p.reason], ['티켓', p.ticket],
-      ['요청자', result.requester], ['승인 만료', result.expires_at ? stamp(result.expires_at) : '—'],
+      ['요청자', result.requester], ['승인 만료', utc(result.expires_at) ? stamp(result.expires_at) : '—'],
       ['차이 해시', result.diff_hash],
     ])];
   if (pool) parts.push(node('p', '대역 단위 변경입니다. 기존 원장은 보호되며 개인별 접근 권한과 개별 IP 할당은 별도입니다.', 'notice'));
@@ -1160,12 +1229,8 @@ function showChange(result) {
   if (p.action === 'DELEGATE') parts.push(node('p', '더 긴 대역과 개별 지정은 유지합니다. 영향 수는 조회 필터와 무관합니다.'));
   if (result.status === 'APPLIED') parts.push(node('p', `감사 번호 ${result.audit_id}`));
   else if (!session.write_enabled) parts.push(node('p', '읽기 전용입니다. 요청과 승인은 비활성 상태입니다.'));
-  else if (result.status === 'PENDING') {
-    if (result.requester === session.subject) parts.push(node('p', '본인 승인 불가 · 요청 ID를 복사해 다른 승인자에게 전달하세요.'));
-    else if (Date.parse(result.expires_at) <= Date.parse(result.as_of)) parts.push(node('p', '승인 기한이 지났습니다.'));
-    else if (allowed('approve') && review === result && validTime(result.expires_at)) $('approve').hidden = false;
-  }
   $('diff').replaceChildren(...parts);
+  if (result.status === 'PENDING') trackApproval(result, timing, title, impact);
   $('diff').focus();
 }
 
@@ -1226,16 +1291,21 @@ $('lookup-form').onsubmit = event => {
   const id = $('change-id').value.trim();
   if (!uuid.test(id)) return changeError('요청 ID 형식을 확인하세요.');
   $('diff').textContent = '요청을 확인하고 있습니다.';
-  api('change', 'changes/' + id, null, result => {
+  api('change', 'changes/' + id, null, (result, timing) => {
     requireData(result.change_id === id && result.status !== 'PREVIEW');
     review = result;
-    showChange(result);
+    showChange(result, timing);
   }, changeError);
 };
 
 async function publish(approve) {
   if (publishing || !session.write_enabled) return;
   if (approve ? !review || !allowed('approve') || $('approve').hidden : !preview || !allowed('request')) return;
+  if (approve) {
+    if (!approvalClock?.update()) return;
+    stopApprovalClock();
+    $('approval-time').remove();
+  }
   const path = approve ? `changes/${review.change_id}/approve` : 'changes';
   const body = approve ? {diff_hash: review.diff_hash} : preview.payload;
   publishing = true;
@@ -1244,14 +1314,19 @@ async function publish(approve) {
   $('change-error').textContent = '처리 중입니다. 창을 닫지 마세요.';
   let applied = false;
   try {
-    await api('publish', path, null, result => {
+    await api('publish', path, null, (result, timing) => {
       requireData(approve ? result.status === 'APPLIED' && result.change_id === review.change_id : result.status !== 'PREVIEW');
-      showChange(result);
+      showChange(result, timing);
       applied = result.status === 'APPLIED' || state.view === 'pools';
       $('change-error').textContent = '';
       $('draft').hidden = true;
       preview = review = null;
     }, (error, code) => {
+      if (approve && code === 'APPROVAL_EXPIRED') {
+        showChange(review, {remaining: '0'});
+        $('change-error').textContent = error;
+        return;
+      }
       if (code === 'POLICY_STALE') {
         clearDiff();
         $('editor').disabled = false;

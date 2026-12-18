@@ -6,7 +6,7 @@ import logging
 import os
 import re
 from contextlib import asynccontextmanager, contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event, Thread
 from uuid import uuid4
@@ -436,17 +436,28 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None):
         with authorized(request, 'request') as (db, actor):
             return JSONResponse(workflow.preview(db, actor, change_payload(request)))
 
+    def change_receipt(db, result, status=200):
+        # Keep the original receipt stable on retry. Its as_of is the time of
+        # submission, not the current DB clock used to enforce approval expiry.
+        response = JSONResponse(result, status)
+        if result['status'] == 'PENDING':
+            (checked_at,) = db.execute('SELECT clock_timestamp()').fetchone()
+            expires = datetime.fromisoformat(result['expires_at'])
+            remaining = (expires - checked_at) // timedelta(milliseconds=1)
+            response.headers['X-Approval-Remaining-Ms'] = str(max(0, min(remaining, 900000)))
+        return response
+
     @app.post('/api/v2/changes')
     def submit(request: Request):
         with authorized(request, 'request', mutate=True) as (db, actor):
-            return JSONResponse(workflow.submit(db, actor, change_payload(request), request_key(request)), 202)
+            return change_receipt(db, workflow.submit(db, actor, change_payload(request), request_key(request)), 202)
 
     @app.get('/api/v2/changes/{change_id}')
     def review(request: Request, change_id: str):
         with authorized(request) as (db, actor):
             if not UUID_PATTERN.fullmatch(change_id):
                 raise Problem()
-            return JSONResponse(workflow.get_change(db, actor, change_id))
+            return change_receipt(db, workflow.get_change(db, actor, change_id))
 
     @app.post('/api/v2/changes/{change_id}/approve')
     def approve(request: Request, change_id: str):

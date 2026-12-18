@@ -114,21 +114,48 @@ def exercise(manager, approver, base, screenshots):
         expect(manager.locator('#request')).to_be_disabled()
         select(ip)
         expect(manager.locator('#request')).to_be_enabled()
-        manager.locator('#request').click()
-        expect(manager.locator('#target-department')).to_have_value('HQ-ENG')
-        assert manager.locator('#target-department').evaluate('e=>e.readOnly')
-        for field, value in [('purpose', '본사 업무'), ('ticket', 'NOC-37'), ('reason', '사내 서비스')]:
-            manager.locator('#' + field).fill(value)
-        manager.locator('#preview').click()
-        expect(manager.locator('#diff')).to_contain_text(ip)
-        manager.locator('#submit-change').click()
-        expect(manager.locator('#diff')).to_contain_text('본인 승인 불가')
-        key = manager.locator('#receipt').inner_text()
-        manager.locator('#close').click()
+
+        def submit():
+            manager.locator('#request').click()
+            expect(manager.locator('#target-department')).to_have_value('HQ-ENG')
+            assert manager.locator('#target-department').evaluate('e=>e.readOnly')
+            for field, value in [('purpose', '본사 업무'), ('ticket', 'NOC-37'), ('reason', '사내 서비스')]:
+                manager.locator('#' + field).fill(value)
+            manager.locator('#preview').click()
+            expect(manager.locator('#diff')).to_contain_text(ip)
+            manager.locator('#submit-change').click()
+            expect(manager.locator('#diff')).to_contain_text('본인 승인 불가')
+            expect(manager.locator('#approval-time')).to_contain_text('남은 시간')
+            expect(manager.locator('#approve')).to_be_hidden()
+            ident = manager.locator('#receipt').inner_text()
+            manager.locator('#close').click()
+            return ident
+
+        key = submit()
+        # Expire only the first pending request in this disposable DB. The
+        # receipt is still retrievable; neither role should be offered approval.
+        db.execute('''UPDATE ipam.change_request SET requested_at=now()-interval '15 minutes', expires_at=now()
+                      WHERE change_id=%s AND audit_id IS NULL''', (key,))
+        for page in (manager, approver):
+            page.locator('#review').click()
+            page.locator('#change-id').fill(key)
+            with page.expect_response(f'**/changes/{key}') as reply:
+                page.locator('#lookup').click()
+            assert reply.value.ok and reply.value.headers['x-approval-remaining-ms'] == '0'
+            assert reply.value.json()['status'] == 'PENDING'
+            expect(page.locator('#receipt')).to_have_text(key)
+            expect(page.locator('#approval-time')).to_contain_text('승인 기한 만료')
+            expect(page.locator('#approve')).to_be_hidden()
+            page.locator('#close').click()
+        assert db.execute('SELECT audit_id FROM ipam.change_request WHERE change_id=%s', (key,)).fetchone() == (None,)
+        print('PASS HTTPS approval deadline: requester and reviewer see expired receipt without approval')
+        previous, key = key, submit()
+        assert previous != key
         approver.locator('#review').click()
         approver.locator('#change-id').fill(key)
         approver.locator('#lookup').click()
         expect(approver.locator('#diff')).to_contain_text(ip)
+        expect(approver.locator('#approval-time')).to_contain_text('남은 시간')
         apply('coverage', interval(clock(), scope, 'OUTAGE'))
         with approver.expect_response(f'**/changes/{key}/approve') as refused:
             approver.locator('#approve').click()
@@ -158,6 +185,7 @@ def exercise(manager, approver, base, screenshots):
             approver.locator('#approve').click()
         assert applied.value.ok and applied.value.json()['status'] == 'APPLIED'
         expect(approver.locator('#diff')).to_contain_text('적용 완료')
+        expect(approver.locator('#approval-time')).to_have_count(0)
         approver.locator('#close').click()
         row = point(ip)
         assert row['allocation'] == 'ASSIGNED' and row['using_department_code'] == 'HQ-ENG'
