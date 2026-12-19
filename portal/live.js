@@ -3,13 +3,11 @@ import {mountAccess} from './access.js';
 import {mountOperations} from './operations.js';
 import {mountPlanning} from './planning.js';
 import {mountDashboard} from './dashboard.js';
-import {reviewBlock, showPublication} from './inspection.js';
+import {activity, allocation, coverageCheck, reviewBlock, showPublication} from './inspection.js';
 import {renderFollowup} from './followup.js';
 import {aggregate, utc} from './metrics.js';
 
 const $ = id => document.getElementById(id);
-const allocation = {ASSIGNED: '할당', RESERVED: '예약', BLOCKED: '할당 제외', FREE: '미할당'};
-const activity = {SEEN: '관측', QUIET: '미관측', UNKNOWN: '판정 불가'};
 const reasons = {
   UNALLOCATED_SEEN: '미할당 관측 · 발생 당시 할당 이력과 출처를 확인하세요.',
   ASSIGNED_QUIET: '할당 후 최근 30일 미관측 · 예외와 실제 사용 여부를 확인하세요. 자동 회수 대상이 아닙니다.',
@@ -458,23 +456,11 @@ function showRelease(target, info) {
   target.replaceChildren(node('strong', info.title), node('p', info.note));
 }
 
-const coverageChecks = new Map([
-  ['NO_SCOPE', '필수 관측 범위 등록 여부를 확인하세요.'],
-  ['COVERAGE_GAP', '최근 30일의 수집 보고에서 누락 구간을 확인하세요.'],
-  ['STALE', '마지막 정상 구간의 종료 시각과 허용 지연을 확인하세요.'],
-  ['OUTAGE', '장애 구간이 모두 복구됐는지 확인하세요.'],
-  ['DELAYED', '지연된 자료가 모두 도착했는지 확인하세요.'],
-  ['SAMPLED', '표본 수집 구간에 전체 기록이 있는지 확인하세요.'],
-  ['INVALID', '수집 오류와 격리 내역을 확인하세요.'],
-]);
-
 function coverageFacts(row) {
   if (row.covered) return [['수집 범위', '충족']];
-  const code = row.coverage_reason;
-  if (!accountMode || !row.mapAt) return [['수집 범위', '불완전' + (code ? ' · ' + code : '')]];
-  const check = coverageChecks.get(code);
-  return [['수집 범위', check ? `불완전 · ${code}` : '불완전'],
-    ['수집 점검', check || '운영자에게 VRF와 IP, 조회 기준 시각을 알려 주세요.']];
+  if (!accountMode || !row.mapAt) return [['수집 범위', '불완전' + (row.coverage_reason ? ' · ' + row.coverage_reason : '')]];
+  const {code, advice} = coverageCheck(row.coverage_reason);
+  return [['수집 범위', code ? `불완전 · ${code}` : '불완전'], ['수집 점검', advice]];
 }
 
 function evidence(row, hold = '', release = null) {

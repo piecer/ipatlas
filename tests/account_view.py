@@ -660,6 +660,139 @@ class AccountView(unittest.TestCase):
             self.assertEqual(parse_qs(url.query), {'vrf': ['core'], 'cidr': ['10.10.10.0/24'],
                                                    'limit': ['500'], 'review': ['true']})
 
+    def open_department_review(self, *, requester=False):
+        from tests.portal_browser import SUBNET
+
+        p, items = self.open_coverage_dashboard(requester=requester)
+        blocks = {'vrf': 'core', 'as_of': '2026-12-17T15:59:00Z', 'generation': 7, 'lag_seconds': 60,
+                  'group_by': 'block', 'total': 4, 'groups': [
+                      {'key': SUBNET, 'allocation': 'FREE', 'activity': state, 'count': 2}
+                      for state in ('QUIET', 'SEEN')]}
+        p.route('**/api/v2/rollups?*', lambda r: r.fulfill(json=blocks))
+        reads = []
+
+        def read(route):
+            query = parse_qs(urlsplit(route.request.url).query)
+            reads.append(query)
+            rows = [row for row in items if all(row[k] == query[k][0]
+                    for k in ('department_code', 'allocation', 'activity') if k in query)]
+            if query['cidr'] != [SUBNET]:
+                rows = [row for row in rows if query['cidr'] == [row['ip'] + '/32']]
+            data = {'as_of': NOW, 'vrf': 'core', 'items': rows, 'next_cursor': None}
+            if 'review' in query:
+                data['restrictions'] = [{'ip': r['ip'], 'protected': True, 'scheduled': False} for r in rows]
+            route.fulfill(json=data)
+
+        p.route('**/api/v2/addresses?*', read)
+        p.locator('[data-team="IDC"]').click()
+        expect(p.locator('#plan-addresses button')).to_have_text(['10.10.10.6'])
+        return p, items, reads
+
+    def test_department_coverage_includes_seen_without_a_published_unknown_bucket(self):
+        p, items, reads = self.open_department_review()
+        reason, table = p.locator('#plan-reason'), p.locator('#plan-addresses')
+        self.assertEqual(reason.locator('option[value=coverage]').count(), 1)
+        expect(reason.locator('[value=freeUnknown]')).to_have_count(0)
+        items[0].update(coverage_reason='SAMPLED', allocation='RESERVED', purpose='담당자 확인 필요')
+        reason.select_option('coverage')
+        expect(table.locator('button')).to_have_text(['10.10.10.4', '10.10.10.112'])
+        self.assertEqual(reads[-1], {'vrf': ['core'], 'cidr': ['10.10.10.0/24'], 'department_code': ['IDC']})
+        expect(p.locator('#plan-block option:checked')).to_contain_text('전체 4개')
+        expect(p.locator('#plan-live-time')).to_contain_text('부서 주소 4개 · 수집 불완전 2개 · 그중 관측 1개')
+        expect(p.locator('#plan-live-time')).not_to_contain_text('다릅니다')
+        for row, texts in zip(table.locator('tbody tr').all(), [
+                ('미할당 · 관측', 'OUTAGE', '장애 구간', '보호 정보 미확인'),
+                ('예약 · 판정 불가', 'SAMPLED', '표본')], strict=True):
+            for text in texts:
+                self.assertIn(text, row.inner_text())
+        self.assertNotIn('DELAYED', table.inner_text())
+        for width in (1366, 721, 320):
+            p.set_viewport_size({'width': width, 'height': 760})
+            for selector in ('#plan-inspection', '#plan-addresses'):
+                self.assertTrue(p.locator(selector).evaluate('e => e.scrollWidth <= e.clientWidth'))
+            self.assertTrue(table.locator('button').evaluate_all('''buttons => buttons.every(b => {
+                const text = document.createRange();
+                text.selectNodeContents(b);
+                return text.getClientRects().length === 1 && b.scrollWidth <= b.clientWidth;
+            })'''), width)
+        table.locator('button').first.press('Enter')
+        expect(p.locator('#ip')).to_have_text('10.10.10.4')
+        expect(p.locator('#evidence')).to_contain_text('장애 구간')
+        expect(p.locator('#request')).to_be_hidden()
+
+    def test_department_coverage_reload_clears_stale_rows_and_keeps_the_selected_snapshot(self):
+        p, items, reads = self.open_department_review(requester=True)
+        dialog = p.locator('#plan-inspection')
+        refresh = dialog.get_by_role('button', name='원장만 새로고침')
+        table, status = p.locator('#plan-addresses'), p.locator('#plan-live-time')
+        p.locator('#plan-reason').select_option('coverage')
+        expect(table.locator('button')).to_have_count(2)
+        expect(table).to_contain_text('보호·의존성 차단')
+        expect(table).to_contain_text('운영자에게')
+        self.assertNotIn('SOURCE_DOWN', table.inner_text())
+        self.assertEqual(refresh.count(), 1)
+        self.assertEqual(reads[-1]['review'], ['true'])
+        old = table.locator('button').first.element_handle()
+        # A cursor means a partial response: this must not be interpreted as no gaps.
+        p.route('**/api/v2/addresses?*', lambda r: r.fulfill(json={
+            'as_of': NOW, 'vrf': 'core', 'items': [], 'restrictions': [], 'next_cursor': 'more'}), times=1)
+        refresh.press('Enter')
+        expect(status).to_contain_text('응답을 확인하지 못했습니다')
+        expect(table).to_be_empty()
+        expect(refresh).to_be_enabled()
+        old.evaluate('b => b.click()')
+        expect(dialog).to_be_visible()
+        items[:] = [row for row in items if row['covered']]
+        refresh.click()
+        expect(status).to_contain_text('부서 주소 2개 · 수집 불완전 0개')
+        expect(status).to_contain_text('집계 4개와 다릅니다')
+        expect(table).to_contain_text('수집이 불완전한 주소가 없습니다')
+        self.assertEqual(reads[-1], reads[-2])
+        expect(p.locator('#plan-snapshot')).to_contain_text('세대 7')
+        items.clear()
+        refresh.click()
+        expect(status).to_contain_text('부서 주소 0개')
+        self.assertNotIn('수집 불완전 0개', status.inner_text())
+        self.assertIn('수집 상태 확인 불가', status.inner_text())
+        expect(table).to_contain_text('현재 조건에 맞는 주소가 없습니다')
+        p.keyboard.press('Escape')
+        expect(dialog).to_have_count(0)
+        expect(p.locator('[data-team="IDC"]')).to_be_focused()
+
+    def test_department_coverage_late_response_cannot_repopulate_another_condition(self):
+        p, _, reads = self.open_department_review()
+        reason, refresh = p.locator('#plan-reason'), p.locator('#plan-reload')
+        table = p.locator('#plan-addresses')
+        reason.select_option('coverage')
+        expect(table.locator('button')).to_have_count(2)
+        p.evaluate('''() => {
+            const original = Response.prototype.json;
+            Response.prototype.json = async function() {
+                const data = await original.call(this);
+                if (!this.url.includes('/api/v2/addresses?')) return data;
+                Response.prototype.json = original;
+                return new Promise(resolve => { window.releaseCoverage = () => resolve(data); });
+            };
+        }''')
+        refresh.press('Enter')
+        p.wait_for_function('() => Boolean(window.releaseCoverage)')
+        expect(refresh).to_be_disabled()
+        expect(table).to_be_empty()
+        refresh.dispatch_event('click')
+        reason.select_option('freeSeen')
+        # The existing activity view preserves the fixture's reverse response order.
+        expect(table.locator('button')).to_have_text(['10.10.10.5', '10.10.10.4'])
+        p.evaluate('releaseCoverage()')
+        expect(table.locator('button')).to_have_text(['10.10.10.5', '10.10.10.4'])
+        expect(table.locator('.coverage-advice')).to_have_count(0)
+        expect(refresh).to_be_enabled()
+        retired = refresh.element_handle()
+        p.keyboard.press('Escape')
+        expect(p.locator('#plan-inspection')).to_have_count(0)
+        retired.evaluate('e => e.click()')
+        expect(p.locator('#dashboard')).to_be_visible()
+        self.assertEqual(len(reads), 4)
+
     def test_managed_request_hold(self):
         from tests.portal_browser import address, cell
 

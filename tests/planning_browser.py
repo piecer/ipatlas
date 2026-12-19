@@ -168,6 +168,15 @@ def check_inspect(page):
     expect(addresses.locator('button').first).to_be_visible()
     page.locator('#plan-block').select_option('10.10.10.0/24')
     expect(addresses.locator('tr').filter(has_text='10.10.10.7').first).to_contain_text('보호', timeout=4000)
+    with page.expect_response('**/addresses?*') as current:
+        page.locator('#plan-reason').select_option('coverage')
+    assert query(current.value) == {'vrf': 'core', 'cidr': '10.10.10.0/24', 'review': 'true'}
+    members = [r for r in current.value.json()['items'] if r['managing_department_code'] == 'IDC']
+    gaps = [r for r in members if not r['covered']]
+    assert any(r['activity'] == 'SEEN' for r in gaps) and len(gaps) < len(members)
+    expect(addresses.locator('button')).to_have_text([r['ip'] for state in ('SEEN', 'UNKNOWN')
+                                                     for r in gaps if r['activity'] == state])
+    expect(page.locator('#plan-live-time')).to_contain_text(f'부서 주소 {len(members)}개 · 수집 불완전 {len(gaps)}개')
     page.locator('#plan-reason').select_option('freeSeen')
     expect(addresses.locator('button')).to_have_text(['10.10.10.4'])
     page.locator('#plan-reason').select_option('assignedUnknown')
@@ -183,6 +192,23 @@ def check_scope(page):
     page.locator('[data-basis=using]').click()
     expect(page.locator('#plan-rows')).to_contain_text('미지정')
     expect(page.locator('#plan-detail')).not_to_contain_text('시뮬레이션')
+    page.locator('#plan-rows button[data-key="null"]').click()
+    with page.expect_response('**/rollups?*filter_role=using*') as rollup:
+        page.locator('#inspect-plan').click()
+    assert query(rollup.value)['department_code'] == '-'
+    expect(page.locator('#plan-live-time')).to_contain_text('KST')
+    page.locator('#plan-reason').select_option('coverage')
+    expect(page.locator('#plan-live-time')).to_contain_text('KST')
+    with page.expect_response('**/addresses?*') as response:
+        page.locator('#plan-block').select_option('10.10.10.0/24')
+    assert query(response.value) == {'vrf': 'core', 'cidr': '10.10.10.0/24', 'review': 'true'}
+    rows = response.value.json()['items']
+    missing = [r for r in rows if not r['covered'] and r['using_department_code'] is None]
+    assert 0 < len(missing) < sum(not r['covered'] for r in rows)
+    expect(page.locator('#plan-addresses button')).to_have_text([r['ip'] for state in ('SEEN', 'UNKNOWN')
+                                                                for r in missing if r['activity'] == state])
+    page.keyboard.press('Escape')
+    print('PASS department coverage: using-role null group excludes other users of the same /24')
     page.locator('#vrf').select_option('edge')
     expect(page.locator('#plan-context')).to_contain_text('edge')
     page.locator('[data-basis=managing]').click()
@@ -212,6 +238,13 @@ def check_scope(page):
     assert 'review' not in query(live.value)
     expect(page.locator('#plan-addresses button')).to_have_text(['10.10.10.2'])
     expect(page.locator('#plan-addresses')).to_contain_text('보호 정보 미확인')
+    with page.expect_response('**/addresses?*') as scoped:
+        page.locator('#plan-reason').select_option('coverage')
+    assert query(scoped.value) == {'vrf': 'core', 'cidr': '10.10.10.0/24'}
+    masked, = scoped.value.json()['items']
+    assert masked['managing_department_code'] is None and masked['covered']
+    expect(page.locator('#plan-live-time')).to_contain_text('부서 주소 1개 · 수집 불완전 0개')
+    expect(page.locator('#plan-addresses button')).to_have_count(0)
     for text in ['IDC', 'BIZ', '예약 확인용', '개발팀', '10.10.11.9']:
         assert text not in page.locator('#main').text_content()
     page.locator('#close-inspect').click()

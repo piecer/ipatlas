@@ -117,13 +117,17 @@
 #plan-inspection { width: min(960px, 96vw); padding: 22px; }
 #plan-inspection p { margin: 10px 0; font-size: 13px; color: var(--dim); }
 #plan-inspection #review-rule:not(:empty) { background: #fff5df; color: #804011; padding: 10px 12px; border-radius: 6px; }
-#inspection-controls { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit,minmax(min(100%,250px),1fr)); }
-#inspection-controls label { margin: 0; }
+#inspection-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 10px 14px; }
+#inspection-controls label { margin: 0; flex: 1 1 240px; min-width: 0; grid-template-columns: minmax(0,1fr); }
+#plan-reload { font-size: 13px; color: var(--blue); min-height: 38px; }
+#plan-reload[aria-disabled=true] { color: var(--dim); cursor: wait; }
 #plan-addresses { max-height: 48dvh; }
 #plan-addresses table { border-spacing: 0; width: 100%; text-align: left; }
 #plan-addresses :is(td,th) { padding: 7px 10px; border-bottom: 1px solid var(--line); }
 #plan-addresses th { color: var(--dim); font-size: 13px; background: var(--pale); position: sticky; top: 0; }
-#plan-addresses button { color: var(--blue); }
+#plan-inspection #plan-addresses button { color: var(--blue); white-space: nowrap; }
+#plan-addresses small { display: block; margin-top: 4px; font-size: 12px; }
+#plan-addresses .coverage-advice { color: #804011; font-weight: 550; }
 #plan-addresses .denied { color: #a22c39; font-weight: 650; }
 #plan-addresses td:not(:nth-child(2),:last-child) { white-space: nowrap; }
 #plan-addresses td:last-child { min-width: 128px; }
@@ -146,6 +150,7 @@
   .plan-layout { grid-template-columns: minmax(0,1fr); }
 }
 @media(max-width: 480px) {
+  #plan-reload { width: 100%; }
   #views:has(#show-followup:not([hidden])) button { font-size: 13px; white-space: normal; word-break: keep-all; }
   #views:has(#show-followup:not([hidden])) svg { display: none; }
 }

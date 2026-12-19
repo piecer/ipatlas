@@ -472,6 +472,23 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         expect(observed).to_be_focused()
         expect(observed).to_have_attribute('data-state', 'freeSeen')
         expect(manager.locator('#dash-hover')).to_contain_text(seen)
+        # Review the same outage by department, even though no UNKNOWN was published.
+        team = manager.locator('[data-team="HQ-ENG"]')
+        team.click()
+        inspection = manager.locator('#plan-inspection')
+        reason = inspection.locator('#plan-reason')
+        expect(reason).to_have_value('freeQuiet')
+        expect(inspection.locator('#plan-live-time')).to_contain_text('KST')
+        expect(reason.locator('option[value=freeUnknown]')).to_have_count(0)
+        expect(inspection.locator('#plan-snapshot')).to_contain_text(generation)
+        with manager.expect_response('**/addresses?*department_code=HQ-ENG&review=true') as scoped:
+            reason.select_option('coverage')
+        members = [row for row in live if row['department_code'] == 'HQ-ENG']
+        assert scoped.value.ok and scoped.value.json()['items'] == members
+        expected = [seen] + [row['ip'] for row in members if row['ip'] != seen]
+        expect(inspection.locator('#plan-addresses button')).to_have_text(expected)
+        expect(inspection.locator('#plan-live-time')).to_contain_text(f'수집 불완전 {len(members)}개 · 그중 관측 1개')
+        expect(inspection.locator('tbody tr').first).to_contain_text('OUTAGE')
         approver.locator('#lookup').click()
         with approver.expect_response(f'**/changes/{key}/approve') as blocked_again:
             approver.locator('#approve').click()
@@ -483,6 +500,20 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         assert repaired['covered'] and repaired['gaps'] == [] and not repaired['gaps_more']
         assert check_scope(None) is None
         assert point(seen)['covered'] and point(ip)['activity'] == 'QUIET'
+        with manager.expect_response('**/addresses?*department_code=HQ-ENG&review=true') as reviewed:
+            inspection.locator('#plan-reload').click()
+        restored_rows = reviewed.value.json()['items']
+        assert reviewed.value.ok and all(row['covered'] for row in restored_rows)
+        assert [row['ip'] for row in restored_rows] == [row['ip'] for row in members]
+        expect(inspection.locator('#plan-live-time')).to_contain_text(f'부서 주소 {len(members)}개 · 수집 불완전 0개')
+        expect(inspection.locator('#plan-addresses button')).to_have_count(0)
+        expect(inspection.locator('#plan-snapshot')).to_contain_text(generation)
+        reason.select_option('freeSeen')
+        expect(inspection.locator('#plan-addresses button')).to_have_text([seen])
+        manager.keyboard.press('Escape')
+        expect(team).to_be_focused()
+        expect(jumps).to_have_text(['수집 불완전 256개', '그중 관측 1개'])
+        print('PASS HTTPS department review: no published UNKNOWN → observed outage → independent recovery')
         with manager.expect_response('**/addresses?*review=true') as recovered:
             manager.get_by_role('button', name='원장만 새로고침').click()
         live = recovered.value.json()['items']
