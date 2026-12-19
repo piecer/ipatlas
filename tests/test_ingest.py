@@ -6,9 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
-from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -18,6 +16,90 @@ TICK = timedelta(microseconds=1)
 
 
 class BatchTests(unittest.TestCase):
+    def test_read_batch_refuses_a_link_even_when_its_target_is_an_ordinary_file(self):
+        from connectors import ingest
+
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory, 'closed.jsonl')
+            target.write_bytes(b'{}\r\n')
+            link = target.with_suffix('.link')
+            link.symlink_to(target)
+            with self.assertRaises(OSError):
+                ingest.read_batch(link)
+            self.assertEqual(ingest.read_batch(target), b'{}\r\n')
+
+    def test_read_batch_rechecks_the_opened_file_and_never_waits_for_a_fifo_writer(self):
+        # Use an isolated interpreter for the audit hook and a watchdog for a blocking open.
+        probe = '''
+import os, sys
+from connectors.ingest import read_batch
+path, replacement = sys.argv[1:]
+swapped = False
+def on_open(event, args):
+    global swapped
+    if event == 'open' and args[0] == path and not swapped:
+        os.replace(replacement, path)
+        swapped = True
+sys.addaudithook(on_open)
+try:
+    read_batch(path)
+except OSError:
+    sys.exit(0 if swapped else 3)
+sys.exit(4)
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            for kind in ('file', 'fifo'):
+                with self.subTest(kind=kind):
+                    path = Path(directory, kind + '.jsonl')
+                    path.write_bytes(b'old\n')
+                    replacement = path.with_suffix('.next')
+                    if kind == 'fifo':
+                        os.mkfifo(replacement)
+                    else:
+                        replacement.write_bytes(b'new\n')
+                    try:
+                        result = subprocess.run([sys.executable, '-B', '-c', probe, path, replacement],
+                                                check=False, timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self.fail('file handoff blocked waiting for a writer')
+                    self.assertEqual(result.returncode, 0, 'changed input must be refused')
+
+    def test_read_batch_refuses_changes_and_short_reads_before_returning_bytes(self):
+        from connectors import ingest
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, 'batch.jsonl')
+            original = b'one\ntwo\n'
+            for change in ('overwrite', 'append', 'replace', 'short'):
+                with self.subTest(change=change):
+                    path.write_bytes(original)
+                    with path.open('rb', buffering=0) as stream:
+                        read = stream.read
+
+                        def during_read(limit, *, change=change, read=read):
+                            data = read(limit)
+                            if change == 'short':
+                                return data[:-1]
+                            if change == 'replace':
+                                new = path.with_suffix('.new')
+                                new.write_bytes(original)
+                                new.replace(path)
+                            elif change == 'append':
+                                with path.open('ab') as writer:
+                                    writer.write(b'three\n')
+                            else:
+                                path.write_bytes(b'two\none\n')
+                                # Ensure a detectable timestamp change even on coarse filesystems.
+                                os.utime(path, (1, 1))
+                            return data
+
+                        with (patch.object(stream, 'read', side_effect=during_read) as called,
+                              patch.object(ingest, 'open', return_value=stream, create=True),
+                              self.assertRaises(OSError)):
+                            ingest.read_batch(path)
+                        called.assert_called_once()
+                        self.assertTrue(stream.closed)
+
     def test_read_batch_preserves_bytes_and_bounds_the_read(self):
         from connectors import ingest
 
@@ -30,11 +112,13 @@ class BatchTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "FILE_TOO_LARGE"):
                 ingest.read_batch(path)
 
-        with BytesIO(b"x" * (ingest.MAX_BYTES + 2)) as stream:
-            with (patch.object(Path, "open", return_value=nullcontext(stream)),
-                  self.assertRaisesRegex(ValueError, "FILE_TOO_LARGE")):
-                ingest.read_batch("oversized.jsonl")
-            self.assertEqual(stream.tell(), ingest.MAX_BYTES + 1)
+            # A duplicated descriptor shares the offset, even after the reader closes its copy.
+            path.write_bytes(b"x" * (ingest.MAX_BYTES + 2))
+            with path.open('rb', buffering=0) as stream:
+                with (patch.object(os, 'open', side_effect=lambda *_: os.dup(stream.fileno())),
+                      self.assertRaisesRegex(ValueError, "FILE_TOO_LARGE")):
+                    ingest.read_batch(path)
+                self.assertEqual(stream.tell(), ingest.MAX_BYTES + 1)
 
     def test_ingest_batch_rechecks_input_before_opening_a_transaction(self):
         from connectors import ingest
@@ -421,6 +505,18 @@ class IngestTests(unittest.TestCase):
             self.assertLessEqual(start, self.now - timedelta(days=5))
             self.assertGreaterEqual(end, self.now)
         self.assertEqual(self.evidence(self.now)[3], "SEEN")
+
+    def test_cli_rejects_link_before_scope_lookup_without_leaking_the_filename(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, 'closed.jsonl')
+            path.write_text(json.dumps(self.event('private-input', self.now)), encoding='utf-8')
+            link = path.with_suffix('.link')
+            link.symlink_to(path)
+            result = subprocess.run(
+                [sys.executable, '-B', '-m', 'connectors.ingest', '--scope', self.scope, str(link)],
+                check=False, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual((result.returncode, result.stdout, result.stderr.strip()), (1, '', 'IMPORT_FAILED'))
 
     def test_cli_reports_unknown_scope_without_leaking_payload_or_db_path(self):
         with tempfile.TemporaryDirectory() as directory:

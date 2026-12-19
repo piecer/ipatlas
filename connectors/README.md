@@ -52,6 +52,8 @@ VALUES ('example-v4', statement_timestamp() - interval '744 hours',
 
 ## 입력 검증과 격리
 
+JSONL은 신뢰하는 로컬 디렉터리에서 쓰기를 마친 일반 파일명으로 전달한다. `read_batch`는 최종 파일명의 심볼릭 링크와 FIFO 등 특수 파일을 거절한다. 열기 전 경로와 열린 파일의 장치·파일 번호, 크기, 수정·상태 변경 시각을 비교하고 읽은 뒤 다시 확인한다. 교체나 불완전한 읽기가 감지되면 파일 전체를 거절한다. 합성 CLI는 `IMPORT_FAILED`, 전용 계정 CLI는 `FILE_FAILED`로 종료한다. 이 검사는 상위 경로를 격리하거나 파일 수정을 막지 않는다.
+
 UTF-8 JSONL, 최대 8 MiB·10,000행, 줄바꿈 제외 행당 최대 4096바이트다. 행의 문자열은 UTF-8 256바이트 이하이며 공백뿐인 값·앞뒤 공백·NUL을 허용하지 않는다. 시간대 `Z` 또는 `±hh:mm`, 초 필수, 소수 초 최대 6자리다. 키 중복이나 알 수 없는 필드는 격리한다.
 
 - 이벤트는 `vrf,ip,observed_at,source,event_id`가 필수다. `scope_id,evidence_type,schema_version`은 생략하거나 등록값과 일치시킨다. 버전은 정수 1이다. 증거 종류는 `FLOW_SRC,ARP,LEASE,SESSION` 중 하나다. `(source,event_id)`가 같고 정규화된 내용이 같으면 재전송, 다르면 최초 내용을 유지하고 `KEY_CONFLICT`로 격리한다. 최신 시각은 증가만 한다.
