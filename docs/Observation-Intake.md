@@ -99,6 +99,27 @@ UTF-8 JSONL, 한 파일 최대 8 MiB·10,000행, 줄바꿈을 제외하고 행�
 
 실제 `events`·`coverage` 반입의 종료 코드 0은 정상, 1은 작업 실패, 2와 JSON 결과는 격리가 있는 커밋이다(인자 오류도 2이나 결과 JSON이 없다). `accepted`, `duplicate`, `quarantined`를 확인한다. 격리된 행이 있으면 같은 파일의 유효 행과 격리 기록이 함께 남는다. 장애 시 누락 이벤트 재생과 원천 대조를 마친 후에만 해당 구간 전체를 덮는 **더 늦은 완료 보고**를 반입한다. 과거 완료 보고를 반복해도 복구되지 않는다.
 
+### 반입 결과를 받지 못한 경우
+
+파일을 다시 넣기 전에 `batch-status`로 커밋된 반입 기록을 대조한다. 반입할 때 사용한 **같은 주 DB와 개인 DB 로그인 역할**에서 원래 티켓·범위·파일 종류와 등록 후 검사에서 기록한 `sha256`을 지정한다. 등록 전 표본이나 지금 경로에 있는 다른 파일의 해시를 쓰지 않는다. 파일 자체는 필요 없으며 이 명령은 재반입하지 않는다.
+
+```sh
+python -m ops.observations batch-status --ticket NOC-33 --scope branch-32 \
+  --kind events --sha256 "${REVIEWED_SHA256:?검토한 이벤트 파일의 sha256을 지정하세요}"
+python -m ops.observations batch-status --ticket NOC-34 --scope branch-32 \
+  --kind coverage --sha256 "${REVIEWED_COVERAGE_SHA256:?검토한 구간 파일의 sha256을 지정하세요}"
+```
+
+| 결과 | 해석과 다음 조치 |
+|---|---|
+| 종료 0, `ONE_MATCH` | 일치하는 감사 기록이 한 건이고 격리 0건이다. `duplicate`만 있는 경우도 포함한다. 작업 시각·건수를 확인한다. 수집이 완전하거나 장애가 해소됐다는 뜻은 아니다. |
+| 종료 2, `ONE_MATCH` | 격리가 있는 반입도 커밋된다. `quarantined`와 격리 내역을 확인한다. |
+| 종료 2, `NO_MATCH` | 이 스냅샷에서 보이는 일치 기록이 없다. 조건 불일치나 진행 중인 작업일 수 있다. 실패나 롤백의 증거가 아니므로 작업 종료와 조회 조건을 확인하고 다시 조회한다. |
+| 종료 2, `MULTIPLE_MATCHES` | 같은 조건으로 여러 번 커밋됐다. 감사 번호별로 대조하고 건수를 합산하지 않는다. |
+| JSON 없음 | 종료 1은 검사 실패, 종료 2는 인자 오류다. |
+
+`receipts`는 `audit_id`가 큰 순서로 최대 10건이다. `more=true`이면 나머지 건은 감사 원장에서 확인한다. `recorded_at`은 UTC 감사 기록 시각이고, `accepted`, `duplicate`, `quarantined`는 해당 반입의 행 수다. 감사 번호나 기록 시각은 커밋 순서를 보장하지 않는다. 티켓은 중복 실행을 막는 키가 아니다. 같은 조건을 재사용하면 한 건이 조회돼도 이번 시도의 결과인지 특정할 수 없다. 조회 결과만으로 자동 재실행하지 않는다.
+
 ### 반입 후 범위별 수집 상태와 복구 확인
 
 `inspect-coverage`는 파일을 검사한다. **`scope-status`는 이미 반입된 구간으로 현재 수집 상태를 판정한다.** 티켓이나 파일 없이 전용 DB에서 실행하며 집계 발행을 기다릴 필요가 없다. 수집기나 장비에 접속하지 않고, 새 구간이나 감사 기록을 남기지 않는다.
@@ -180,8 +201,9 @@ python -m ops.observations status
 
 **기존 운영 역할도 업그레이드 전에 확인한다.** 설치·등록·반입·발행 트랜잭션은 전용 프로필 행을 `FOR SHARE`로 다시 확인하고 커밋까지 잠근다. PostgreSQL 행 잠금을 위해 위 조회 권한 외에 `ipam.login_profile`의 `UPDATE (version)` 열 권한이 필요하다. 016에서 `version`은 1로 고정된다. `local_only` 변경 권한이나 테이블 전체 수정 권한은 주지 않는다.
 
-`status`, `scope-status`, `address-coverage`, `inspect-source`, `inspect-events`, `inspect-coverage`는 행 잠금용 수정 권한이 필요 없다. 수집 상태 조회와 **등록 후** 두 파일 검사 역할에는 프로필 조회 외에 등록 이력(`observation_audit.operation`, `scope_id`)과 `observation_scope` 조회가 필요하다.
+`status`, `batch-status`, `scope-status`, `address-coverage`, `inspect-source`, `inspect-events`, `inspect-coverage`는 행 잠금용 수정 권한이 필요 없다. 수집 상태 조회와 **등록 후** 두 파일 검사 역할에는 프로필 조회 외에 등록 이력(`observation_audit.operation`, `scope_id`)과 `observation_scope` 조회가 필요하다.
 
+- `batch-status`는 프로필 외에 `observation_audit(id,at,actor,ticket,operation,scope_id,sha256,accepted,duplicates,quarantined)` 조회가 필요하다. 명령은 `actor=session_user`로 제한한다. 역할 전환(`SET ROLE`)은 로그인 역할을 바꾸지 않는다. 이 조건은 직접 SQL에 대한 접근 제어가 아니다. 감사 열 조회가 승인된 담당자만 사용하며 공용 로그인 계정을 사용하지 않는다.
 - **등록 전** `inspect-source`는 프로필 외에 `pool_leaf(vrf,cidr,state)`, `observation_scope(scope_id,vrf,network,mandatory)` 및 파일 종류에 따른 아래 대조용 조회 권한을 사용한다. 감사 테이블 설치 여부는 확인하지만 감사 행은 읽지 않는다.
 - `scope-status`는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality` 열 조회만 추가한다. `address-coverage`는 여기에 `address`의 `vrf`, `ip` 열 조회를 추가한다. 두 명령 모두 관측 이벤트·격리 내역·티켓을 읽지 않는다.
 - 이벤트 검사는 `address`와 `observation_event`, 구간 검사는 `coverage_interval`의 대조에 필요한 조회 권한만 추가한다. 직접 SQL을 실행할 수 있는 계정의 변경까지 차단하는 장치는 아니므로 DB 권한과 감사 기록 보존을 별도로 통제한다.
@@ -193,6 +215,12 @@ python -m ops.observations status
 1. 부서에 배정된 단일 대역 안에서 운영자가 제안한 범위와 비식별 JSONL 표본을 대조한다. 필수 범위를 등록하거나 완료 구간을 만들지 않는다. 기존 ID는 거절하고 같은 VRF의 다른 필수 범위와 겹치면 별도로 표시한다.
 2. 파일 한 개당 하나의 읽기 전용 DB 스냅샷을 사용한다. 이벤트와 구간 각각 등록 후 검사와 같은 행 판정·크기 제한을 적용하고 원문, 경로, 이벤트 ID, 다른 범위 ID는 결과에 넣지 않는다. 격리 예상 또는 필수 범위 중첩 시 검토를 요청한다.
 3. 격리 DB에서 최소 권한, 동시 등록, 등록 전후 결과, 원장·감사 불변을 확인한다. HTTPS에서 등록 전에는 `NO_SCOPE`가 유지되고 실제 등록·반입을 거쳐서만 판정이 달라지는지 대조한다. 이 검사는 원천의 진위·방향·수집 주기·완전성에 대한 증명이나 운영 연결 승인이 아니다.
+
+### B03 · 반입 결과 유실 시 대조 계획
+
+1. 응답을 받지 못해도 같은 파일을 바로 재반입하지 않는다. 파일을 다시 열지 않고 DB 로그인 역할·티켓·범위·작업 종류·검토한 파일 해시가 모두 일치하는 반입 감사 기록만 읽는다. 원문·이벤트 ID·경로·로그인 역할명·티켓은 출력하지 않는다.
+2. 일치 없음, 한 건, 여러 건과 격리를 구분한다. 여러 건을 합산하거나 마지막 한 건을 유실된 작업으로 단정하지 않는다. 조회에는 출력 상한을 두고 더 있는지 표시한다. 동시 반입 중에는 미커밋 기록을 보여 주지 않는다.
+3. 전용 시험 DB에서 읽기 전용·최소 권한·다른 역할과의 분리·재실행을 검증한다. HTTPS 절차에서는 반입 결과 출력을 버린 후 대조만으로 처리 건수를 확인하고 관측 상태와 감사 기록이 변하지 않는지 검사한다.
 
 ### 전용 DB와 첫 할당
 
