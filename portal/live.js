@@ -64,6 +64,10 @@ const channels = new Map();
 const kstOffset = 9 * 3600 * 1000;
 const localTime = iso => new Date(Date.parse(iso) + kstOffset).toISOString().slice(0, 19);
 const stamp = iso => iso ? localTime(iso).replace('T', ' ') + ' KST' : '기록 없음';
+// Keep the DB's fractional precision for approval and lifecycle boundaries.
+const timeKey = iso => iso.slice(0, 19) + iso.slice(20, -1).padEnd(6, '0');
+const exactStamp = iso => new Date(Date.parse(iso) + kstOffset).toISOString().split('.')[0].replace('T', ' ') +
+  iso.slice(19, -1) + ' KST';
 const integer = n => Number.isSafeInteger(n) && n >= 0;
 const validTime = value => typeof value === 'string' && value.endsWith('Z') && Number.isFinite(Date.parse(value));
 const prefix = cidr => cidr.slice(0, cidr.lastIndexOf('.') + 1);
@@ -322,7 +326,7 @@ async function api(channel, path, params, done, onError, payload, key) {
   channels.set(channel, owner);
   const timeout = setTimeout(() => owner.abort(), 20000);
   let error = '응답을 확인하지 못했습니다. 연결 상태를 확인하고 다시 시도하세요.';
-  let code;
+  let code, status;
   try {
     const headers = credentials();
     if ((channel === 'publish' || key) && session?.revision) headers['X-Access-Revision'] = String(session.revision);
@@ -358,6 +362,7 @@ async function api(channel, path, params, done, onError, payload, key) {
       session.revision = Number(rev);
     }
     if (!response.ok) {
+      status = response.status;
       code = body.code;
       error = (Object.hasOwn(labels, body.code) ? labels[body.code] : labels[response.status] || error) +
         ` (${body.code} · 요청 ${body.request_id})`;
@@ -368,7 +373,7 @@ async function api(channel, path, params, done, onError, payload, key) {
     else if (timing) done(body, {...timing, remaining: response.headers.get('X-Approval-Remaining-Ms')});
     else done(body);
   } catch {
-    if (channels.get(channel) === owner) onError(error, code);
+    if (channels.get(channel) === owner) onError(error, code, status);
   } finally {
     clearTimeout(timeout);
     if (channels.get(channel) === owner) channels.delete(channel);
@@ -437,10 +442,8 @@ function releaseReview(row) {
       note: blocked || '실제 사용 여부와 의존성을 확인하세요. 승인 후 최소 24시간은 재사용할 수 없습니다.'};
   }
   const eligible = row.release_hold.eligible_at;
-  // The DB emits UTC with optional microseconds. Date.parse loses the last three digits.
-  const key = iso => iso.slice(0, 19) + iso.slice(20, -1).padEnd(6, '0');
-  const early = key(row.mapAt) < key(eligible);
-  const when = stamp(eligible).replace(' KST', eligible.slice(19, -1) + ' KST');
+  const early = timeKey(row.mapAt) < timeKey(eligible);
+  const when = exactStamp(eligible);
   if (blocked) return {early, blocked, title: '반납 확정·보상 보류',
     note: early ? `${blocked} 보류 사유를 해소한 뒤 바로 새로고침하세요. 잘못 반납했다면 유예 중에도 보상 변경을 검토할 수 있습니다. 반납 확정은 ${when} 이후 새로고침해 검토하세요.` :
       `${blocked} 확정 재검증 시각: ${when}. 보류 사유를 해소한 뒤 새로고침하세요.`};
@@ -1175,6 +1178,8 @@ function dismissChange() {
   $('target').textContent = '';
   $('release-guide').hidden = true;
   $('release-guide').replaceChildren();
+  $('reservation-guide').hidden = true;
+  $('reservation-guide').textContent = '';
   $('action').removeAttribute('aria-describedby');
   selected = null;
 }
@@ -1192,10 +1197,44 @@ function draftActions(row) {
   return options;
 }
 
+// Only rule out periods already invalid at the ledger snapshot. The server
+// checks actual time again at preview, submission and approval.
+function reservationDraft() {
+  const start = $('valid-from'), end = $('valid-to');
+  if (!utc(selected.mapAt)) return {error: '조회 시각을 확인할 수 없습니다. 창을 닫고 새로고침하세요.'};
+  for (const field of [start, end]) {
+    if (field.validity.badInput || (field.value && (!field.validity.valid || !/^\d{4}-/.test(field.value)))) {
+      return {error: '연도 네 자리와 시·분·초를 확인하세요.'};
+    }
+  }
+  const from = start.value ? isoTime(start.value) : null;
+  const to = end.value ? isoTime(end.value) : null;
+  const basis = timeKey(selected.mapAt);
+  if (from && timeKey(from) <= basis) return {error: '예약 시작은 조회 시각 이후로 지정하거나 비워 두세요.'};
+  if (!to) return {error: '예약 종료 시각을 입력하세요.'};
+  if (from && timeKey(to) <= timeKey(from)) return {error: '예약 종료는 시작보다 늦게 지정하세요.'};
+  if (timeKey(to) <= basis) return {error: '예약 종료는 조회 시각 이후로 지정하세요.'};
+  return {period: from ? {valid_from: from, valid_to: to} : {valid_to: to}};
+}
+
+function reservationNote(period) {
+  return period.valid_from ? '예약 시작 전까지 승인이 필요합니다. 승인 기한은 신청 후 최대 15분입니다.' :
+    '승인 즉시 예약이 시작됩니다. 종료 전까지 승인이 필요하며 승인 기한은 신청 후 최대 15분입니다.';
+}
+
+function reservationGuide(active) {
+  const guide = $('reservation-guide');
+  const {error, period} = active ? reservationDraft() : {};
+  const note = active ? error || reservationNote(period) : '';
+  guide.hidden = !active;
+  guide.classList.toggle('wait', Boolean(error));
+  if (guide.textContent !== note) guide.textContent = note;
+  return period;
+}
+
 function actionFields() {
   const action = $('action').value;
   const ready = draftActions(selected).includes(action);
-  $('preview').disabled = !ready;
   const active = {reason: true, ticket: true, delegate: action === 'DELEGATE',
     'target-department': !Object.hasOwn(transitionNotes, action),
     purpose: ['ASSIGN', 'RESERVE'].includes(action), 'valid-to': action === 'RESERVE', 'valid-from': action === 'RESERVE',
@@ -1205,6 +1244,9 @@ function actionFields() {
   for (const [id, enabled] of Object.entries(active)) {
     $(id).disabled = $(id).parentElement.hidden = !ready || !enabled;
   }
+  const reserving = accountMode && ready && action === 'RESERVE';
+  const period = reservationGuide(reserving);
+  $('preview').disabled = !ready || (reserving && !period);
 }
 
 function openChange(isRequest) {
@@ -1269,21 +1311,32 @@ function showChange(result, timing) {
     integer(result.affected_count) && typeof result.diff_hash === 'string' && result.diff_hash.length &&
     (result.status === 'PREVIEW' || uuid.test(result.change_id)));
   const pool = p.action.startsWith('POOL_');
+  const reservation = accountMode && p.action === 'RESERVE';
+  if (reservation) {
+    requireData(utc(result.as_of) && utc(p.valid_to) &&
+      (!Object.hasOwn(p, 'valid_from') || (utc(p.valid_from) && timeKey(result.as_of) < timeKey(p.valid_from))) &&
+      timeKey(p.valid_from ?? result.as_of) < timeKey(p.valid_to));
+  }
+  const displayTime = reservation ? exactStamp : stamp;
+  const start = p.valid_from ?? (reservation && result.status === 'APPLIED' ? result.as_of : null);
   const impact = `${pool ? '대역 크기' : '영향'} ${result.affected_count}개`;
   const title = node('h3', `${statuses[result.status]} · ${impact}`);
-  const times = {PREVIEW: '미리보기', PENDING: '신청', APPLIED: '적용'};
-  const parts = [title, node('p', `${times[result.status]} 시각 · ${stamp(result.as_of)}`), facts([
+  const times = {PREVIEW: '미리보기', PENDING: '신청', APPLIED: reservation ? '승인' : '적용'};
+  const parts = [title, node('p', `${times[result.status]} 시각 · ${displayTime(result.as_of)}`), facts([
       ['작업', actions[p.action]], ['대상', `${p.vrf} · ${p.cidr || p.ip}`],
       ...(pool ? [['이름', p.name ?? '—'], ['기존 부서', p.from_department ?? '—'], ['이동 위치', p.destination ?? '—']]
         : [['용도', p.purpose ?? '—'], ['주소 버전', p.address_version ?? '—']]),
       ['대상 부서', p.department_code ?? (p.destination ? p.from_department : '—')],
-      ['시작', p.valid_from ? stamp(p.valid_from) : '승인 시'], ['종료', p.valid_to ? stamp(p.valid_to) : '—'],
+      [reservation ? '예약 시작 (포함)' : '시작', start ? displayTime(start) : '승인 시'],
+      [reservation ? '예약 종료 (제외)' : '종료', p.valid_to ? displayTime(p.valid_to) : '—'],
       ['정책 버전', p.policy_version],
       ['사유', p.reason], ['티켓', p.ticket],
-      ['요청자', result.requester], ['승인 만료', utc(result.expires_at) ? stamp(result.expires_at) : '—'],
+      ['요청자', result.requester], ['승인 만료', utc(result.expires_at) ? displayTime(result.expires_at) : '—'],
       ['차이 해시', result.diff_hash],
     ])];
   if (pool) parts.push(node('p', '대역 단위 변경입니다. 기존 원장은 보호되며 개인별 접근 권한과 개별 IP 할당은 별도입니다.', 'notice'));
+  if (reservation) parts.push(node('p', result.status === 'APPLIED' ?
+    '예약 일정을 등록했습니다. 현재 상태는 주소 탐색에서 새로고침해 확인하세요.' : reservationNote(p), 'notice'));
   const note = (result.status === 'APPLIED' ? appliedNotes : transitionNotes)[p.action];
   if (note) parts.push(node('p', note, 'notice'));
   if (p.checks === 'ASSET_DNS_SECURITY') parts.push(node('p', '의존 자산·DNS·보안 정책 확인 완료'));
@@ -1335,7 +1388,11 @@ $('draft').onsubmit = event => {
   }
   if (['RELEASE', 'FINALIZE'].includes(action) && $('release-checks').checked) payload.checks = 'ASSET_DNS_SECURITY';
   if (['ASSIGN', 'RESERVE'].includes(action)) payload.purpose = $('purpose').value.trim();
-  if (action === 'RESERVE') {
+  if (action === 'RESERVE' && accountMode) {
+    const period = reservationGuide(true);
+    if (!period) return;
+    Object.assign(payload, period);
+  } else if (action === 'RESERVE') {
     payload.valid_to = isoTime($('valid-to').value);
     if ($('valid-from').value) payload.valid_from = isoTime($('valid-from').value);
   }
@@ -1347,6 +1404,11 @@ function requestPreview(payload) {
   $('diff').textContent = '영향을 확인하고 있습니다.';
   api('change', 'changes/preview', null, result => {
     requireData(result.status === 'PREVIEW');
+    if (accountMode) {
+      // The server echoes a flat payload. Never offer to submit a different draft.
+      requireData(result.requester === session.subject && Object.keys(result.payload).length === Object.keys(payload).length &&
+        Object.entries(payload).every(([key, value]) => result.payload[key] === value));
+    }
     showChange(result);
     preview = {payload, key: crypto.randomUUID()};
     $('submit-change').hidden = !session.write_enabled;
@@ -1390,21 +1452,33 @@ async function publish(approve) {
       $('change-error').textContent = '';
       $('draft').hidden = true;
       preview = review = null;
-    }, (error, code) => {
+    }, (error, code, status) => {
       if (approve && code === 'APPROVAL_EXPIRED') {
         showChange(review, {remaining: '0'});
         $('change-error').textContent = error;
         return;
       }
-      if (code === 'POLICY_STALE') {
+      // A period can expire after preview. Only a definitive first refusal
+      // permits editing; a lost reply still needs the original key and body.
+      if (accountMode && !approve && body.action === 'RESERVE' && !preview.uncertain &&
+          status === 422 && code === 'INVALID_INPUT') {
+        clearDiff();
+        $('editor').disabled = false;
+        $('change-error').textContent = error + ' 예약 시각과 입력 내용을 수정한 뒤 다시 미리보기 하세요.';
+        return;
+      }
+      // The policy check precedes receipt lookup, so it cannot rule out an earlier write.
+      if (code === 'POLICY_STALE' && (approve || !preview.uncertain)) {
         clearDiff();
         $('editor').disabled = false;
         $('change-error').textContent = approve ? '권한 정책이 변경됐습니다. 요청을 다시 조회하세요.' :
           '권한 정책이 변경됐습니다. 입력 내용을 확인한 뒤 다시 미리보기 하세요.';
         return;
       }
-      $('change-error').textContent = error + (approve ? ' 요청을 다시 조회하세요.' : ' 같은 키와 내용으로 재시도할 수 있습니다.');
+      const message = code === 'POLICY_STALE' ? '권한 정책이 변경되어 이전 요청의 처리 결과를 확인할 수 없습니다.' : error;
+      $('change-error').textContent = message + (approve ? ' 요청을 다시 조회하세요.' : ' 같은 키와 내용으로 재시도할 수 있습니다.');
       if (!approve) {
+        preview.uncertain = true;
         $('submit-change').textContent = '같은 요청 재시도';
         $('submit-change').hidden = false;
       }

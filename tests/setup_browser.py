@@ -149,8 +149,17 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
     manager.locator('#pool-explore').click()
     expect(manager.locator('#map button.FREE')).to_have_count(254)
     expect(manager.locator('#map button.BLOCKED')).to_have_count(2)
+
+    def unrelated_edit():
+        # Advance the directory revision without changing either user's grants.
+        admin.locator('#setup-group-add').click()
+        admin.locator('#acl-id').fill('other-team')
+        admin.locator('#acl-name').fill('다른 부서')
+        save()
+        expect(admin.locator('#setup-group')).to_have_value('other-team')
+
     from tests.first_ip_browser import exercise as first_ip
-    first_ip(manager, approver, base, screenshots)
+    first_ip(manager, approver, base, screenshots, unrelated_edit)
     for page, bad in [(approver, link), (manager, link.replace('west-hq', 'wrong-vrf')),
                       (manager, link.replace('10.10.32.0', '10.10.33.0')),
                       (manager, link.replace('10.10.32.0', '10.11.32.0')),

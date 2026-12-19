@@ -476,6 +476,247 @@ class AccountView(unittest.TestCase):
         expect(request).to_be_hidden()
         expect(notice).to_have_count(0)
 
+    def reservation_form(self):
+        from tests.portal_browser import address
+
+        p = self.open_map([dict(address('core', 8), pool_managed=True)])
+        p.locator('#request').click()
+        p.locator('#action').select_option('RESERVE')
+        for field, value in [('purpose', '점검'), ('reason', '교체'), ('ticket', 'NOC-94')]:
+            p.locator('#' + field).fill(value)
+        return p
+
+    def test_reservation_uses_the_ledger_clock_and_blocks_invalid_periods_before_preview(self):
+        p = self.reservation_form()
+        p.set_viewport_size({'width': 320, 'height': 760})
+        p.evaluate('Date.now = () => Date.parse("2032-01-01T00:00:00Z")')
+        calls = []
+
+        def preview(route):
+            payload = route.request.post_data_json
+            calls.append(payload)
+            route.fulfill(json={'as_of': NOW, 'payload': payload, 'requester': 'operator', 'status': 'PREVIEW',
+                                'affected_count': 1, 'expires_at': None, 'diff_hash': 'a' * 64})
+
+        p.route('**/changes/preview', preview)
+        action, button = p.locator('#action'), p.locator('#preview')
+        start, end = p.locator('#valid-from'), p.locator('#valid-to')
+        guide = p.locator('#reservation-guide')
+        expect(button).to_be_disabled(timeout=1000)
+        expect(guide).to_contain_text('종료 시각을 입력')
+        for lo, hi, issue in [('', '01:00:00', '조회 시각 이후'), ('00:59:59', '02:00:00', '조회 시각 이후'),
+                              ('01:00:00', '02:00:00', '조회 시각 이후'), ('01:30:00', '01:30:00', '시작보다 늦게'),
+                              ('01:30:00', '01:20:00', '시작보다 늦게')]:
+            start.fill('2026-12-18T' + lo if lo else '')
+            end.fill('2026-12-18T' + hi)
+            expect(guide).to_contain_text(issue)
+            expect(button).to_be_disabled()
+            p.locator('#draft').evaluate('form => form.requestSubmit()')
+        self.assertFalse(calls)
+        start.fill('2026-12-18T01:00:01')
+        expect(button).to_be_enabled()
+        expect(guide).to_contain_text('예약 시작 전')
+        expect(guide).to_contain_text('최대 15분')
+        expect(start).to_have_accessible_description(guide.inner_text())
+        expect(end).to_have_accessible_description(guide.inner_text())
+        for width in (1280, 320):
+            p.set_viewport_size({'width': width, 'height': 760})
+            self.assertTrue(p.locator('#change').evaluate('''dialog => {
+                const box = dialog.getBoundingClientRect();
+                const fields = ['valid-from', 'valid-to', 'reservation-guide', 'preview']
+                    .map(id => dialog.querySelector('#' + id).getBoundingClientRect());
+                return dialog.scrollWidth <= dialog.clientWidth && fields.every((r, i) =>
+                    r.width > 0 && r.left >= box.left && r.right <= box.right && (!i || r.top >= fields[i - 1].bottom));
+            }'''))
+        button.click()
+        expect(p.locator('#submit-change')).to_be_visible()
+        self.assertEqual(calls[0]['valid_from'], '2026-12-17T16:00:01Z')
+        self.assertEqual(calls[0]['valid_to'], '2026-12-17T16:20:00Z')
+        expect(p.locator('#diff')).to_contain_text('예약 종료 (제외)')
+        expect(p.locator('#diff')).to_contain_text('예약 시작 전')
+        start.fill('')
+        expect(p.locator('#submit-change')).to_be_hidden()
+        expect(guide).to_contain_text('승인 즉시')
+        button.click()
+        expect(p.locator('#submit-change')).to_be_visible()
+        self.assertNotIn('valid_from', calls[1])
+        self.assertEqual(calls[1]['valid_to'], '2026-12-17T16:20:00Z')
+        expect(p.locator('#diff')).to_contain_text('승인 즉시')
+        end.fill('2026-12-18T00:00')
+        expect(button).to_be_disabled()
+        action.select_option('ASSIGN')
+        expect(guide).to_be_hidden()
+        expect(button).to_be_enabled()
+        button.click()
+        expect(p.locator('#submit-change')).to_be_visible()
+        self.assertFalse({'valid_from', 'valid_to'}.intersection(calls[2]))
+        self.assertEqual([r['action'] for r in calls], ['RESERVE', 'RESERVE', 'ASSIGN'])
+        action.select_option('RESERVE')
+        p.keyboard.press('Escape')
+        expect(guide).to_be_empty()
+        expect(p.locator('#request')).to_be_focused()
+        p.locator('#request').click()
+        expect(guide).to_be_hidden()
+        expect(end).to_have_value('')
+        expect(p.locator('#submit-change')).to_be_hidden()
+
+    def test_reservation_rejection_allows_correction_but_uncertain_delivery_keeps_the_same_request(self):
+        p = self.reservation_form()
+        p.route('**/changes/preview', lambda r: r.fulfill(json={
+            'as_of': NOW, 'payload': r.request.post_data_json, 'requester': 'operator', 'status': 'PREVIEW',
+            'affected_count': 1, 'expires_at': None, 'diff_hash': 'a' * 64}))
+        sent = []
+
+        def submit(route):
+            request = route.request
+            sent.append((request.headers['idempotency-key'], request.post_data_buffer))
+            if len(sent) in (1, 3):
+                route.fulfill(status=422, json={'code': 'INVALID_INPUT', 'request_id': OTHER})
+            elif len(sent) == 4:
+                route.fulfill(status=409, json={'code': 'POLICY_STALE', 'request_id': OTHER})
+            else:
+                route.fulfill(status=503, json={'code': 'UNAVAILABLE', 'request_id': CURRENT})
+
+        p.route('**/api/v2/changes', submit)
+        end, send = p.locator('#valid-to'), p.locator('#submit-change')
+        end.fill('2026-12-18T01:00:01')
+        p.locator('#ticket').press('Enter')
+        expect(send).to_be_visible()
+        send.evaluate('button => { button.click(); button.click(); }')
+        expect(p.locator('#change-error')).to_contain_text('INVALID_INPUT')
+        expect(p.locator('#change-error')).to_contain_text('예약 시각', timeout=1000)
+        expect(send).to_be_hidden()
+        expect(p.locator('#diff')).to_be_empty()
+        expect(end).to_be_enabled()
+        expect(p.locator('#ticket')).to_have_value('NOC-94')
+        end.fill('2026-12-18T01:15')
+        p.locator('#preview').click()
+        send.click()
+        expect(send).to_have_text('같은 요청 재시도')
+        expect(end).to_be_disabled()
+        send.click()
+        expect(p.locator('#change-error')).to_contain_text('INVALID_INPUT')
+        expect(send).to_be_visible()
+        expect(end).to_be_disabled()
+        send.click()
+        expect(p.locator('#change-error')).to_contain_text('권한 정책')
+        expect(end).to_be_disabled(timeout=1000)
+        expect(send).to_be_visible()
+        send.click()
+        expect(p.locator('#change-error')).to_contain_text('UNAVAILABLE')
+        self.assertEqual(len(sent), 5)
+        self.assertIn(b'2026-12-17T16:00:01Z', sent[0][1])
+        self.assertIn(b'2026-12-17T16:15:00Z', sent[1][1])
+        self.assertTrue(sent[0][0] != sent[1][0] and sent[1:] == [sent[1]] * 4)
+
+    def test_uncertain_submission_is_retired_on_revocation(self):
+        for action in ('RESERVE', 'ASSIGN'):
+            with self.subTest(action=action):
+                self.check_revoked_retry(action)
+
+    def check_revoked_retry(self, action):
+        p = self.reservation_form()
+        p.locator('#valid-to').fill('2026-12-18T02:00')
+        p.locator('#action').select_option(action)
+        p.route('**/changes/preview', lambda r: r.fulfill(json={
+            'as_of': NOW, 'payload': r.request.post_data_json, 'requester': 'operator', 'status': 'PREVIEW',
+            'affected_count': 1, 'expires_at': None, 'diff_hash': 'a' * 64}))
+        attempts = []
+
+        def submit(route):
+            request = route.request
+            attempts.append((request.headers['idempotency-key'], request.post_data_buffer))
+            if len(attempts) == 1:
+                route.abort('failed')
+            elif len(attempts) == 2:
+                route.fulfill(status=409, json={'code': 'POLICY_STALE', 'request_id': OTHER})
+            else:
+                route.fulfill(status=403, headers={'X-Access-Revision': '9'},
+                              json={'code': 'FORBIDDEN', 'request_id': CURRENT})
+
+        p.route('**/api/v2/changes', submit)
+        p.locator('#preview').click()
+        send = p.locator('#submit-change')
+        send.click()
+        expect(send).to_have_text('같은 요청 재시도')
+        send.click()
+        expect(p.locator('#change-error')).to_contain_text('권한 정책')
+        expect(p.locator('#action')).to_be_disabled()
+        p.route('**/api/v2/session', lambda r: r.fulfill(json={
+            'as_of': NOW, 'subject': 'operator', 'name': '담당자', 'revision': 9, 'actions': [], 'vrfs': [],
+            'write_enabled': False, 'groups': [], 'grants': []}))
+        send.click()
+        expect(p.locator('#message')).to_contain_text('조회 권한이 없습니다')
+        expect(p.locator('#change')).to_be_hidden()
+        expect(p.locator('#ticket')).to_have_value('')
+        expect(p.locator('#diff')).to_be_empty()
+        expect(send).to_be_hidden()
+        send.dispatch_event('click')
+        self.assertEqual(attempts, [attempts[0]] * 3)
+
+    def test_reservation_cannot_submit_a_preview_for_another_schedule(self):
+        p = self.reservation_form()
+        p.locator('#valid-to').fill('2026-12-18T02:00')
+        cases = [
+            ('RESERVE', {'valid_from': '2026-12-17T16:30:00Z'}, 'operator'),
+            ('RESERVE', {'valid_to': '2026-12-17T17:00:01Z'}, 'operator'),
+            ('RESERVE', {}, 'someone-else'),
+            ('RESERVE', {'action': 'ASSIGN'}, 'operator'),
+            ('ASSIGN', {'action': 'RESERVE', 'valid_to': '2026-12-17T17:00:00Z'}, 'operator'),
+            ('ASSIGN', {'ip': '10.10.10.9'}, 'operator'),
+        ]
+        for action, overrides, requester in cases:
+            with self.subTest(action=action, overrides=overrides, requester=requester):
+                p.locator('#action').select_option(action)
+
+                def preview(route, *, overrides=overrides, requester=requester):
+                    payload = {**route.request.post_data_json, **overrides}
+                    if overrides.get('action') == 'ASSIGN':
+                        del payload['valid_to']
+                    route.fulfill(json={'as_of': NOW, 'payload': payload, 'requester': requester,
+                                        'status': 'PREVIEW', 'affected_count': 1, 'diff_hash': 'a' * 64})
+
+                p.route('**/changes/preview', preview, times=1)
+                with p.expect_response('**/changes/preview') as response:
+                    p.locator('#preview').click()
+                self.assertEqual(response.value.request.post_data_json['action'], action)
+                self.assertTrue(response.value.ok)
+                expect(p.locator('#diff')).not_to_contain_text('영향을 확인하고 있습니다')
+                expect(p.locator('#submit-change')).to_be_hidden()
+                expect(p.locator('#change-error')).to_contain_text('응답을 확인하지 못했습니다', timeout=1000)
+                expect(p.locator('#diff')).to_be_empty()
+
+    def test_reservation_receipt_preserves_fractional_times_and_distinguishes_registration(self):
+        from tests.portal_browser import address
+
+        p = self.open_map([dict(address('core', 8), pool_managed=True)])
+        payload = {'ip': '10.10.10.8', 'vrf': 'core', 'address_version': 7, 'policy_version': 2,
+                   'action': 'RESERVE', 'department_code': 'IDC', 'purpose': '점검', 'reason': '교체', 'ticket': 'NOC-92',
+                   'valid_from': '2026-12-17T16:10:00.000001Z', 'valid_to': '2026-12-17T16:10:00.000002Z'}
+        p.route('**/changes/' + CURRENT, lambda r: r.fulfill(json={
+            'as_of': NOW, 'status': 'APPLIED', 'change_id': CURRENT, 'requester': 'operator',
+            'diff_hash': 'a' * 64, 'affected_count': 1, 'audit_id': 18, 'payload': payload,
+            'expires_at': '2026-12-17T16:10:00.000001Z'}))
+        p.locator('#review').click()
+        p.locator('#change-id').fill(CURRENT)
+        p.locator('#lookup').click()
+        receipt = p.locator('#diff')
+        expect(receipt).to_contain_text('예약 일정을 등록했습니다', timeout=1000)
+        expect(receipt).to_contain_text('승인 시각 · 2026-12-18 01:00:00.000000 KST', timeout=1000)
+        expect(receipt).to_contain_text('2026-12-18 01:10:00.000001 KST')
+        expect(receipt).to_contain_text('2026-12-18 01:10:00.000002 KST')
+        expect(receipt).to_contain_text('현재 상태')
+        expect(receipt).to_contain_text('감사 번호 18')
+        expect(p.locator('#approve')).to_be_hidden()
+        del payload['valid_from']
+        p.locator('#lookup').click()
+        expect(receipt.locator('dt', has_text='예약 시작 (포함)').locator('+ dd')).to_have_text(
+            '2026-12-18 01:00:00.000000 KST', timeout=1000)
+        payload['valid_from'] = payload['valid_to']
+        p.locator('#lookup').click()
+        expect(p.locator('#change-error')).to_contain_text('응답을 확인하지 못했습니다')
+        expect(receipt).to_be_empty()
+
     def test_release_grace_uses_map_snapshot_and_never_defaults_to_compensation(self):
         from tests.portal_browser import address, cell
 
