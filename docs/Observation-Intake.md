@@ -96,6 +96,20 @@ python -m ops.observations scope-status --scope branch-32
 
 `last_complete_end`는 검사 기간과 겹치는 `COMPLETE` 구간 중 가장 늦은 종료 시각이다. 없으면 `null`이며, 값이 최근이어도 공백이나 장애가 남을 수 있다. `fault`는 미복구 보고 중 완료 시각이 가장 늦은 한 건의 원래 `start_at`, `end_at`, `completed_at`이다. 남은 공백만을 잘라낸 구간이 아니다. 같은 범위에서 그 보고보다 **더 늦게 완료**된 정상 구간들이 검사 기간과 겹치는 장애 부분을 모두 덮어야 해소된다. 한 건을 복구한 후 다른 장애가 드러날 수 있다. 미복구 보고가 없으면 `fault=null`이다.
 
+### 한 범위가 정상인데 특정 IP에서 수집 공백이 보인다면
+
+운영자는 주소 탐색에서 확인한 VRF와 IPv4 주소 하나를 지정한다. CIDR 대신 원장에 등록된 주소를 입력한다.
+
+```sh
+python -m ops.observations address-coverage --vrf west-hq --ip 10.10.32.9
+```
+
+예를 들어 `/24` 원천이 정상이더라도 `.9`에만 적용되는 필수 `/32` 원천이 중단되면 `.9`의 수집 요건은 충족되지 않는다. **더 좁은 범위가 상위 범위를 대체하지 않는다.** 같은 VRF에서 이 IP를 포함하는 모든 필수 범위를 한 읽기 전용 스냅샷과 같은 `as_of`로 판정한다. 선택 범위와 다른 VRF는 제외한다.
+
+- `scopes`는 범위 ID 순이다. `covered=false`인 항목을 **모두** 확인한다. `source`, `cidr`, `evidence_type`으로 원천을 구분하고 `coverage_reason`, `last_complete_end`, `fault`를 위의 범위별 절차로 확인한다. 최상위 `coverage_reason`은 주소 조회와 같은 대표 사유 하나이며 장애의 심각도 순위가 아니다.
+- 종료 0은 모든 필수 범위의 수집 요건을 충족한 경우다. **주소가 미사용이거나 할당 가능하다는 뜻이 아니다.** 최근 관측과 원장 상태는 주소 탐색에서 별도로 확인한다. 종료 2와 JSON은 수집 요건 미충족이다. 필수 범위가 아예 없으면 `NO_SCOPE`와 빈 `scopes`를 반환한다.
+- 원장에 없는 주소(`UNKNOWN_ADDRESS`), 등록 감사 이력이 없는 필수 범위(`UNKNOWN_SCOPE`), 필수 범위 32개 초과(`TOO_MANY_SCOPES`)는 일부 결과를 보여 주지 않고 종료 1로 중단한다. 이 경우 원장·등록 이력을 대조한다. 조회 한도에 맞추려고 필수 조건을 해제하지 않는다.
+
 ## 3. 신청자와 승인자: 첫 IP 할당
 
 1. 신청자는 **IP 자원 관리 → 부서 배정 구간 → 주소 탐색**에서 새로고침 후 주소를 선택한다. `NO_SCOPE`는 필수 범위 미등록, `COVERAGE_GAP`은 구간 부족, `STALE`은 전송 지연 한도 초과다. 관측된 주소, 수집 공백, 향후 예약은 할당 대상에서 제외한다. 미관측만으로 안전한 주소라고 단정하지 않는다.
@@ -143,7 +157,10 @@ python -m ops.observations status
 
 **기존 운영 역할도 업그레이드 전에 확인한다.** 설치·등록·반입·발행 트랜잭션은 전용 프로필 행을 `FOR SHARE`로 다시 확인하고 커밋까지 잠근다. PostgreSQL 행 잠금을 위해 위 조회 권한 외에 `ipam.login_profile`의 `UPDATE (version)` 열 권한이 필요하다. 016에서 `version`은 1로 고정된다. `local_only` 변경 권한이나 테이블 전체 수정 권한은 주지 않는다.
 
-`status`, `scope-status`, `inspect-events`, `inspect-coverage`는 행 잠금용 수정 권한이 필요 없다. 범위 상태와 두 파일 검사 역할에는 프로필 조회 외에 등록 이력(`observation_audit.operation`, `scope_id`)과 `observation_scope` 조회가 필요하다. `scope-status`는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality` 열 조회만 추가한다. 주소·이벤트·격리 원문이나 티켓은 필요 없다. 이벤트 검사는 `address`와 `observation_event`, 구간 검사는 `coverage_interval`의 대조에 필요한 조회 권한만 추가한다. 직접 SQL을 실행할 수 있는 계정의 변경까지 차단하는 장치는 아니므로 DB 권한과 감사 기록 보존을 별도로 통제한다.
+`status`, `scope-status`, `address-coverage`, `inspect-events`, `inspect-coverage`는 행 잠금용 수정 권한이 필요 없다. 수집 상태 조회와 두 파일 검사 역할에는 프로필 조회 외에 등록 이력(`observation_audit.operation`, `scope_id`)과 `observation_scope` 조회가 필요하다.
+
+- `scope-status`는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality` 열 조회만 추가한다. `address-coverage`는 여기에 `address`의 `vrf`, `ip` 열 조회를 추가한다. 두 명령 모두 관측 이벤트·격리 내역·티켓을 읽지 않는다.
+- 이벤트 검사는 `address`와 `observation_event`, 구간 검사는 `coverage_interval`의 대조에 필요한 조회 권한만 추가한다. 직접 SQL을 실행할 수 있는 계정의 변경까지 차단하는 장치는 아니므로 DB 권한과 감사 기록 보존을 별도로 통제한다.
 
 ## 범위와 인수 기준
 

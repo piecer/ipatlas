@@ -6,11 +6,12 @@ import re
 import signal
 import sys
 from hashlib import sha256
-from ipaddress import IPv4Network
+from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from time import monotonic, sleep
 
 import psycopg
+from psycopg.rows import dict_row
 
 from auth import IDENTIFIER, INVENTORY
 from ops import accounts
@@ -20,7 +21,9 @@ MIGRATION = Path(__file__).resolve().parents[1] / 'db' / '017_observation_audit.
 LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}')
 SCHEDULER_LOCK = (0x4950414D, 17)  # PostgreSQL two-int advisory key: IPAM, audited rollups
 INSPECTIONS = ('inspect-events', 'inspect-coverage')
-READ_ONLY = ('status', 'scope-status', *INSPECTIONS)
+COVERAGE_CHECKS = ('scope-status', 'address-coverage')
+READ_ONLY = ('status', *COVERAGE_CHECKS, *INSPECTIONS)
+MAX_ADDRESS_SCOPES = 32
 
 
 class Refused(Exception):
@@ -88,25 +91,25 @@ def _status(db):
             'pending': min(pending, 1024), 'pending_more': pending > 1024, 'scheduler_locked': locked}
 
 
-def _scope_status(db, scope):
-    """The single-scope check from ipam.evidence_at, not a decision about any address."""
-    if not LABEL.fullmatch(scope):
-        raise Refused('INVALID_INPUT')
+def _coverage(db, scopes, *, vrf=None):
+    """Evaluate all requested scopes at one DB time, using ipam.evidence_at's issue ordering."""
     db.execute("SET LOCAL TIME ZONE 'UTC'")
-    row = db.execute('''
-        WITH target AS (
-            SELECT s.scope_id, s.source, s.vrf, s.network, s.evidence_type, s.freshness_seconds,
-                   statement_timestamp() AS at, statement_timestamp() - interval '720 hours' AS since
+    query = '''
+        WITH basis AS (
+            SELECT statement_timestamp() AS at, statement_timestamp() - interval '720 hours' AS since
+        ), target AS (
+            SELECT s.scope_id, s.source, s.vrf, s.network, s.evidence_type, s.freshness_seconds, b.at, b.since
             FROM ipam.observation_scope s JOIN ipam.observation_audit a USING (scope_id)
-            WHERE s.scope_id=%s AND s.mandatory AND a.operation='register'
-        )
-        SELECT s.source, s.vrf, s.network, s.evidence_type, s.freshness_seconds, s.at, s.since,
+            CROSS JOIN basis b
+            WHERE s.scope_id=ANY(%s::text[]) AND s.mandatory AND a.operation='register'
+        ), checks AS (
+        SELECT s.scope_id, s.source, s.vrf, s.network, s.evidence_type, s.freshness_seconds,
                good.through_at, fault.start_at, fault.end_at, fault.completed_at,
                CASE WHEN fault.quality IS NOT NULL THEN fault.quality
                     WHEN good.through_at IS NULL OR NOT (good.spans @>
                          tstzrange(s.since, least(s.at, good.through_at), '[]')) THEN 'COVERAGE_GAP'
                     WHEN s.at > good.through_at + make_interval(secs => s.freshness_seconds) THEN 'STALE'
-               END
+               END AS issue
         FROM target s
         CROSS JOIN LATERAL (
             SELECT range_agg(tstzrange(c.start_at, c.end_at, '[]')) AS spans, max(c.end_at) AS through_at
@@ -126,16 +129,52 @@ def _scope_status(db, scope):
                     AND r.start_at<=bad.end_at AND r.end_at>=bad.start_at
               ), false)
             ORDER BY bad.completed_at DESC, bad.quality, bad.start_at, bad.end_at LIMIT 1
-        ) fault ON true''', (scope,)).fetchone()
-    if not row:
+        ) fault ON true
+        )
+        SELECT b.at, b.since, min(c.issue) OVER () AS reason, c.*
+        FROM basis b LEFT JOIN checks c ON true ORDER BY c.scope_id COLLATE "C"'''
+    with db.cursor(row_factory=dict_row) as cur:
+        rows = cur.execute(query, (scopes,)).fetchall()
+    first = rows[0]
+    # The left join preserves the basis even when the address has no required scope.
+    if scopes and [r['scope_id'] for r in rows] != sorted(scopes):
+        # Never silently drop a legacy scope with no registration receipt.
         raise Refused('UNKNOWN_SCOPE')
-    source, vrf, network, kind, freshness, at, since, through, start, end, done, issue = row
-    fault = None if done is None else {
-        'start_at': start.isoformat(), 'end_at': end.isoformat(), 'completed_at': done.isoformat()}
-    return {'operation': 'scope-status', 'scope_id': scope, 'source': source, 'vrf': vrf, 'cidr': str(network),
-            'evidence_type': kind, 'freshness_seconds': freshness, 'as_of': at.isoformat(),
-            'window_start': since.isoformat(), 'last_complete_end': through.isoformat() if through else None,
-            'covered': issue is None, 'coverage_reason': issue, 'fault': fault}
+    reason = first['reason'] if scopes else 'NO_SCOPE'
+    summary = {'vrf': vrf or first['vrf'], 'as_of': first['at'].isoformat(), 'window_start': first['since'].isoformat(),
+               'covered': reason is None, 'coverage_reason': reason}
+    details = []
+    for row in rows:
+        if row['scope_id'] is None:
+            continue
+        through = row['through_at']
+        fault = None if row['completed_at'] is None else {
+            key: row[key].isoformat() for key in ('start_at', 'end_at', 'completed_at')}
+        details.append({'scope_id': row['scope_id'], 'source': row['source'], 'cidr': str(row['network']),
+                        'evidence_type': row['evidence_type'], 'freshness_seconds': row['freshness_seconds'],
+                        'last_complete_end': through.isoformat() if through else None,
+                        'covered': row['issue'] is None, 'coverage_reason': row['issue'], 'fault': fault})
+    return summary, details
+
+
+def _address_coverage(db, vrf, ip):
+    try:
+        host = IPv4Address(ip)
+    except ValueError as exc:
+        raise Refused('INVALID_INPUT') from exc
+    if not IDENTIFIER.fullmatch(vrf) or str(host) != ip or host not in IPv4Network(INVENTORY):
+        raise Refused('INVALID_INPUT')
+    if not db.execute('SELECT 1 FROM ipam.address WHERE vrf=%s AND ip=%s', (vrf, host)).fetchone():
+        raise Refused('UNKNOWN_ADDRESS')
+    matches = db.execute('''SELECT CASE WHEN octet_length(scope_id)<=64 THEN scope_id END
+        FROM ipam.observation_scope WHERE vrf=%s AND mandatory AND network::inet >>= %s
+        LIMIT %s''', (vrf, host, MAX_ADDRESS_SCOPES + 1)).fetchall()
+    if len(matches) > MAX_ADDRESS_SCOPES:
+        raise Refused('TOO_MANY_SCOPES')
+    if any(not key or not LABEL.fullmatch(key) for key, in matches):
+        raise Refused('UNKNOWN_SCOPE')
+    summary, details = _coverage(db, [key for key, in matches], vrf=vrf)
+    return {'operation': 'address-coverage', 'ip': ip, **summary, 'scopes': details}
 
 
 def _ingest(db, args):
@@ -201,7 +240,12 @@ def _execute(db, args):
     if args.operation == 'status':
         return _status(db)
     if args.operation == 'scope-status':
-        return _scope_status(db, args.scope)
+        if not LABEL.fullmatch(args.scope):
+            raise Refused('INVALID_INPUT')
+        summary, (detail,) = _coverage(db, [args.scope])
+        return {'operation': args.operation, **summary, **detail}
+    if args.operation == 'address-coverage':
+        return _address_coverage(db, args.vrf, args.ip)
     if args.operation in INSPECTIONS:
         return {'operation': args.operation, **_ingest(db, args)}
     if not LABEL.fullmatch(args.ticket) or (args.operation == 'register' and not LABEL.fullmatch(args.scope)):
@@ -274,6 +318,10 @@ def main():
     scope_status = commands.add_parser('scope-status', allow_abbrev=False,
                                        help='Check 30-day coverage for one registered scope (exit 2 if incomplete)')
     scope_status.add_argument('--scope', required=True)
+    address = commands.add_parser('address-coverage', allow_abbrev=False,
+                                  help='Check all mandatory scopes for one inventory IPv4 address')
+    address.add_argument('--vrf', required=True)
+    address.add_argument('--ip', required=True)
     register = commands.add_parser('register', allow_abbrev=False, help='Register a fixed mandatory scope')
     register.add_argument('--vrf', required=True)
     register.add_argument('--cidr', required=True)
@@ -316,7 +364,7 @@ def main():
         print('OPERATION_FAILED', file=sys.stderr)
         return 1
     print(json.dumps(result, sort_keys=True))
-    if args.operation == 'scope-status':
+    if args.operation in COVERAGE_CHECKS:
         return 0 if result['covered'] else 2
     return 2 if result.get('quarantined') or result.get('would_quarantine') else 0
 

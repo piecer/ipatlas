@@ -129,18 +129,18 @@ def exercise(manager, approver, base, screenshots):
             assert status['coverage_reason'] == current['coverage_reason'] == reason
             return status['fault']
 
-        def apply(kind, row, *, duplicate=False):
+        def apply(kind, row, *, duplicate=False, target=scope, host=ip):
             path.write_text(json.dumps(row) + '\n', encoding='utf-8')
-            address = row.get('ip', ip)
+            address = row.get('ip', host)
             before = point(address)
-            preview = invoke('inspect-' + kind, '--scope', scope, str(path))
+            preview = invoke('inspect-' + kind, '--scope', target, str(path))
             assert not preview['issues'] and preview['rows'] == 1
             assert preview['would_duplicate'] == int(duplicate)
             if kind == 'coverage':
                 assert preview['quality_counts'] == {row['quality']: 1}
             after = point(address)
             assert all(before[k] == after[k] for k in ('covered', 'coverage_reason', 'activity', 'last_seen'))
-            receipt = invoke(kind, '--scope', scope, '--ticket', 'NOC-33',
+            receipt = invoke(kind, '--scope', target, '--ticket', 'NOC-33',
                              '--expect-sha256', preview['sha256'], str(path))
             assert receipt['accepted'] == int(not duplicate) and receipt['duplicate'] == int(duplicate)
             assert not receipt['quarantined'] and receipt['sha256'] == preview['sha256']
@@ -357,3 +357,27 @@ def exercise(manager, approver, base, screenshots):
         expect(manager.locator('#preview')).to_be_disabled()
         manager.locator('#close').click()
         print('PASS HTTPS return: evidence during approval → refused without mutation → preview held')
+
+        # A successful /24 alone cannot clear a newly required, overlapping /32.
+        neighbour = '10.10.32.9'
+        extra = 'host-9'
+        select(neighbour)
+        expect(manager.locator('#request')).to_be_enabled()
+        invoke(*registration(extra, cidr=neighbour + '/32'))
+        apply('coverage', interval(clock(), extra, 'OUTAGE'), target=extra, host=neighbour)
+        command = ('address-coverage', '--vrf', vrf, '--ip', neighbour)
+        report = invoke(*command, status=2)
+        assert [(s['scope_id'], s['coverage_reason']) for s in report['scopes']] == [(scope, None), (extra, 'OUTAGE')]
+        assert report['coverage_reason'] == point(neighbour)['coverage_reason'] == 'OUTAGE'
+        assert invoke('address-coverage', '--vrf', vrf, '--ip', ip)['covered']
+        assert point(ip)['activity'] == 'SEEN'
+        manager.locator('#refresh').click()
+        expect(manager.locator('#request')).to_be_disabled()
+        expect(manager.locator('#evidence')).to_contain_text('OUTAGE')
+        denied(point(neighbour), 'COVERAGE_GAP')
+        apply('coverage', interval(clock(), extra), target=extra, host=neighbour)
+        assert invoke(*command)['covered'] and point(neighbour)['covered']
+        manager.locator('#refresh').click()
+        expect(manager.locator('#ip')).to_have_text(neighbour)
+        expect(manager.locator('#request')).to_be_enabled()
+        print('PASS address-coverage: /32 outage blocks one host despite healthy /24; replay restores HTTPS review')
