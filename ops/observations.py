@@ -22,7 +22,7 @@ LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}')
 SCHEDULER_LOCK = (0x4950414D, 17)  # PostgreSQL two-int advisory key: IPAM, audited rollups
 INSPECTIONS = ('inspect-events', 'inspect-coverage')
 COVERAGE_CHECKS = ('scope-status', 'address-coverage')
-READ_ONLY = ('status', *COVERAGE_CHECKS, *INSPECTIONS)
+READ_ONLY = ('status', 'inspect-source', *COVERAGE_CHECKS, *INSPECTIONS)
 MAX_ADDRESS_SCOPES = 32
 
 
@@ -40,21 +40,27 @@ def _check_profile(db):
         raise Refused('PROFILE_REQUIRED')
 
 
-def _register(db, args):
+def _registration_network(db, args, *, lock):
     try:
         net = IPv4Network(args.cidr)
     except ValueError as exc:
         raise Refused('INVALID_INPUT') from exc
-    if (not IDENTIFIER.fullmatch(args.vrf) or not LABEL.fullmatch(args.source)
+    if (not LABEL.fullmatch(args.scope) or not IDENTIFIER.fullmatch(args.vrf) or not LABEL.fullmatch(args.source)
             or str(net) != args.cidr or not net.subnet_of(IPv4Network(INVENTORY))
             or not 0 <= args.freshness_seconds <= 300):
         raise Refused('INVALID_INPUT')
     # Approval locks observation_scope in SHARE mode before changing pool leaves.
     # Take the conflicting lock *before* taking the delegation snapshot.
-    db.execute('LOCK TABLE ipam.observation_scope IN ROW EXCLUSIVE MODE')
+    if lock:
+        db.execute('LOCK TABLE ipam.observation_scope IN ROW EXCLUSIVE MODE')
     if not db.execute('''SELECT 1 FROM ipam.pool_leaf
             WHERE vrf=%s AND state='DELEGATED' AND cidr >>= %s''', (args.vrf, net)).fetchone():
         raise Refused('NOT_DELEGATED')
+    return net
+
+
+def _register(db, args):
+    net = _registration_network(db, args, lock=True)
     # Concurrent identical inserts can collide on the composite source key
     # as well as the scope primary key. Both constraints include scope_id.
     row = db.execute('''INSERT INTO ipam.observation_scope
@@ -177,8 +183,44 @@ def _address_coverage(db, vrf, ip):
     return {'operation': 'address-coverage', 'ip': ip, **summary, 'scopes': details}
 
 
+def _batch(path):
+    from connectors.ingest import read_batch
+
+    try:
+        if not path.is_file():
+            raise Refused('FILE_FAILED')
+        raw = read_batch(path)
+    except OSError as exc:
+        raise Refused('FILE_FAILED') from exc
+    except ValueError as exc:
+        raise Refused('FILE_TOO_LARGE') from exc
+    if not raw:
+        raise Refused('EMPTY_BATCH')
+    return raw
+
+
+def _inspect_source(db, args):
+    from connectors.ingest import Scope
+    from connectors.preview import inspect_sample
+
+    net = _registration_network(db, args, lock=False)
+    # Even a scope predating the audit ledger is fixed and can block new assignments.
+    exists, overlap = db.execute('''SELECT
+        EXISTS (SELECT FROM ipam.observation_scope WHERE scope_id=%s),
+        EXISTS (SELECT FROM ipam.observation_scope WHERE vrf=%s AND mandatory AND network::inet && %s::inet)''',
+        (args.scope, args.vrf, net)).fetchone()
+    if exists:
+        raise Refused('SCOPE_EXISTS')
+    raw = _batch(args.path)
+    (at,) = db.execute('SELECT clock_timestamp()').fetchone()
+    scope = Scope(args.scope, args.source, args.vrf, args.evidence_type, net, at)
+    counts = inspect_sample(db, raw, scope=scope, kind=args.kind)
+    return {'operation': args.operation, 'kind': args.kind, 'scope_id': args.scope, 'sha256': sha256(raw).hexdigest(),
+            'overlaps_mandatory': overlap, 'freshness_seconds': args.freshness_seconds, **counts}
+
+
 def _ingest(db, args):
-    from connectors.ingest import ingest_batch, read_batch
+    from connectors.ingest import ingest_batch
 
     if not LABEL.fullmatch(args.scope):
         raise Refused('INVALID_INPUT')
@@ -189,16 +231,7 @@ def _ingest(db, args):
     if not db.execute('''SELECT 1 FROM ipam.observation_audit
             WHERE operation='register' AND scope_id=%s''', (args.scope,)).fetchone():
         raise Refused('UNKNOWN_SCOPE')
-    try:
-        if not args.path.is_file():
-            raise Refused('FILE_FAILED')
-        raw = read_batch(args.path)
-    except OSError as exc:
-        raise Refused('FILE_FAILED') from exc
-    except ValueError as exc:
-        raise Refused('FILE_TOO_LARGE') from exc
-    if not raw:
-        raise Refused('EMPTY_BATCH')
+    raw = _batch(args.path)
     # Hash the bytes actually processed, never reopen a path to audit a different file.
     digest = sha256(raw).hexdigest()
     if expected is not None and digest != expected:
@@ -246,9 +279,11 @@ def _execute(db, args):
         return {'operation': args.operation, **summary, **detail}
     if args.operation == 'address-coverage':
         return _address_coverage(db, args.vrf, args.ip)
+    if args.operation == 'inspect-source':
+        return _inspect_source(db, args)
     if args.operation in INSPECTIONS:
         return {'operation': args.operation, **_ingest(db, args)}
-    if not LABEL.fullmatch(args.ticket) or (args.operation == 'register' and not LABEL.fullmatch(args.scope)):
+    if not LABEL.fullmatch(args.ticket):
         raise Refused('INVALID_INPUT')
     if args.operation == 'publish':
         result = _publish(db, args.bulk)
@@ -323,11 +358,17 @@ def main():
     address.add_argument('--vrf', required=True)
     address.add_argument('--ip', required=True)
     register = commands.add_parser('register', allow_abbrev=False, help='Register a fixed mandatory scope')
-    register.add_argument('--vrf', required=True)
-    register.add_argument('--cidr', required=True)
-    register.add_argument('--source', required=True)
-    register.add_argument('--evidence-type', choices=['FLOW_SRC', 'ARP', 'LEASE', 'SESSION'], required=True)
-    register.add_argument('--freshness-seconds', type=int, required=True, help='Trailing delivery delay (0..300)')
+    sample = commands.add_parser('inspect-source', allow_abbrev=False,
+                                 help='Check one JSONL sample before registering a mandatory scope (read only)')
+    sample.add_argument('--kind', choices=['events', 'coverage'], required=True)
+    sample.add_argument('path', type=Path)
+    for command in (register, sample):
+        command.add_argument('--scope', required=True)
+        command.add_argument('--vrf', required=True)
+        command.add_argument('--cidr', required=True)
+        command.add_argument('--source', required=True)
+        command.add_argument('--evidence-type', choices=['FLOW_SRC', 'ARP', 'LEASE', 'SESSION'], required=True)
+        command.add_argument('--freshness-seconds', type=int, required=True, help='Trailing delivery delay (0..300)')
     publish = commands.add_parser('publish', allow_abbrev=False, help='Publish one generation for all VRFs')
     schedule = commands.add_parser('schedule', allow_abbrev=False, help='Publish periodically in the foreground')
     schedule.add_argument('--interval-seconds', required=True, type=int, help='Delay after each pass (1..86400)')
@@ -341,9 +382,8 @@ def main():
         command.add_argument('--ticket', required=True)
         if command in (publish, schedule):
             command.add_argument('--bulk', action='store_true', help='Use dense inventory aggregation')
-        else:
-            command.add_argument('--scope', required=True)
         if command in (events, coverage):
+            command.add_argument('--scope', required=True)
             command.add_argument('--expect-sha256', help='Require the exact SHA-256 from the reviewed file')
             command.add_argument('path', type=Path)
     args = parser.parse_args()
@@ -366,7 +406,7 @@ def main():
     print(json.dumps(result, sort_keys=True))
     if args.operation in COVERAGE_CHECKS:
         return 0 if result['covered'] else 2
-    return 2 if result.get('quarantined') or result.get('would_quarantine') else 0
+    return 2 if result.get('quarantined') or result.get('would_quarantine') or result.get('overlaps_mandatory') else 0
 
 
 if __name__ == '__main__':

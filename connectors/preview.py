@@ -36,7 +36,10 @@ def _summary(scope, issues, new, duplicate):
 
 def inspect_events(db, data: bytes, *, scope_id: str):
     """No speculative writes, even rolled-back ones. Return no record values or foreign scope IDs."""
-    scope = _scope(db, data, scope_id)
+    return _events(db, data, _scope(db, data, scope_id))
+
+
+def _events(db, data, scope):
     issues = {}
     # Keep only validated key material, bounded by the same byte and row limits as the writer.
     candidates = []
@@ -76,7 +79,19 @@ def inspect_events(db, data: bytes, *, scope_id: str):
 
 def inspect_coverage(db, data: bytes, *, scope_id: str):
     """Count valid input qualities, not effective coverage or assignment eligibility."""
-    scope = _scope(db, data, scope_id)
+    return _coverage(db, data, _scope(db, data, scope_id))
+
+
+def inspect_sample(db, data: bytes, *, scope: Scope, kind: str):
+    """Check a proposed scope supplied by the operator, never inferred from a sample row."""
+    _checked_batch(data)
+    inspect = {'events': _events, 'coverage': _coverage}.get(kind)
+    if inspect is None:
+        raise ValueError('INVALID_KIND')
+    return inspect(db, data, scope)
+
+
+def _coverage(db, data, scope):
     issues = {}
     qualities = Counter()
     keys = set()
@@ -98,6 +113,6 @@ def inspect_coverage(db, data: bytes, *, scope_id: str):
             JOIN unnest(%s::timestamptz[], %s::timestamptz[], %s::timestamptz[], %s::text[], %s::text[])
                 AS batch(start_at,end_at,completed_at,quality,reason)
                 USING (start_at,end_at,completed_at,quality,reason)
-            WHERE c.scope_id=%s''', (*columns, scope_id)).fetchone()
+            WHERE c.scope_id=%s''', (*columns, scope.scope_id)).fetchone()
     new = len(keys) - existing
     return {**_summary(scope, issues, new, qualities.total() - new), 'quality_counts': dict(qualities)}

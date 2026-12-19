@@ -4,7 +4,13 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from tests.test_observation_ops import event, interval, invoke, registration
+from tests.test_observation_ops import (
+    event,
+    interval,
+    invoke,
+    registration,
+    scope_options,
+)
 from tests.test_rollup_schedule import publication, scheduler
 
 
@@ -235,12 +241,14 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             assert status['coverage_reason'] == current['coverage_reason'] == reason
             return status['fault']
 
-        def apply(kind, row, *, duplicate=False, target=scope, host=ip):
+        def apply(kind, row, *, duplicate=False, target=scope, host=ip, sample_digest=None):
             path.write_text(json.dumps(row) + '\n', encoding='utf-8')
             address = row.get('ip', host)
             before = point(address)
             preview = invoke('inspect-' + kind, '--scope', target, str(path))
             assert not preview['issues'] and preview['rows'] == 1
+            if sample_digest is not None:
+                assert preview['sha256'] == sample_digest
             assert preview['would_duplicate'] == int(duplicate)
             if kind == 'coverage':
                 assert preview['quality_counts'] == {row['quality']: 1}
@@ -252,15 +260,27 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             assert not receipt['quarantined'] and receipt['sha256'] == preview['sha256']
 
         invoke('install')
+        sample = event(clock() - timedelta(hours=2), 'fixture-32-4')
+        baseline = interval(clock(), scope)
+        digests = {}
+        for kind, row in [('events', sample), ('coverage', baseline)]:
+            path.write_text(json.dumps(row) + '\n', encoding='utf-8')
+            report = invoke('inspect-source', *scope_options(scope), '--kind', kind, str(path))
+            assert not report['overlaps_mandatory'] and report['would_accept'] == 1
+            digests[kind] = report['sha256']
+        assert point(ip)['coverage_reason'] == point(seen)['coverage_reason'] == 'NO_SCOPE'
+        assert point(seen)['last_seen'] is None
+        assert not db.execute('SELECT FROM ipam.observation_audit').fetchall()
+        denied(point(ip), 'COVERAGE_GAP')
         invoke(*registration(scope))
         assert point(ip)['coverage_reason'] == 'COVERAGE_GAP'
         assert check_scope('COVERAGE_GAP') is None
-        apply('events', event(clock() - timedelta(hours=2), 'fixture-32-4'))
+        apply('events', sample, sample_digest=digests['events'])
         denied(point(seen), 'RECENT_EVIDENCE')
         assert not point(ip)['covered']
-        baseline = interval(clock(), scope)
-        apply('coverage', baseline)
+        apply('coverage', baseline, sample_digest=digests['coverage'])
         assert check_scope(None) is None
+        print('PASS inspect-source: HTTPS NO_SCOPE → registration → gap → digest-matched intake')
         manager.reload()
         expect(manager.locator('#ip')).to_have_text(ip)
         expect(manager.locator('#request')).to_be_visible()
