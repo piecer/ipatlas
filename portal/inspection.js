@@ -2,6 +2,23 @@
 import {aggregate} from './metrics.js';
 
 const fields = {department: 'department_code', managing: 'managing_department_code', using: 'using_department_code'};
+export const allocation = {ASSIGNED: '할당', RESERVED: '예약', BLOCKED: '할당 제외', FREE: '미할당'};
+export const activity = {SEEN: '관측', QUIET: '미관측', UNKNOWN: '판정 불가'};
+const coverageChecks = new Map([
+  ['NO_SCOPE', '필수 관측 범위 등록 여부를 확인하세요.'],
+  ['COVERAGE_GAP', '최근 30일의 수집 보고에서 누락 구간을 확인하세요.'],
+  ['STALE', '마지막 정상 구간의 종료 시각과 허용 지연을 확인하세요.'],
+  ['OUTAGE', '장애 구간이 모두 복구됐는지 확인하세요.'],
+  ['DELAYED', '지연된 자료가 모두 도착했는지 확인하세요.'],
+  ['SAMPLED', '표본 수집 구간에 전체 기록이 있는지 확인하세요.'],
+  ['INVALID', '수집 오류와 격리 내역을 확인하세요.'],
+]);
+
+export function coverageCheck(code) {
+  const advice = coverageChecks.get(code);
+  return advice ? {code, advice} : {code: null, advice: '운영자에게 VRF와 IP, 조회 기준 시각을 알려 주세요.'};
+}
+
 const reasons = {
   assignedQuiet: ['미사용 검토', 'ASSIGNED', 'QUIET', '30일 미관측입니다. 실제 업무 사용 여부와 보호 대상, 예약, 의존성을 확인한 뒤 반납을 검토하세요.'],
   freeQuiet: ['미할당 · 미관측', 'FREE', 'QUIET', '신규 배정 전에 예정 구간과 보호 정책을 확인하세요. 미관측만으로 가용 주소가 되지 않습니다.'],
@@ -11,6 +28,7 @@ const reasons = {
   assignedSeen: ['할당 · 관측', 'ASSIGNED', 'SEEN', '사용 증거가 현재 할당 기간에 속하는지 확인하세요.'],
   RESERVED: ['예약', 'RESERVED', '', '예약 기간과 사용 계획을 확인하세요.'],
   BLOCKED: ['제외 · 유예 포함', 'BLOCKED', '', '반납 유예는 확정 승인 전까지 계속 제외됩니다.'],
+  coverage: ['수집 불완전 · 현재 원장', '', '', '집계 수는 해당 대역의 부서 주소 수입니다. 아래 목록은 수집이 불완전한 주소 중 최근 관측 기록이 있는 IP를 먼저 보여 줍니다.'],
 };
 const $ = id => document.getElementById(id);
 const fmt = n => n.toLocaleString('ko-KR');
@@ -74,13 +92,15 @@ export function reviewBlock({validateRow, inside}, data, query) {
   return flags;
 }
 
-function renderAddresses(context, data, query, key, basis, snapshotCount) {
+function renderAddresses(context, data, query, key, basis, snapshotCount, coverage) {
   const {node, stamp, inspect} = context;
   const flags = reviewBlock(context, data, query);
   if (data.items.some(row => !Object.hasOwn(row, fields[basis]))) throw new Error('Missing department');
   // The address API filters effective departments, not managing or using roles.
   // Match the public, already masked code on the complete authorized block.
-  const rows = data.items.filter(row => row[fields[basis]] === key);
+  const members = data.items.filter(row => row[fields[basis]] === key);
+  const rows = coverage ? members.filter(row => !row.covered)
+    .sort((a, b) => Number(b.activity === 'SEEN') - Number(a.activity === 'SEEN')) : members;
   const table = node('table'), head = table.createTHead().insertRow(), body = table.createTBody();
   table.setAttribute('aria-label', '검토 IP와 근거');
   for (const title of ['IP 상세', '용도', '유효 시작 · KST', '마지막 관측 · KST', '확인 사항']) {
@@ -92,13 +112,28 @@ function renderAddresses(context, data, query, key, basis, snapshotCount) {
   for (const row of rows) {
     const tr = body.insertRow(), button = node('button', row.ip, 'mono'), flag = flags.get(row.ip);
     button.onclick = () => { if (button.isConnected) inspect(row.ip); };
-    tr.insertCell().append(button);
-    tr.append(node('td', row.purpose || '—'), node('td', date(row.valid_from)), node('td', date(row.last_seen)),
-      node('td', evidence(row, flag, stamp), flag?.protected || flag?.scheduled || row.future_reserved ? 'denied' : ''));
+    const address = tr.insertCell();
+    address.append(button);
+    const notes = node('td', evidence(row, flag, stamp), flag?.protected || flag?.scheduled || row.future_reserved ? 'denied' : '');
+    if (coverage) {
+      const {code, advice} = coverageCheck(row.coverage_reason);
+      address.append(node('small', `${allocation[row.allocation]} · ${activity[row.activity]}`));
+      notes.append(node('small', code ? `${code} · ${advice}` : advice, 'coverage-advice'));
+    }
+    tr.append(node('td', row.purpose || '—'), node('td', date(row.valid_from)), node('td', date(row.last_seen)), notes);
   }
-  $('plan-live-time').textContent = `현재 원장 ${stamp(data.as_of)} · ${rows.length}개` +
-    (snapshotCount !== rows.length ? ` · 집계 ${snapshotCount}개와 다릅니다. 최신 이력을 확인하세요.` : ' · IP를 누르면 상세로 이동합니다.');
-  $('plan-addresses').replaceChildren(rows.length ? table : node('p', '현재 조건에 맞는 주소가 없습니다.'));
+  const summary = [`현재 원장 ${stamp(data.as_of)}`];
+  if (coverage) {
+    summary.push(`부서 주소 ${members.length}개`);
+    if (members.length) {
+      summary.push(`수집 불완전 ${rows.length}개`, `그중 관측 ${rows.filter(r => r.activity === 'SEEN').length}개`);
+    } else summary.push('수집 상태 확인 불가');
+  } else summary.push(`${rows.length}개`);
+  if (snapshotCount !== members.length) summary.push(`집계 ${snapshotCount}개와 다릅니다. 최신 이력을 확인하세요.`);
+  else if (rows.length) summary.push('IP를 누르면 상세로 이동합니다.');
+  $('plan-live-time').textContent = summary.join(' · ');
+  const empty = coverage && members.length ? '조회한 부서 주소 중 수집이 불완전한 주소가 없습니다.' : '현재 조건에 맞는 주소가 없습니다.';
+  $('plan-addresses').replaceChildren(rows.length ? table : node('p', empty));
   $('plan-addresses').scrollTop = 0;
 }
 
@@ -107,6 +142,7 @@ export function openInspection(context, {vrf, basis, range, key, label, snapshot
   const dialog = $('inspection-template').content.firstElementChild.cloneNode(true);
   (context.root ?? $('planning')).append(dialog);
   const reason = $('plan-reason'), blocks = $('plan-block'), status = $('plan-live-time');
+  const reload = $('plan-reload');
   let stopClock;
   function close() {
     stopClock?.();
@@ -121,7 +157,10 @@ export function openInspection(context, {vrf, basis, range, key, label, snapshot
   $('inspection-title').textContent = `${vrf} / ${label} · 주소 검토`;
   status.textContent = '조건별 대역을 확인하고 있습니다.';
   dialog.showModal();
-  const fail = message => { status.textContent = message; };
+  const fail = message => {
+    status.textContent = message;
+    reload.removeAttribute('aria-disabled');
+  };
   api('plan-blocks', 'rollups', {vrf, cidr: range, group_by: 'block', filter_role: basis, department_code: key ?? '-'}, (data, receivedAt) => {
     const {keys, groups, totals} = aggregate(data, vrf, 'block');
     const latest = data.generation !== snapshot.generation;
@@ -134,28 +173,41 @@ export function openInspection(context, {vrf, basis, range, key, label, snapshot
       '창을 닫고 비교표를 새로고침하세요.');
     if (!totals.total) return fail('새 집계에 이 부서의 주소가 없습니다. 비교표를 새로고침하세요.');
     for (const [field, [title]] of Object.entries(reasons)) {
-      if (totals[field]) reason.add(new Option(`${title} · ${fmt(totals[field])}개`, field));
+      if (field === 'coverage') reason.add(new Option(title, field));
+      else if (totals[field]) reason.add(new Option(`${title} · ${fmt(totals[field])}개`, field));
     }
+    // Published groups contain activity, not collection completeness.
+    const count = cidr => groups.get(cidr)[reason.value === 'coverage' ? 'total' : reason.value];
     function read() {
-      const cidr = blocks.value, field = reason.value, [, allocation, activity] = reasons[field];
-      const query = {vrf, cidr, allocation, ...(activity ? {activity} : {})};
+      if (!dialog.isConnected) return;
+      const cidr = blocks.value, field = reason.value, [, state, observed] = reasons[field];
+      const query = {vrf, cidr};
+      if (state) query.allocation = state;
+      if (observed) query.activity = observed;
       if (basis === 'department') query.department_code = key ?? '-';
       if (session.actions.includes('request')) query.review = 'true';
+      reload.setAttribute('aria-disabled', 'true');
       $('plan-addresses').replaceChildren();
       status.textContent = '현재 원장을 확인하고 있습니다.';
-      api('plan-ips', 'addresses', query,
-        page => renderAddresses(context, page, query, key, basis, groups.get(cidr)[field]), fail);
+      const snapshotCount = count(cidr);
+      api('plan-ips', 'addresses', query, page => {
+        renderAddresses(context, page, query, key, basis, snapshotCount, field === 'coverage');
+        reload.removeAttribute('aria-disabled');
+      }, fail);
     }
     function choose() {
-      const field = reason.value, count = cidr => groups.get(cidr)[field];
+      if (!dialog.isConnected) return;
+      const field = reason.value, previous = blocks.value, coverage = field === 'coverage';
       const options = keys.filter(count).sort((a, b) => count(b) - count(a));
-      blocks.replaceChildren(...options.map(cidr => new Option(`${cidr} · ${fmt(count(cidr))}개`, cidr)));
+      blocks.replaceChildren(...options.map(cidr => new Option(`${cidr} · ${coverage ? '전체 ' : ''}${fmt(count(cidr))}개`, cidr)));
+      if (coverage && options.includes(previous)) blocks.value = previous;
       $('review-rule').textContent = reasons[field][3];
       read();
     }
     $('inspection-controls').hidden = false;
     reason.onchange = choose;
     blocks.onchange = read;
+    reload.onclick = () => { if (reload.getAttribute('aria-disabled') !== 'true') read(); };
     choose();
   }, fail);
   return close;
