@@ -15,7 +15,7 @@ const signals = {
   freeQuiet: ['신규 배정 검토', '미할당 · 미관측', 'FREE', 'QUIET'],
   assignedQuiet: ['수거 검토', '할당 · 30일 미관측', 'ASSIGNED', 'QUIET'],
   freeSeen: ['사용처 조사', '미할당 · 관측', 'FREE', 'SEEN'],
-  UNKNOWN: ['수집 공백', '사용 판정 불가', '', 'UNKNOWN'],
+  UNKNOWN: ['판정 불가', '수집 불완전 · 관측 제외', '', 'UNKNOWN'],
 };
 const states = {assignedSeen: '할당·관측', assignedQuiet: '할당·미관측', check: '배정 검토',
   freeSeen: '미할당·관측', UNKNOWN: '판정 불가', held: '예약·보호', BLOCKED: '제외', unverified: '미확인'};
@@ -125,13 +125,13 @@ function priorities(node, {departments, totals, blocks}, team) {
       () => team.inspect(first));
   }
   for (const [key, hint] of [['freeSeen', '현재 미할당이지만 관측 이력이 있습니다. 이전 할당과 관측 시각을 대조하세요.'],
-    ['UNKNOWN', '수집 범위가 불완전합니다. 미사용 판단에서 제외하고 수집 상태를 점검하세요.']]) {
+    ['UNKNOWN', '발행 당시 수집 요건 미충족 · 미사용으로 판단하지 말고 현재 원장을 확인하세요.']]) {
     if (!totals[key]) continue;
     const top = blocks.reduce((a, b) => b[key] > a[key] ? b : a);
     action(key, `${signals[key][0]} · ${top.key}`, `${top[key]}개 주소 · ${hint}`,
       () => $('dash-signals').querySelector(`[data-signal=${key}]`).click());
   }
-  if (!panel.childElementCount) panel.append(node('p', '이 범위에 우선 검토할 항목이 없습니다.'));
+  if (!panel.childElementCount) panel.append(node('p', '발행 집계에 우선 검토할 항목이 없습니다.'));
 }
 
 function stateOf(row, flag, candidates) {
@@ -148,6 +148,8 @@ function stateOf(row, flag, candidates) {
 function addressGrid({node, openMap}, cidr, items, flags, runs) {
   const grid = $('dash-grid'), cells = new Map(), candidates = new Set(runs.flat());
   const hover = $('dash-hover'), moves = {ArrowLeft: -1, ArrowRight: 1, ArrowUp: -16, ArrowDown: 16};
+  const neutral = '끝자리를 누르면 IP 상세로 이동합니다. 빈칸은 조회 결과가 없습니다.';
+  let focused = -1;
   for (const row of items) {
     const n = host(row), cell = node('button', n), flag = flags.get(row.ip);
     const state = stateOf(row, flag, candidates);
@@ -157,13 +159,25 @@ function addressGrid({node, openMap}, cidr, items, flags, runs) {
     cell.title = [row.ip, inventory[row.allocation], {QUIET: '미관측', SEEN: '관측', UNKNOWN: '판정 불가'}[row.activity],
       row.department_code, row.future_reserved ? '향후 예약' : flag?.scheduled ? '예정 구간' : '',
       flag?.protected ? '보호' : '', state === 'unverified' ? '제한 또는 관리 부서 미확인' : ''].filter(Boolean).join(' · ');
+    if (!row.covered) {
+      cell.dataset.gap = 'true';
+      cell.title += ' · 수집 불완전';
+    }
     cell.setAttribute('aria-label', cell.title);
     cell.tabIndex = cells.size ? -1 : 0;
-    cell.onmouseenter = () => { hover.textContent = cell.title; };
+    cell.onmouseenter = () => {
+      if (cell.isConnected && !grid.contains(document.activeElement)) hover.textContent = cell.title;
+    };
     cell.onfocus = () => {
+      if (!cell.isConnected) return;
+      focused = n;
       grid.querySelector('[tabindex="0"]').tabIndex = -1;
       cell.tabIndex = 0;
       hover.textContent = cell.title;
+    };
+    cell.onblur = event => {
+      if (!cell.isConnected || grid.contains(event.relatedTarget)) return;
+      hover.textContent = grid.querySelector('button:hover')?.title ?? neutral;
     };
     cell.onkeydown = event => {
       if (!Object.hasOwn(moves, event.key)) return;
@@ -173,12 +187,31 @@ function addressGrid({node, openMap}, cidr, items, flags, runs) {
         if (cells.has(i)) return cells.get(i).focus();
       }
     };
-    cell.onclick = () => openMap(cidr, '', '', row.ip);
+    cell.onclick = () => { if (cell.isConnected) openMap(cidr, '', '', row.ip); };
     cells.set(n, cell);
   }
   grid.replaceChildren(...Array.from({length: 256}, (_, i) => cells.get(i) || node('span')));
-  hover.textContent = '끝자리를 누르면 IP 상세로 이동합니다. 빈칸은 조회 결과가 없습니다.';
+  hover.textContent = neutral;
   legend(node, $('dash-colors'), states);
+  // Coverage is independent of the mutually exclusive activity buckets above.
+  const gaps = items.filter(row => !row.covered);
+  if (gaps.length) {
+    const group = $('dash-coverage');
+    group.append(node('small', '다음 IP →'));
+    function shortcut(label, matches) {
+      if (!matches.length) return;
+      const jump = node('button', `${label} ${matches.length}개`);
+      jump.setAttribute('aria-controls', grid.id);
+      jump.onclick = () => {
+        if (!jump.isConnected) return;
+        const next = matches.find(row => host(row) > focused) || matches[0];
+        cells.get(host(next)).focus();
+      };
+      group.append(jump);
+    }
+    shortcut('수집 불완전', gaps);
+    shortcut('그중 관측', gaps.filter(row => row.activity === 'SEEN'));
+  }
   return cells;
 }
 
@@ -208,11 +241,11 @@ function proposal(node, cells, runs, demand, unverified) {
 
 function detail(context, vrf) {
   const {node, api, stamp, session, openMap} = context;
+  const live = $('dash-live'), reload = $('dash-reload');
   let update;
   function select(g, demand) {
-    const cidr = g.key, live = $('dash-live');
-    update = null;
-    for (const id of ['dash-links', 'dash-grid', 'dash-hover', 'dash-colors', 'dash-proposal']) $(id).replaceChildren();
+    const cidr = g.key;
+    $('dash-links').replaceChildren();
     $('dash-selected').textContent = cidr;
     $('dash-map').onclick = () => openMap(cidr);
     for (const [key, [title, , allocation, activity]] of Object.entries(signals)) {
@@ -223,6 +256,19 @@ function detail(context, vrf) {
       button.disabled = !g[key];
       $('dash-links').append(button);
     }
+    reload.onclick = () => {
+      if (reload.isConnected && reload.getAttribute('aria-disabled') !== 'true') readCurrent(g, demand);
+    };
+    readCurrent(g, demand);
+  }
+  function clearCurrent() {
+    update = null;
+    for (const id of ['dash-coverage', 'dash-grid', 'dash-hover', 'dash-colors', 'dash-proposal']) $(id).replaceChildren();
+  }
+  function readCurrent(g, demand) {
+    const cidr = g.key;
+    clearCurrent();
+    reload.setAttribute('aria-disabled', 'true');
     live.textContent = '현재 원장을 확인하고 있습니다.';
     const query = {vrf, cidr, limit: 500};
     if (session.actions.includes('request')) query.review = 'true';
@@ -238,7 +284,12 @@ function detail(context, vrf) {
       const unverified = [...cells.values()].some(cell => cell.dataset.state === 'unverified');
       update = n => proposal(node, cells, runs, n, unverified);
       update(demand());
-    }, error => { live.textContent = `현재 주소를 확인하지 못했습니다. ${error}`; });
+      reload.removeAttribute('aria-disabled');
+    }, error => {
+      clearCurrent();
+      live.textContent = `현재 주소를 확인하지 못했습니다. ${error}`;
+      reload.removeAttribute('aria-disabled');
+    });
   }
   return {select, resize: n => update?.(n)};
 }
@@ -274,8 +325,8 @@ function regions(context, blocks, vrf, draft) {
       `최장 ${max}개입니다. 연속 ${n}개가 필요하면 분산 배정 또는 다른 범위를 검토하세요.` : '';
     best.disabled = !n || !max;
     const top = ranked[0], focus = Object.hasOwn(signals, field);
-    $('dash-insight').textContent = focus ? (top[field] ? `${signals[field][0]} 우선 대역  ${top.key} · ${top[field]}개` :
-      `${signals[field][0]}에 해당하는 주소가 없습니다.`) : field === 'longest' ? `미할당·미관측 최장 ${max}개 연속 · 관리 부서 경계 확인 전` :
+    $('dash-insight').textContent = focus ? (top[field] ? `발행 집계 · ${signals[field][0]} 우선 대역  ${top.key} · ${top[field]}개` :
+      `발행 집계 · ${signals[field][0]} 0개`) : field === 'longest' ? `미할당·미관측 최장 ${max}개 연속 · 관리 부서 경계 확인 전` :
       field === 'ip' ? '주소 순으로 정렬했습니다. 대역을 눌러 세부 현황을 확인하세요.' :
       top.total === top.BLOCKED ? '점유율을 계산할 수 있는 주소가 없습니다.' :
       `점유율 최고  ${top.key} · ${occupancy(top)}  /  미할당 ${top.FREE}개 중 미관측 ${top.freeQuiet}개`;
@@ -333,7 +384,7 @@ export function mountDashboard(context) {
     const model = dashboardModel(data, vrf, cidr);
     const {blocks, totals, departments} = model;
     stopClock = showPublication($('as-of'), `조회 권한 내 · ${stamp(data.as_of)} · 세대 ${data.generation}`,
-      data.lag_seconds, receivedAt);
+      data.lag_seconds, receivedAt, '상단 새로고침 후 집계 세대를 확인하세요.');
     if (!totals.total) {
       $('message').textContent = '집계된 관리 주소가 없습니다. 범위나 VRF를 바꿔 보세요.';
       return;
