@@ -22,8 +22,9 @@ LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}')
 SCHEDULER_LOCK = (0x4950414D, 17)  # PostgreSQL two-int advisory key: IPAM, audited rollups
 INSPECTIONS = ('inspect-events', 'inspect-coverage')
 COVERAGE_CHECKS = ('scope-status', 'address-coverage')
-READ_ONLY = ('status', 'inspect-source', *COVERAGE_CHECKS, *INSPECTIONS)
+READ_ONLY = ('status', 'batch-status', 'inspect-source', *COVERAGE_CHECKS, *INSPECTIONS)
 MAX_ADDRESS_SCOPES = 32
+MAX_BATCH_RECEIPTS = 10
 
 
 class Refused(Exception):
@@ -95,6 +96,24 @@ def _status(db):
         LEFT JOIN ipam.rollup_head ON true''', SCHEDULER_LOCK).fetchone()
     return {'generation': generation, 'as_of': at.isoformat() if at else None, 'lag_seconds': lag,
             'pending': min(pending, 1024), 'pending_more': pending > 1024, 'scheduler_locked': locked}
+
+
+def _batch_status(db, args):
+    """Reconcile committed imports, not attempts. A ticket is not an idempotency key."""
+    if (not LABEL.fullmatch(args.scope) or not LABEL.fullmatch(args.ticket)
+            or not re.fullmatch(r'[0-9a-f]{64}', args.sha256)):
+        raise Refused('INVALID_INPUT')
+    db.execute("SET LOCAL TIME ZONE 'UTC'")
+    rows = db.execute('''SELECT id,at,accepted,duplicates,quarantined FROM ipam.observation_audit
+        WHERE actor=session_user AND ticket=%s AND scope_id=%s AND operation=%s AND sha256=%s
+        ORDER BY id DESC LIMIT %s''', (args.ticket, args.scope, args.kind, bytes.fromhex(args.sha256),
+                                       MAX_BATCH_RECEIPTS + 1)).fetchall()
+    receipts = [{'audit_id': audit_id, 'recorded_at': at.isoformat(), 'accepted': accepted,
+                 'duplicate': duplicate, 'quarantined': quarantined}
+                for audit_id, at, accepted, duplicate, quarantined in rows[:MAX_BATCH_RECEIPTS]]
+    status = 'NO_MATCH' if not rows else 'ONE_MATCH' if len(rows) == 1 else 'MULTIPLE_MATCHES'
+    return {'operation': args.operation, 'kind': args.kind, 'scope_id': args.scope, 'sha256': args.sha256,
+            'status': status, 'receipts': receipts, 'more': len(rows) > MAX_BATCH_RECEIPTS}
 
 
 def _coverage(db, scopes, *, vrf=None):
@@ -272,6 +291,8 @@ def _execute(db, args):
         return {'installed': True}
     if args.operation == 'status':
         return _status(db)
+    if args.operation == 'batch-status':
+        return _batch_status(db, args)
     if args.operation == 'scope-status':
         if not LABEL.fullmatch(args.scope):
             raise Refused('INVALID_INPUT')
@@ -350,6 +371,12 @@ def main():
     commands = parser.add_subparsers(dest='operation', required=True)
     commands.add_parser('install', help='Install the operator receipt ledger once after account bootstrap')
     commands.add_parser('status', help='Read the rollup head, scheduler lock and pending outbox count (up to 1024)')
+    batch = commands.add_parser('batch-status', allow_abbrev=False,
+                                help='Find matching file imports for this DB login without replaying the file')
+    batch.add_argument('--ticket', required=True)
+    batch.add_argument('--scope', required=True)
+    batch.add_argument('--kind', choices=['events', 'coverage'], required=True)
+    batch.add_argument('--sha256', required=True, help='SHA-256 from the reviewed import file')
     scope_status = commands.add_parser('scope-status', allow_abbrev=False,
                                        help='Check 30-day coverage for one registered scope (exit 2 if incomplete)')
     scope_status.add_argument('--scope', required=True)
@@ -404,6 +431,8 @@ def main():
         print('OPERATION_FAILED', file=sys.stderr)
         return 1
     print(json.dumps(result, sort_keys=True))
+    if args.operation == 'batch-status':
+        return 0 if result['status'] == 'ONE_MATCH' and not result['receipts'][0]['quarantined'] else 2
     if args.operation in COVERAGE_CHECKS:
         return 0 if result['covered'] else 2
     return 2 if result.get('quarantined') or result.get('would_quarantine') or result.get('overlaps_mandatory') else 0

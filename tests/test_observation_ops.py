@@ -51,6 +51,8 @@ class Profile(unittest.TestCase):
             self.assertEqual('INSTALL_REQUIRED', invoke('inspect-events', '--scope', 'test', 'absent', status=1))
             self.assertEqual('INSTALL_REQUIRED', invoke('inspect-coverage', '--scope', 'test', 'absent', status=1))
             sample = ('inspect-source', *scope_options('test'), '--kind', 'events', 'absent')
+            batch = ('batch-status', '--scope', 'test', '--ticket', 'NOC-33', '--kind', 'events', '--sha256', 'a' * 64)
+            self.assertEqual('INSTALL_REQUIRED', invoke(*batch, status=1))
             self.assertEqual('INSTALL_REQUIRED', invoke(*sample, status=1))
             self.assertEqual('INSTALL_REQUIRED', invoke('scope-status', '--scope', 'test', status=1))
             address = ('address-coverage', '--vrf', 'core', '--ip', '10.10.32.4')
@@ -79,6 +81,7 @@ class Profile(unittest.TestCase):
             self.assertEqual('PROFILE_REQUIRED', invoke('inspect-coverage', '--scope', 'test', 'absent',
                                                         status=1, env=clean))
             self.assertEqual('PROFILE_REQUIRED', invoke(*sample, status=1, env=clean))
+            self.assertEqual('PROFILE_REQUIRED', invoke(*batch, status=1, env=clean))
             self.assertEqual('PROFILE_REQUIRED', invoke('scope-status', '--scope', 'test', status=1, env=clean))
             self.assertEqual('PROFILE_REQUIRED', invoke(*address, status=1, env=clean))
 
@@ -450,6 +453,153 @@ class Intake(unittest.TestCase):
             self.assertEqual('FILE_FAILED', intake('events', scope, folder, status=1))
             self.assertEqual(db.execute('SELECT count(*) FROM ipam.observation_audit WHERE scope_id=%s',
                                         (scope,)).fetchone(), (5,))
+
+    def test_batch_status_recovers_exact_receipt_without_the_input_file_or_a_second_import(self):
+        import psycopg
+
+        scope = 'lost-receipt'
+        invoke(*registration(scope))
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as directory:
+            path = Path(directory, 'private-input.jsonl')
+            (at,), = db.execute('SELECT clock_timestamp()').fetchall()
+            raw = json.dumps(event(at, 'private-id')).encode() + b'\r\n'
+            path.write_bytes(raw)
+            digest = invoke('inspect-events', '--scope', scope, str(path))['sha256']
+            first = intake('events', scope, path)
+            path.rename(path.with_suffix('.archived'))
+            audit_id = first['audit_id']
+            (recorded,), = db.execute('SELECT at FROM ipam.observation_audit WHERE id=%s', (audit_id,)).fetchall()
+            exact = ('batch-status', '--ticket', 'NOC-33', '--scope', scope, '--kind', 'events', '--sha256', digest)
+            expected = {'operation': 'batch-status', 'kind': 'events', 'scope_id': scope, 'sha256': digest,
+                        'status': 'ONE_MATCH', 'more': False,
+                        'receipts': [{'audit_id': audit_id, 'recorded_at': recorded.astimezone(UTC).isoformat(),
+                                      'accepted': 1, 'duplicate': 0, 'quarantined': 0}]}
+            self.assertEqual(invoke(*exact), expected)
+            for old, new in [('NOC-33', 'NOC-34'), (scope, 'another'), ('events', 'coverage'), (digest, '0' * 64)]:
+                different = [new if arg == old else arg for arg in exact]
+                self.assertEqual(invoke(*different, status=2), {
+                    **expected, 'status': 'NO_MATCH', 'scope_id': different[4], 'kind': different[6],
+                    'sha256': different[8], 'receipts': []})
+            self.assertEqual(invoke(*exact), expected)
+            self.assertEqual(db.execute('''SELECT id FROM ipam.observation_audit
+                WHERE scope_id=%s AND operation<>'register' ''', (scope,)).fetchall(), [(audit_id,)])
+            self.assertEqual(db.execute('SELECT count(*) FROM ipam.observation_event WHERE scope_id=%s',
+                                        (scope,)).fetchone(), (1,))
+
+    def test_batch_status_distinguishes_quarantine_replay_and_truncation(self):
+        from argparse import Namespace
+
+        import psycopg
+
+        from ops import observations
+
+        scope = 'receipt-replays'
+        invoke(*registration(scope))
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as directory:
+            path = Path(directory, 'reports.jsonl')
+            (at,), = db.execute('SELECT clock_timestamp()').fetchall()
+            path.write_text(json.dumps(interval(at, scope, 'OUTAGE')) + '\n{}\n', encoding='utf-8')
+            first = intake('coverage', scope, path, status=2)
+            command = ('batch-status', '--ticket', 'NOC-33', '--scope', scope,
+                       '--kind', 'coverage', '--sha256', first['sha256'])
+            result = invoke(*command, status=2)
+            self.assertEqual(result['status'], 'ONE_MATCH')
+            self.assertEqual(result['receipts'][0]['quarantined'], 1)
+            self.assertEqual(result['receipts'][0]['accepted'], 1)
+            self.assertNotIn('covered', result)
+            # A clean repeat is ambiguous too: report separately, never combine row counts.
+            path.write_text(json.dumps(interval(at, scope, 'OUTAGE')), encoding='utf-8')
+            clean = intake('coverage', scope, path)
+            clean_command = (*command[:-1], clean['sha256'])
+            self.assertEqual(invoke(*clean_command)['receipts'][0]['duplicate'], 1)
+            ids = [clean['audit_id']]
+            args = Namespace(operation='coverage', ticket='NOC-33', scope=scope, path=path,
+                             expect_sha256=clean['sha256'])
+            for count in range(2, 12):
+                with db.transaction():
+                    repeat = observations._execute(db, args)
+                ids.append(repeat['audit_id'])
+                if count in (2, 10, 11):
+                    replay = invoke(*clean_command, status=2)
+                    self.assertEqual(replay['status'], 'MULTIPLE_MATCHES')
+                    self.assertEqual(replay['more'], count > 10)
+                    self.assertEqual([r['audit_id'] for r in replay['receipts']], ids[::-1][:10])
+                    self.assertTrue(all((r['accepted'], r['duplicate'], r['quarantined']) == (0, 1, 0)
+                                        for r in replay['receipts']))
+            self.assertEqual(invoke(*command, status=2), result)
+
+    def test_batch_status_uses_session_login_and_only_profile_and_receipt_reads(self):
+        from argparse import Namespace
+
+        import psycopg
+
+        from ops import observations
+
+        scope = 'personal-batch'
+        invoke(*registration(scope))
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as directory:
+            path = Path(directory, 'feed.jsonl')
+            (at,), = db.execute('SELECT clock_timestamp()').fetchall()
+            path.write_text(json.dumps(event(at, 'private-owner-id')), encoding='utf-8')
+            receipt = intake('events', scope, path)
+            args = Namespace(operation='batch-status', ticket='NOC-33', scope=scope,
+                             kind='events', sha256=receipt['sha256'])
+            db.execute('CREATE ROLE receipt_reader')
+            db.execute('GRANT USAGE ON SCHEMA ipam TO receipt_reader')
+            db.execute('GRANT SELECT(version,local_only) ON ipam.login_profile TO receipt_reader')
+            db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO receipt_reader')
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege), db.transaction():
+                db.execute('SET LOCAL ROLE receipt_reader')
+                observations._execute(db, args)
+            db.execute('''GRANT SELECT(id,at,actor,ticket,operation,scope_id,sha256,accepted,duplicates,quarantined)
+                          ON ipam.observation_audit TO receipt_reader''')
+            with db.transaction():
+                db.execute('SET LOCAL ROLE receipt_reader')
+                db.execute("SET LOCAL TIME ZONE 'Asia/Seoul'")
+                mine = observations._execute(db, args)
+                self.assertEqual(db.execute('SHOW transaction_read_only').fetchone(), ('on',))
+                self.assertEqual(db.execute('SHOW transaction_isolation').fetchone(), ('repeatable read',))
+                self.assertEqual(mine['receipts'][0]['audit_id'], receipt['audit_id'])
+                self.assertTrue(mine['receipts'][0]['recorded_at'].endswith('+00:00'))
+            with db.transaction():
+                db.execute('SET LOCAL SESSION AUTHORIZATION receipt_reader')
+                other = observations._execute(db, args)
+                self.assertEqual(other, {**mine, 'status': 'NO_MATCH', 'receipts': []})
+
+    def test_batch_status_never_calls_an_in_flight_or_rolled_back_import_committed(self):
+        from argparse import Namespace
+
+        import psycopg
+
+        from ops import observations
+
+        scope = 'in-flight'
+        invoke(*registration(scope))
+        with psycopg.connect(autocommit=True) as writer, TemporaryDirectory() as directory:
+            path = Path(directory, 'feed.jsonl')
+            (at,), = writer.execute('SELECT clock_timestamp()').fetchall()
+            raw = json.dumps(event(at, 'in-flight-event')).encode()
+            path.write_bytes(raw)
+            args = Namespace(operation='events', ticket='NOC-33', scope=scope, path=path,
+                             expect_sha256=sha256(raw).hexdigest())
+            command = ('batch-status', '--ticket', args.ticket, '--scope', scope,
+                       '--kind', args.operation, '--sha256', args.expect_sha256)
+            with writer.transaction(force_rollback=True):
+                observations._execute(writer, args)
+                self.assertEqual(invoke(*command, status=2)['status'], 'NO_MATCH')
+            self.assertEqual(invoke(*command, status=2)['status'], 'NO_MATCH')
+            with writer.transaction():
+                committed = observations._execute(writer, args)
+                self.assertEqual(invoke(*command, status=2)['status'], 'NO_MATCH')
+            self.assertEqual(invoke(*command)['receipts'][0]['audit_id'], committed['audit_id'])
+
+    def test_batch_status_rejects_invalid_identifiers_and_digest(self):
+        command = ['batch-status', '--scope', 'branch', '--ticket', 'NOC-33', '--kind', 'events', '--sha256', 'a' * 64]
+        for field, value in [('--ticket', 'invalid ticket'), ('--scope', 'b' * 65), ('--sha256', 'x' * 64),
+                             ('--sha256', 'A' * 64), ('--sha256', 'a' * 63), ('--sha256', 'a' * 64 + '\n')]:
+            invalid = command.copy()
+            invalid[invalid.index(field) + 1] = value
+            self.assertEqual(invoke(*invalid, status=1), 'INVALID_INPUT')
 
     def test_reviewed_bytes_only_and_late_replay_preserve_original_observation_time(self):
         import psycopg

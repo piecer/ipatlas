@@ -1,5 +1,7 @@
 """Continue the HTTPS account drill with explicit, operator-supplied test observations."""
 import json
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,6 +10,7 @@ from tests.test_observation_ops import (
     event,
     interval,
     invoke,
+    operator_env,
     registration,
     scope_options,
 )
@@ -241,6 +244,41 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             assert status['coverage_reason'] == current['coverage_reason'] == reason
             return status['fault']
 
+        def recover_event_import(sample_digest):
+            # The actual export differs from the preregistration sample. Only its own review applies.
+            actual = event(clock() - timedelta(hours=2), 'fixture-32-4')
+            path.write_text(json.dumps(actual) + '\n', encoding='utf-8')
+            reviewed = invoke('inspect-events', '--scope', scope, str(path))
+            assert reviewed['would_accept'] == 1 and reviewed['sha256'] != sample_digest
+            args = ('--scope', scope, '--ticket', 'NOC-33')
+            check = ('batch-status', *args, '--kind', 'events', '--sha256')
+            command = ('events', *args, str(path), '--expect-sha256')
+            assert invoke(*command, sample_digest, status=1) == 'FILE_CHANGED'
+            assert invoke(*check, sample_digest, status=2)['status'] == 'NO_MATCH'
+            assert point(seen)['last_seen'] is None
+            assert not db.execute("SELECT FROM ipam.observation_audit WHERE operation='events'").fetchall()
+
+            # Discard stdout from the real import. Recover without the file or a second submission.
+            digest = reviewed['sha256']
+            subprocess.run([sys.executable, '-B', '-m', 'ops.observations', *command, digest],
+                           env=operator_env(), stdout=subprocess.DEVNULL, check=True, timeout=30)
+            path.rename(path.with_suffix('.processed'))
+            before = point(seen)
+            assert before['activity'] == 'SEEN' and not before['covered']
+            assert datetime.fromisoformat(before['last_seen']) == datetime.fromisoformat(actual['observed_at'])
+            query = '''SELECT id,encode(sha256,'hex') FROM ipam.observation_audit
+                WHERE operation='events' AND scope_id=%s'''
+            (audit_id, stored), = db.execute(query, (scope,)).fetchall()
+            status = invoke(*check, digest)
+            assert status['status'] == 'ONE_MATCH' and status['sha256'] == stored == digest
+            receipt, = status['receipts']
+            assert receipt['audit_id'] == audit_id and receipt['accepted'] == 1
+            assert not receipt['quarantined'] and not receipt['duplicate']
+            assert db.execute(query, (scope,)).fetchall() == [(audit_id, digest)]
+            after = point(seen)
+            assert all(before[k] == after[k] for k in ('covered', 'coverage_reason', 'activity', 'last_seen'))
+            print('PASS batch-status: stale sample refused, discarded output recovered from one committed event receipt')
+
         def apply(kind, row, *, duplicate=False, target=scope, host=ip, sample_digest=None):
             path.write_text(json.dumps(row) + '\n', encoding='utf-8')
             address = row.get('ip', host)
@@ -260,7 +298,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             assert not receipt['quarantined'] and receipt['sha256'] == preview['sha256']
 
         invoke('install')
-        sample = event(clock() - timedelta(hours=2), 'fixture-32-4')
+        sample = event(clock() - timedelta(hours=2), 'preregistration-sample')
         baseline = interval(clock(), scope)
         digests = {}
         for kind, row in [('events', sample), ('coverage', baseline)]:
@@ -275,7 +313,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         invoke(*registration(scope))
         assert point(ip)['coverage_reason'] == 'COVERAGE_GAP'
         assert check_scope('COVERAGE_GAP') is None
-        apply('events', sample, sample_digest=digests['events'])
+        recover_event_import(digests['events'])
         denied(point(seen), 'RECENT_EVIDENCE')
         assert not point(ip)['covered']
         apply('coverage', baseline, sample_digest=digests['coverage'])
