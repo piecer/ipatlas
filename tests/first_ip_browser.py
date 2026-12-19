@@ -279,6 +279,21 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             assert all(before[k] == after[k] for k in ('covered', 'coverage_reason', 'activity', 'last_seen'))
             print('PASS batch-status: stale sample refused, discarded output recovered from one committed event receipt')
 
+        def reject_linked_completion(digest):
+            # Even an exact digest does not authorize a symlink as a completion report.
+            link = path.with_suffix('.link')
+            link.symlink_to(path)
+            rejected = invoke('coverage', '--scope', scope, '--ticket', 'NOC-33',
+                              '--expect-sha256', digest, str(link), status=1)
+            assert rejected == 'FILE_FAILED'
+            assert check_scope('COVERAGE_GAP') is None
+            denied(point(ip), 'COVERAGE_GAP')
+            assert not db.execute("SELECT FROM ipam.observation_audit WHERE operation='coverage'").fetchall()
+            manager.locator('#refresh').click()
+            expect(manager.locator('#ip')).to_have_text(ip)
+            expect(manager.locator('#evidence')).to_contain_text('COVERAGE_GAP')
+            expect(manager.locator('#request')).to_be_disabled()
+
         def apply(kind, row, *, duplicate=False, target=scope, host=ip, sample_digest=None):
             path.write_text(json.dumps(row) + '\n', encoding='utf-8')
             address = row.get('ip', host)
@@ -287,6 +302,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             assert not preview['issues'] and preview['rows'] == 1
             if sample_digest is not None:
                 assert preview['sha256'] == sample_digest
+                reject_linked_completion(sample_digest)
             assert preview['would_duplicate'] == int(duplicate)
             if kind == 'coverage':
                 assert preview['quality_counts'] == {row['quality']: 1}
@@ -325,6 +341,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         expect(manager.locator('#request')).to_be_enabled()
         eligible = point(ip)
         assert eligible['activity'] == 'QUIET' and eligible['covered']
+        print('PASS HTTPS intake: linked completion refused, checked regular file clears the hold')
         assert not db.execute('SELECT FROM ipam.rollup_head').fetchall()
         first = invoke('publish', '--ticket', 'NOC-34')
         check_dashboard(first, 0, 253)

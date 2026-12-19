@@ -10,6 +10,7 @@ import sys
 from datetime import UTC, datetime
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
+from stat import S_ISREG
 from typing import NamedTuple
 
 from observation import _text, _time
@@ -190,10 +191,30 @@ def _checked_batch(data: bytes) -> bytes:
     return data
 
 
+def _open_batch(path, flags):
+    # A FIFO substituted after lstat must not wait for a writer while the DB is open.
+    return os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY)
+
+
+def _file_version(info):
+    if not S_ISREG(info.st_mode):
+        raise OSError("expected a regular file")
+    # Ignore access time: reading the file can change it.
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def read_batch(path) -> bytes:
-    """Read one bounded file without decoding or normalizing its rows."""
-    with Path(path).open("rb") as stream:
-        data = stream.read(MAX_BYTES + 1)
+    """Read a regular local file once, without decoding or normalizing its rows."""
+    path = Path(path)
+    expected = _file_version(path.lstat())
+    with open(path, "rb", buffering=0, opener=_open_batch) as stream:
+        opened = os.fstat(stream.fileno())
+        if _file_version(opened) != expected:
+            raise OSError("input changed before reading")
+        data = stream.read(min(opened.st_size, MAX_BYTES) + 1)
+        if (_file_version(os.fstat(stream.fileno())) != expected or _file_version(path.lstat()) != expected
+                or data is None or len(data) != min(opened.st_size, MAX_BYTES + 1)):
+            raise OSError("input changed or incomplete read")
     return _checked_batch(data)
 
 

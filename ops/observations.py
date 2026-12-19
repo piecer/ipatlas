@@ -206,8 +206,6 @@ def _batch(path):
     from connectors.ingest import read_batch
 
     try:
-        if not path.is_file():
-            raise Refused('FILE_FAILED')
         raw = read_batch(path)
     except OSError as exc:
         raise Refused('FILE_FAILED') from exc

@@ -454,6 +454,45 @@ class Intake(unittest.TestCase):
             self.assertEqual(db.execute('SELECT count(*) FROM ipam.observation_audit WHERE scope_id=%s',
                                         (scope,)).fetchone(), (5,))
 
+    def test_unsafe_batch_is_a_file_failure_not_quarantine_or_an_import_receipt(self):
+        import psycopg
+
+        scope = 'file-boundary'
+        invoke(*registration(scope))
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as directory:
+            path = Path(directory, 'export.jsonl')
+            link = path.with_suffix('.link')
+            link.symlink_to(path)
+            fifo = path.with_suffix('.pipe')
+            os.mkfifo(fifo)
+            (at,), = db.execute('SELECT clock_timestamp()').fetchall()
+            query = '''SELECT (SELECT count(*) FROM ipam.observation_event),
+                              (SELECT count(*) FROM ipam.last_observation),
+                              (SELECT count(*) FROM ipam.coverage_interval),
+                              (SELECT count(*) FROM ipam.observation_quarantine),
+                              (SELECT count(*) FROM ipam.observation_audit), last_value
+                       FROM ipam.observation_audit_id_seq'''
+            before = db.execute(query).fetchone()
+            for kind, row in [('events', event(at, 'file-key')), ('coverage', interval(at, scope))]:
+                raw = json.dumps(row).encode() + b'\r\n{}\n'
+                path.write_bytes(raw)
+                digest = sha256(raw).hexdigest()
+                for bad in (link, fifo):
+                    self.assertEqual(invoke('inspect-source', *scope_options('file-candidate'),
+                                            '--kind', kind, str(bad), status=1), 'FILE_FAILED')
+                    self.assertEqual(invoke('inspect-' + kind, '--scope', scope, str(bad), status=1), 'FILE_FAILED')
+                    self.assertEqual(invoke(kind, '--ticket', 'NOC-33', '--scope', scope,
+                                            '--expect-sha256', digest, str(bad), status=1), 'FILE_FAILED')
+                self.assertEqual(path.read_bytes(), raw)
+                self.assertEqual(db.execute(query).fetchone(), before)
+                status = invoke('batch-status', '--scope', scope, '--ticket', 'NOC-33', '--kind', kind,
+                                '--sha256', digest, status=2)
+                self.assertEqual(status['status'], 'NO_MATCH')
+            # A closed regular file still uses normal per-row validation and audit semantics.
+            result = intake('coverage', scope, path, status=2)
+            self.assertEqual((result['accepted'], result['quarantined']), (1, 1))
+            self.assertEqual(result['sha256'], sha256(path.read_bytes()).hexdigest())
+
     def test_batch_status_recovers_exact_receipt_without_the_input_file_or_a_second_import(self):
         import psycopg
 
