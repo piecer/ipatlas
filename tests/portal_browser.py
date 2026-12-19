@@ -32,7 +32,7 @@ def address(vrf, index):
         "allocation": "ASSIGNED" if assigned else "FREE",
         "purpose": "<img src=x>" if assigned else None,
         "valid_from": "2026-12-01T00:00:00Z" if assigned else None, "valid_to": None,
-        "last_seen": "2026-12-15T13:12:00Z" if seen else None,
+        "last_seen": "2026-12-14T13:12:00Z" if seen else None,
         "source": "IPFIX" if seen else None, "covered": not gap,
         "activity": "SEEN" if seen else "UNKNOWN" if gap else "QUIET",
         "coverage_reason": "SOURCE_DOWN" if gap else None,

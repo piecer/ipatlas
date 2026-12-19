@@ -167,6 +167,52 @@ def reserve(manager, approver, ip, start, end, *, capped, unrelated_edit=None):
     return ident, approved
 
 
+def check_history(manager, db, vrf, address, late_at, *, covered):
+    """Compare the displayed intervals against both edges of each ledger state."""
+    from playwright.sync_api import expect
+
+    def local(instant):
+        return instant.astimezone(timezone(timedelta(hours=9))).replace(tzinfo=None).isoformat(sep=' ') + ' KST'
+
+    basis = [datetime.fromisoformat(manager.locator('#' + key).input_value()).replace(tzinfo=timezone(timedelta(hours=9)))
+             for key in ('from', 'to')]
+    with manager.expect_response('**/history?*') as reply:
+        manager.locator('#history button').press('Enter')
+    assert reply.value.ok
+    data = reply.value.json()
+    assert data['vrf'] == vrf and data['ip'] == address
+    timeline = manager.locator('#timeline')
+    entries = data['items']
+    assert [datetime.fromisoformat(entries[0]['from']), datetime.fromisoformat(entries[-1]['to'])] == basis
+    known = [e for e in entries if e['item'] is not None]
+    missing = len(entries) - len(known)
+    assert missing and known
+    count = 0 if covered else len(known)
+    expect(timeline).to_contain_text(f'수집 불완전 {count}구간 · 그중 관측 {count}구간')
+    expect(timeline).to_contain_text(f'원장 공백 {missing}구간')
+    expect(timeline.locator('button')).to_have_count(len(known))
+    for entry in entries:
+        start, end = (datetime.fromisoformat(entry[key]) for key in ('from', 'to'))
+        period = f'{local(start)} ~ {local(end)}'
+        row = entry['item']
+        if row is None:
+            assert entry['code'] == 'HISTORY_INCOMPLETE'
+            expect(timeline.locator('.notice', has_text=period)).to_be_visible()
+        else:
+            expect(timeline.locator('summary', has_text=period)).to_be_visible()
+            expect(timeline.get_by_role('button', name='이 시점으로 조회 · ' + local(start), exact=True)).to_be_visible()
+            assert row['ip'] == address and row['covered'] is covered and row['activity'] == 'SEEN'
+            assert row['coverage_reason'] == (None if covered else 'OUTAGE')
+            assert datetime.fromisoformat(row['last_seen']) == late_at
+        for instant in (start, end - timedelta(microseconds=1)):
+            actual, = db.execute('''SELECT history_complete, activity, covered, coverage_reason, last_seen
+                                    FROM ipam.inventory_at(%s,%s,%s)''', (vrf, address + '/32', instant)).fetchall()
+            assert actual[0] == (row is not None)
+            if row:
+                assert actual[1:] == (row['activity'], row['covered'], row['coverage_reason'], late_at)
+    return entries
+
+
 def exercise(manager, approver, base, screenshots, unrelated_edit):
     import psycopg
     from playwright.sync_api import expect
@@ -446,11 +492,35 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         assert partial['coverage_reason'] == point(ip)['coverage_reason'] == 'OUTAGE'
         refresh_coverage(256, 1)
         select('10.10.32.3')
+        expect(manager.locator('#history')).to_be_hidden()
         jump.press('Enter')
         expect(manager.locator('#ip')).to_have_text(seen)
         expect(manager.locator('#map button[data-flag][data-gap]')).to_be_focused()
         expect(manager.locator('#assignment-hold')).to_contain_text('최근 30일 내 관측')
         expect(manager.locator('#evidence')).to_contain_text('장애 구간')
+        expect(manager.locator('#request')).to_be_disabled()
+        period = {key: manager.locator('#' + key).input_value() for key in ('from', 'to')}
+        before = check_history(manager, db, vrf, seen, late_at, covered=False)
+        visit = next(e for e in before if e['item'] is not None)
+        window = {'vrf': vrf, 'from': before[0]['from'], 'to': before[-1]['to']}
+        outside = manager.request.get(api + 'history', params=dict(window, ip=ip))
+        forbidden = approver.request.get(api + 'history', params=dict(window, ip=seen))
+        if (outside.status, forbidden.status) != (404, 403):
+            raise AssertionError(('history scope', outside.status, forbidden.status))
+        start = datetime.fromisoformat(visit['from']).astimezone(timezone(timedelta(hours=9)))
+        kst = start.replace(tzinfo=None).isoformat(sep=' ') + ' KST'
+        expect(manager.locator('#timeline summary').first).to_contain_text(kst)
+        with manager.expect_response('**/addresses?*as_of=*') as replay:
+            manager.get_by_role('button', name='이 시점으로 조회 · ' + kst, exact=True).press('Enter')
+        page = replay.value.json()
+        assert replay.value.ok and page['as_of'] == visit['from'] and page['items'] == [visit['item']]
+        expect(manager.locator('#as-of')).to_have_text('과거 조회 · ' + kst + ' 기준')
+        expect(manager.locator('#evidence')).to_contain_text('OUTAGE')
+        expect(manager.locator('#request')).to_be_hidden()
+        with manager.expect_response('**/addresses?*review=true'):
+            manager.locator('#now').click()
+        expect(manager.locator('#map button:enabled')).to_have_count(256)
+        expect(manager.locator('#ip')).to_have_text(seen)
         expect(manager.locator('#request')).to_be_disabled()
         # The published snapshot still shows zero UNKNOWN. The current /24 is incomplete,
         # including one free, observed host whose activity never changed.
@@ -543,7 +613,15 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         expect(manager.locator('#next')).to_contain_text('미할당 관측 1개')
         expect(manager.locator('#evidence')).not_to_contain_text('수집 점검')
         expect(manager.locator('#request')).to_be_disabled()
+        for field, value in period.items():
+            manager.locator('#' + field).fill(value)
+        after = check_history(manager, db, vrf, seen, late_at, covered=True)
+        assert (after[0]['from'], after[-1]['to']) == (window['from'], window['to'])
+        assert next(e for e in after if e['item'] is not None)['from'] == visit['from']
+        print('PASS HTTPS history: /32 grant, denied neighbors, exact outage replay and corrected ledger edges')
         select(ip)
+        expect(manager.locator('#timeline')).to_be_empty()
+        expect(manager.locator('#history')).to_be_hidden()
         expect(manager.locator('#request')).to_be_enabled()
         denied(point(seen), 'RECENT_EVIDENCE')
         print('PASS HTTPS map: partial recovery still flags observed IP; full recovery retains evidence hold')

@@ -64,6 +64,7 @@ const localTime = iso => new Date(Date.parse(iso) + kstOffset).toISOString().sli
 const stamp = iso => iso ? localTime(iso).replace('T', ' ') + ' KST' : '기록 없음';
 // Keep the DB's fractional precision for approval and lifecycle boundaries.
 const timeKey = iso => iso.slice(0, 19) + iso.slice(20, -1).padEnd(6, '0');
+const micros = iso => BigInt(Date.parse(iso.slice(0, 19) + 'Z')) * 1000n + BigInt(iso.slice(20, -1).padEnd(6, '0'));
 const exactStamp = iso => new Date(Date.parse(iso) + kstOffset).toISOString().split('.')[0].replace('T', ' ') +
   iso.slice(19, -1) + ' KST';
 const integer = n => Number.isSafeInteger(n) && n >= 0;
@@ -75,7 +76,8 @@ const validIP = ip => typeof ip === 'string' && ip.split('.').length === 4 &&
 const flagged = row => row.allocation === 'FREE' && row.activity === 'SEEN';
 const incomplete = row => accountMode && !row.covered;
 const allowed = action => Boolean(session?.actions.includes(action));
-const isoTime = local => new Date(local + '+09:00').toISOString().replace('.000Z', 'Z');
+const isoTime = local => new Date(local + '+09:00').toJSON()?.replace('.000Z', 'Z') ?? '';
+const invalidTime = '연도 네 자리와 시·분·초를 확인하세요.';
 const day = 86400000;
 const present = obj => Object.fromEntries(Object.entries(obj).filter(([, value]) => value !== ''));
 
@@ -236,6 +238,10 @@ function restore() {
   load();
 }
 
+// The native time filter edits whole seconds; history links can select a finer instant.
+let timeEdited = false;
+$('as-of-input').oninput = () => { timeEdited = true; };
+
 function showControls() {
   $('vrf').value = state.vrf;
   const plan = state.view === 'plan', followup = state.view === 'followup', dashboard = state.view === 'dashboard';
@@ -267,6 +273,7 @@ function showControls() {
   $('up').hidden = Boolean(state.group_by);
   $('up').textContent = state.as_of ? '현재 /16 통계' : '/16 통계';
   $('as-of-input').value = state.as_of ? localTime(state.as_of) : '';
+  timeEdited = false;
   $('now').hidden = !state.as_of;
   $('filters').hidden = false;
   for (const field of ['allocation', 'activity']) {
@@ -363,11 +370,18 @@ async function api(channel, path, params, done, onError, payload, key) {
     if (!response.ok) {
       status = response.status;
       code = body.code;
-      error = (Object.hasOwn(labels, body.code) ? labels[body.code] : labels[response.status] || error) +
-        ` (${body.code} · 요청 ${body.request_id})`;
+      const message = path === 'history' && code === 'RANGE_TOO_DENSE' ?
+        '이력 경계가 500개를 초과합니다. 조회 기간을 줄여 다시 확인하세요.' :
+        Object.hasOwn(labels, code) ? labels[code] : labels[status] || error;
+      error = message + ` (${code} · 요청 ${body.request_id})`;
       throw new Error('API error');
     }
     requireData(validTime(body.as_of));
+    if (path === 'addresses' && params?.as_of) {
+      requireData(utc(params.as_of) && utc(body.as_of) && timeKey(params.as_of) === timeKey(body.as_of));
+      requireData(Array.isArray(body.items));
+      for (const item of body.items) validateObservation(item, body.as_of);
+    }
     if (path === 'rollups' || path === 'dashboard') done(body, receivedAt);
     else if (timing) done(body, {...timing, remaining: response.headers.get('X-Approval-Remaining-Ms')});
     else done(body);
@@ -409,6 +423,20 @@ function clearOperations() {
   unmountOperations?.();
   unmountOperations = null;
   for (const channel of ['ops-export', 'ops-audit', 'ops-export-audit']) cancel(channel);
+}
+
+function validateObservation(row, from, to = null) {
+  if (row.last_seen !== null) {
+    requireData(utc(row.last_seen));
+    const seen = micros(row.last_seen), start = micros(from);
+    requireData(seen <= start);
+    const seenThrough = seen + BigInt(30 * day) * 1000n;
+    if (start <= seenThrough) {
+      requireData(row.activity === 'SEEN' && (to === null || micros(to) - 1n <= seenThrough));
+      return;
+    }
+  }
+  requireData(row.activity === (row.covered ? 'QUIET' : 'UNKNOWN'));
 }
 
 function validateRow(row, vrf) {
@@ -458,12 +486,13 @@ function showRelease(target, info) {
 
 function coverageFacts(row) {
   if (row.covered) return [['수집 범위', '충족']];
-  if (!accountMode || !row.mapAt) return [['수집 범위', '불완전' + (row.coverage_reason ? ' · ' + row.coverage_reason : '')]];
+  if (!accountMode) return [['수집 범위', '불완전' + (row.coverage_reason ? ' · ' + row.coverage_reason : '')]];
   const {code, advice} = coverageCheck(row.coverage_reason);
   return [['수집 범위', code ? `불완전 · ${code}` : '불완전'], ['수집 점검', advice]];
 }
 
 function evidence(row, hold = '', release = null) {
+  const display = value => accountMode && utc(value) ? exactStamp(value) : stamp(value);
   const tags = node('div', '', 'tags');
   tags.append(node('span', allocation[row.allocation], row.allocation), node('span', activity[row.activity], row.activity));
   const parts = [tags];
@@ -478,7 +507,7 @@ function evidence(row, hold = '', release = null) {
     showRelease(panel, release);
     parts.push(panel);
   } else if (row.pool_managed) parts.push(node('p', '부서 배정 대역 · 개별 IP는 관리 부서에만 할당할 수 있습니다.', 'notice'));
-  if (row.release_hold && !release) parts.push(node('p', `반납 유예 · ${stamp(row.release_hold.eligible_at)}부터 재검증 가능. ` +
+  if (row.release_hold && !release) parts.push(node('p', `반납 유예 · ${display(row.release_hold.eligible_at)}부터 재검증 가능. ` +
     '확정 승인 전에는 재사용할 수 없습니다.', 'notice'));
   if (row.reason && !((hold || release) && row.reason === 'COVERAGE_GAP')) parts.push(node('p', reasons[row.reason], 'notice'));
   parts.push(node('h4', '담당 및 할당'), facts([
@@ -488,19 +517,23 @@ function evidence(row, hold = '', release = null) {
     ['사용 부서', department(row.using_department_name, row.using_department_code)],
     ['지정 기준', row.origin === 'override' ? '개별 지정' : row.origin === 'prefix' ? '대역 상속' : '미지정'],
     ['적용 대역', row.matched_prefix ?? '없음'], ['용도', row.purpose ?? '미등록'],
-    ['유효 시작', stamp(row.valid_from)], ['유효 종료', row.valid_to ? stamp(row.valid_to) : '—'],
+    ['유효 시작', display(row.valid_from)], ['유효 종료', row.valid_to ? display(row.valid_to) : '—'],
     ['향후 예약', row.future_reserved ? '있음' : '없음'],
   ]), node('h4', '관측 근거 · 최근 30일'), facts([
-    ['마지막 관측', stamp(row.last_seen)], ['출처', row.source ?? '기록 없음'],
+    ['마지막 관측', display(row.last_seen)], ['출처', row.source ?? '기록 없음'],
     ...coverageFacts(row),
     ['현재 할당 중 관측', row.allocation !== 'ASSIGNED' ? '해당 없음' : row.seen_during_assignment ? '있음' : '없음'],
   ]));
   return parts;
 }
 
-function clearHistory() {
+function clearTimeline() {
   cancel('history');
   $('timeline').replaceChildren();
+}
+
+function clearHistory() {
+  clearTimeline();
   $('history').hidden = true;
 }
 
@@ -633,7 +666,7 @@ function render(data, query) {
   $('map').replaceChildren(grid);
   $('scope').textContent = state.cidr;
   $('scope-count').textContent = `조회된 주소 ${rows.length}개`;
-  $('as-of').textContent = (state.as_of ? '과거 조회 · ' : '') + stamp(data.as_of) + ' 기준';
+  $('as-of').textContent = (query.as_of ? '과거 조회 · ' + exactStamp(data.as_of) : stamp(data.as_of)) + ' 기준';
   $('from').value = localTime(new Date(Date.parse(data.as_of) - 30 * day).toISOString());
   $('to').value = localTime(data.as_of);
   const count = rows.filter(flagged).length;
@@ -911,7 +944,14 @@ for (const [field, labels] of Object.entries({allocation, activity})) {
 $('filters').onsubmit = event => {
   event.preventDefault();
   const local = $('as-of-input').value;
-  const as_of = local && allowed('history') ? isoTime(local) : '';
+  let as_of = '';
+  if (local && allowed('history')) {
+    as_of = state.as_of && !timeEdited ? state.as_of : isoTime(local);
+    if (!utc(as_of)) {
+      $('search-error').textContent = invalidTime;
+      return;
+    }
+  }
   navigate({department_code: $('department').value.trim(), allocation: $('allocation').value,
     activity: $('activity').value, as_of});
 };
@@ -1031,44 +1071,96 @@ function loadStats() {
     error => { $('message').textContent = error; });
 }
 
-function showHistory(data) {
-  requireData(data.ip === state.ip && data.vrf === state.vrf && Array.isArray(data.items));
+function historyReview(items, list) {
+  const missing = items.filter(entry => entry.item === null).length;
+  const gaps = items.filter(entry => entry.item && incomplete(entry.item));
+  const seen = gaps.filter(entry => entry.item.activity === 'SEEN').length;
+  const panel = node('div', '', 'history-review');
+  panel.append(node('strong', missing === items.length ? '수집 상태 확인 불가' :
+    `수집 불완전 ${gaps.length}구간 · 그중 관측 ${seen}구간`),
+    node('p', `원장 공백 ${missing}구간 · 수집 판정에서 제외`));
+  if (missing + gaps.length && missing + gaps.length < items.length) {
+    const label = node('label'), check = node('input');
+    check.type = 'checkbox';
+    check.onchange = () => {
+      for (const entry of list.querySelectorAll('[data-covered]')) entry.hidden = check.checked;
+    };
+    label.append(check, '점검 구간만 보기');
+    panel.append(label);
+  }
+  return panel;
+}
+
+function showHistory(data, query) {
+  requireData(data.ip === query.ip && data.vrf === query.vrf && utc(data.as_of) &&
+    timeKey(query.to) <= timeKey(data.as_of) && Array.isArray(data.items) && data.items.length > 0 && data.items.length <= 500);
   const content = document.createDocumentFragment();
   content.append(node('p', `${stamp(data.as_of)} 기준 · ${data.items.length}개 구간`));
+  const list = node('div');
+  // A ledger gap must be explicit. Never summarize a partial or overlapping partition.
+  let expected = timeKey(query.from);
+  let previousKnown = null;
   for (const {from, to, item, code} of data.items) {
-    requireData(validTime(from) && validTime(to));
-    const heading = `${stamp(from)} ~ ${stamp(to)}`;
-    if (!item) {
+    requireData(utc(from) && utc(to) && timeKey(from) === expected && expected < timeKey(to));
+    expected = timeKey(to);
+    const heading = `${exactStamp(from)} ~ ${exactStamp(to)}`;
+    if (item === null) {
       requireData(code === 'HISTORY_INCOMPLETE');
-      content.append(node('p', `${heading} · ${labels[code]}`, 'notice'));
+      list.append(node('p', `${heading} · ${labels[code]}`, 'notice'));
       continue;
     }
-    validateRow(item, state.vrf);
-    requireData(item.ip === state.ip);
-    const section = node('details');
+    validateRow(item, query.vrf);
+    requireData(item.ip === query.ip && code === null);
+    validateObservation(item, from, to);
+    const seen = item.last_seen === null ? null : timeKey(item.last_seen);
+    const source = item.source;
+    requireData(seen === null ? source === null : typeof source === 'string' && source.length > 0);
+    // A ledger gap can contain new evidence, but cannot erase the last observation.
+    if (previousKnown) {
+      requireData(seen === previousKnown.seen ? source === previousKnown.source :
+        seen !== null && seen >= previousKnown.end);
+    }
+    previousKnown = {seen, source, end: expected};
+    requireData(item.allocation === 'FREE' ? item.valid_from === null && item.valid_to === null :
+      utc(item.valid_from) && timeKey(item.valid_from) <= timeKey(from) &&
+      (item.valid_to === null || (utc(item.valid_to) && timeKey(item.valid_to) >= timeKey(to))));
+    const entry = node('div'), section = node('details'), body = node('div');
+    if (item.covered) entry.dataset.covered = 'true';
     const toggle = node('summary', `${heading} · ${item.department ?? '미지정'} · ${allocation[item.allocation]} · ${activity[item.activity]}`);
-    section.append(toggle);
-    section.ontoggle = () => section.replaceChildren(toggle, ...(section.open ? evidence(item) : []));
+    if (incomplete(item)) toggle.append(node('span', ' · 수집 불완전', 'history-gap'));
+    section.append(toggle, body);
+    section.ontoggle = () => body.replaceChildren(...(section.open ? evidence(item) : []));
     const link = node('button', '이 시점으로 조회');
-    link.onclick = () => navigate({...noFilter, as_of: from});
-    content.append(section, link);
+    link.setAttribute('aria-label', `이 시점으로 조회 · ${exactStamp(from)}`);
+    link.onclick = () => { if (link.isConnected && !entry.hidden) navigate({...noFilter, as_of: from}); };
+    entry.append(section, link);
+    list.append(entry);
   }
+  requireData(expected === timeKey(query.to));
+  if (accountMode) content.append(historyReview(data.items, list));
+  content.append(list);
   $('timeline').replaceChildren(content);
   $('timeline').focus();
 }
 
+$('history').oninput = clearTimeline;
 $('history').onsubmit = event => {
   event.preventDefault();
-  if (!state.ip || !allowed('history')) return;
+  if (!state.ip || $('history').hidden || !allowed('history')) return;
   const from = isoTime($('from').value), to = isoTime($('to').value);
-  const span = Date.parse(to) - Date.parse(from);
   cancel('history');
+  if (!utc(from) || !utc(to)) {
+    $('timeline').textContent = invalidTime;
+    return;
+  }
+  const span = Date.parse(to) - Date.parse(from);
   if (span <= 0 || span > 366 * day) {
     $('timeline').textContent = '시작 이후 366일 이내의 종료 시각을 입력하세요.';
     return;
   }
   $('timeline').textContent = '이력을 불러오고 있습니다.';
-  api('history', 'history', {vrf: state.vrf, ip: state.ip, from, to}, showHistory,
+  const query = {vrf: state.vrf, ip: state.ip, from, to};
+  api('history', 'history', query, data => showHistory(data, query),
     error => { $('timeline').textContent = error; });
 };
 function selectNext(candidates) {
@@ -1223,7 +1315,7 @@ function reservationDraft() {
   if (!utc(selected.mapAt)) return {error: '조회 시각을 확인할 수 없습니다. 창을 닫고 새로고침하세요.'};
   for (const field of [start, end]) {
     if (field.validity.badInput || (field.value && (!field.validity.valid || !/^\d{4}-/.test(field.value)))) {
-      return {error: '연도 네 자리와 시·분·초를 확인하세요.'};
+      return {error: invalidTime};
     }
   }
   const from = start.value ? isoTime(start.value) : null;
