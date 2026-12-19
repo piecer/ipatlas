@@ -425,6 +425,93 @@ class AccountView(unittest.TestCase):
         expect(p.locator('#map button:enabled')).to_have_count(len(items))
         return p
 
+    def test_coverage_navigation_counts_seen_and_cycles_only_returned_addresses(self):
+        from tests.portal_browser import address, cell
+
+        items = [dict(address('core', 112), coverage_reason='STALE'), address('core', 5),
+                 dict(address('core', 4), pool_managed=True, covered=False, coverage_reason='OUTAGE'),
+                 address('core', 3), dict(address('core', 2), covered=False, coverage_reason='DELAYED')]
+        p = self.open_map(items)
+        reads = []
+        p.on('request', lambda req: reads.append(req.method) if '/addresses?' in req.url else None)
+        jump = p.locator('#summary #coverage-next')
+        self.assertEqual(jump.count(), 1)
+        expect(jump).to_have_accessible_name('수집 불완전 3개 · 관측 2개 포함 · 다음 IP →')
+        expect(p.locator('#next')).to_contain_text('미할당 관측 2개')
+        expect(p.locator('#map [data-gap]')).to_have_count(3)
+        for i in [1, 3, 5]:
+            self.assertNotIn('수집 불완전', cell(p, i).get_attribute('aria-label'))
+        cell(p, 3).click()
+        p.locator('#by-activity').click()
+        jump.press('Enter')
+        expect(cell(p, 4)).to_be_focused()
+        expect(cell(p, 4)).to_have_class('SEEN')
+        expect(cell(p, 4)).to_have_attribute('data-flag', 'true')
+        expect(cell(p, 4)).to_have_attribute('data-gap', 'true')
+        self.assertIn('수집 불완전', cell(p, 4).get_attribute('aria-label'))
+        expect(p.locator('#assignment-hold')).to_contain_text('최근 30일 내 관측')
+        expect(p.locator('#request')).to_be_disabled()
+        p.locator('#next').click()
+        expect(cell(p, 5)).to_be_focused()
+        p.set_viewport_size({'width': 320, 'height': 700})
+        for i, sector in [(112, '0'), (2, '0'), (4, '1')]:
+            jump.click()
+            expect(cell(p, i)).to_be_focused()
+            expect(cell(p, i)).to_have_attribute('aria-pressed', 'true')
+            expect(p.locator('#slice')).to_have_value(sector)
+            expect(p.locator('#ip')).to_have_text(f'10.10.10.{i}')
+            self.assertTrue(jump.evaluate('e => e.scrollWidth <= e.clientWidth && e.getBoundingClientRect().right <= innerWidth'))
+        self.assertEqual(reads, [])
+
+    def test_coverage_guidance_tracks_the_selected_read_only_snapshot(self):
+        from tests.portal_browser import address, cell
+
+        checks = [('OUTAGE', '장애 구간'), ('NO_SCOPE', '필수 관측 범위'), ('COVERAGE_GAP', '누락 구간'),
+                  ('DELAYED', '지연'), ('SAMPLED', '표본'), ('INVALID', '격리'), ('STALE', '정상 구간의 종료 시각')]
+        items: list[dict] = [dict(address('core', 112), ip=f'10.10.10.{i}', coverage_reason=code)
+                             for i, (code, _) in enumerate(checks, 10)]
+        items.extend([dict(address('core', 4), covered=False, coverage_reason='OUTAGE'),
+                      dict(address('core', 112), coverage_reason='constructor'), address('core', 5)])
+        basis = NOW
+        p = self.open_map(items, requester=False, map_time=lambda: basis)
+        details, jump = p.locator('#evidence'), p.locator('#coverage-next')
+        for i, (code, hint) in enumerate(checks, 10):
+            cell(p, i).click()
+            self.assertIn(hint, details.inner_text())
+            self.assertIn(code, details.inner_text())
+            expect(p.locator('#request')).to_be_hidden()
+        cell(p, 112).click()
+        self.assertNotIn('constructor', details.inner_text())
+        self.assertIn('운영자', details.inner_text())
+        retired = jump.element_handle()
+        items[:] = [row for row in items if row['activity'] == 'SEEN']
+        basis = '2026-12-17T14:00:00Z'
+        p.locator('#activity').select_option('SEEN')
+        p.locator('#as-of-input').fill('2026-12-17T23:00:00')
+        with p.expect_response('**/addresses?*') as reply:
+            p.get_by_role('button', name='필터 적용').click()
+        query = parse_qs(urlsplit(reply.value.url).query)
+        self.assertEqual(query['activity'], ['SEEN'])
+        self.assertEqual(query['as_of'], [basis])
+        self.assertNotIn('review', query)
+        expect(p.locator('#as-of')).to_contain_text('과거 조회 · 2026-12-17 23:00:00 KST')
+        expect(jump).to_contain_text('수집 불완전 1개 · 관측 1개 포함')
+        cell(p, 5).click()
+        retired.evaluate('e => e.click()')
+        expect(p.locator('#ip')).to_have_text('10.10.10.5')
+        self.assertNotIn('수집 점검', details.inner_text())
+        jump.press('Space')
+        expect(cell(p, 4)).to_be_focused()
+        expect(details).to_contain_text('장애 구간')
+        expect(details).to_contain_text('미할당 관측')
+        expect(p.locator('#request')).to_be_hidden()
+        items.clear()
+        p.locator('#refresh').click()
+        expect(p.locator('#message')).to_contain_text('조회 결과가 없습니다')
+        expect(jump).to_have_count(0)
+        expect(p.locator('#map [data-gap]')).to_have_count(0)
+        expect(details).to_be_empty()
+
     def test_managed_request_hold(self):
         from tests.portal_browser import address, cell
 
