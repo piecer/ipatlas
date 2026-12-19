@@ -50,6 +50,8 @@ class Profile(unittest.TestCase):
             self.assertEqual('INSTALL_REQUIRED', invoke('publish', '--ticket', 'NOC-10', status=1))
             self.assertEqual('INSTALL_REQUIRED', invoke('inspect-events', '--scope', 'test', 'absent', status=1))
             self.assertEqual('INSTALL_REQUIRED', invoke('inspect-coverage', '--scope', 'test', 'absent', status=1))
+            sample = ('inspect-source', *scope_options('test'), '--kind', 'events', 'absent')
+            self.assertEqual('INSTALL_REQUIRED', invoke(*sample, status=1))
             self.assertEqual('INSTALL_REQUIRED', invoke('scope-status', '--scope', 'test', status=1))
             address = ('address-coverage', '--vrf', 'core', '--ip', '10.10.32.4')
             self.assertEqual('INSTALL_REQUIRED', invoke(*address, status=1))
@@ -76,13 +78,18 @@ class Profile(unittest.TestCase):
                                                         status=1, env=clean))
             self.assertEqual('PROFILE_REQUIRED', invoke('inspect-coverage', '--scope', 'test', 'absent',
                                                         status=1, env=clean))
+            self.assertEqual('PROFILE_REQUIRED', invoke(*sample, status=1, env=clean))
             self.assertEqual('PROFILE_REQUIRED', invoke('scope-status', '--scope', 'test', status=1, env=clean))
             self.assertEqual('PROFILE_REQUIRED', invoke(*address, status=1, env=clean))
 
 
-def registration(scope, *, vrf='west-hq', cidr='10.10.32.0/24', freshness='300'):
-    return ['register', '--ticket', 'NOC-32', '--scope', scope, '--vrf', vrf, '--cidr', cidr,
+def scope_options(scope, *, vrf='west-hq', cidr='10.10.32.0/24', freshness='300'):
+    return ['--scope', scope, '--vrf', vrf, '--cidr', cidr,
             '--source', 'branch-flow', '--evidence-type', 'FLOW_SRC', '--freshness-seconds', freshness]
+
+
+def registration(scope, **options):
+    return ['register', '--ticket', 'NOC-32', *scope_options(scope, **options)]
 
 
 def intake(kind, scope, path, *, status=0):
@@ -504,6 +511,174 @@ class Intake(unittest.TestCase):
             self.assertEqual(db.execute('''SELECT scope_id,quality FROM ipam.coverage_interval
                 WHERE scope_id IN (%s,%s) ORDER BY scope_id''', (target, other)).fetchall(),
                              [(other, 'INVALID'), (target, 'INVALID')])
+
+    def test_inspect_source_matches_registered_checks_without_binding_the_scope(self):
+        import psycopg
+
+        vrf, scope = 'candidate', 'proposed-32'
+        options = scope_options(scope, vrf=vrf, freshness='90')
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as directory:
+            self.coverage_target(db, vrf)
+            (at,), = db.execute('SELECT clock_timestamp()').fetchall()
+            good = dict(event(at, 'private-sample-key'), vrf=vrf, scope_id=scope)
+            events = [good, good, {**good, 'observed_at': (at - timedelta(hours=1)).isoformat()},
+                      {**good, 'ip': '10.10.32.5'}, {**good, 'source': 'wrong-source'}]
+            outage = dict(interval(at, scope, 'OUTAGE'), reason='PRIVATE_CAUSE')
+            coverage = [outage, outage, interval(at, scope), {**outage, 'scope_id': 'unrelated'}]
+            query = '''SELECT (SELECT count(*) FROM ipam.observation_scope),
+                              (SELECT count(*) FROM ipam.observation_event),
+                              (SELECT count(*) FROM ipam.coverage_interval),
+                              (SELECT count(*) FROM ipam.observation_quarantine),
+                              (SELECT count(*) FROM ipam.observation_audit), last_value, is_called
+                       FROM ipam.observation_audit_id_seq'''
+            before = db.execute(query).fetchone()
+            reports = {}
+            for kind, rows in [('events', events), ('coverage', coverage)]:
+                raw = b'\r\n'.join(json.dumps(r).encode() for r in rows)
+                path = Path(directory, kind + '.jsonl')
+                path.write_bytes(raw)
+                result = invoke('inspect-source', *options, '--kind', kind, str(path), status=2)
+                expected = {'operation': 'inspect-source', 'kind': kind, 'scope_id': scope, 'vrf': vrf,
+                            'source': 'branch-flow', 'evidence_type': 'FLOW_SRC', 'cidr': '10.10.32.0/24',
+                            'freshness_seconds': 90, 'overlaps_mandatory': False, 'sha256': sha256(raw).hexdigest(),
+                            'rows': len(rows), 'would_duplicate': 1}
+                if kind == 'events':
+                    expected.update(would_accept=1, would_quarantine=3, issues={
+                        'KEY_CONFLICT': {'first_line': 3, 'count': 1}, 'UNKNOWN_ADDRESS': {'first_line': 4, 'count': 1},
+                        'OUT_OF_SCOPE': {'first_line': 5, 'count': 1}})
+                else:
+                    expected.update(would_accept=2, would_quarantine=1, quality_counts={'COMPLETE': 1, 'OUTAGE': 2},
+                                    issues={'OUT_OF_SCOPE': {'first_line': 4, 'count': 1}})
+                self.assertEqual(result, expected)
+                self.assertEqual(path.read_bytes(), raw)
+                self.assertEqual(invoke('inspect-' + kind, '--scope', scope, str(path), status=1), 'UNKNOWN_SCOPE')
+                reports[kind] = result
+            self.assertEqual(db.execute(query).fetchone(), before)
+            invoke('register', '--ticket', 'NOC-32', *options)
+            for kind, report in reports.items():
+                path = Path(directory, kind + '.jsonl')
+                self.assertEqual(invoke('inspect-source', *options, '--kind', kind, str(path), status=1), 'SCOPE_EXISTS')
+                after = invoke('inspect-' + kind, '--scope', scope, str(path), status=2)
+                extra = {'operation', 'kind', 'freshness_seconds', 'overlaps_mandatory'}
+                self.assertEqual(after, {'operation': 'inspect-' + kind,
+                                         **{k: v for k, v in report.items() if k not in extra}})
+
+    def test_inspect_source_flags_only_mandatory_intersections_and_preserves_key_ownership(self):
+        import psycopg
+
+        vrf, scope = 'proposed-net', 'new-source'
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as directory:
+            self.coverage_target(db, vrf)
+            path = Path(directory, 'sample.jsonl')
+            (at,), = db.execute('SELECT clock_timestamp()').fetchall()
+            row = event(at, 'shared-source-key')
+            path.write_text(json.dumps(row), encoding='utf-8')
+            invoke(*registration('other-owner'))
+            intake('events', 'other-owner', path)
+            db.execute('''INSERT INTO ipam.observation_scope(scope_id,source,vrf,network,mandatory) VALUES
+                ('optional','optional',%s,'10.10.32.0/24',false), ('other-host','peer',%s,'10.10.32.5/32',true)''',
+                       (vrf, vrf))
+
+            def inspect(cidr, status):
+                return invoke('inspect-source', *scope_options(scope, vrf=vrf, cidr=cidr), '--kind', 'events',
+                              str(path), status=status)
+
+            path.write_text(json.dumps(dict(row, vrf=vrf)), encoding='utf-8')
+            conflict = inspect('10.10.32.4/32', 2)
+            self.assertFalse(conflict['overlaps_mandatory'])
+            self.assertEqual(conflict['issues'], {'KEY_CONFLICT': {'count': 1, 'first_line': 1}})
+            self.assertNotIn('other-owner', json.dumps(conflict))
+            path.write_text(json.dumps(dict(row, vrf=vrf, event_id='another-key')), encoding='utf-8')
+            self.assertFalse(inspect('10.10.32.4/32', 0)['overlaps_mandatory'])
+            wider = inspect('10.10.32.0/24', 2)
+            self.assertTrue(wider['overlaps_mandatory'])
+            self.assertEqual(wider['issues'], {})
+            self.assertNotIn('other-host', json.dumps(wider))
+            invoke(*registration('overlapping', vrf=vrf))
+            self.assertTrue(inspect('10.10.32.4/32', 2)['overlaps_mandatory'])
+            self.assertEqual(db.execute('''SELECT count(*) FROM ipam.observation_quarantine
+                WHERE scope_id='other-owner' ''').fetchone(), (0,))
+
+    def test_inspect_source_reads_one_snapshot_even_when_the_scope_is_registered_mid_check(self):
+        from argparse import Namespace
+        from unittest.mock import patch
+
+        import psycopg
+
+        from ops import observations
+
+        vrf, scope = 'sample-reader', 'sample-before-race'
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as directory:
+            self.coverage_target(db, vrf)
+            path = Path(directory, 'input.jsonl')
+            args = Namespace(operation='inspect-source', scope=scope, vrf=vrf, cidr='10.10.32.0/24',
+                             source='branch-flow', evidence_type='FLOW_SRC', freshness_seconds=300,
+                             kind='coverage', path=path)
+            (at,), = db.execute('SELECT clock_timestamp()').fetchall()
+            db.execute('CREATE ROLE sample_reader')
+            db.execute('GRANT USAGE ON SCHEMA ipam TO sample_reader')
+            db.execute('GRANT SELECT(version,local_only) ON ipam.login_profile TO sample_reader')
+            db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO sample_reader')
+            db.execute('GRANT SELECT(vrf,cidr,state) ON ipam.pool_leaf TO sample_reader')
+            db.execute('GRANT SELECT(scope_id,vrf,network,mandatory) ON ipam.observation_scope TO sample_reader')
+            db.execute('''GRANT SELECT(scope_id,start_at,end_at,completed_at,quality,reason)
+                          ON ipam.coverage_interval TO sample_reader''')
+            path.write_text(json.dumps(interval(at, scope, 'OUTAGE')), encoding='utf-8')
+            sample = invoke('inspect-source', *scope_options(scope, vrf=vrf), '--kind', 'coverage', str(path))
+            self.assertEqual(sample['quality_counts'], {'OUTAGE': 1})
+            self.assertNotIn('covered', sample)
+            with db.transaction():
+                db.execute('SET LOCAL ROLE sample_reader')
+                result = observations._execute(db, args)
+                self.assertEqual(result, sample)
+                self.assertEqual(db.execute('SHOW transaction_read_only').fetchone(), ('on',))
+                self.assertEqual(db.execute('SHOW transaction_isolation').fetchone(), ('repeatable read',))
+            args.kind = 'events'
+            path.write_text(json.dumps(dict(event(at, 'registered-mid-check'), vrf=vrf)), encoding='utf-8')
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege), db.transaction():
+                db.execute('SET LOCAL ROLE sample_reader')
+                observations._execute(db, args)
+            db.execute('GRANT SELECT(vrf,ip,id) ON ipam.address TO sample_reader')
+            db.execute('''GRANT SELECT(source,event_id,address_id,observed_at,scope_id,evidence_type)
+                          ON ipam.observation_event TO sample_reader''')
+            batch = observations._batch
+
+            def register_and_import(file):
+                invoke(*registration(scope, vrf=vrf))
+                self.assertEqual(intake('events', scope, file)['accepted'], 1)
+                return batch(file)
+
+            with db.transaction(), patch.object(observations, '_batch', side_effect=register_and_import) as read:
+                db.execute('SET LOCAL ROLE sample_reader')
+                result = observations._execute(db, args)
+                read.assert_called_once_with(path)
+                self.assertEqual((result['would_accept'], result['would_duplicate']), (1, 0))
+                self.assertFalse(result['overlaps_mandatory'])
+            self.assertEqual(invoke('inspect-source', *scope_options(scope, vrf=vrf), '--kind', 'events',
+                                    str(path), status=1), 'SCOPE_EXISTS')
+            self.assertEqual(invoke('inspect-events', '--scope', scope, str(path))['would_duplicate'], 1)
+            self.assertEqual(invoke(*registration(scope, vrf=vrf), status=1), 'SCOPE_EXISTS')
+
+    def test_inspect_source_obeys_registration_and_file_limits(self):
+        from connectors.ingest import MAX_BYTES, MAX_LINES
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory, 'input.jsonl')
+
+            def check(scope='sample-limits', **options):
+                return invoke('inspect-source', *scope_options(scope, **options), '--kind', 'events', str(path), status=1)
+
+            self.assertEqual(check(), 'FILE_FAILED')
+            self.assertEqual(check('bad scope'), 'INVALID_INPUT')
+            self.assertEqual(check(freshness='301'), 'INVALID_INPUT')
+            self.assertEqual(check(cidr='10.10.32.4/24'), 'INVALID_INPUT')
+            self.assertEqual(check(cidr='10.10.33.0/24'), 'NOT_DELEGATED')
+            self.assertEqual(check(vrf='other'), 'NOT_DELEGATED')
+            path.write_bytes(b'')
+            self.assertEqual(check(), 'EMPTY_BATCH')
+            for raw in (b'x' * (MAX_BYTES + 1), b'\n' * (MAX_LINES + 1)):
+                path.write_bytes(raw)
+                self.assertEqual(check(), 'FILE_TOO_LARGE')
 
     def test_read_only_inspection_bounds_and_registered_scope(self):
         from argparse import Namespace

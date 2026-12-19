@@ -10,6 +10,29 @@
 
 ```sh
 python -m ops.observations install
+```
+
+### 등록 전: 비식별 표본 검사
+
+`inspect-source`는 017 설치 후 **아직 등록하지 않은 범위**를 대상으로 한다. 원천 담당자와 제품·내보내기 형식, VRF·CIDR, 증거 종류·방향, 수집 주기, 누락·표본 수집 여부와 재생 방법을 대조한다. 승인된 로컬 일반 파일을 닫은 뒤 아래처럼 종류별로 한 파일씩 검사한다. 파일의 값을 보고 원천이나 범위를 정하지 않는다.
+
+```sh
+python -m ops.observations inspect-source --scope branch-32 \
+  --vrf west-hq --cidr 10.10.32.0/24 --source branch-flow \
+  --evidence-type FLOW_SRC --freshness-seconds 300 --kind events sample-events.jsonl
+python -m ops.observations inspect-source --scope branch-32 \
+  --vrf west-hq --cidr 10.10.32.0/24 --source branch-flow \
+  --evidence-type FLOW_SRC --freshness-seconds 300 --kind coverage sample-coverage.jsonl
+```
+
+- `--kind`는 필수다. 아래의 등록 후 검사와 같은 JSONL 제한·행 판정·해시·건수 형식을 쓴다. 이벤트는 주소 원장과 원천별 기존 이벤트 키도 대조한다. 구간은 행마다 제안한 `scope_id`와 일치해야 한다. 결과의 원천·증거 종류·허용 지연은 **제안값**이지 파일이 입증한 값이 아니다.
+- 종료 2와 JSON은 격리 예상 행이 있거나 `overlaps_mandatory=true`라는 뜻이다. 같은 VRF의 기존 필수 범위와 한 주소라도 겹치면 등록 감사 기록이 없는 범위까지 포함해 경고한다. 다른 범위의 ID는 출력하지 않는다. 실제 등록은 중첩을 금지하지 않으므로 의도한 추가 요건인지 먼저 확인한다.
+- 종료 0은 두 경고가 없다는 뜻이다. `OUTAGE` 같은 유효한 장애 보고도 0일 수 있으므로 `quality_counts`를 별도로 확인한다. 실제 수집의 진위나 완전성, 할당 가능 여부는 판정하지 않는다. 종료 1은 `NOT_DELEGATED`, `SCOPE_EXISTS`, 파일 오류 등 검사 실패다. 인자 오류는 JSON 없이 2다.
+- 파일마다 별도 읽기 전용 스냅샷을 사용한다. 티켓은 필요 없으며 등록·반입·격리·감사 기록을 남기지 않는다. 범위 ID나 대역을 선점하지 않는다. 검사 중이나 이후에 원장·키·등록 상태가 달라질 수 있다. **검사 성공만으로 등록하지 않는다.** 등록 승인 후에도 실제 파일은 2절에 따라 다시 검사한다.
+
+### 승인된 필수 범위 등록
+
+```sh
 python -m ops.observations register --ticket NOC-32 --scope branch-32 \
   --vrf west-hq --cidr 10.10.32.0/24 --source branch-flow \
   --evidence-type FLOW_SRC --freshness-seconds 300
@@ -23,7 +46,7 @@ python -m ops.observations register --ticket NOC-32 --scope branch-32 \
 
 운영자가 출처·VRF·시각·누락 여부를 확인한 로컬 일반 파일만 사용한다. 이벤트를 먼저 넣고, 해당 구간의 모든 파일과 격리 내역을 대조한 뒤에만 완료 구간을 넣는다. **입력 파일이 없다는 이유로 완료 구간을 생성하지 않는다.** 시각을 현재로 덮어쓰거나 30일을 임의로 채우지 않는다. CLI는 원천의 진위나 수집 완전성을 대신 보증하지 않는다.
 
-### 원천 연동 전 읽기 전용 검사
+### 등록 후 이벤트 파일 읽기 전용 검사
 
 원천 담당자와 먼저 제품·내보내기 형식, VRF·CIDR, 증거 종류와 방향, 수집 주기, 누락·표본 수집 여부 및 재생 방법을 확정한다. 승인된 수집기에서 내보낸 **정규화 이벤트 JSONL** 한 파일을 닫은 뒤 검사한다. 원본 패킷이나 장비별 로그를 자동 변환하지 않는다. 발신 기록은 관리망 내부 발신과 VRF를 원천에서 확인한다. 고객 식별자를 이벤트 ID로 쓰지 않는다.
 
@@ -157,12 +180,21 @@ python -m ops.observations status
 
 **기존 운영 역할도 업그레이드 전에 확인한다.** 설치·등록·반입·발행 트랜잭션은 전용 프로필 행을 `FOR SHARE`로 다시 확인하고 커밋까지 잠근다. PostgreSQL 행 잠금을 위해 위 조회 권한 외에 `ipam.login_profile`의 `UPDATE (version)` 열 권한이 필요하다. 016에서 `version`은 1로 고정된다. `local_only` 변경 권한이나 테이블 전체 수정 권한은 주지 않는다.
 
-`status`, `scope-status`, `address-coverage`, `inspect-events`, `inspect-coverage`는 행 잠금용 수정 권한이 필요 없다. 수집 상태 조회와 두 파일 검사 역할에는 프로필 조회 외에 등록 이력(`observation_audit.operation`, `scope_id`)과 `observation_scope` 조회가 필요하다.
+`status`, `scope-status`, `address-coverage`, `inspect-source`, `inspect-events`, `inspect-coverage`는 행 잠금용 수정 권한이 필요 없다. 수집 상태 조회와 **등록 후** 두 파일 검사 역할에는 프로필 조회 외에 등록 이력(`observation_audit.operation`, `scope_id`)과 `observation_scope` 조회가 필요하다.
 
+- **등록 전** `inspect-source`는 프로필 외에 `pool_leaf(vrf,cidr,state)`, `observation_scope(scope_id,vrf,network,mandatory)` 및 파일 종류에 따른 아래 대조용 조회 권한을 사용한다. 감사 테이블 설치 여부는 확인하지만 감사 행은 읽지 않는다.
 - `scope-status`는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality` 열 조회만 추가한다. `address-coverage`는 여기에 `address`의 `vrf`, `ip` 열 조회를 추가한다. 두 명령 모두 관측 이벤트·격리 내역·티켓을 읽지 않는다.
 - 이벤트 검사는 `address`와 `observation_event`, 구간 검사는 `coverage_interval`의 대조에 필요한 조회 권한만 추가한다. 직접 SQL을 실행할 수 있는 계정의 변경까지 차단하는 장치는 아니므로 DB 권한과 감사 기록 보존을 별도로 통제한다.
 
 ## 범위와 인수 기준
+
+### B03 · 신규 원천 등록 전 검사 계획
+
+1. 부서에 배정된 단일 대역 안에서 운영자가 제안한 범위와 비식별 JSONL 표본을 대조한다. 필수 범위를 등록하거나 완료 구간을 만들지 않는다. 기존 ID는 거절하고 같은 VRF의 다른 필수 범위와 겹치면 별도로 표시한다.
+2. 파일 한 개당 하나의 읽기 전용 DB 스냅샷을 사용한다. 이벤트와 구간 각각 등록 후 검사와 같은 행 판정·크기 제한을 적용하고 원문, 경로, 이벤트 ID, 다른 범위 ID는 결과에 넣지 않는다. 격리 예상 또는 필수 범위 중첩 시 검토를 요청한다.
+3. 격리 DB에서 최소 권한, 동시 등록, 등록 전후 결과, 원장·감사 불변을 확인한다. HTTPS에서 등록 전에는 `NO_SCOPE`가 유지되고 실제 등록·반입을 거쳐서만 판정이 달라지는지 대조한다. 이 검사는 원천의 진위·방향·수집 주기·완전성에 대한 증명이나 운영 연결 승인이 아니다.
+
+### 전용 DB와 첫 할당
 
 1. 계정 전용 DB에서 DB 운영자가 관측 작업 이력을 명시적으로 설치한다. 체험·SSO·전환 훈련 DB에서는 실행하지 않는다. 웹의 권한 관리자, 신청자, 승인자에게 수집 정책이나 관측 근거를 쓰는 권한을 주지 않는다.
 2. 승인된 부서 배정 구간 안에 고정된 필수 관측 범위를 등록한다. 운영자가 검증한 JSONL 이벤트와 수집 구간만 분리해 반입한다. 근거를 자동 생성하거나 수집 시각을 연장하지 않는다. 반입 결과와 감사 기록은 함께 커밋한다.
