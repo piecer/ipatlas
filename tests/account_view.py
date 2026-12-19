@@ -413,7 +413,8 @@ class AccountView(unittest.TestCase):
 
         def addresses(route):
             query = parse_qs(urlsplit(route.request.url).query)
-            data = {'as_of': map_time(), 'vrf': 'core', 'items': items, 'next_cursor': None}
+            basis = query['as_of'][0] if 'as_of' in query else map_time()
+            data = {'as_of': basis, 'vrf': 'core', 'items': items, 'next_cursor': None}
             if query.get('review') == ['true']:
                 assert requester and 'as_of' not in query
                 data['restrictions'] = flags if flags is not None else [
@@ -424,6 +425,336 @@ class AccountView(unittest.TestCase):
         p.goto(origin + '/')
         expect(p.locator('#map button:enabled')).to_have_count(len(items))
         return p
+
+    def history_snapshot(self):
+        from tests.portal_browser import address
+
+        row = address('core', 2)
+        p = self.open_map([row, address('core', 3)])
+        p.locator('#from').fill('2026-12-17T23:59:59')
+        p.locator('#to').fill('2026-12-18T00:00:01')
+        boundaries = ['2026-12-17T14:59:59Z', '2026-12-17T15:00:00Z', '2026-12-17T15:00:00.000001Z',
+                      '2026-12-17T15:00:00.000002Z', '2026-12-17T15:00:01.000000Z']
+        rows = [None, dict(row, covered=False, coverage_reason='STALE', activity='UNKNOWN',
+                           last_seen=None, source=None, reason='COVERAGE_GAP', seen_during_assignment=False),
+                dict(row, covered=False, coverage_reason='OUTAGE', last_seen=boundaries[2]),
+                dict(row, last_seen=boundaries[2])]
+        intervals = [{'from': boundaries[i], 'to': boundaries[i + 1], 'item': r,
+                      'code': None if r else 'HISTORY_INCOMPLETE'} for i, r in enumerate(rows)]
+        data = {'vrf': 'core', 'ip': row['ip'], 'as_of': NOW, 'items': intervals}
+        p.route('**/api/v2/history?*', lambda route: route.fulfill(json=data))
+        return p, data
+
+    def test_history_review_separates_observed_coverage_failures_from_missing_ledger(self):
+        p, data = self.history_snapshot()
+        reads = []
+        p.on('request', lambda r: reads.append(r.method) if '/history?' in r.url or '/addresses?' in r.url else None)
+        with p.expect_response('**/history?*') as reply:
+            p.get_by_role('button', name='이력 보기').press('Enter')
+        self.assertEqual(parse_qs(urlsplit(reply.value.url).query), {
+            'vrf': ['core'], 'ip': [data['ip']], 'from': ['2026-12-17T14:59:59Z'], 'to': ['2026-12-17T15:00:01Z']})
+        history = p.locator('#timeline')
+        expect(history).to_be_focused()
+        self.assertIn('수집 불완전 2구간 · 그중 관측 1구간', history.inner_text())
+        expect(history).to_contain_text('원장 공백 1구간')
+        expect(history.locator('summary')).to_have_count(3)
+        observed = history.locator('summary').nth(1)
+        self.assertIn('관측 · 수집 불완전', observed.inner_text())
+        self.assertIn('2026-12-18 00:00:00.000001 KST', observed.inner_text())
+        self.assertIn('2026-12-18 00:00:00.000002 KST', observed.inner_text())
+        expect(history.locator('button').nth(1)).to_have_accessible_name('이 시점으로 조회 · 2026-12-18 00:00:00.000001 KST', timeout=1000)
+        toggle = history.get_by_role('checkbox', name='점검 구간만 보기')
+        p.keyboard.press('Tab')
+        expect(toggle).to_be_focused()
+        p.keyboard.press('Space')
+        expect(history.locator('summary:visible')).to_have_count(2)
+        expect(history.get_by_role('button', name='이 시점으로 조회')).to_have_count(2)
+        gap = history.locator('.notice', has_text='이력 불완전')
+        expect(gap).to_be_visible()
+        for target in [history.locator('summary').first, history.locator('button').first, observed]:
+            p.keyboard.press('Tab')
+            expect(target).to_be_focused()
+        p.keyboard.press('Enter')
+        expect(history.locator('details[open]')).to_contain_text('장애 구간')
+        expect(history.locator('details[open]')).to_contain_text('OUTAGE')
+        expect(history.locator('details[open] dd', has_text='.000001 KST')).to_have_count(1)
+        expect(p.locator('#evidence')).not_to_contain_text('OUTAGE')
+        p.set_viewport_size({'width': 320, 'height': 720})
+        expect(gap).to_be_visible()
+        self.assertTrue(history.evaluate('e => e.scrollWidth <= e.clientWidth && e.getBoundingClientRect().right <= innerWidth'))
+        p.keyboard.press('Tab')
+        expect(history.locator('button').nth(1)).to_be_focused()
+        p.keyboard.press('Shift+Tab')
+        expect(observed).to_be_focused()
+        toggle.uncheck()
+        expect(history.locator('summary:visible')).to_have_count(3)
+        self.assertEqual(reads, ['GET'])
+
+    def test_history_review_requires_a_complete_partition_before_showing_any_counts(self):
+        p, data = self.history_snapshot()
+        submit, history = p.locator('#history button'), p.locator('#timeline')
+        missing, stale, seen, healthy = data['items']
+        for label, items in [
+                ('empty', []), ('missing start', [stale, seen, healthy]), ('missing end', [missing, stale, seen]),
+                ('one microsecond hole', [missing, stale, healthy]),
+                ('overlap', [missing, stale, {**seen, 'from': stale['from']}, healthy]),
+                ('zero width', [missing, stale, {**seen, 'to': seen['from']}, seen, healthy]),
+                ('wrong address', [missing, stale, {**seen, 'item': dict(seen['item'], ip='10.10.10.3')}, healthy]),
+                ('observed at excluded end', [missing, dict(stale, item=seen['item'].copy()), seen, healthy]),
+                ('future in covered interval', [missing, stale, seen,
+                    dict(healthy, item=dict(healthy['item'], last_seen='2026-12-17T15:00:00.000003Z'))]),
+                ('missing observation', [missing, stale, dict(seen, item=dict(seen['item'], last_seen=None)), healthy]),
+                ('ambiguous gap', [missing, stale, dict(seen, code='HISTORY_INCOMPLETE'), healthy])]:
+            with self.subTest(label=label):
+                data['items'] = items
+                with p.expect_response('**/history?*'):
+                    submit.click()
+                expect(history).to_contain_text('응답을 확인하지 못했습니다', timeout=800)
+                expect(history.locator('summary,button,.history-review')).to_have_count(0)
+        data['items'] = [{**missing, 'to': healthy['to']}]
+        submit.click()
+        expect(history).to_contain_text('원장 공백 1구간')
+        expect(history).to_contain_text('수집 상태 확인 불가')
+        self.assertNotIn('수집 불완전 0구간', history.inner_text())
+        expect(history.locator('button,input')).to_have_count(0)
+        p.route('**/api/v2/history?*', lambda r: r.fulfill(status=429, json={
+            'as_of': NOW, 'code': 'RANGE_TOO_DENSE', 'request_id': CURRENT}), times=1)
+        submit.click()
+        expect(history).to_contain_text('조회 기간을 줄여')
+        expect(history).to_contain_text(CURRENT)
+        expect(history.locator('.history-review')).to_have_count(0)
+
+    def test_history_review_checks_the_inclusive_observation_window_for_the_whole_interval(self):
+        from tests.portal_browser import address
+
+        p, data = self.history_snapshot()
+        missing, _, seen, healthy = data['items']
+        submit, history = p.locator('#history button'), p.locator('#timeline')
+        # At .000001 this observation is exactly 720 hours old. At .000002 it has expired.
+        cutoff = '2026-11-17T15:00:00.000001Z'
+        row = dict(address('core', 4), ip=data['ip'], covered=False, coverage_reason='OUTAGE', last_seen=cutoff)
+        first = {**missing, 'to': seen['from']}
+        last = dict(healthy, item=dict(row, activity='UNKNOWN', reason='COVERAGE_GAP'))
+        current = dict(seen, item=row)
+        data['items'] = [first, current, last]
+        submit.click()
+        expect(history).to_contain_text('수집 불완전 2구간 · 그중 관측 1구간')
+        expect(history.locator('summary').last).to_contain_text('판정 불가')
+        for label, items in [
+                ('expired at start', [{**seen, 'from': missing['from'], 'to': healthy['to'],
+                                       'item': dict(row, last_seen='2026-10-01T00:00:00Z')}]),
+                ('expired by one tick', [first, dict(seen, item=dict(row, last_seen='2026-11-17T15:00:00Z')), last]),
+                ('expires inside interval', [first, {**current, 'to': healthy['to']}]),
+                ('recent but unknown', [first, dict(seen, item=last['item']), last]),
+                ('uncovered but quiet', [first, current, dict(last, item=dict(last['item'], activity='QUIET'))]),
+                ('late assignment', [first, dict(seen, item=dict(seen['item'], valid_from=seen['to'])), healthy]),
+                ('early end', [first, seen, dict(healthy, item=dict(healthy['item'], valid_to='2026-12-17T15:00:00.999999Z'))])]:
+            with self.subTest(label=label):
+                data['items'] = items
+                with p.expect_response('**/history?*'):
+                    submit.click()
+                expect(history).to_contain_text('응답을 확인하지 못했습니다', timeout=1000)
+                expect(history.locator('button,summary,.history-review')).to_have_count(0)
+        assigned = dict(seen['item'], valid_from=seen['from'], valid_to=seen['to'])
+        released = dict(row, last_seen=assigned['last_seen'], reason='PREVIOUS_ALLOCATION')
+        data['items'] = [first, dict(seen, item=assigned), dict(healthy, item=released)]
+        submit.click()
+        expect(history.locator('summary')).to_have_count(2)
+
+    def test_history_review_requires_consistent_last_seen_within_one_snapshot(self):
+        p, data = self.history_snapshot()
+        missing, stale, seen, healthy = data['items']
+        history, submit = p.locator('#timeline'), p.locator('#history button')
+        previous = dict(stale['item'], last_seen='2026-11-17T15:00:00.000001Z', source='IPFIX')
+        early = {**seen, 'from': missing['from'], 'to': stale['to'],
+                 'item': dict(seen['item'], last_seen=missing['from'])}
+        middle = dict(seen, item=None, code='HISTORY_INCOMPLETE')
+        # Each interval alone has plausible timing. Their sequence is impossible.
+        for label, items in [
+                ('lost', [missing, stale, seen, dict(healthy, item=stale['item'])]),
+                ('older', [missing, stale, seen, dict(healthy, item=previous)]),
+                ('one tick older', [missing, stale, seen,
+                    dict(healthy, item=dict(healthy['item'], last_seen=stale['from']))]),
+                ('backdated arrival', [missing, stale, dict(seen, item=dict(seen['item'], last_seen=stale['from'])), healthy]),
+                ('changed source', [missing, stale, seen, dict(healthy, item=dict(healthy['item'], source='ARP'))]),
+                ('lost across gap', [early, middle, dict(healthy, item=stale['item'])])]:
+            with self.subTest(label=label):
+                data['items'] = items
+                with p.expect_response('**/history?*'):
+                    submit.click()
+                expect(history).to_contain_text('응답을 확인하지 못했습니다', timeout=1000)
+                expect(history.locator('summary,button,.history-review')).to_have_count(0)
+        # A new observation can arrive during a ledger gap or exactly at a known boundary.
+        data['items'] = [missing, stale, middle, healthy]
+        submit.click()
+        expect(history.locator('summary')).to_have_count(2)
+        updated = dict(healthy['item'], last_seen=healthy['from'], source='ARP')
+        data['items'] = [missing, stale, seen, dict(healthy, item=updated)]
+        submit.click()
+        expect(history.locator('summary')).to_have_count(3)
+
+    def test_history_review_keeps_the_last_interval_accessible_and_refuses_overflow(self):
+        p, data = self.history_snapshot()
+        missing, stale, seen, healthy = data['items']
+        history = p.locator('#timeline')
+        for count in (500, 501):
+            bounds = [missing['from']] + [f'2026-12-17T15:00:00.{i:06}Z' for i in range(1, count)] + [healthy['to']]
+            data['items'] = [{**(healthy if i % 2 else seen), 'from': bounds[i], 'to': bounds[i + 1]}
+                             for i in range(count)]
+            data['items'][0] = {**stale, 'from': bounds[0], 'to': bounds[1]}
+            p.locator('#history button').click()
+            if count == 500:
+                expect(history.locator('summary')).to_have_count(500)
+                expect(history.locator('dl')).to_have_count(0)
+                expect(history).to_contain_text('수집 불완전 250구간 · 그중 관측 249구간')
+                history.locator('summary').last.press('Enter')
+                expect(history.locator('details[open]')).to_contain_text('충족')
+            else:
+                expect(history).to_contain_text('응답을 확인하지 못했습니다')
+                expect(history.locator('button,summary,.history-review')).to_have_count(0)
+
+    def test_history_review_refuses_out_of_range_kst_years_without_reading(self):
+        p, _ = self.history_snapshot()
+        reads = []
+        p.on('request', lambda req: reads.append(req.method) if '/addresses?' in req.url or '/history?' in req.url else None)
+        for field, submit, message in [('to', '#history', '#timeline'), ('as-of-input', '#filters', '#search-error')]:
+            with self.subTest(field=field):
+                p.locator('#' + field).evaluate('''e => {
+                    e.value = '10000-01-01T12:00';
+                    e.dispatchEvent(new Event('input', {bubbles:true}));
+                }''')
+                p.locator(submit).evaluate('form => form.requestSubmit()')
+                self.assertIn('연도 네 자리', p.locator(message).inner_text())
+        self.assertEqual(reads, [])
+
+    def test_history_review_preserves_the_exact_instant_until_the_time_is_edited(self):
+        p, data = self.history_snapshot()
+        observed = data['items'][2]
+        instant = observed['from']
+        reads = []
+
+        def replay(route):
+            query = parse_qs(urlsplit(route.request.url).query)
+            reads.append(query)
+            basis, = query['as_of']
+            row = observed if basis == instant else data['items'][3]
+            route.fulfill(json={'vrf': 'core', 'as_of': basis, 'items': [row['item']], 'next_cursor': None})
+
+        p.route('**/api/v2/addresses?*', replay)
+        p.locator('#history button').click()
+        with p.expect_response('**/addresses?*'):
+            p.locator('#timeline button').nth(1).press('Enter')
+        expect(p.locator('#evidence')).to_contain_text('OUTAGE')
+        expect(p.locator('#timeline')).to_be_empty()
+        expect(p.locator('#request')).to_be_hidden()
+        self.assertEqual(reads, [{'as_of': [instant], 'vrf': ['core'], 'cidr': ['10.10.10.0/24'], 'limit': ['500']}])
+        caption = '과거 조회 · 2026-12-18 00:00:00.000001 KST 기준'
+        with self.subTest('display'):
+            self.assertEqual(p.locator('#as-of').inner_text(), caption)
+        p.locator('#activity').select_option('SEEN')
+        apply = p.get_by_role('button', name='필터 적용')
+        with p.expect_response('**/addresses?*'):
+            apply.click()
+        self.assertEqual(reads[-1], dict(reads[0], activity=['SEEN']))
+        self.assertEqual(parse_qs(urlsplit(p.url).query)['as_of'], [instant])
+        expect(p.locator('#as-of')).to_have_text(caption)
+        expect(p.locator('#evidence')).to_contain_text('OUTAGE')
+        p.locator('#as-of-input').fill('2026-12-18T00:00:01')
+        with p.expect_response('**/addresses?*'):
+            apply.click()
+        self.assertEqual(reads[-1]['as_of'], ['2026-12-17T15:00:01Z'])
+        expect(p.locator('#as-of')).to_contain_text('00:00:01 KST')
+        expect(p.locator('#evidence')).not_to_contain_text('OUTAGE')
+
+    def test_history_review_rejects_a_map_one_microsecond_off_target(self):
+        p, data = self.history_snapshot()
+        p.locator('#history button').click()
+        other = data['items'][3]
+        p.route('**/api/v2/addresses?*', lambda r: r.fulfill(json={
+            'vrf': 'core', 'as_of': other['from'], 'items': [other['item']], 'next_cursor': None}), times=1)
+        with p.expect_response('**/addresses?*') as reply:
+            p.locator('#timeline button').nth(1).click()
+        self.assertEqual(parse_qs(urlsplit(reply.value.url).query)['as_of'], [data['items'][2]['from']])
+        expect(p.locator('#message')).to_contain_text('응답을 확인하지 못했습니다', timeout=1000)
+        expect(p.locator('#workspace')).to_be_hidden()
+        expect(p.locator('#map button,#timeline button')).to_have_count(0)
+
+    def test_history_review_checks_replay_evidence_even_with_the_right_timestamp(self):
+        p, data = self.history_snapshot()
+        p.locator('#history button').click()
+        entry = data['items'][2]
+        for when in [entry['to'], '2026-11-17T15:00:00Z']:
+            with self.subTest(when=when):
+                row = dict(entry['item'], last_seen=when)
+                p.route('**/api/v2/addresses?*', lambda r, *, row=row: r.fulfill(json={
+                    'vrf': 'core', 'as_of': entry['from'], 'items': [row], 'next_cursor': None}), times=1)
+                with p.expect_response('**/addresses?*') as reply:
+                    if when == entry['to']:
+                        p.locator('#timeline button').nth(1).click()
+                    else:
+                        p.locator('#refresh').click()
+                self.assertEqual(parse_qs(urlsplit(reply.value.url).query)['as_of'], [entry['from']])
+                expect(p.locator('#message')).to_contain_text('응답을 확인하지 못했습니다', timeout=1000)
+                expect(p.locator('#map button,#timeline button')).to_have_count(0)
+
+    def test_history_review_retires_pending_and_rendered_periods(self):
+        from tests.portal_browser import cell
+
+        def revoke(page):
+            # Refresh the session for the same address, retaining read but losing history.
+            page.route('**/api/v2/session', lambda r: r.fulfill(json={
+                'as_of': NOW, 'subject': 'operator', 'name': '담당자', 'revision': 9, 'actions': ['read'],
+                'vrfs': ['core'], 'write_enabled': False, 'groups': [], 'grants': [{
+                    'vrf': 'core', 'cidr': '10.10.0.0/16', 'department_code': None,
+                    'actions': ['read'], 'group_name': '운영팀', 'group_id': 'ops'}]}))
+            with page.expect_response('**/addresses?*'):
+                page.locator('#refresh').click()
+            expect(page.locator('#ip')).to_have_text(data['ip'])
+            expect(page.locator('#history')).to_be_hidden()
+            expect(page.locator('#as-of-input')).to_be_hidden()
+
+        p, data = self.history_snapshot()
+        history, submit = p.locator('#timeline'), p.locator('#history button')
+        submit.click()
+        link = history.locator('button').first.element_handle()
+        p.locator('#from').fill('2026-12-17T23:59:58')
+        self.assertEqual(history.locator('button').count(), 0)
+        link.evaluate('e => e.click()')
+        self.assertNotIn('as_of', parse_qs(urlsplit(p.url).query))
+        for field in ('to', 'ip', 'session'):
+            cell(p, 2).click()
+            p.locator('#from').fill('2026-12-17T23:59:59')
+            p.locator('#to').fill('2026-12-18T00:00:01')
+            p.evaluate('''() => {
+                const original = Response.prototype.json;
+                Response.prototype.json = async function() {
+                    const data = await original.call(this);
+                    if (!this.url.includes('/api/v2/history?')) return data;
+                    Response.prototype.json = original;
+                    return new Promise(resolve => { window.releaseHistory = () => resolve(data); });
+                };
+            }''')
+            submit.click()
+            p.wait_for_function('() => Boolean(window.releaseHistory)')
+            expect(history).to_contain_text('불러오고')
+            if field == 'to':
+                p.locator('#to').fill('2026-12-18T00:00:02')
+            elif field == 'ip':
+                cell(p, 3).click()
+                expect(p.locator('#ip')).not_to_have_text(data['ip'])
+            else:
+                revoke(p)
+            p.evaluate('() => { releaseHistory(); delete window.releaseHistory; }')
+            expect(history).to_be_empty()
+            expect(history).not_to_be_focused()
+        p, data = self.history_snapshot()
+        p.locator('#history button').click()
+        link = p.locator('#timeline button').last.element_handle()
+        revoke(p)
+        expect(p.locator('#timeline')).to_be_empty()
+        link.evaluate('e => e.click()')
+        self.assertNotIn('as_of', parse_qs(urlsplit(p.url).query))
+        expect(p.locator('#ip')).to_have_text(data['ip'])
 
     def test_coverage_navigation_counts_seen_and_cycles_only_returned_addresses(self):
         from tests.portal_browser import address, cell
@@ -1167,7 +1498,8 @@ class AccountView(unittest.TestCase):
 
         held = {'allocation': 'BLOCKED', 'release_hold': {'release_id': CURRENT, 'eligible_at': NOW}}
         items: list[dict] = [dict(address('core', i), pool_managed=True, allocation='ASSIGNED') for i in range(10, 18)]
-        items[0].update(activity='SEEN', covered=False, coverage_reason='OUTAGE')
+        items[0].update(activity='SEEN', covered=False, coverage_reason='OUTAGE',
+                        last_seen='2026-12-14T13:12:00Z', source='IPFIX')
         items[1].update(held, covered=False, activity='UNKNOWN', coverage_reason='STALE', reason='COVERAGE_GAP')
         items[2].update(allocation='BLOCKED', release_hold={'release_id': OTHER, 'eligible_at': '2026-12-17T17:00:00Z'})
         items[3].update(allocation='RESERVED')

@@ -68,6 +68,14 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
 
     applicant = provision('request', 'writers', 'dana')
     reviewer = provision('approve', 'reviewers', 'mina')
+    # Independent of the /16 request grant: permit history for just one observed host.
+    admin.locator('#acl-groups').click()
+    admin.locator('[data-group="writers"]').click()
+    admin.locator('#acl-add-grant').click()
+    admin.locator('#acl-grant-vrf').select_option('west-hq')
+    admin.locator('#acl-cidr').fill('10.10.32.4/32')
+    admin.locator('#acl-actions [value=history]').check()
+    save()
     expect(admin.locator('#setup-readiness')).to_contain_text('신청 0명 · 승인 0명 · 비밀번호 발급 또는 변경 필요 2명')
     for invalid in ['10.10.21.0/20', '10.10.32.0/25', '10.11.0.0/16']:
         admin.locator('#setup-cidr').fill(invalid)

@@ -142,7 +142,16 @@ dd { overflow-wrap: anywhere; text-align: right; font-weight: 550; }
 #history h4 { border: 0; padding: 0; margin: 0; }
 #history label { justify-content: space-between; }
 #history input { width: 83%; padding: 5px; }
+#timeline { word-break: keep-all; overflow-wrap: anywhere; }
 #timeline details { background: var(--pale); margin-top: 8px; padding: 12px; border-radius: 7px; }
+.history-review { margin: 8px 0; padding: 10px 12px; color: var(--ink); background: #eaf3fa; border-radius: 7px; font-size: 13px; }
+.history-review p { color: var(--dim); margin-top: 3px; }
+.history-review label { min-height: 36px; color: var(--blue); cursor: pointer; }
+.history-review input { width: 17px; height: 17px; min-height: 0; margin: 0; accent-color: var(--blue); }
+#timeline summary { font-size: 13px; line-height: 1.6; }
+#timeline .history-gap { color: #88450b; }
+#timeline details:has(.history-gap) { border-left: 3px solid #b75c0c; }
+#timeline button { margin-top: 4px; font-size: 13px; color: var(--blue); }
 summary { cursor: pointer; font-weight: 600; overflow-wrap: anywhere; }
 #stats { margin-top: 16px; }
 #generation, #stats-help { margin: 8px 0; }
