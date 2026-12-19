@@ -5,6 +5,7 @@ import os
 import re
 import signal
 import sys
+from datetime import timedelta
 from hashlib import sha256
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
@@ -25,6 +26,7 @@ COVERAGE_CHECKS = ('scope-status', 'address-coverage')
 READ_ONLY = ('status', 'batch-status', 'inspect-source', *COVERAGE_CHECKS, *INSPECTIONS)
 MAX_ADDRESS_SCOPES = 32
 MAX_BATCH_RECEIPTS = 10
+MAX_GAPS = 32
 
 
 class Refused(Exception):
@@ -116,7 +118,38 @@ def _batch_status(db, args):
             'status': status, 'receipts': receipts, 'more': len(rows) > MAX_BATCH_RECEIPTS}
 
 
-def _coverage(db, scopes, *, vrf=None):
+def _scope_gaps(db, row):
+    """Explain the selected blocker at the original DB time, in the same read-only snapshot."""
+    if row['issue'] is None:
+        return {'gaps': [], 'gaps_more': False}
+    lo, hi = row['since'], row['at']
+    fault_at = row['completed_at']
+    if fault_at is not None:
+        lo, hi = max(lo, row['start_at']), min(hi, row['end_at'])
+    else:
+        through = row['through_at']
+        if through is not None and hi <= through + timedelta(seconds=row['freshness_seconds']):
+            hi = min(hi, through)
+    # Multirange subtraction retains open boundaries, including sub-tick holes.
+    gaps = db.execute('''WITH missing AS (
+            SELECT tstzmultirange(tstzrange(%s, %s, '[]')) -
+                   coalesce(range_agg(tstzrange(start_at, end_at, '[]')), '{}'::tstzmultirange) AS spans
+            FROM ipam.coverage_interval
+            WHERE scope_id=%s AND quality='COMPLETE' AND start_at<=%s AND end_at>=%s
+              AND (%s::timestamptz IS NULL OR completed_at>%s)
+        )
+        SELECT lower(gap), upper(gap), lower_inc(gap), upper_inc(gap)
+        FROM missing CROSS JOIN LATERAL unnest(spans) AS gaps(gap)
+        ORDER BY gap LIMIT %s''', (lo, hi, row['scope_id'], hi, lo, fault_at, fault_at, MAX_GAPS + 1)).fetchall()
+    if not gaps:
+        raise Refused('GAP_CHECK_FAILED')
+    return {'gaps': [{'start_at': start.isoformat(), 'end_at': end.isoformat(),
+                      'start_inclusive': left, 'end_inclusive': right}
+                     for start, end, left, right in gaps[:MAX_GAPS]],
+            'gaps_more': len(gaps) > MAX_GAPS}
+
+
+def _coverage(db, scopes, *, vrf=None, gaps=False):
     """Evaluate all requested scopes at one DB time, using ipam.evidence_at's issue ordering."""
     db.execute("SET LOCAL TIME ZONE 'UTC'")
     query = '''
@@ -168,6 +201,8 @@ def _coverage(db, scopes, *, vrf=None):
     reason = first['reason'] if scopes else 'NO_SCOPE'
     summary = {'vrf': vrf or first['vrf'], 'as_of': first['at'].isoformat(), 'window_start': first['since'].isoformat(),
                'covered': reason is None, 'coverage_reason': reason}
+    if gaps:
+        summary.update(_scope_gaps(db, first))
     details = []
     for row in rows:
         if row['scope_id'] is None:
@@ -294,7 +329,7 @@ def _execute(db, args):
     if args.operation == 'scope-status':
         if not LABEL.fullmatch(args.scope):
             raise Refused('INVALID_INPUT')
-        summary, (detail,) = _coverage(db, [args.scope])
+        summary, (detail,) = _coverage(db, [args.scope], gaps=getattr(args, 'gaps', False))
         return {'operation': args.operation, **summary, **detail}
     if args.operation == 'address-coverage':
         return _address_coverage(db, args.vrf, args.ip)
@@ -378,6 +413,8 @@ def main():
     scope_status = commands.add_parser('scope-status', allow_abbrev=False,
                                        help='Check 30-day coverage for one registered scope (exit 2 if incomplete)')
     scope_status.add_argument('--scope', required=True)
+    scope_status.add_argument('--gaps', action='store_true',
+                              help='Show up to 32 remaining intervals for the current coverage issue')
     address = commands.add_parser('address-coverage', allow_abbrev=False,
                                   help='Check all mandatory scopes for one inventory IPv4 address')
     address.add_argument('--vrf', required=True)

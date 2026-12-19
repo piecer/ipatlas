@@ -415,7 +415,24 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         assert point(ip)['coverage_reason'] == 'OUTAGE'
         assert check_scope('OUTAGE') == fault
         denied(point(ip), 'COVERAGE_GAP')
-        apply('coverage', interval(clock(), scope))
+        # Repair only the prefix of the selected outage, then check the precise remaining tail.
+        cutoff = datetime.fromisoformat(fault['end_at']) - timedelta(hours=2)
+        apply('coverage', {**interval(clock(), scope), 'start_at': fault['start_at'], 'end_at': cutoff.isoformat()})
+        command = ('scope-status', '--scope', scope, '--gaps')
+        partial = invoke(*command, status=2)
+        assert partial['fault'] == fault and not partial['gaps_more']
+        assert partial['gaps'] == [{'start_at': cutoff.isoformat(), 'end_at': fault['end_at'],
+                                    'start_inclusive': False, 'end_inclusive': True}]
+        assert partial['coverage_reason'] == point(ip)['coverage_reason'] == 'OUTAGE'
+        approver.locator('#lookup').click()
+        with approver.expect_response(f'**/changes/{key}/approve') as blocked_again:
+            approver.locator('#approve').click()
+        assert blocked_again.value.status == 409 and blocked_again.value.json()['code'] == 'COVERAGE_GAP'
+        expect(approver.locator('#change-error')).to_contain_text('수집 공백')
+        assert db.execute('SELECT audit_id FROM ipam.change_request WHERE change_id=%s', (key,)).fetchone() == (None,)
+        apply('coverage', {**interval(clock(), scope), 'start_at': cutoff.isoformat()})
+        repaired = invoke(*command)
+        assert repaired['covered'] and repaired['gaps'] == [] and not repaired['gaps_more']
         assert check_scope(None) is None
         assert point(seen)['covered'] and point(ip)['activity'] == 'QUIET'
         denied(point(seen), 'RECENT_EVIDENCE')
@@ -425,6 +442,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         with approver.expect_response(f'**/changes/{key}/approve') as applied:
             approver.locator('#approve').click()
         assert applied.value.ok and applied.value.json()['status'] == 'APPLIED'
+        print('PASS scope-status --gaps: remaining outage matched HTTPS refusal until the second replay')
         expect(approver.locator('#diff')).to_contain_text('적용 완료')
         expect(approver.locator('#approval-time')).to_have_count(0)
         approver.locator('#close').click()
