@@ -94,6 +94,19 @@ body[data-pilot] .account label { display: none; }
 .scope-actions { display: flex; grid-column: 1 / -1; flex-wrap: wrap; gap: 4px 10px; align-items: center; background: var(--pale); border-radius: 7px; padding: 4px 10px; }
 .scope-actions button { min-height: 32px; padding: 4px; border: 0; font-size: 13px; color: #984900; background: transparent; }
 #scope-plan { margin-left: auto; color: var(--blue); }
+#coverage-next {
+  color: #743800; background: #fff2d8; border: 1px solid #e2b669; padding: 5px 9px;
+  white-space: normal; word-break: keep-all; text-wrap: balance;
+}
+#coverage-next:hover { background: #ffe5ae; }
+#coverage-next:focus-visible { outline-color: #006a54; }
+#coverage-next::before, #map button[data-gap]::after {
+  content: ''; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #a34c00;
+  box-shadow: 0 0 0 1px white;
+}
+#coverage-next::before { margin: 0 6px 2px 0; }
+#map button[data-gap] { position: relative; }
+#map button[data-gap]::after { position: absolute; top: 3px; right: 3px; width: 5px; height: 5px; pointer-events: none; }
 .ASSIGNED { --fill: #d6e8ff; --fg: #123f7c; --edge: #98bdf2; }
 .RESERVED { --fill: #ffe5ae; --fg: #794314; --edge: #f3bf63; }
 .BLOCKED { --fill: #42546a; --fg: white; --edge: #42546a; }

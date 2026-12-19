@@ -242,6 +242,10 @@ def exercise(base, password, *, screenshots=None, tls=False):
         updated = first_login(viewer, 'branchviewer', temp)
         expect(viewer.locator('#vrf')).to_have_value('lab')
         expect(viewer.locator('#map button:enabled')).to_have_count(128)
+        # The seeded .112/28 gap lies outside this reader's .128/25 grant.
+        expect(viewer.locator('#map button').nth(112)).to_be_disabled()
+        expect(viewer.locator('#map [data-gap]')).to_have_count(0)
+        expect(viewer.locator('#coverage-next')).to_have_count(0)
         expect(viewer.locator('#show-pools')).to_be_hidden()
         expect(viewer.locator('#review')).to_be_hidden()
         expect(viewer.locator('#account-open')).to_be_visible()

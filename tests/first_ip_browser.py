@@ -195,6 +195,25 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         manager.locator(f'#map button[data-ip="{address}"]').click()
         expect(manager.locator('#ip')).to_have_text(address)
 
+    jump = manager.locator('#coverage-next')
+
+    def refresh_coverage(expected, observed):
+        with manager.expect_response('**/addresses?*review=true') as reply:
+            manager.locator('#refresh').click()
+        assert reply.value.ok
+        items = reply.value.json()['items']
+        gaps = [row for row in items if not row['covered']]
+        assert len(items) == 256 and len(gaps) == expected
+        assert sum(row['activity'] == 'SEEN' for row in gaps) == observed
+        expect(manager.locator('#map button:enabled')).to_have_count(len(items))
+        marked = manager.locator('#map [data-gap]')
+        assert marked.evaluate_all('cells => cells.map(b => b.dataset.ip)') == [row['ip'] for row in gaps]
+        if expected:
+            part = f' · 관측 {observed}개 포함' if observed else ''
+            expect(jump).to_have_accessible_name(f'수집 불완전 {expected}개{part} · 다음 IP →')
+        else:
+            expect(jump).to_have_count(0)
+
     def check_dashboard(published, assigned, quiet):
         with manager.expect_response('**/api/v2/dashboard?*') as reply:
             manager.locator('#show-dashboard').click()
@@ -289,7 +308,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             assert check_scope('COVERAGE_GAP') is None
             denied(point(ip), 'COVERAGE_GAP')
             assert not db.execute("SELECT FROM ipam.observation_audit WHERE operation='coverage'").fetchall()
-            manager.locator('#refresh').click()
+            refresh_coverage(256, 1)
             expect(manager.locator('#ip')).to_have_text(ip)
             expect(manager.locator('#evidence')).to_contain_text('COVERAGE_GAP')
             expect(manager.locator('#request')).to_be_disabled()
@@ -424,6 +443,14 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         assert partial['gaps'] == [{'start_at': cutoff.isoformat(), 'end_at': fault['end_at'],
                                     'start_inclusive': False, 'end_inclusive': True}]
         assert partial['coverage_reason'] == point(ip)['coverage_reason'] == 'OUTAGE'
+        refresh_coverage(256, 1)
+        select('10.10.32.3')
+        jump.press('Enter')
+        expect(manager.locator('#ip')).to_have_text(seen)
+        expect(manager.locator('#map button[data-flag][data-gap]')).to_be_focused()
+        expect(manager.locator('#assignment-hold')).to_contain_text('최근 30일 내 관측')
+        expect(manager.locator('#evidence')).to_contain_text('장애 구간')
+        expect(manager.locator('#request')).to_be_disabled()
         approver.locator('#lookup').click()
         with approver.expect_response(f'**/changes/{key}/approve') as blocked_again:
             approver.locator('#approve').click()
@@ -435,7 +462,15 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         assert repaired['covered'] and repaired['gaps'] == [] and not repaired['gaps_more']
         assert check_scope(None) is None
         assert point(seen)['covered'] and point(ip)['activity'] == 'QUIET'
+        refresh_coverage(0, 0)
+        expect(manager.locator('#ip')).to_have_text(seen)
+        expect(manager.locator('#next')).to_contain_text('미할당 관측 1개')
+        expect(manager.locator('#evidence')).not_to_contain_text('수집 점검')
+        expect(manager.locator('#request')).to_be_disabled()
+        select(ip)
+        expect(manager.locator('#request')).to_be_enabled()
         denied(point(seen), 'RECENT_EVIDENCE')
+        print('PASS HTTPS map: partial recovery still flags observed IP; full recovery retains evidence hold')
         print('PASS scope-status: committed single-scope coverage matches HTTPS through outage, replay and recovery')
         print('PASS coverage: reviewed outage → late event → stale report still blocked → checked recovery')
         approver.locator('#lookup').click()
@@ -570,13 +605,16 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         assert report['coverage_reason'] == point(neighbour)['coverage_reason'] == 'OUTAGE'
         assert invoke('address-coverage', '--vrf', vrf, '--ip', ip)['covered']
         assert point(ip)['activity'] == 'SEEN'
-        manager.locator('#refresh').click()
+        refresh_coverage(1, 0)
+        select(ip)
+        jump.click()
+        expect(manager.locator('#ip')).to_have_text(neighbour)
         expect(manager.locator('#request')).to_be_disabled()
         expect(manager.locator('#evidence')).to_contain_text('OUTAGE')
         denied(point(neighbour), 'COVERAGE_GAP')
         apply('coverage', interval(clock(), extra), target=extra, host=neighbour)
         assert invoke(*command)['covered'] and point(neighbour)['covered']
-        manager.locator('#refresh').click()
+        refresh_coverage(0, 0)
         expect(manager.locator('#ip')).to_have_text(neighbour)
         expect(manager.locator('#request')).to_be_enabled()
         print('PASS address-coverage: /32 outage blocks one host despite healthy /24; replay restores HTTPS review')

@@ -75,6 +75,7 @@ const octet = ip => Number(ip.split('.').at(-1));
 const validIP = ip => typeof ip === 'string' && ip.split('.').length === 4 &&
   ip.split('.').every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) < 256);
 const flagged = row => row.allocation === 'FREE' && row.activity === 'SEEN';
+const incomplete = row => accountMode && !row.covered;
 const allowed = action => Boolean(session?.actions.includes(action));
 const isoTime = local => new Date(local + '+09:00').toISOString().replace('.000Z', 'Z');
 const day = 86400000;
@@ -457,6 +458,25 @@ function showRelease(target, info) {
   target.replaceChildren(node('strong', info.title), node('p', info.note));
 }
 
+const coverageChecks = new Map([
+  ['NO_SCOPE', '필수 관측 범위 등록 여부를 확인하세요.'],
+  ['COVERAGE_GAP', '최근 30일의 수집 보고에서 누락 구간을 확인하세요.'],
+  ['STALE', '마지막 정상 구간의 종료 시각과 허용 지연을 확인하세요.'],
+  ['OUTAGE', '장애 구간이 모두 복구됐는지 확인하세요.'],
+  ['DELAYED', '지연된 자료가 모두 도착했는지 확인하세요.'],
+  ['SAMPLED', '표본 수집 구간에 전체 기록이 있는지 확인하세요.'],
+  ['INVALID', '수집 오류와 격리 내역을 확인하세요.'],
+]);
+
+function coverageFacts(row) {
+  if (row.covered) return [['수집 범위', '충족']];
+  const code = row.coverage_reason;
+  if (!accountMode || !row.mapAt) return [['수집 범위', '불완전' + (code ? ' · ' + code : '')]];
+  const check = coverageChecks.get(code);
+  return [['수집 범위', check ? `불완전 · ${code}` : '불완전'],
+    ['수집 점검', check || '운영자에게 VRF와 IP, 조회 기준 시각을 알려 주세요.']];
+}
+
 function evidence(row, hold = '', release = null) {
   const tags = node('div', '', 'tags');
   tags.append(node('span', allocation[row.allocation], row.allocation), node('span', activity[row.activity], row.activity));
@@ -486,7 +506,7 @@ function evidence(row, hold = '', release = null) {
     ['향후 예약', row.future_reserved ? '있음' : '없음'],
   ]), node('h4', '관측 근거 · 최근 30일'), facts([
     ['마지막 관측', stamp(row.last_seen)], ['출처', row.source ?? '기록 없음'],
-    ['수집 범위', row.covered ? '충족' : '불완전' + (row.coverage_reason ? ' · ' + row.coverage_reason : '')],
+    ...coverageFacts(row),
     ['현재 할당 중 관측', row.allocation !== 'ASSIGNED' ? '해당 없음' : row.seen_during_assignment ? '있음' : '없음'],
   ]));
   return parts;
@@ -580,7 +600,16 @@ function mapActions() {
   const plan = node('button', '현재 VRF 부서별 계획 →');
   plan.id = 'scope-plan';
   plan.onclick = () => { $('show-plan').focus(); $('show-plan').click(); };
-  group.append(node('small', '조회 결과 · 최근 30일'), review, plan);
+  group.append(node('small', '조회 결과 · 최근 30일'), review);
+  const gaps = rows.filter(incomplete);
+  if (gaps.length) {
+    const seen = gaps.filter(row => row.activity === 'SEEN').length;
+    const jump = node('button', `수집 불완전 ${gaps.length}개` + (seen ? ` · 관측 ${seen}개 포함` : '') + ' · 다음 IP →');
+    jump.id = 'coverage-next';
+    jump.onclick = () => { if (jump.isConnected) selectNext(gaps); };
+    group.append(jump);
+  }
+  group.append(plan);
   return group;
 }
 
@@ -604,11 +633,15 @@ function render(data, query) {
     button.dataset.ip = ip;
     button.title = row ? [ip, allocation[row.allocation], activity[row.activity], row.department ?? '미지정'].join(' · ')
       : ip + ' · 조회 결과 없음';
-    button.setAttribute('aria-label', button.title);
     if (row) {
       rows.push(row);
       if (flagged(row)) button.dataset.flag = 'true';
+      if (incomplete(row)) {
+        button.dataset.gap = 'true';
+        button.title += ' · 수집 불완전';
+      }
     }
+    button.setAttribute('aria-label', button.title);
     line.insertCell().append(button);
   }
   $('map').replaceChildren(grid);
@@ -1052,11 +1085,11 @@ $('history').onsubmit = event => {
   api('history', 'history', {vrf: state.vrf, ip: state.ip, from, to}, showHistory,
     error => { $('timeline').textContent = error; });
 };
-$('next').onclick = () => {
-  const candidates = rows.filter(flagged);
+function selectNext(candidates) {
   const next = candidates.find(r => octet(r.ip) > octet(state.ip)) || candidates[0];
-  select(next.ip, true);
-};
+  if (next) select(next.ip, true);
+}
+$('next').onclick = () => selectNext(rows.filter(flagged));
 $('to-detail').onclick = () => $('details').focus();
 $('back').onclick = () => select(state.ip, true);
 
