@@ -1,6 +1,6 @@
 """Continue the HTTPS account drill with explicit, operator-supplied test observations."""
 import json
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -52,7 +52,113 @@ def approve_return(approver, ident, note):
     return datetime.fromisoformat(response.value.json()['as_of'])
 
 
-def exercise(manager, approver, base, screenshots):
+def lost_reservation(manager, unrelated_edit):
+    """Lose the accepted response, stale the first retry and recover the same receipt."""
+    from playwright.sync_api import expect
+
+    accepted = []
+
+    def lose_receipt(route):
+        response = route.fetch()
+        assert response.status == 202 and response.json()['status'] == 'PENDING'
+        accepted.append((route.request, response.json()))
+        route.abort('failed')
+
+    target = '**/api/v2/changes'
+    send = manager.locator('#submit-change')
+    manager.route(target, lose_receipt, times=1)
+    send.click()
+    expect(send).to_have_text('같은 요청 재시도')
+    (original, receipt), = accepted
+    unrelated_edit()
+    with manager.expect_response(target) as stale:
+        send.click()
+    assert stale.value.status == 409 and stale.value.json()['code'] == 'POLICY_STALE'
+    expect(manager.locator('#change-error')).to_contain_text('권한 정책')
+    expect(manager.locator('#valid-to')).to_be_disabled()
+    expect(send).to_be_visible()
+    with manager.expect_response(target) as replay:
+        send.click()
+    assert replay.value.status == 202 and replay.value.json() == receipt
+    for retry in (stale.value.request, replay.value.request):
+        assert retry.headers['idempotency-key'] == original.headers['idempotency-key']
+        assert retry.post_data_buffer == original.post_data_buffer
+    assert replay.value.request.headers['x-access-revision'] == stale.value.headers['x-access-revision']
+    return receipt
+
+
+def reserve(manager, approver, ip, start, end, *, capped, unrelated_edit=None):
+    """Enter KST, then compare both users' receipts against the original UTC instants."""
+    from playwright.sync_api import expect
+
+    def local(value):
+        return value.astimezone(timezone(timedelta(hours=9))).replace(tzinfo=None).isoformat()
+
+    def check_period(page, approved=None):
+        view = page.locator('#diff')
+        for label, value in [('예약 시작 (포함)', start or approved), ('예약 종료 (제외)', end), ('승인 만료', deadline)]:
+            expected = local(value).replace('T', ' ') + ' KST' if value else '승인 시'
+            expect(view.locator('dt', has_text=label).locator('+ dd')).to_have_text(expected)
+        if approved:
+            expect(view).to_contain_text('승인 시각 · ' + local(approved).replace('T', ' ') + ' KST')
+            expect(view.locator('#approval-time')).to_have_count(0)
+        else:
+            expect(view.locator('#approval-time')).to_contain_text('남은 시간')
+
+    manager.locator('#request').click()
+    manager.locator('#action').select_option('RESERVE')
+    if start:
+        manager.locator('#valid-from').fill(local(start))
+    manager.locator('#valid-to').fill(local(end))
+    for field, value in [('purpose', '장비 점검'), ('reason', '교체 일정'), ('ticket', 'NOC-41')]:
+        manager.locator('#' + field).fill(value)
+    note = '예약 시작 전' if start else '승인 즉시'
+    expect(manager.locator('#reservation-guide')).to_contain_text(note)
+    manager.locator('#preview').click()
+    expect(manager.locator('#diff')).to_contain_text('예약 종료 (제외)')
+    if unrelated_edit:
+        receipt = lost_reservation(manager, unrelated_edit)
+    else:
+        with manager.expect_response('**/api/v2/changes') as submitted:
+            manager.locator('#submit-change').click()
+        receipt = submitted.value.json()
+        assert submitted.value.status == 202 and receipt['status'] == 'PENDING'
+    payload = receipt['payload']
+    assert payload['ip'] == ip and payload['action'] == 'RESERVE'
+    assert datetime.fromisoformat(payload['valid_to']) == end
+    if start:
+        assert datetime.fromisoformat(payload['valid_from']) == start
+    else:
+        assert 'valid_from' not in payload
+    cap = datetime.fromisoformat(receipt['as_of']) + timedelta(minutes=15)
+    boundary = start or end
+    assert boundary > cap if capped else boundary < cap
+    deadline = cap if capped else boundary
+    assert datetime.fromisoformat(receipt['expires_at']) == deadline
+    expect(manager.locator('#diff')).to_contain_text('본인 승인 불가')
+    expect(manager.locator('#diff')).to_contain_text(note)
+    check_period(manager)
+    ident = receipt['change_id']
+    manager.locator('#close').click()
+    approver.locator('#review').click()
+    approver.locator('#change-id').fill(ident)
+    approver.locator('#lookup').click()
+    view = approver.locator('#diff')
+    expect(view).to_contain_text(ip)
+    expect(view).to_contain_text(note)
+    check_period(approver)
+    with approver.expect_response(f'**/changes/{ident}/approve') as applied:
+        approver.locator('#approve').click()
+    result = applied.value.json()
+    assert applied.value.ok and result['status'] == 'APPLIED' and result['payload'] == payload
+    expect(view).to_contain_text('예약 일정을 등록했습니다')
+    approved = datetime.fromisoformat(result['as_of'])
+    check_period(approver, approved)
+    approver.locator('#close').click()
+    return ident, approved
+
+
+def exercise(manager, approver, base, screenshots, unrelated_edit):
     import psycopg
     from playwright.sync_api import expect
 
@@ -381,3 +487,41 @@ def exercise(manager, approver, base, screenshots):
         expect(manager.locator('#ip')).to_have_text(neighbour)
         expect(manager.locator('#request')).to_be_enabled()
         print('PASS address-coverage: /32 outage blocks one host despite healthy /24; replay restores HTTPS review')
+
+        for host, future, delay, edit in [(neighbour, True, 10, None), ('10.10.32.10', False, 10, None),
+                                          ('10.10.32.11', True, 30, unrelated_edit)]:
+            select(host)
+            boundary = clock().astimezone(UTC).replace(microsecond=0) + timedelta(minutes=delay)
+            start = boundary if future else None
+            end = boundary + timedelta(hours=2) if future else boundary
+            ident, approved = reserve(manager, approver, host, start, end, capped=delay > 15, unrelated_edit=edit)
+            assert db.execute('''SELECT change_id::text FROM ipam.change_request
+                WHERE payload->>'action'='RESERVE' AND payload->>'vrf'=%s AND payload->>'ip'=%s''',
+                              (vrf, host)).fetchall() == [(ident,)]
+            effective = start or approved
+            assert db.execute(history, (vrf, host)).fetchall() == [
+                ('RESERVED', effective, end, 'HQ-ENG', '장비 점검')]
+            (audit, event_at), = db.execute('''SELECT a.after_data, o.event->>'effective_at'
+                FROM ipam.change_request c JOIN ipam.audit a ON a.id=c.audit_id
+                JOIN ipam.outbox o ON o.audit_id=c.audit_id WHERE c.change_id=%s''', (ident,)).fetchall()
+            assert audit['requester'] == 'dana' and audit['approver'] == 'mina' and audit['action'] == 'RESERVE'
+            assert datetime.fromisoformat(audit['valid_from']) == datetime.fromisoformat(event_at) == effective
+            assert datetime.fromisoformat(audit['valid_to']) == end
+            before = timedelta(microseconds=1)
+            for instant, state in [(effective - before, 'FREE'), (effective, 'RESERVED'),
+                                   (end - before, 'RESERVED'), (end, 'FREE')]:
+                assert db.execute('SELECT allocation FROM ipam.inventory_at(%s,%s,%s)',
+                                  (vrf, host + '/32', instant)).fetchall() == [(state,)]
+            reserved = point(host)
+            assert reserved['future_reserved'] is future
+            assert reserved['allocation'] == ('FREE' if future else 'RESERVED')
+            denied(reserved, 'NOT_FREE')
+            manager.locator('#refresh').click()
+            expect(manager.locator('#ip')).to_have_text(host)
+            if future:
+                expect(manager.locator('#assignment-hold')).to_contain_text('향후 예약')
+                expect(manager.locator('#request')).to_be_disabled()
+            else:
+                expect(manager.locator('#release-review')).to_contain_text('반납 검토')
+        print('PASS HTTPS reservations: KST → separate approval → immediate/future intervals, duplicate refusal and outbox')
+        print('PASS HTTPS reservation retry: lost 202 → stale revision → same receipt, one request and 15-minute cap')

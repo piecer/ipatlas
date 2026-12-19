@@ -390,8 +390,9 @@
         <label>대상 부서 코드 <input id="target-department" list="targets" required maxlength="40" placeholder="예: DEV"></label>
         <datalist id="targets"></datalist>
         <label>용도 <input id="purpose" required maxlength="200"></label>
-        <label>예약 시작 (KST · 비우면 승인 즉시) <input id="valid-from" type="datetime-local" step="1"></label>
-        <label>예약 종료 (KST) <input id="valid-to" type="datetime-local" required step="1"></label>
+        <label>예약 시작 (KST · 비우면 승인 즉시) <input id="valid-from" type="datetime-local" step="1" aria-describedby="reservation-guide"></label>
+        <label>예약 종료 (KST) <input id="valid-to" type="datetime-local" required step="1" aria-describedby="reservation-guide"></label>
+        <p id="reservation-guide" class="release-step" role="status" aria-atomic="true" hidden></p>
         <p class="notice" id="release-note" hidden></p>
         <label class="attest"><input type="checkbox" id="release-checks" required>의존 자산·DNS·보안 정책을 확인했습니다.</label>
         <label>사유 <textarea id="reason" required maxlength="500" rows="2"></textarea></label>
