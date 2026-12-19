@@ -512,6 +512,154 @@ class AccountView(unittest.TestCase):
         expect(p.locator('#map [data-gap]')).to_have_count(0)
         expect(details).to_be_empty()
 
+    def open_coverage_dashboard(self, *, requester=True):
+        from tests.portal_browser import SUBNET, address
+
+        items = [address('core', 112), address('core', 6), address('core', 5),
+                 dict(address('core', 4), covered=False, coverage_reason='OUTAGE'),
+                 dict(address('core', 2), covered=False, coverage_reason='DELAYED')]
+        p = self.open_map(items, requester=requester)
+        # The published snapshot predates the outage. Only .112 changed activity.
+        groups = [{'key': SUBNET, 'allocation': a, 'activity': b, 'count': n}
+                  for a, b, n in [('FREE', 'QUIET', 2), ('FREE', 'SEEN', 2), ('ASSIGNED', 'SEEN', 1)]]
+        report = {'vrf': 'core', 'cidr': '10.10.0.0/16', 'as_of': '2026-12-17T15:59:00Z',
+                  'generation': 7, 'lag_seconds': 60, 'total': 5, 'blocks': groups, 'department_names': [],
+                  'departments': [dict(row, key='SEC' if row['allocation'] == 'ASSIGNED' else 'IDC') for row in groups],
+                  'spans': [{'block': SUBNET, 'longest': 1}]}
+        p.route('**/api/v2/dashboard?*', lambda r: r.fulfill(json=report))
+        p.locator('#show-dashboard').click()
+        expect(p.locator('#dash-grid [data-host]')).to_have_count(len(items))
+        return p, items
+
+    def test_dashboard_coverage_is_independent_of_published_unknown_and_cell_state(self):
+        p, _ = self.open_coverage_dashboard(requester=False)
+        published = p.locator('[data-signal=UNKNOWN]')
+        self.assertEqual(published.locator('span').inner_text(), '판정 불가')
+        expect(published.locator('strong')).to_have_text('0')
+        expect(p.locator('[data-open=UNKNOWN]')).to_be_disabled()
+        expect(p.locator('#dash-live')).to_contain_text('위 집계와 수량 차이')
+        expect(p.locator('#dash-grid [data-gap]')).to_have_text(['2', '4', '112'])
+        expect(p.locator('#dash-grid span')).to_have_count(251)
+        expect(p.locator('[data-host="2"]')).to_have_attribute('data-state', 'assignedSeen')
+        expect(p.locator('[data-host="4"]')).to_have_attribute('data-state', 'freeSeen')
+        expect(p.locator('[data-host="112"]')).to_have_attribute('data-state', 'UNKNOWN')
+        expect(p.locator('[data-host="6"]')).to_have_attribute('data-state', 'unverified')
+        jumps = p.locator('#dash-coverage button')
+        expect(jumps).to_have_text(['수집 불완전 3개', '그중 관측 2개'])
+        reads = []
+        p.on('request', lambda req: reads.append(req.method) if '/addresses?' in req.url else None)
+        for width in (1366, 320):
+            p.set_viewport_size({'width': width, 'height': 700})
+            self.assertTrue(p.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+            for index, host in [(0, 2), (1, 4), (0, 112), (1, 2)]:
+                jumps.nth(index).press('Enter')
+                target = p.locator(f'[data-host="{host}"]')
+                expect(target).to_be_focused()
+                expect(target).to_be_in_viewport(ratio=1)
+                expect(p.locator('#dash-grid [tabindex="0"]')).to_have_count(1)
+                self.assertIn('수집 불완전', target.get_attribute('aria-label'))
+                # Scrolling a shortcut target into view can move a different IP under the pointer.
+                p.locator('[data-host="5"]').dispatch_event('mouseenter')
+                self.assertIn(f'10.10.10.{host} ·', p.locator('#dash-hover').inner_text())
+                expect(p.locator('#dash-hover')).to_contain_text('수집 불완전')
+            p.keyboard.press('ArrowRight')
+            expect(p.locator('[data-host="4"]')).to_be_focused()
+            p.keyboard.press('ArrowRight')
+            expect(p.locator('[data-host="5"]')).to_be_focused()
+            expect(p.locator('#dash-hover')).not_to_contain_text('수집 불완전')
+            jumps.last.click()
+            expect(p.locator('[data-host="2"]')).to_be_focused()
+            p.locator('[data-host="112"]').focus()
+        self.assertEqual(reads, [])
+        jumps.last.click()
+        p.keyboard.press('Enter')
+        expect(p.locator('#ip')).to_have_text('10.10.10.2')
+        expect(p.locator('#evidence')).to_contain_text('DELAYED')
+        expect(p.locator('#request')).to_be_hidden()
+        self.assertEqual(reads, ['GET'])
+
+    def test_dashboard_coverage_caption_returns_to_stationary_pointer_after_keyboard_exit(self):
+        p, _ = self.open_coverage_dashboard(requester=False)
+        p.set_viewport_size({'width': 1366, 'height': 1300})
+        jump = p.locator('#dash-coverage button').last
+        caption = p.locator('#dash-hover')
+        gap, covered = p.locator('[data-host="2"]'), p.locator('[data-host="5"]')
+        jump.press('Enter')
+        expect(gap).to_be_focused()
+        covered.hover()
+        self.assertEqual(caption.inner_text(), gap.get_attribute('title'))
+        p.keyboard.press('Shift+Tab')
+        expect(jump).to_be_focused()
+        self.assertTrue(covered.evaluate('e => e.matches(":hover")'))
+        self.assertEqual(caption.inner_text(), covered.get_attribute('title'))
+        expect(caption).not_to_contain_text('수집 불완전')
+        p.keyboard.press('Tab')
+        expect(gap).to_be_focused()
+        self.assertEqual(caption.inner_text(), gap.get_attribute('title'))
+        jump.hover()
+        p.keyboard.press('Shift+Tab')
+        expect(jump).to_be_focused()
+        self.assertNotIn('10.10.10.', caption.inner_text())
+
+    def test_dashboard_coverage_reload_retires_evidence_and_preserves_the_published_generation(self):
+        p, items = self.open_coverage_dashboard()
+        reload = p.get_by_role('button', name='원장만 새로고침')
+        self.assertEqual(reload.count(), 1)
+        p.locator('#dash-order').select_option('UNKNOWN')
+        self.assertIn('발행 집계', p.locator('#dash-insight').inner_text())
+        p.locator('#dash-demand').fill('1')
+        expect(p.locator('#dash-grid [data-match]')).to_have_text(['6'])
+        coverage = p.locator('#dash-coverage')
+        stale = coverage.locator('button').last.element_handle()
+        previous = p.locator('[data-host="4"]').element_handle()
+        reads = []
+        p.on('request', lambda req: reads.append((req.method, urlsplit(req.url)))
+             if '/addresses?' in req.url or '/dashboard?' in req.url else None)
+        pending = []
+
+        def hold(route):
+            pending.append(route)
+            p.evaluate('window.heldAddressRead = true')
+
+        p.route('**/api/v2/addresses?*', hold, times=1)
+        reload.press('Enter')
+        p.wait_for_function('() => window.heldAddressRead')
+        expect(p.locator('#dash-live')).to_contain_text('확인하고 있습니다')
+        expect(reload).to_be_disabled()
+        expect(coverage).to_be_empty()
+        expect(p.locator('#dash-grid')).to_be_empty()
+        expect(p.locator('#dash-proposal')).to_be_empty()
+        reload.dispatch_event('click')
+        p.locator('#dash-demand').fill('2')
+        self.assertEqual(len(reads), 1)
+        # Invalid block: no partial warning, host or suggestion is usable.
+        pending.pop().fulfill(json={'vrf': 'core', 'as_of': NOW, 'items': items + [items[0]], 'next_cursor': None})
+        expect(p.locator('#dash-live')).to_contain_text('현재 주소를 확인하지 못했습니다')
+        expect(coverage).to_be_empty()
+        expect(p.locator('#dash-grid')).to_be_empty()
+        expect(reload).to_be_enabled()
+        for row in items:
+            row.update(covered=True, coverage_reason=None)
+            if row['activity'] == 'UNKNOWN':
+                row.update(activity='QUIET', reason=None)
+        reload.click()
+        expect(p.locator('#dash-grid button')).to_have_count(len(items))
+        expect(coverage).to_be_empty()
+        expect(p.locator('#dash-grid [data-gap]')).to_have_count(0)
+        expect(p.locator('#dash-proposal')).to_contain_text('연속 2개 검토 구간 없음')
+        expect(p.locator('#dash-order')).to_have_value('UNKNOWN')
+        expect(p.locator('#as-of')).to_contain_text('세대 7')
+        expect(p.locator('[data-open=UNKNOWN]')).to_be_disabled()
+        stale.evaluate('e => e.click()')
+        previous.evaluate('e => { e.dispatchEvent(new MouseEvent("mouseenter")); e.click(); }')
+        expect(p.locator('#dash-hover')).not_to_contain_text('수집 불완전')
+        expect(reload).to_be_focused()
+        self.assertEqual(len(reads), 2)
+        for method, url in reads:
+            self.assertEqual((method, url.path), ('GET', '/api/v2/addresses'))
+            self.assertEqual(parse_qs(url.query), {'vrf': ['core'], 'cidr': ['10.10.10.0/24'],
+                                                   'limit': ['500'], 'review': ['true']})
+
     def test_managed_request_hold(self):
         from tests.portal_browser import address, cell
 

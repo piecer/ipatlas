@@ -207,6 +207,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         assert sum(row['activity'] == 'SEEN' for row in gaps) == observed
         expect(manager.locator('#map button:enabled')).to_have_count(len(items))
         marked = manager.locator('#map [data-gap]')
+        expect(marked).to_have_count(expected)
         assert marked.evaluate_all('cells => cells.map(b => b.dataset.ip)') == [row['ip'] for row in gaps]
         if expected:
             part = f' · 관측 {observed}개 포함' if observed else ''
@@ -451,6 +452,26 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         expect(manager.locator('#assignment-hold')).to_contain_text('최근 30일 내 관측')
         expect(manager.locator('#evidence')).to_contain_text('장애 구간')
         expect(manager.locator('#request')).to_be_disabled()
+        # The published snapshot still shows zero UNKNOWN. The current /24 is incomplete,
+        # including one free, observed host whose activity never changed.
+        with manager.expect_response('**/addresses?*review=true') as current:
+            manager.locator('#show-dashboard').click()
+        live = current.value.json()['items']
+        assert current.value.ok and len(live) == 256 and all(not row['covered'] for row in live)
+        assert [row['ip'] for row in live if row['activity'] == 'SEEN'] == [seen]
+        generation = f"세대 {first['generation']}"
+        expect(manager.locator('#as-of')).to_contain_text(generation)
+        expect(manager.locator('[data-open=UNKNOWN]')).to_be_disabled()
+        expect(manager.locator('[data-signal=UNKNOWN] strong')).to_have_text('0')
+        jumps = manager.locator('#dash-coverage button')
+        expect(jumps).to_have_text(['수집 불완전 256개', '그중 관측 1개'])
+        expect(manager.locator('#dash-grid [data-gap]')).to_have_count(256)
+        expect(manager.locator('#dash-grid [data-match]')).to_have_count(0)
+        jumps.last.press('Enter')
+        observed = manager.locator('[data-host="4"]')
+        expect(observed).to_be_focused()
+        expect(observed).to_have_attribute('data-state', 'freeSeen')
+        expect(manager.locator('#dash-hover')).to_contain_text(seen)
         approver.locator('#lookup').click()
         with approver.expect_response(f'**/changes/{key}/approve') as blocked_again:
             approver.locator('#approve').click()
@@ -462,6 +483,30 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         assert repaired['covered'] and repaired['gaps'] == [] and not repaired['gaps_more']
         assert check_scope(None) is None
         assert point(seen)['covered'] and point(ip)['activity'] == 'QUIET'
+        with manager.expect_response('**/addresses?*review=true') as recovered:
+            manager.get_by_role('button', name='원장만 새로고침').click()
+        live = recovered.value.json()['items']
+        assert recovered.value.ok and len(live) == 256 and all(row['covered'] for row in live)
+        expect(manager.locator('[data-host="8"]')).to_have_attribute('data-state', 'check')
+        expect(manager.locator('#dash-grid [data-gap]')).to_have_count(0)
+        expect(manager.locator('#dash-grid [data-match]')).to_have_count(4)
+        expect(jumps).to_have_count(0)
+        expect(manager.locator('#as-of')).to_contain_text(generation)
+        expect(manager.locator('[data-open=UNKNOWN]')).to_be_disabled()
+        expect(manager.locator('[data-signal=UNKNOWN] strong')).to_have_text('0')
+        expect(observed).to_have_attribute('data-state', 'freeSeen')
+        expect(observed).not_to_have_attribute('data-match', 'true')
+        with manager.expect_response('**/addresses?*review=true') as detail:
+            observed.press('Enter')
+        assert detail.value.ok
+        seen_row, = [row for row in detail.value.json()['items'] if row['ip'] == seen]
+        assert seen_row['covered'] and seen_row['activity'] == 'SEEN'
+        expect(manager.locator('#details')).to_be_visible()
+        expect(manager.locator('#ip')).to_have_text(seen)
+        expect(manager.locator('#evidence')).not_to_contain_text('OUTAGE')
+        expect(manager.locator('#request')).to_be_disabled()
+        expect(manager.locator('#assignment-hold')).to_contain_text('최근 30일 내 관측')
+        print('PASS HTTPS dashboard: stale published UNKNOWN=0 → live gaps including SEEN → scoped recovery')
         refresh_coverage(0, 0)
         expect(manager.locator('#ip')).to_have_text(seen)
         expect(manager.locator('#next')).to_contain_text('미할당 관측 1개')

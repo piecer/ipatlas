@@ -56,9 +56,44 @@ def check_publication_age(page, base):
     expect(page.locator('[data-host]')).to_have_count(256)
     page.set_viewport_size({'width': 320, 'height': 820})
     cross_limit('#as-of')
+    expect(page.locator('#as-of')).to_contain_text('상단 새로고침')
     expect(page.locator('#generation')).to_be_empty()
     expect(page.locator('#dash-total')).to_have_text('2,341')
     expect(page.locator('#dash-live')).to_contain_text('현재 원장')
+    # Neither the old success nor the old failure may replace the new /24.
+    for outcome in ('resolve', 'reject'):
+        page.locator('[data-block="10.10.10.0/24"]').click()
+        expect(page.locator('#dash-grid [data-gap]')).to_have_count(16)
+        expect(page.locator('#dash-coverage button').first).to_have_text('수집 불완전 16개')
+        page.evaluate('''outcome => {
+            const consume = Response.prototype.json;
+            Response.prototype.json = async function() {
+                const data = await consume.call(this);
+                if (!this.url.includes('/api/v2/addresses?')) return data;
+                Response.prototype.json = consume;
+                return new Promise((resolve, reject) => {
+                    window.finishBlock = () => outcome === 'resolve' ? resolve(data) : reject(new Error('old read'));
+                    document.body.dataset.held = outcome;
+                });
+            };
+        }''', outcome)
+        page.locator('#dash-reload').click()
+        expect(page.locator('body')).to_have_attribute('data-held', outcome)
+        expect(page.locator('#dash-coverage')).to_be_empty()
+        expect(page.locator('#dash-grid')).to_be_empty()
+        page.locator('[data-block="10.10.19.0/24"]').click()
+        expect(page.locator('#dash-grid button')).to_have_count(37)
+        status = page.locator('#dash-live').inner_text()
+        proposal = page.locator('#dash-proposal').inner_text()
+        page.evaluate('finishBlock()')
+        expect(page.locator('#dash-selected')).to_have_text('10.10.19.0/24')
+        expect(page.locator('#dash-grid button')).to_have_count(37)
+        expect(page.locator('#dash-coverage')).to_be_empty()
+        expect(page.locator('#dash-reload')).to_be_enabled()
+        expect(page.locator('#dash-live')).to_have_text(status)
+        expect(page.locator('#dash-proposal')).to_have_text(proposal, use_inner_text=True)
+        expect(page.locator('#as-of')).to_contain_text('361초')
+    print('PASS dashboard: superseded /24 refresh cannot restore old gaps or reset publication age')
     page.locator('[data-team]').first.click()
     expect(page.locator('#plan-addresses button').first).to_be_visible()
     expect(page.locator('#plan-snapshot')).not_to_contain_text('5분 초과')
@@ -247,6 +282,8 @@ def exercise(base, *, after_approval=False):
             tab.click()
             expect(root.locator('#dash-total')).to_have_text('128')
             expect(root.locator('[data-host]')).to_have_count(128)
+            expect(root.locator('#dash-coverage')).to_be_empty()
+            expect(root.locator('[data-host="112"]')).to_have_count(0)
             expect(root.locator('[data-state=check]')).to_have_count(0)
             expect(root.locator('#dash-live')).to_contain_text('미확인')
             expect(root.locator('#dash-proposal')).to_contain_text('확인 필요')

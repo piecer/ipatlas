@@ -54,7 +54,7 @@
 #dash-signals button span { display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 14px; }
 #dash-signals button span::before { content: ''; background: var(--tone); width: 5px; height: 13px; border-radius: 2px; }
 #dash-signals button strong { color: var(--label); font-size: 33px; letter-spacing: -1px; }
-#dash-signals button small { font-weight: 500; }
+#dash-signals button small { font-weight: 500; text-wrap: balance; }
 #dash-signals button:is(:hover,[aria-pressed=true]) { border-color: var(--tone); box-shadow: inset 0 0 0 1px var(--tone); background: white; }
 .dash-layout { display: grid; grid-template-columns: minmax(0,1.65fr) minmax(402px,1fr); align-items: start; gap: 14px; }
 .dash-title, .dash-search, .dash-footer, .dash-pages, #dash-links, #dash-team-key, #dash-colors {
@@ -85,10 +85,29 @@
 .dash-pages:not(:empty) { margin-top: 12px; justify-content: center; font-size: 13px; }
 .dash-detail { grid-column: 2; grid-row: 1; width: 100%; }
 #dash-selected { scroll-margin-top: 10px; }
-#dash-links { margin: 12px 0; gap: 5px; }
+#dash-link-label { display: block; margin-top: 10px; font-size: 12px; }
+#dash-links { margin: 5px 0 12px; gap: 5px; }
 #dash-links button { flex: auto; font-size: 12px; padding: 5px 6px; background: var(--pale); border-color: var(--line); }
 #dash-links b { color: var(--blue); }
 #dash-links button:hover { border-color: var(--blue); }
+.dash-current { display: flex; align-items: center; gap: 5px 10px; flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 10px; }
+#dash-live { flex: 1 1 200px; }
+#dashboard #dash-reload { color: var(--blue); font-size: 12px; padding: 4px 8px; min-height: 32px; }
+#dashboard #dash-reload[aria-disabled=true] { color: var(--dim); cursor: wait; }
+#dash-coverage:empty { display: none; }
+#dash-coverage { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+#dash-coverage small { margin-right: 3px; }
+#dashboard #dash-coverage button {
+  color: #743800; background: #fff2d8; border: 1px solid #e2b669; padding: 4px 8px; min-height: 32px; font-size: 12px;
+}
+#dashboard #dash-coverage button:hover { background: #ffe5ae; }
+#dash-coverage button:focus-visible { outline-color: #006a54; }
+#dash-coverage button:first-of-type::before, #dash-grid [data-gap]::before {
+  content: ''; display: inline-block; width: 7px; height: 2px; background: #a34c00; box-shadow: 0 0 0 1px white;
+}
+#dash-coverage button:first-of-type::before { margin: 0 5px 3px 0; }
+#dash-grid [data-gap] { position: relative; }
+#dash-grid [data-gap]::before { position: absolute; top: 0; left: 50%; transform: translateX(-50%); pointer-events: none; }
 #dash-grid { display: grid; grid-template-columns: repeat(16, minmax(0,1fr)); gap: 3px; margin: 10px auto; width: 100%; }
 #dashboard #dash-grid > * { min-height: 0; padding: 0; aspect-ratio: 1.18; border-radius: 4px; border: none; white-space: nowrap;
   font: 600 10.5px/1 ui-monospace, Consolas, monospace; letter-spacing: -.4px; }
@@ -96,7 +115,9 @@
 #dash-grid button { background-color: var(--cell); color: var(--label); }
 #dash-grid button[data-state=UNKNOWN] { background-image: repeating-linear-gradient(-45deg,transparent 0 3px,#a2adc633 3px 5px); }
 #dash-grid button[data-match] { background: #047960; color: white; box-shadow: 0 0 0 1px #006449; }
-#dash-grid button:is(:hover,:focus-visible) { background: #13283e; color: white; outline: 2px solid #007865; outline-offset: 0; }
+#dash-grid:not(:focus-within) button:hover, #dash-grid button:focus {
+  background: #13283e; color: white; outline: 2px solid #007865; outline-offset: 0;
+}
 #dash-hover { min-height: 20px; font-weight: 600; color: #244c72; }
 #dash-colors, #dash-team-key { justify-content: flex-start; gap: 5px 13px; margin: 10px 0; }
 #dash-proposal:not(:empty) { padding: 11px 13px; border-radius: 8px; background: #eff6f9; font-size: 13px; }
@@ -171,4 +192,8 @@
   .dash-title h2 { font-size: 15px; }
   .dash-title small { display: block; margin: 0; font-size: 12px; }
   .dash-title select { padding-inline: 5px; }
+}
+@media (max-width: 390px) {
+  #dash-coverage small { width: 100%; }
+  #dashboard #dash-coverage button { flex: auto; padding-inline: 5px; min-height: 38px; }
 }
