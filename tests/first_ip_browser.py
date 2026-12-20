@@ -624,17 +624,40 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         inspection = manager.locator('#plan-inspection')
         reason = inspection.locator('#plan-reason')
         expect(reason).to_have_value('freeQuiet')
+        department_handoff = inspection.locator('#plan-coverage-handoff')
+        expect(department_handoff).to_have_count(0)
         expect(inspection.locator('#plan-live-time')).to_contain_text('KST')
         expect(reason.locator('option[value=freeUnknown]')).to_have_count(0)
         expect(inspection.locator('#plan-snapshot')).to_contain_text(generation)
         with manager.expect_response('**/addresses?*department_code=HQ-ENG&review=true') as scoped:
             reason.select_option('coverage')
         members = [row for row in live if row['department_code'] == 'HQ-ENG']
-        assert scoped.value.ok and scoped.value.json()['items'] == members
+        department_page = scoped.value.json()
+        assert scoped.value.ok and department_page['items'] == members
         expected = [seen] + [row['ip'] for row in members if row['ip'] != seen]
         expect(inspection.locator('#plan-addresses button')).to_have_text(expected)
         expect(inspection.locator('#plan-live-time')).to_contain_text(f'수집 불완전 {len(members)}개 · 그중 관측 1개')
         expect(inspection.locator('tbody tr').first).to_contain_text('OUTAGE')
+        department_handoff.locator('summary').press('Enter')
+        picker = department_handoff.get_by_role('combobox', name='점검할 IP')
+        if picker.locator('option').evaluate_all('opts => opts.map(o => o.value)') != ['', *expected]:
+            raise AssertionError('Department handoff must match the displayed list')
+        picker.select_option(seen)
+        selected = department_handoff.get_by_role('textbox', name='운영자에게 전달할 IP 조회 조건')
+        review_args = selected.input_value().split(' ')
+        if review_args != ['--vrf', vrf, '--ip', seen, '--as-of', department_page['as_of']]:
+            raise AssertionError('Expected the individual IP and department read instant, not the outer block')
+
+        def check_review_handoff(gaps):
+            report = invoke('address-coverage', *review_args, '--gaps', status=2 if gaps else 0)
+            if (report['ip'] != seen or report['vrf'] != vrf or
+                    datetime.fromisoformat(report['as_of']) != datetime.fromisoformat(department_page['as_of']) or
+                    report['covered'] != (not gaps) or report['coverage_reason'] != ('OUTAGE' if gaps else None) or
+                    [(s['scope_id'], s['gaps'], s['gaps_more']) for s in report['scopes']] != [(scope, gaps, False)]):
+                raise AssertionError('Department IP lookup disagrees with the remaining outage')
+
+        check_review_handoff([{'start_at': cutoff.isoformat(), 'end_at': fault['end_at'],
+                               'start_inclusive': False, 'end_inclusive': True}])
         approver.locator('#lookup').click()
         with approver.expect_response(f'**/changes/{key}/approve') as blocked_again:
             approver.locator('#approve').click()
@@ -646,12 +669,16 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         assert repaired['covered'] and repaired['gaps'] == [] and not repaired['gaps_more']
         assert check_scope(None) is None
         assert point(seen)['covered'] and point(ip)['activity'] == 'QUIET'
+        expect(selected).to_have_value(' '.join(review_args))
+        check_review_handoff([])
         with manager.expect_response('**/addresses?*department_code=HQ-ENG&review=true') as reviewed:
             inspection.locator('#plan-reload').click()
         restored_rows = reviewed.value.json()['items']
         assert reviewed.value.ok and all(row['covered'] for row in restored_rows)
         assert [row['ip'] for row in restored_rows] == [row['ip'] for row in members]
         expect(inspection.locator('#plan-live-time')).to_contain_text(f'부서 주소 {len(members)}개 · 수집 불완전 0개')
+        expect(department_handoff).to_have_count(0)
+        print('PASS HTTPS department coverage: selected IP at dialog instant → CLI outage → same-time recovery')
         expect(inspection.locator('#plan-addresses button')).to_have_count(0)
         expect(inspection.locator('#plan-snapshot')).to_contain_text(generation)
         reason.select_option('freeSeen')
