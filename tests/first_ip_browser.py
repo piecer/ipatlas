@@ -612,6 +612,10 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
                 planned = invoke('block-coverage', *block_args, '--gaps', '--impact', '--assume-recovered', scope, status=2)
                 assert planned.pop('recovery_preview')['remaining_incomplete_count'] == 0
                 assert planned == report
+                suggested = invoke('block-coverage', *block_args, '--gaps', '--impact', '--repair-budget', '2', status=2)
+                assert suggested.pop('recovery_plan') == {
+                    'budget': 2, 'scope_ids': [scope], 'newly_covered_count': 256, 'remaining_incomplete_count': 0}
+                assert suggested == report
             assert report['impact'] == {
                 'single_scope_count': 256 if gaps else 0, 'multi_scope_count': 0, 'shared_groups': [],
                 'by_scope': [{'scope_id': scope, 'sole_count': 256, 'affected_count': 256}] if gaps else []}
@@ -957,8 +961,20 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
              'newly_covered_ranges': [{'first_ip': neighbour, 'last_ip': neighbour}]}]
         reverse = invoke(*block_lookup, '--assume-recovered', extra, '--assume-recovered', scope, status=2)
         assert [s['newly_covered_count'] for s in reverse['recovery_preview']['steps']] == [0, 256]
+        # Even when the operator proposes the /32 first, optimize from the real snapshot.
+        suggested = invoke(*block_lookup, '--assume-recovered', extra, '--repair-budget', '1', status=2)
+        assert suggested['recovery_preview']['newly_covered_count'] == 0
+        one_scope = suggested['recovery_plan']
+        assert one_scope == {'budget': 1, 'scope_ids': [scope], 'newly_covered_count': 255,
+                             'remaining_incomplete_count': 1}
+        two_scopes = invoke(*block_lookup, '--repair-budget', '2', status=2)['recovery_plan']
+        assert two_scopes == {'budget': 2, 'scope_ids': [scope, extra], 'newly_covered_count': 256,
+                              'remaining_incomplete_count': 0}
         apply('coverage', interval(clock(), scope))
         partial_block = invoke(*block_lookup, status=2)
+        assert partial_block['incomplete_count'] == one_scope['remaining_incomplete_count']
+        assert invoke(*block_lookup, '--repair-budget', '1', status=2)['recovery_plan'] == {
+            'budget': 1, 'scope_ids': [extra], 'newly_covered_count': 1, 'remaining_incomplete_count': 0}
         assert partial_block['incomplete_count'] == wide_only['remaining_incomplete_count'] == 1
         assert partial_block['impact'] == wide_only['remaining_impact']
         refresh_coverage(1, 0, impact={
@@ -971,6 +987,9 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         denied(point(neighbour), 'COVERAGE_GAP')
         apply('coverage', interval(clock(), extra), target=extra, host=neighbour)
         repaired = invoke(*block_lookup)
+        assert repaired['incomplete_count'] == two_scopes['remaining_incomplete_count']
+        assert invoke(*block_lookup, '--repair-budget', '2')['recovery_plan']['scope_ids'] == []
+        print('PASS HTTPS block-coverage --repair-budget: best single repair → last host → no repairs needed')
         assert repaired['incomplete_count'] == forecast['remaining_incomplete_count'] == 0
         assert repaired['impact'] == forecast['remaining_impact']
         print('PASS HTTPS block-coverage --assume-recovered: /24 then /32 → 255 + 1 verified at the map instant')

@@ -9,6 +9,7 @@ from collections import Counter
 from datetime import timedelta
 from hashlib import sha256
 from ipaddress import IPv4Address, IPv4Network
+from itertools import pairwise
 from pathlib import Path
 from time import monotonic, sleep
 
@@ -347,7 +348,48 @@ def _recovery_preview(report, plan):
             'remaining_impact': _block_impact(residual)}
 
 
-def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assume_recovered=None):
+def _recovery_plan(groups: Counter[tuple[str, ...]], networks, budget: int, incomplete: int):
+    """Maximize newly covered IPs, then minimize repairs and break ties by sorted ID list."""
+    # Overlapping IPv4 CIDRs are nested. Every host through a failed scope has
+    # the same failed ancestors; equal CIDRs form one chain in ID order.
+    prefixes = {s['scope_id']: network.prefixlen for network, s in networks}
+    children: dict[str | None, set[str]] = {}
+    direct: Counter[str] = Counter()
+    for keys, count in groups.items():
+        chain = sorted(keys, key=lambda k: (prefixes[k], k))
+        children.setdefault(None, set()).add(chain[0])
+        for parent, child in pairwise(chain):
+            children.setdefault(parent, set()).add(child)
+        direct[chain[-1]] += count
+
+    def rank(option):
+        gain, ids = option
+        return -gain, len(ids), ids
+
+    def plans(root: str | None) -> dict[int, tuple[int, tuple[str, ...]]]:
+        # One best choice per exact cost. A child can only help after its
+        # parent is repaired. Skipping a child skips its whole subtree.
+        best: dict[int, tuple[int, tuple[str, ...]]] = {0: (0, ())} if root is None else {1: (direct[root], (root,))}
+        for child in children.get(root, ()):
+            choices = plans(child)
+            combined = best.copy()
+            for cost, (gain, ids) in best.items():
+                for extra, (added, more) in choices.items():
+                    total = cost + extra
+                    if total > budget:
+                        continue
+                    candidate = gain + added, tuple(sorted(ids + more))
+                    if total not in combined or rank(candidate) < rank(combined[total]):
+                        combined[total] = candidate
+            best = combined
+        return best
+
+    gain, ids = min(plans(None).values(), key=rank)
+    return {'budget': budget, 'scope_ids': list(ids), 'newly_covered_count': gain,
+            'remaining_incomplete_count': incomplete - gain}
+
+
+def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assume_recovered=None, repair_budget=None):
     """Classify each required scope once, then group adjacent hosts with the same requirements."""
     if assume_recovered is not None and (
             not 1 <= len(assume_recovered) <= MAX_ADDRESS_SCOPES
@@ -382,7 +424,7 @@ def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assu
         covered = bool(required) and all(s['covered'] for s in required)
         incomplete += not covered
         no_scope += not required
-        if impact and required and not covered:
+        if (impact or repair_budget is not None) and required and not covered:
             blockers[tuple(s['scope_id'] for s in required if not s['covered'])] += 1
         if previous is not None and ip == previous + 1 and ranges[-1]['scope_ids'] == keys:
             ranges[-1]['last_ip'] = str(ip)
@@ -398,6 +440,8 @@ def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assu
         report['impact'] = _block_impact(blockers)
     if assume_recovered is not None:
         report['recovery_preview'] = _recovery_preview(report, assume_recovered)
+    if repair_budget is not None:
+        report['recovery_plan'] = _recovery_plan(blockers, networks, repair_budget, incomplete)
     return report
 
 
@@ -498,7 +542,8 @@ def _execute(db, args):
         if args.operation == 'block-coverage':
             return _block_coverage(db, args.vrf, args.cidr, gaps=gaps, as_of=as_of,
                                    impact=getattr(args, 'impact', False),
-                                   assume_recovered=getattr(args, 'assume_recovered', None))
+                                   assume_recovered=getattr(args, 'assume_recovered', None),
+                                   repair_budget=getattr(args, 'repair_budget', None))
         if not LABEL.fullmatch(args.scope):
             raise Refused('INVALID_INPUT')
         summary, (detail,) = _coverage(db, [args.scope], gaps=gaps, as_of=as_of, faults=getattr(args, 'faults', False))
@@ -597,6 +642,8 @@ def main():
                        help='Rank scopes by the IPs that would regain coverage with that scope alone; show shared blockers')
     block.add_argument('--assume-recovered', action='append', metavar='SCOPE',
                        help='Preview full recovery in order (up to 32 distinct incomplete scopes). No writes or verdict changes')
+    block.add_argument('--repair-budget', action='append', metavar='N',
+                       help='Find up to N scopes (1..32) that restore the most IPs, independently of --assume-recovered')
     for command in (scope_status, address, block):
         command.add_argument('--gaps', action='store_true',
                              help='Show up to 32 remaining intervals per selected issue or listed fault')
@@ -646,6 +693,11 @@ def main():
             if len(args.vrf) != 1 or len(args.cidr) != 1:
                 raise Refused('INVALID_INPUT')
             args.vrf, args.cidr = args.vrf[0], args.cidr[0]
+            if args.repair_budget is not None:
+                allowed = {str(n) for n in range(1, MAX_ADDRESS_SCOPES + 1)}
+                if len(args.repair_budget) != 1 or args.repair_budget[0] not in allowed:
+                    raise Refused('INVALID_INPUT')
+                args.repair_budget = int(args.repair_budget[0])
         if args.operation == 'schedule':
             _schedule(args)
             return 0
