@@ -198,6 +198,14 @@ class Intake(unittest.TestCase):
             actual = [(f'10.10.32.{n}', r['status'] == 'COVERED') for r in result['ranges']
                       for n in range(int(r['first_ip'].split('.')[-1]), int(r['last_ip'].split('.')[-1]) + 1)]
             self.assertEqual(actual, expected)
+            # .4 only needs block-small; .5 also needs block-host. No scope at .128 and .255.
+            impact = invoke(*command, *instant, '--gaps', '--impact', status=2)
+            self.assertEqual(impact.pop('impact'), {
+                'single_scope_count': 1, 'multi_scope_count': 1,
+                'by_scope': [{'scope_id': 'block-small', 'affected_count': 2, 'sole_count': 1},
+                             {'scope_id': 'block-host', 'affected_count': 1, 'sole_count': 0}],
+                'shared_groups': [{'scope_ids': ['block-host', 'block-small'], 'address_count': 1}]})
+            self.assertEqual(impact, result)
             for detail in result['scopes']:
                 detail.pop('gaps')
                 detail.pop('gaps_more')
@@ -207,6 +215,61 @@ class Intake(unittest.TestCase):
             self.assertEqual((narrow['address_count'], narrow['not_in_inventory_count']), (3, 1))
             self.assertEqual(narrow['ranges'], result['ranges'][:2])
             self.assertEqual(narrow['scopes'], [result['scopes'][1]])
+
+    def test_block_impact_predicts_real_repairs_without_counting_shared_hosts_twice(self):
+        import psycopg
+
+        vrf = 'block-impact'
+        at = datetime(2025, 6, 1, 12, 0, 0, 123456, tzinfo=UTC)
+        since = at - timedelta(hours=720)
+        command = ('block-coverage', '--vrf', vrf, '--cidr', '10.10.32.0/28', '--as-of', at.isoformat())
+        with psycopg.connect(autocommit=True) as db:
+            self.coverage_target(db, vrf)
+            db.execute('''INSERT INTO ipam.address(vrf,ip,pool_root)
+                SELECT %s,'10.10.32.0'::inet+n,'10.10.32.0/24' FROM generate_series(0,11) n WHERE n NOT IN (2,4)''',
+                       (vrf,))
+            for key, suffix in [('z-wide', '0/29'), ('a-inner', '0/30'), ('b-tip', '0/32'), ('n-ok', '1/32'),
+                                ('m-one', '8/32'), ('f-one', '9/32'), ('ok-only', '10/32')]:
+                invoke(*registration(key, vrf=vrf, cidr='10.10.32.' + suffix))
+
+            def repair(key):
+                db.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                    VALUES (%s,%s,%s,now(),'COMPLETE','OK')''', (key, since, at))
+
+            def covered():
+                return {ip for ip, in db.execute('''SELECT host(a.ip) FROM ipam.address a
+                    CROSS JOIN LATERAL ipam.evidence_at(a.id,%s) e WHERE a.vrf=%s AND e.covered''', (at, vrf))}
+
+            repair('n-ok')  # .1 and .3 have different memberships but the same two blockers.
+            repair('ok-only')
+            db.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                SELECT 'z-wide',%s,%s,%s,q,'PRIVATE' FROM (VALUES ('DELAYED'),('OUTAGE')) f(q)''', (since, at, at))
+            plain = invoke(*command, status=2)
+            result = invoke(*command, '--impact', status=2)
+            impact = result.pop('impact')
+            self.assertEqual(result, plain)
+            self.assertEqual((result['incomplete_count'], result['no_scope_count']), (10, 1))
+            self.assertEqual((impact['single_scope_count'], impact['multi_scope_count']), (6, 3))
+            self.assertEqual([(s['scope_id'], s['sole_count'], s['affected_count']) for s in impact['by_scope']],
+                             [('z-wide', 4, 7), ('f-one', 1, 1), ('m-one', 1, 1), ('a-inner', 0, 3), ('b-tip', 0, 1)])
+            self.assertEqual(impact['shared_groups'], [
+                {'scope_ids': ['a-inner', 'z-wide'], 'address_count': 2},
+                {'scope_ids': ['a-inner', 'b-tip', 'z-wide'], 'address_count': 1}])
+            before = covered()
+            self.assertEqual(before, {'10.10.32.10'})
+            for row in impact['by_scope']:
+                with self.subTest(scope=row['scope_id']), db.transaction(force_rollback=True):
+                    repair(row['scope_id'])
+                    self.assertEqual(len(covered() - before), row['sole_count'])
+            repair('z-wide')
+            repair('a-inner')
+            self.assertEqual(covered() - before, {f'10.10.32.{n}' for n in (1, 3, 4, 5, 6, 7)})
+            for key in ('b-tip', 'f-one', 'm-one'):
+                repair(key)
+            remaining = invoke(*command, '--impact', status=2)
+            self.assertEqual((remaining['incomplete_count'], remaining['no_scope_count']), (1, 1))
+            self.assertEqual(remaining['impact'], {'single_scope_count': 0, 'multi_scope_count': 0,
+                                                   'by_scope': [], 'shared_groups': []})
 
     def test_block_coverage_requires_a_single_canonical_nonempty_target(self):
         import psycopg
@@ -240,7 +303,7 @@ class Intake(unittest.TestCase):
 
         vrf, scope = 'block-snapshot', 'block-original'
         args = Namespace(operation='block-coverage', vrf=vrf, cidr='10.10.32.0/24', gaps=True,
-                         as_of=['2025-12-01T00:00:00.000001Z'])
+                         as_of=['2025-12-01T00:00:00.000001Z'], impact=True)
         with psycopg.connect(autocommit=True) as writer, psycopg.connect(autocommit=True) as reader:
             self.coverage_target(writer, vrf)
             invoke(*registration(scope, vrf=vrf))
@@ -270,6 +333,8 @@ class Intake(unittest.TestCase):
                              [('10.10.32.4', 'COVERED'), ('10.10.32.5', 'INCOMPLETE')])
             self.assertEqual([(s['scope_id'], len(s['gaps'])) for s in before['scopes']], [(scope, 1)])
             self.assertEqual([(s['scope_id'], len(s['gaps'])) for s in after['scopes']], [('block-new', 1), (scope, 0)])
+            for report, key in [(before, scope), (after, 'block-new')]:
+                self.assertEqual(report['impact']['by_scope'], [{'scope_id': key, 'affected_count': 1, 'sole_count': 1}])
 
     def test_block_coverage_caps_distinct_scopes_across_the_whole_target(self):
         import psycopg
@@ -283,6 +348,7 @@ class Intake(unittest.TestCase):
             db.execute('''INSERT INTO ipam.observation_scope(scope_id,source,vrf,network)
                 SELECT 'single-' || n,'feed',%s,('10.10.32.0'::inet+n)::cidr FROM generate_series(0,32) n''', (vrf,))
             self.assertEqual(invoke(*command, status=1), 'UNKNOWN_SCOPE')
+            self.assertEqual(invoke(*command, '--impact', status=1), 'UNKNOWN_SCOPE')
             db.execute('''INSERT INTO ipam.observation_audit(ticket,operation,scope_id)
                 SELECT 'TEST','register',scope_id FROM ipam.observation_scope WHERE vrf=%s''', (vrf,))
             before = db.execute('SELECT count(*) FROM ipam.observation_audit').fetchone()
@@ -291,6 +357,7 @@ class Intake(unittest.TestCase):
             self.assertEqual(len(report['scopes']), 32)
             db.execute('''INSERT INTO ipam.address(vrf,ip,pool_root) VALUES (%s,'10.10.32.32','10.10.32.0/24')''', (vrf,))
             self.assertEqual(invoke(*command, status=1), 'TOO_MANY_SCOPES')
+            self.assertEqual(invoke(*command, '--impact', status=1), 'TOO_MANY_SCOPES')
             self.assertEqual(before, db.execute('SELECT count(*) FROM ipam.observation_audit').fetchone())
 
     def test_address_coverage_matches_all_required_scopes_not_only_the_longest_prefix(self):
@@ -639,6 +706,17 @@ class Intake(unittest.TestCase):
             self.assertEqual(block['incomplete_count'], 256)
             self.assertEqual(block['ranges'], [{'first_ip': '10.10.32.0', 'last_ip': '10.10.32.255',
                 'status': 'INCOMPLETE', 'scope_ids': [s['scope_id'] for s in expanded['scopes']]}])
+            calls.clear()
+            with reader.transaction():
+                ranked = observations._execute(reader, Namespace(operation='block-coverage', vrf=vrf,
+                    cidr='10.10.32.0/24', as_of=args.as_of, gaps=True, impact=True))
+            self.assertEqual(len(calls), baseline + 1)
+            keys = block['ranges'][0]['scope_ids']
+            self.assertEqual(ranked.pop('impact'), {
+                'single_scope_count': 0, 'multi_scope_count': 256,
+                'by_scope': [{'scope_id': key, 'affected_count': 256, 'sole_count': 0} for key in keys],
+                'shared_groups': [{'scope_ids': keys, 'address_count': 256}]})
+            self.assertEqual(ranked, block)
         self.assertEqual(len(expanded['scopes']), 32)
         for item in expanded['scopes']:
             more = item['scope_id'] != 'frag-1'
@@ -749,7 +827,7 @@ class Intake(unittest.TestCase):
             self.coverage_target(db, 'reader')
             invoke(*registration('reader-32', vrf='reader'))
             args = Namespace(operation='address-coverage', vrf='reader', ip='10.10.32.4')
-            block = Namespace(operation='block-coverage', vrf='reader', cidr='10.10.32.0/24', gaps=True)
+            block = Namespace(operation='block-coverage', vrf='reader', cidr='10.10.32.0/24', gaps=True, impact=True)
             for request in (args, block):
                 with self.assertRaises(psycopg.errors.InsufficientPrivilege), db.transaction():
                     db.execute('SET LOCAL ROLE scope_reader')

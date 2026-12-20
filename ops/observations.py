@@ -5,6 +5,7 @@ import os
 import re
 import signal
 import sys
+from collections import Counter
 from datetime import timedelta
 from hashlib import sha256
 from ipaddress import IPv4Address, IPv4Network
@@ -299,7 +300,22 @@ def _address_coverage(db, vrf, ip, *, gaps=False, as_of=None):
     return {'operation': 'address-coverage', 'ip': ip, **summary, 'scopes': details}
 
 
-def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None):
+def _block_impact(groups: Counter[tuple[str, ...]]):
+    """Each IP contributes to one blocker set, but can affect several scope totals."""
+    affected: Counter[str] = Counter()
+    for keys, count in groups.items():
+        for key in keys:
+            affected[key] += count
+    ranked = sorted(affected, key=lambda key: (-groups[(key,)], -affected[key], key))
+    shared = sorted((keys for keys in groups if len(keys) > 1), key=lambda keys: (-groups[keys], keys))
+    return {'single_scope_count': sum(groups[(key,)] for key in ranked),
+            'multi_scope_count': sum(groups[keys] for keys in shared),
+            'by_scope': [{'scope_id': key, 'affected_count': affected[key], 'sole_count': groups[(key,)]}
+                         for key in ranked],
+            'shared_groups': [{'scope_ids': list(keys), 'address_count': groups[keys]} for keys in shared]}
+
+
+def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False):
     """Classify each required scope once, then group adjacent hosts with the same requirements."""
     try:
         net = IPv4Network(cidr)
@@ -320,6 +336,7 @@ def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None):
     basis, details = _coverage(db, _scope_ids(matches), vrf=vrf, gaps=gaps, as_of=as_of)
     networks = [(IPv4Network(s['cidr']), s) for s in details]
     ranges = []
+    blockers: Counter[tuple[str, ...]] = Counter()
     incomplete = no_scope = 0
     previous = None
     for ip in hosts:
@@ -328,16 +345,21 @@ def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None):
         covered = bool(required) and all(s['covered'] for s in required)
         incomplete += not covered
         no_scope += not required
+        if impact and required and not covered:
+            blockers[tuple(s['scope_id'] for s in required if not s['covered'])] += 1
         if previous is not None and ip == previous + 1 and ranges[-1]['scope_ids'] == keys:
             ranges[-1]['last_ip'] = str(ip)
         else:
             status = 'NO_SCOPE' if not required else 'COVERED' if covered else 'INCOMPLETE'
             ranges.append({'first_ip': str(ip), 'last_ip': str(ip), 'status': status, 'scope_ids': keys})
         previous = ip
-    return {'operation': 'block-coverage', 'vrf': vrf, 'cidr': cidr, 'as_of': basis['as_of'],
-            'window_start': basis['window_start'], 'covered': incomplete == 0, 'address_count': len(hosts),
-            'not_in_inventory_count': net.num_addresses - len(hosts), 'incomplete_count': incomplete,
-            'no_scope_count': no_scope, 'scopes': details, 'ranges': ranges}
+    report = {'operation': 'block-coverage', 'vrf': vrf, 'cidr': cidr, 'as_of': basis['as_of'],
+              'window_start': basis['window_start'], 'covered': incomplete == 0, 'address_count': len(hosts),
+              'not_in_inventory_count': net.num_addresses - len(hosts), 'incomplete_count': incomplete,
+              'no_scope_count': no_scope, 'scopes': details, 'ranges': ranges}
+    if impact:
+        report['impact'] = _block_impact(blockers)
+    return report
 
 
 def _batch(path):
@@ -435,7 +457,8 @@ def _execute(db, args):
         if args.operation == 'address-coverage':
             return _address_coverage(db, args.vrf, args.ip, gaps=gaps, as_of=as_of)
         if args.operation == 'block-coverage':
-            return _block_coverage(db, args.vrf, args.cidr, gaps=gaps, as_of=as_of)
+            return _block_coverage(db, args.vrf, args.cidr, gaps=gaps, as_of=as_of,
+                                   impact=getattr(args, 'impact', False))
         if not LABEL.fullmatch(args.scope):
             raise Refused('INVALID_INPUT')
         summary, (detail,) = _coverage(db, [args.scope], gaps=gaps, as_of=as_of, faults=getattr(args, 'faults', False))
@@ -530,6 +553,8 @@ def main():
                                 help='Group inventory addresses by mandatory coverage in a /24 to /32')
     block.add_argument('--vrf', required=True, action='append')
     block.add_argument('--cidr', required=True, action='append', help='One canonical IPv4 CIDR (/24 to /32)')
+    block.add_argument('--impact', action='store_true',
+                       help='Rank scopes by the IPs that would regain coverage with that scope alone; show shared blockers')
     for command in (scope_status, address, block):
         command.add_argument('--gaps', action='store_true',
                              help='Show up to 32 remaining intervals per selected issue or listed fault')
