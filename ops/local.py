@@ -86,7 +86,11 @@ def private_postgres():
         sock = Path(path).resolve() / 'pg'
         if len(os.fsencode(sock / '.s.PGSQL.5432')) >= 104:
             raise RuntimeError('TMPDIR too long for a private PostgreSQL Unix socket')
-        sock.mkdir()
+        # Keep the bind owned by the runner: after a hard stop PostgreSQL can
+        # leave its socket and lock in this sticky directory. The image's root
+        # entrypoint would chown it, preventing TemporaryDirectory cleanup.
+        sock.mkdir(mode=0o700)
+        sock.chmod(0o1770)  # Only this child is shared; the parent stays private.
         config = {'PGHOST': str(sock), 'PGPORT': '5432', 'PGUSER': 'postgres',
                   'PGDATABASE': 'ipatlas', 'IPAM_DISPOSABLE': 'yes'}
         token = uuid4().hex
@@ -94,6 +98,7 @@ def private_postgres():
         try:
             # Register cleanup before the first side effect. Never start by name.
             reply = docker('create', '--name', 'ipatlas-' + token, '--label', 'org.ipatlas.run=' + token,
+                           '--user', 'postgres', '--group-add', str(sock.stat().st_gid),
                            '--network=none', '--env', 'POSTGRES_HOST_AUTH_METHOD=trust',
                            '--env', 'POSTGRES_DB=ipatlas', '--mount',
                            f'type=bind,src={sock},dst=/var/run/postgresql', IMAGE,
