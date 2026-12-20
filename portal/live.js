@@ -493,20 +493,25 @@ function coverageFacts(row) {
 
 // Clipboard writes cannot be cancelled. Do not race one from a previous selection.
 let copyingCoverage = false;
-function appendCoverageHandoff({vrf, ip, mapAt}) {
-  // Only the three single-token address-coverage arguments from the selected map row.
-  if (typeof vrf !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(vrf) || !validIP(ip) || !ip.startsWith('10.10.') ||
+function appendCoverageHandoff(target, vrf, mapAt, {ip, cidr}) {
+  // The HTTP account demo and non-account profiles have no corresponding operator database.
+  if (!accountMode || location.protocol !== 'https:' || typeof vrf !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(vrf) ||
       !utc(mapAt) || mapAt.slice(0, 10) < '0001-01-31') return;
-  const args = `--vrf ${vrf} --ip ${ip} --as-of ${mapAt}`;
+  const block = cidr !== undefined;
+  if (block) {
+    if (typeof cidr !== 'string' || network(cidr)?.bits !== 24 || !cidr.startsWith('10.10.')) return;
+  } else if (!validIP(ip) || !ip.startsWith('10.10.')) return;
+  const args = `--vrf ${vrf} ${block ? '--cidr ' + cidr : '--ip ' + ip} --as-of ${mapAt}`;
+  const label = block ? '운영자에게 전달할 대역 조회 조건' : '운영자에게 전달할 조회 조건';
   const panel = node('details'), field = node('textarea', '', 'mono');
   panel.id = 'coverage-handoff';
   field.readOnly = true;
   field.spellcheck = false;
   field.autocomplete = 'off';
   field.rows = 5;
-  field.setAttribute('aria-label', '운영자에게 전달할 조회 조건');
+  field.setAttribute('aria-label', label);
   field.value = args;
-  const copy = node('button', '조회 조건 복사'), status = node('small');
+  const copy = node('button', block ? '대역 조회 조건 복사' : '조회 조건 복사'), status = node('small');
   copy.type = 'button';
   status.setAttribute('role', 'status');
   panel.ontoggle = () => { if (!panel.open) status.textContent = ''; };
@@ -531,10 +536,10 @@ function appendCoverageHandoff({vrf, ip, mapAt}) {
       copy.removeAttribute('aria-disabled');
     }
   };
-  panel.append(node('summary', '운영자에게 전달할 조회 조건'),
-    node('p', `지도 기준 · ${exactStamp(mapAt)}`),
-    node('small', 'VRF, IP, 기준 시각만 담습니다. 복사해도 자동으로 전송되지 않습니다.'), field, copy, status);
-  $('evidence').append(panel);
+  panel.append(node('summary', label), node('p', `${block ? '현재 원장' : '지도'} 기준 · ${exactStamp(mapAt)}`),
+    node('small', block ? '대역 전체 조회가 승인된 운영자에게만 전달하세요. 자동으로 전송되지 않습니다.' :
+      'VRF, IP, 기준 시각만 담습니다. 복사해도 자동으로 전송되지 않습니다.'), field, copy, status);
+  target.append(panel);
 }
 
 function evidence(row, hold = '', release = null) {
@@ -619,8 +624,7 @@ function select(ip, focus = false, push = true) {
   const hold = permitted && assignmentHold(row);
   const release = permitted && releaseReview(row);
   $('evidence').replaceChildren(...(row ? evidence(row, hold, release) : []));
-  // The local HTTP account demo has no corresponding operator database.
-  if (row && incomplete(row) && location.protocol === 'https:') appendCoverageHandoff(row);
+  if (row && incomplete(row)) appendCoverageHandoff($('evidence'), row.vrf, row.mapAt, {ip: row.ip});
   $('to-detail').hidden = $('back').hidden = !row;
   $('to-detail').textContent = `${state.ip} · 상세 보기 ↓`;
   $('history').hidden = !row || !permits('history', row);
@@ -791,7 +795,7 @@ function load(registration = null) {
       $('query').focus();
     };
     unmountDashboard = mountDashboard({state, session, api, cancel, navigate, save, stamp, node, inside, validateRow,
-      openMap, inspect: ip => openMap(`${ip}/32`, '', '', ip)});
+      appendCoverageHandoff, openMap, inspect: ip => openMap(`${ip}/32`, '', '', ip)});
     return;
   }
   if (state.view === 'followup') {
