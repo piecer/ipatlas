@@ -608,6 +608,10 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
 
         def check_block_handoff(gaps):
             report = invoke('block-coverage', *block_args, '--gaps', '--impact', status=2 if gaps else 0)
+            if gaps:
+                planned = invoke('block-coverage', *block_args, '--gaps', '--impact', '--assume-recovered', scope, status=2)
+                assert planned.pop('recovery_preview')['remaining_incomplete_count'] == 0
+                assert planned == report
             assert report['impact'] == {
                 'single_scope_count': 256 if gaps else 0, 'multi_scope_count': 0, 'shared_groups': [],
                 'by_scope': [{'scope_id': scope, 'sole_count': 256, 'affected_count': 256}] if gaps else []}
@@ -935,12 +939,28 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             raise AssertionError('Only the middle of the original outage was repaired')
         # A second outage on the /24 affects every IP, but recovering it cannot clear the /32.
         apply('coverage', interval(clock(), scope, 'OUTAGE'))
-        refresh_coverage(256, 2, impact={
+        outage_basis = refresh_coverage(256, 2, impact={
             'single_scope_count': 255, 'multi_scope_count': 1,
             'by_scope': [{'scope_id': scope, 'sole_count': 255, 'affected_count': 256},
                          {'scope_id': extra, 'sole_count': 0, 'affected_count': 1}],
             'shared_groups': [{'scope_ids': [scope, extra], 'address_count': 1}]})
+        block_lookup = ('block-coverage', '--vrf', vrf, '--cidr', '10.10.32.0/24', '--as-of', outage_basis, '--impact')
+        wide_only = invoke(*block_lookup, '--assume-recovered', scope, status=2)['recovery_preview']
+        planned = invoke(*block_lookup, '--assume-recovered', scope, '--assume-recovered', extra, status=2)
+        assert not planned['covered'] and planned['incomplete_count'] == 256
+        forecast = planned['recovery_preview']
+        assert forecast['steps'] == [
+            {'scope_id': scope, 'newly_covered_count': 255, 'remaining_incomplete_count': 1,
+             'newly_covered_ranges': [{'first_ip': '10.10.32.0', 'last_ip': ip},
+                                      {'first_ip': '10.10.32.10', 'last_ip': '10.10.32.255'}]},
+            {'scope_id': extra, 'newly_covered_count': 1, 'remaining_incomplete_count': 0,
+             'newly_covered_ranges': [{'first_ip': neighbour, 'last_ip': neighbour}]}]
+        reverse = invoke(*block_lookup, '--assume-recovered', extra, '--assume-recovered', scope, status=2)
+        assert [s['newly_covered_count'] for s in reverse['recovery_preview']['steps']] == [0, 256]
         apply('coverage', interval(clock(), scope))
+        partial_block = invoke(*block_lookup, status=2)
+        assert partial_block['incomplete_count'] == wide_only['remaining_incomplete_count'] == 1
+        assert partial_block['impact'] == wide_only['remaining_impact']
         refresh_coverage(1, 0, impact={
             'single_scope_count': 1, 'multi_scope_count': 0, 'shared_groups': [],
             'by_scope': [{'scope_id': extra, 'sole_count': 1, 'affected_count': 1}]})
@@ -950,6 +970,10 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         expect(manager.locator('#request')).to_be_disabled()
         denied(point(neighbour), 'COVERAGE_GAP')
         apply('coverage', interval(clock(), extra), target=extra, host=neighbour)
+        repaired = invoke(*block_lookup)
+        assert repaired['incomplete_count'] == forecast['remaining_incomplete_count'] == 0
+        assert repaired['impact'] == forecast['remaining_impact']
+        print('PASS HTTPS block-coverage --assume-recovered: /24 then /32 → 255 + 1 verified at the map instant')
         cleared = invoke(*lookup)
         if (cleared['as_of'] != both['as_of'] or not cleared['covered'] or cleared['faults'] != [] or
                 cleared['faults_more'] or cleared['fault'] is not None or cleared['gaps'] != []):
