@@ -242,12 +242,24 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         expect(manager.locator('#ip')).to_have_text(address)
 
     jump = manager.locator('#coverage-next')
+    handoff = manager.locator('#coverage-handoff')
+
+    def handoff_args(address, at):
+        handoff.locator('summary').press('Enter')
+        field = handoff.get_by_role('textbox', name='운영자에게 전달할 조회 조건')
+        expect(field).to_be_visible()
+        expect(field).not_to_be_editable()
+        args = field.input_value().split(' ')
+        if args != ['--vrf', vrf, '--ip', address, '--as-of', at]:
+            raise AssertionError('Unexpected coverage handoff')
+        return args
 
     def refresh_coverage(expected, observed):
         with manager.expect_response('**/addresses?*review=true') as reply:
             manager.locator('#refresh').click()
         assert reply.value.ok
-        items = reply.value.json()['items']
+        data = reply.value.json()
+        items = data['items']
         gaps = [row for row in items if not row['covered']]
         assert len(items) == 256 and len(gaps) == expected
         assert sum(row['activity'] == 'SEEN' for row in gaps) == observed
@@ -260,6 +272,8 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             expect(jump).to_have_accessible_name(f'수집 불완전 {expected}개{part} · 다음 IP →')
         else:
             expect(jump).to_have_count(0)
+            expect(handoff).to_have_count(0)
+        return data['as_of']
 
     def check_dashboard(published, assigned, quiet):
         with manager.expect_response('**/api/v2/dashboard?*') as reply:
@@ -515,12 +529,13 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         page = replay.value.json()
         assert replay.value.ok and page['as_of'] == visit['from'] and page['items'] == [visit['item']]
         expect(manager.locator('#as-of')).to_have_text('과거 조회 · ' + kst + ' 기준')
+        historical_args = handoff_args(seen, page['as_of'])
 
         def compare_coverage(entry, gaps):
             # Use the exact instant returned by the HTTPS replay, not the whole-second form.
             basis = page['as_of']
             status = 2 if gaps else 0
-            address_report = invoke('address-coverage', '--vrf', vrf, '--ip', seen, '--as-of', basis, status=status)
+            address_report = invoke('address-coverage', *historical_args, status=status)
             detail = invoke('scope-status', '--scope', scope, '--gaps', '--as-of', basis, status=status)
             assert entry['from'] == basis
             assert address_report['as_of'] == detail['as_of'] == datetime.fromisoformat(basis).isoformat()
@@ -635,7 +650,20 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             manager.locator('#' + field).fill(value)
         after = check_history(manager, db, vrf, seen, late_at, covered=True)
         assert (after[0]['from'], after[-1]['to']) == (window['from'], window['to'])
-        compare_coverage(next(e for e in after if e['item'] is not None), [])
+        restored = next(e for e in after if e['item'] is not None)
+        compare_coverage(restored, [])
+        with manager.expect_response('**/addresses?*as_of=*') as refreshed:
+            manager.get_by_role('button', name='이 시점으로 조회 · ' + kst, exact=True).press('Enter')
+        corrected = refreshed.value.json()
+        assert refreshed.value.ok and corrected['as_of'] == page['as_of'] and corrected['items'] == [restored['item']]
+        expect(manager.locator('#as-of')).to_have_text('과거 조회 · ' + kst + ' 기준')
+        expect(handoff).to_have_count(0)
+        with manager.expect_response('**/addresses?*review=true'):
+            manager.locator('#now').click()
+        expect(manager.locator('#map button:enabled')).to_have_count(256)
+        expect(manager.locator('#assignment-hold')).to_contain_text('최근 30일 내 관측')
+        expect(manager.locator('#request')).to_be_disabled()
+        expect(handoff).to_have_count(0)
         print('PASS HTTPS coverage --as-of: same history instant, clipped outage → corrected coverage')
         print('PASS HTTPS history: /32 grant, denied neighbors, exact outage replay and corrected ledger edges')
         select(ip)
@@ -778,18 +806,23 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         assert report['coverage_reason'] == point(neighbour)['coverage_reason'] == 'OUTAGE'
         assert invoke('address-coverage', '--vrf', vrf, '--ip', ip)['covered']
         assert point(ip)['activity'] == 'SEEN'
-        refresh_coverage(1, 0)
+        live_at = refresh_coverage(1, 0)
         select(ip)
+        expect(handoff).to_have_count(0)
         jump.click()
         expect(manager.locator('#ip')).to_have_text(neighbour)
         expect(manager.locator('#request')).to_be_disabled()
         expect(manager.locator('#evidence')).to_contain_text('OUTAGE')
+        exact = invoke('address-coverage', *handoff_args(neighbour, live_at), status=2)
+        assert datetime.fromisoformat(exact['as_of']) == datetime.fromisoformat(live_at)
+        assert exact['scopes'] == report['scopes'] and exact['coverage_reason'] == 'OUTAGE'
         denied(point(neighbour), 'COVERAGE_GAP')
         apply('coverage', interval(clock(), extra), target=extra, host=neighbour)
         assert invoke(*command)['covered'] and point(neighbour)['covered']
         refresh_coverage(0, 0)
         expect(manager.locator('#ip')).to_have_text(neighbour)
         expect(manager.locator('#request')).to_be_enabled()
+        print('PASS HTTPS coverage handoff: current and historical UI arguments → CLI, removed after recovery')
         print('PASS address-coverage: /32 outage blocks one host despite healthy /24; replay restores HTTPS review')
 
         for host, future, delay, edit in [(neighbour, True, 10, None), ('10.10.32.10', False, 10, None),

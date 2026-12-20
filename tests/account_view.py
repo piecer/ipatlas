@@ -646,6 +646,8 @@ class AccountView(unittest.TestCase):
             p.locator('#timeline button').nth(1).press('Enter')
         expect(p.locator('#evidence')).to_contain_text('OUTAGE')
         expect(p.locator('#timeline')).to_be_empty()
+        args = p.locator('#coverage-handoff textarea')
+        expect(args).to_have_value(f'--vrf core --ip 10.10.10.2 --as-of {instant}')
         expect(p.locator('#request')).to_be_hidden()
         self.assertEqual(reads, [{'as_of': [instant], 'vrf': ['core'], 'cidr': ['10.10.10.0/24'], 'limit': ['500']}])
         caption = '과거 조회 · 2026-12-18 00:00:00.000001 KST 기준'
@@ -658,6 +660,7 @@ class AccountView(unittest.TestCase):
         self.assertEqual(reads[-1], dict(reads[0], activity=['SEEN']))
         self.assertEqual(parse_qs(urlsplit(p.url).query)['as_of'], [instant])
         expect(p.locator('#as-of')).to_have_text(caption)
+        expect(args).to_have_value(f'--vrf core --ip 10.10.10.2 --as-of {instant}')
         expect(p.locator('#evidence')).to_contain_text('OUTAGE')
         p.locator('#as-of-input').fill('2026-12-18T00:00:01')
         with p.expect_response('**/addresses?*'):
@@ -665,6 +668,7 @@ class AccountView(unittest.TestCase):
         self.assertEqual(reads[-1]['as_of'], ['2026-12-17T15:00:01Z'])
         expect(p.locator('#as-of')).to_contain_text('00:00:01 KST')
         expect(p.locator('#evidence')).not_to_contain_text('OUTAGE')
+        expect(args).to_have_count(0)
 
     def test_history_review_rejects_a_map_one_microsecond_off_target(self):
         p, data = self.history_snapshot()
@@ -755,6 +759,123 @@ class AccountView(unittest.TestCase):
         link.evaluate('e => e.click()')
         self.assertNotIn('as_of', parse_qs(urlsplit(p.url).query))
         expect(p.locator('#ip')).to_have_text(data['ip'])
+
+    def test_coverage_handoff_copies_only_the_selected_snapshot_on_demand(self):
+        from tests.portal_browser import address, cell
+
+        basis = '2026-12-17T15:00:00.000001Z'
+        gap = dict(address('core', 4), covered=False, coverage_reason='OUTAGE', source='private-feed',
+                   purpose='not an argument', department='private-department')
+        p = self.open_map([address('core', 2), gap], requester=False, map_time=lambda: basis)
+        panel = p.locator('#coverage-handoff')
+        expect(panel).to_have_count(0)
+        p.evaluate('''() => {
+            window.copies = [];
+            Object.defineProperty(navigator, 'clipboard', {value: {writeText: async text => copies.push(text)}});
+        }''')
+        cell(p, 4).click()
+        expect(p.locator('#request')).to_be_hidden()
+        expect(panel).to_be_visible(timeout=1000)
+        requests = []
+        p.on('request', lambda r: requests.append(urlsplit(r.url).path) if '/api/v2/' in r.url else None)
+        p.set_viewport_size({'width': 320, 'height': 720})
+        panel.locator('summary').press('Enter')
+        value = panel.get_by_role('textbox', name='운영자에게 전달할 조회 조건')
+        args = f'--vrf core --ip 10.10.10.4 --as-of {basis}'
+        expect(value).to_have_value(args)
+        expect(value).not_to_be_editable()
+        self.assertEqual(p.evaluate('copies'), [])
+        self.assertTrue(value.evaluate('''e => e.scrollWidth <= e.clientWidth && e.scrollHeight <= e.clientHeight &&
+            e.getBoundingClientRect().left >= 0 && e.getBoundingClientRect().right <= innerWidth'''))
+        p.keyboard.press('Tab')
+        expect(value).to_be_focused()
+        p.keyboard.press('Tab')
+        copy = panel.get_by_role('button', name='조회 조건 복사')
+        expect(copy).to_be_focused()
+        copy.dispatch_event('click')
+        self.assertEqual(p.evaluate('copies'), [])
+        p.keyboard.press('Space')
+        expect(panel.get_by_role('status')).to_contain_text('복사했습니다')
+        expect(copy).to_be_focused(timeout=1000)
+        self.assertEqual(p.evaluate('copies'), [args])
+        self.assertEqual(requests, [])
+        p.set_viewport_size({'width': 1280, 'height': 800})
+        cell(p, 2).click()
+        expect(panel).to_have_count(0)
+        self.assertEqual(p.evaluate('copies'), [args])
+
+    def test_coverage_handoff_handles_denial_and_retires_stale_copy_controls(self):
+        from tests.portal_browser import address, cell
+
+        p = self.open_map([address('core', 112), dict(address('core', 4), covered=False)])
+        p.evaluate('''() => {
+            window.copies = [];
+            Object.defineProperty(navigator, 'clipboard', {value: {writeText(text) {
+                copies.push(text);
+                return new Promise((ok, fail) => { window.finishCopy = success => success ? ok() : fail(); });
+            }}});
+        }''')
+        panel = p.locator('#coverage-handoff')
+        status, copy, field = panel.locator('[role=status]'), panel.locator('button'), panel.locator('textarea')
+        panel.locator('summary').click()
+        copy.click()
+        expect(copy).to_be_disabled()
+        p.keyboard.press('Space')
+        self.assertEqual(p.evaluate('copies'), [f'--vrf core --ip 10.10.10.4 --as-of {NOW}'])
+        p.evaluate('finishCopy(false)')
+        expect(status).to_contain_text('직접 복사')
+        expect(field).to_be_focused()
+        self.assertTrue(field.evaluate('e => e.selectionStart === 0 && e.selectionEnd === e.value.length'))
+        for success in (True, False):
+            copy.click()
+            old = copy.element_handle()
+            cell(p, 112).click()
+            expect(panel.locator('summary')).to_be_visible()
+            panel.locator('summary').click()
+            expect(field).to_have_value(f'--vrf core --ip 10.10.10.112 --as-of {NOW}')
+            count = p.evaluate('copies.length')
+            copy.click()
+            with self.subTest(previous_succeeded=success):
+                self.assertEqual(p.evaluate('copies.length'), count)
+                expect(status).to_contain_text('다시 시도')
+            p.evaluate('ok => finishCopy(ok)', success)
+            old.evaluate('e => e.click()')
+            self.assertEqual(p.evaluate('copies.length'), count)
+            expect(status).not_to_contain_text('복사했습니다')
+            expect(status).not_to_contain_text('직접 복사')
+            expect(field).not_to_be_focused()
+            copy.click()
+            self.assertEqual(p.evaluate('copies.at(-1)'), field.input_value())
+            p.evaluate('finishCopy(true)')
+            expect(status).to_contain_text('복사했습니다')
+            cell(p, 4).click()
+            panel.locator('summary').click()
+        copy.click()
+        p.locator('#query').focus()
+        p.evaluate('finishCopy(false)')
+        expect(status).to_contain_text('직접 복사')
+        expect(p.locator('#query')).to_be_focused(timeout=1000)
+
+    def test_coverage_handoff_is_absent_for_invalid_basis_or_retired_read_access(self):
+        from tests.portal_browser import address
+
+        basis = '2026-12-17T15:00:00.1234567Z'
+        p = self.open_map([address('core', 112)], map_time=lambda: basis)
+        panel = p.locator('#coverage-handoff')
+        expect(p.locator('#ip')).to_have_text('10.10.10.112')
+        expect(panel).to_have_count(0)
+        basis = NOW
+        p.locator('#refresh').click()
+        panel.locator('summary').click()
+        p.evaluate("Object.defineProperty(navigator, 'clipboard', {value: undefined})")
+        panel.locator('button').click()
+        expect(panel.get_by_role('status')).to_contain_text('직접 복사')
+        p.route('**/api/v2/session', lambda r: r.fulfill(json={
+            'as_of': NOW, 'subject': 'operator', 'name': '담당자', 'revision': 9, 'actions': [], 'vrfs': [],
+            'write_enabled': False, 'groups': [], 'grants': []}))
+        p.locator('#refresh').click()
+        expect(p.locator('#message')).to_contain_text('조회 권한이 없습니다')
+        expect(panel).to_have_count(0)
 
     def test_coverage_navigation_counts_seen_and_cycles_only_returned_addresses(self):
         from tests.portal_browser import address, cell

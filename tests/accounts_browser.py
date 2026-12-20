@@ -41,6 +41,10 @@ def approval(browser, admin, base, errors):
         page.goto(base)
         first_login(page, name, temp)
         expect(page.locator('#review')).to_be_visible()
+    # The HTTP account demo has synthetic gaps, not an operator DB.
+    manager.locator('#map button[data-gap]').first.click()
+    expect(manager.locator('#evidence')).to_contain_text('수집 점검')
+    expect(manager.locator('#coverage-handoff')).to_have_count(0, timeout=1000)
     items = manager.request.get(base + '/api/v2/addresses', params={
         'vrf': 'core', 'cidr': '10.10.10.0/24', 'allocation': 'FREE', 'activity': 'QUIET'}).json()['items']
     free = iter(row['ip'] for row in items if not row['future_reserved'])
@@ -246,6 +250,7 @@ def exercise(base, password, *, screenshots=None, tls=False):
         expect(viewer.locator('#map button').nth(112)).to_be_disabled()
         expect(viewer.locator('#map [data-gap]')).to_have_count(0)
         expect(viewer.locator('#coverage-next')).to_have_count(0)
+        expect(viewer.locator('#coverage-handoff')).to_have_count(0)
         expect(viewer.locator('#show-pools')).to_be_hidden()
         expect(viewer.locator('#review')).to_be_hidden()
         expect(viewer.locator('#account-open')).to_be_visible()
