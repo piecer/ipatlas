@@ -491,6 +491,52 @@ function coverageFacts(row) {
   return [['수집 범위', code ? `불완전 · ${code}` : '불완전'], ['수집 점검', advice]];
 }
 
+// Clipboard writes cannot be cancelled. Do not race one from a previous selection.
+let copyingCoverage = false;
+function appendCoverageHandoff({vrf, ip, mapAt}) {
+  // Only the three single-token address-coverage arguments from the selected map row.
+  if (typeof vrf !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(vrf) || !validIP(ip) || !ip.startsWith('10.10.') ||
+      !utc(mapAt) || mapAt.slice(0, 10) < '0001-01-31') return;
+  const args = `--vrf ${vrf} --ip ${ip} --as-of ${mapAt}`;
+  const panel = node('details'), field = node('textarea', '', 'mono');
+  panel.id = 'coverage-handoff';
+  field.readOnly = true;
+  field.spellcheck = false;
+  field.autocomplete = 'off';
+  field.rows = 5;
+  field.setAttribute('aria-label', '운영자에게 전달할 조회 조건');
+  field.value = args;
+  const copy = node('button', '조회 조건 복사'), status = node('small');
+  copy.type = 'button';
+  status.setAttribute('role', 'status');
+  panel.ontoggle = () => { if (!panel.open) status.textContent = ''; };
+  copy.onclick = async event => {
+    if (!event.isTrusted || !panel.isConnected || !panel.open || copy.hasAttribute('aria-disabled')) return;
+    if (copyingCoverage) {
+      status.textContent = '앞선 복사가 끝나지 않아 복사하지 않았습니다. 잠시 후 다시 시도하세요.';
+      return;
+    }
+    copyingCoverage = true;
+    copy.setAttribute('aria-disabled', 'true');
+    status.textContent = '복사 중…';
+    try {
+      await navigator.clipboard.writeText(args);
+      if (panel.isConnected && panel.open) status.textContent = '조회 조건을 복사했습니다.';
+    } catch {
+      if (!panel.isConnected || !panel.open) return;
+      status.textContent = '위의 조회 조건을 직접 복사하세요.';
+      if (document.activeElement === copy) field.select();
+    } finally {
+      copyingCoverage = false;
+      copy.removeAttribute('aria-disabled');
+    }
+  };
+  panel.append(node('summary', '운영자에게 전달할 조회 조건'),
+    node('p', `지도 기준 · ${exactStamp(mapAt)}`),
+    node('small', 'VRF, IP, 기준 시각만 담습니다. 복사해도 자동으로 전송되지 않습니다.'), field, copy, status);
+  $('evidence').append(panel);
+}
+
 function evidence(row, hold = '', release = null) {
   const display = value => accountMode && utc(value) ? exactStamp(value) : stamp(value);
   const tags = node('div', '', 'tags');
@@ -573,6 +619,8 @@ function select(ip, focus = false, push = true) {
   const hold = permitted && assignmentHold(row);
   const release = permitted && releaseReview(row);
   $('evidence').replaceChildren(...(row ? evidence(row, hold, release) : []));
+  // The local HTTP account demo has no corresponding operator database.
+  if (row && incomplete(row) && location.protocol === 'https:') appendCoverageHandoff(row);
   $('to-detail').hidden = $('back').hidden = !row;
   $('to-detail').textContent = `${state.ip} · 상세 보기 ↓`;
   $('history').hidden = !row || !permits('history', row);

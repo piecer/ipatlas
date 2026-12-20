@@ -195,6 +195,7 @@ def check_map(page, fixture):
     expect(page.locator("#details")).to_contain_text("미할당 관측")
     cell(page, 112).click()
     expect(page.locator("#details")).to_contain_text("판정 불가")
+    expect(page.locator('#coverage-handoff')).to_have_count(0)
     if fixture:
         expect(page.locator("#details")).to_contain_text("SOURCE_DOWN")
         cell(page, 5).click()
