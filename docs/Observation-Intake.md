@@ -180,6 +180,20 @@ python -m ops.observations address-coverage --vrf west-hq --ip 10.10.32.9 --gaps
 - 종료 0은 모든 필수 범위의 수집 요건을 충족한 경우다. **주소가 미사용이거나 할당 가능하다는 뜻이 아니다.** 최근 관측과 원장 상태는 주소 탐색에서 별도로 확인한다. 종료 2와 JSON은 수집 요건 미충족이다. 필수 범위가 아예 없으면 `NO_SCOPE`와 빈 `scopes`를 반환한다.
 - 원장에 없는 주소(`UNKNOWN_ADDRESS`), 등록 감사 이력이 없는 필수 범위(`UNKNOWN_SCOPE`), 필수 범위 32개 초과(`TOO_MANY_SCOPES`)는 일부 결과를 보여 주지 않고 종료 1로 중단한다. 이 경우 원장·등록 이력을 대조한다. 조회 한도에 맞추려고 필수 조건을 해제하지 않는다.
 
+### 장애가 한 IP에만 있는지, 대역 전체에 걸쳤는지 확인하려면
+
+전용 DB 운영자가 **조회 승인을 받은 대역 하나**를 지정한다. `block-coverage`는 `10.10.0.0/16` 안의 정렬된 IPv4 CIDR(`/24`~`/32`)만 받는다. 포털에서 주소 하나를 전달받았다고 해서 주변 주소까지 조회하거나 결과를 공유할 권한이 생기는 것은 아니다. 이 명령은 웹 사용자의 권한·필터가 아니라 운영자의 DB 권한으로 실행한다.
+
+```sh
+python -m ops.observations block-coverage --vrf west-hq --cidr 10.10.32.0/24 --gaps
+```
+
+1. `address_count`는 현재 `address` 원장에 있는 IP 수다. `not_in_inventory_count`는 요청 대역에서 원장에 없는 수로, 정상이나 수집 불완전으로 세지 않는다. 원장이 비어 있으면 `EMPTY_BLOCK`으로 종료 1이다. 과거 시각을 지정해도 당시 관리 대상이나 할당 이력을 복원하지 않는다.
+2. `incomplete_count`는 수집 요건을 충족하지 못한 원장 IP 수다. 그중 필수 범위가 전혀 없는 주소가 `no_scope_count`다. 두 수를 더하지 않는다. `covered=true`와 종료 0은 **원장에 있는 주소**가 모두 요건을 충족한다는 뜻이다. 하나라도 미충족이면 종료 2와 JSON을 반환한다. 관측 여부나 할당 가능 여부는 판정하지 않는다.
+3. `ranges`는 IP 순으로, 필수 범위 목록(`scope_ids`)이 같은 인접 주소만 묶는다. `first_ip`와 `last_ip`는 모두 포함한다. 원장에 없는 IP를 건너뛰어 연결하지 않는다. `NO_SCOPE`는 필수 범위가 없고, `INCOMPLETE`는 필수 범위 중 하나 이상이 미충족이며, `COVERED`는 모두 충족한 경우다. 예를 들어 정상 `/24` 위에 `.9`만 필수 `/32` 장애가 있다면 `.9`만 `INCOMPLETE`다.
+4. `scopes`에서 해당 `scope_ids`를 찾아 원천과 사유를 확인한다. 한 범위가 여러 주소에 걸쳐도 한 번만 판정하며 `--gaps`를 붙이면 위와 같은 시간 구간을 범위별로 표시한다. 필수 범위의 원래 `cidr`은 요청 대역보다 넓을 수 있지만 `ranges`에는 요청 대역의 원장 주소만 나온다.
+5. 한 조회에서 원장 주소와 겹치는 서로 다른 필수 범위는 총 32개까지다. 초과하면 `TOO_MANY_SCOPES`, 등록 이력이 없거나 범위 식별자가 유효하지 않으면 `UNKNOWN_SCOPE`로 부분 결과 없이 종료 1이다. 필요하면 승인된 더 작은 대역으로 나누어 같은 `--as-of`를 사용하되, 명령마다 DB 스냅샷은 다르다. 중복 VRF·CIDR이나 잘못된 대상은 `INVALID_INPUT`으로 거부한다.
+
 ### 포털의 과거 시점과 대조하려면
 
 상태 이력에서 **이 시점으로 조회**를 누르고 과거 지도의 VRF·IP와 정확한 기준 시각을 사용한다. 이력 목록을 불러온 시각이나 초 단위 입력란의 값이 아니다.
@@ -193,7 +207,7 @@ python -m ops.observations address-coverage --vrf west-hq --ip 10.10.32.4 --as-o
 python -m ops.observations scope-status --scope branch-32 --gaps --as-of 2026-12-18T00:00:00.000001+09:00
 ```
 
-- `--as-of`는 두 조회 명령에만 한 번 지정한다. 날짜와 시각은 `T`로 연결하고 초와 시간대(`Z` 또는 `±HH:MM`)를 포함한다. 소수 초는 최대 6자리다. 형식 오류·중복 지정·DB 트랜잭션 시작 이후의 미래 시각·720시간을 빼면 UTC 1년 이전이 되는 값은 `INVALID_INPUT`으로 종료 1이며 현재 시각으로 대체하지 않는다. 옵션에 값이 없는 등 명령 구문 오류는 종료 2이며 JSON이 없다.
+- `--as-of`는 `scope-status`, `address-coverage`, `block-coverage`에서 한 번만 지정한다. 날짜와 시각은 `T`로 연결하고 초와 시간대(`Z` 또는 `±HH:MM`)를 포함한다. 소수 초는 최대 6자리다. 형식 오류·중복 지정·DB 트랜잭션 시작 이후의 미래 시각·720시간을 빼면 UTC 1년 이전이 되는 값은 `INVALID_INPUT`으로 종료 1이며 현재 시각으로 대체하지 않는다. 옵션에 값이 없는 등 명령 구문 오류는 종료 2이며 JSON이 없다.
 - 출력 형식과 판정별 종료 코드는 기본 조회와 같다. `as_of`와 `window_start`는 UTC다. `--gaps`는 선택 시각까지의 공백만 반환하지만 `fault`와 `last_complete_end`는 원본 보고 시각을 유지하므로 선택 시각보다 늦을 수 있다.
 - **현재 DB에서 확인할 수 있는 근거로 과거를 다시 계산한다.** 당시 DB의 복원이나 과거 승인 재현이 아니다. 현재 등록된 필수 범위를 적용하며 그 뒤 반입된 복구 보고도 반영한다. 명령마다 읽기 전용 스냅샷이 다르므로 중간에 반입이 있었다면 같은 시각으로 다시 대조한다. 원장 공백의 주소 상태나 관측 유무를 증명하지 않는다. 지금의 보류 여부는 `--as-of` 없이 다시 확인한다.
 
@@ -248,11 +262,11 @@ python -m ops.observations status
 
 **기존 운영 역할도 업그레이드 전에 확인한다.** 설치·등록·반입·발행 트랜잭션은 전용 프로필 행을 `FOR SHARE`로 다시 확인하고 커밋까지 잠근다. PostgreSQL 행 잠금을 위해 위 조회 권한 외에 `ipam.login_profile`의 `UPDATE (version)` 열 권한이 필요하다. 016에서 `version`은 1로 고정된다. `local_only` 변경 권한이나 테이블 전체 수정 권한은 주지 않는다.
 
-`status`, `batch-status`, `scope-status`, `address-coverage`, `inspect-source`, `inspect-events`, `inspect-coverage`는 행 잠금용 수정 권한이 필요 없다. 수집 상태 조회와 **등록 후** 두 파일 검사 역할에는 프로필 조회 외에 등록 이력(`observation_audit.operation`, `scope_id`)과 `observation_scope` 조회가 필요하다.
+`status`, `batch-status`, `scope-status`, `address-coverage`, `block-coverage`, `inspect-source`, `inspect-events`, `inspect-coverage`는 행 잠금용 수정 권한이 필요 없다. 수집 상태 조회와 **등록 후** 두 파일 검사 역할에는 프로필 조회 외에 등록 이력(`observation_audit.operation`, `scope_id`)과 `observation_scope` 조회가 필요하다.
 
 - `batch-status`는 프로필 외에 `observation_audit(id,at,actor,ticket,operation,scope_id,sha256,accepted,duplicates,quarantined)` 조회가 필요하다. 명령은 `actor=session_user`로 제한한다. 역할 전환(`SET ROLE`)은 로그인 역할을 바꾸지 않는다. 이 조건은 직접 SQL에 대한 접근 제어가 아니다. 감사 열 조회가 승인된 담당자만 사용하며 공용 로그인 계정을 사용하지 않는다.
 - **등록 전** `inspect-source`는 프로필 외에 `pool_leaf(vrf,cidr,state)`, `observation_scope(scope_id,vrf,network,mandatory)` 및 파일 종류에 따른 아래 대조용 조회 권한을 사용한다. 감사 테이블 설치 여부는 확인하지만 감사 행은 읽지 않는다.
-- `scope-status`는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality` 열 조회만 추가한다. `address-coverage`는 여기에 `address`의 `vrf`, `ip` 열 조회를 추가한다. 두 명령 모두 관측 이벤트·격리 내역·티켓을 읽지 않는다.
+- `scope-status`는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality` 열 조회만 추가한다. `address-coverage`와 `block-coverage`는 여기에 `address`의 `vrf`, `ip` 열 조회를 추가한다. 세 명령 모두 관측 이벤트·격리 내역·티켓을 읽지 않는다.
 - 이벤트 검사는 `address`와 `observation_event`, 구간 검사는 `coverage_interval`의 대조에 필요한 조회 권한만 추가한다. 직접 SQL을 실행할 수 있는 계정의 변경까지 차단하는 장치는 아니므로 DB 권한과 감사 기록 보존을 별도로 통제한다.
 
 ## 범위와 인수 기준
@@ -283,9 +297,15 @@ python -m ops.observations status
 
 ### B03 · 과거 시점 수집 판정 대조 계획
 
-1. `address-coverage`와 `scope-status`에만 `--as-of`를 허용한다. 기존 현재 시각 조회의 결과 형식·종료 코드와 읽기 전용 권한을 유지한다. 시각은 시간대를 포함하고 최대 마이크로초까지 보존한다.
+1. `address-coverage`, `scope-status`, `block-coverage`에만 `--as-of`를 허용한다. 기존 현재 시각 조회의 결과 형식·종료 코드와 읽기 전용 권한을 유지한다. 시각은 시간대를 포함하고 최대 마이크로초까지 보존한다.
 2. 같은 기준 시각으로 720시간 창과 `--gaps`를 계산한다. 격리 DB에서 주소의 여러 필수 범위, 장애와 지연 허용치 양 끝, 잘못된 시각·미래 거부를 `ipam.evidence_at`과 대조한다.
 3. HTTPS 포털의 이력에서 과거 지도로 이동한 시각을 그대로 사용한다. 복구 전후에 동일한 시각의 주소·범위 판정과 남은 장애 구간이 현재 원장에 반영된 근거와 일치하는지 확인한다.
+
+### B03 · 대역 수집 점검 인수 기준
+
+1. 대역 안의 원장 주소, 각 주소의 필수 범위와 복구 구간을 하나의 읽기 전용 스냅샷에서 확인한다. 256개 주소와 32개 범위에서도 주소별로 SQL을 반복하지 않는다.
+2. 희소 원장, 범위 중첩, 다른 VRF, 범위 미등록·한도 초과, 동시 반입, 최소 조회 권한을 격리 DB에서 확인한다. `NO_SCOPE`를 정상으로 처리하지 않는다.
+3. 대역 전체를 읽을 수 있는 격리 HTTPS 계정으로 지도 기준 시각을 고정하고, 필수 범위 등록 전부터 일부 복구·단일 주소 장애·완전 복구까지 주소별 수집 판정을 CLI와 대조한다.
 
 ### D03 · 주소 지도 수집 점검 인수 계획
 

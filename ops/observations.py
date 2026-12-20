@@ -23,7 +23,7 @@ MIGRATION = Path(__file__).resolve().parents[1] / 'db' / '017_observation_audit.
 LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}')
 SCHEDULER_LOCK = (0x4950414D, 17)  # PostgreSQL two-int advisory key: IPAM, audited rollups
 INSPECTIONS = ('inspect-events', 'inspect-coverage')
-COVERAGE_CHECKS = ('scope-status', 'address-coverage')
+COVERAGE_CHECKS = ('scope-status', 'address-coverage', 'block-coverage')
 READ_ONLY = ('status', 'batch-status', 'inspect-source', *COVERAGE_CHECKS, *INSPECTIONS)
 MAX_ADDRESS_SCOPES = 32
 MAX_BATCH_RECEIPTS = 10
@@ -248,6 +248,14 @@ def _coverage(db, scopes, *, vrf=None, gaps=False, as_of=None):
     return summary, details
 
 
+def _scope_ids(matches):
+    if len(matches) > MAX_ADDRESS_SCOPES:
+        raise Refused('TOO_MANY_SCOPES')
+    if any(not key or not LABEL.fullmatch(key) for key, in matches):
+        raise Refused('UNKNOWN_SCOPE')
+    return [key for key, in matches]
+
+
 def _address_coverage(db, vrf, ip, *, gaps=False, as_of=None):
     try:
         host = IPv4Address(ip)
@@ -260,12 +268,49 @@ def _address_coverage(db, vrf, ip, *, gaps=False, as_of=None):
     matches = db.execute('''SELECT CASE WHEN octet_length(scope_id)<=64 THEN scope_id END
         FROM ipam.observation_scope WHERE vrf=%s AND mandatory AND network::inet >>= %s
         LIMIT %s''', (vrf, host, MAX_ADDRESS_SCOPES + 1)).fetchall()
-    if len(matches) > MAX_ADDRESS_SCOPES:
-        raise Refused('TOO_MANY_SCOPES')
-    if any(not key or not LABEL.fullmatch(key) for key, in matches):
-        raise Refused('UNKNOWN_SCOPE')
-    summary, details = _coverage(db, [key for key, in matches], vrf=vrf, gaps=gaps, as_of=as_of)
+    summary, details = _coverage(db, _scope_ids(matches), vrf=vrf, gaps=gaps, as_of=as_of)
     return {'operation': 'address-coverage', 'ip': ip, **summary, 'scopes': details}
+
+
+def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None):
+    """Classify each required scope once, then group adjacent hosts with the same requirements."""
+    try:
+        net = IPv4Network(cidr)
+    except ValueError as exc:
+        raise Refused('INVALID_INPUT') from exc
+    if (not IDENTIFIER.fullmatch(vrf) or str(net) != cidr or net.prefixlen < 24
+            or not net.subnet_of(IPv4Network(INVENTORY))):
+        raise Refused('INVALID_INPUT')
+    hosts = [ip for ip, in db.execute('''SELECT ip FROM ipam.address
+        WHERE vrf=%s AND ip BETWEEN %s AND %s ORDER BY ip''', (vrf, net.network_address, net.broadcast_address))]
+    if not hosts:
+        raise Refused('EMPTY_BLOCK')
+    # A scope over an inventory hole must not count against the limit or affect the verdict.
+    matches = db.execute('''SELECT CASE WHEN octet_length(scope_id)<=64 AND octet_length(source)<=64
+                                        THEN scope_id END
+        FROM ipam.observation_scope WHERE vrf=%s AND mandatory AND network::inet && %s::inet
+          AND network::inet >>= ANY(%s::inet[]) LIMIT %s''', (vrf, net, hosts, MAX_ADDRESS_SCOPES + 1)).fetchall()
+    basis, details = _coverage(db, _scope_ids(matches), vrf=vrf, gaps=gaps, as_of=as_of)
+    networks = [(IPv4Network(s['cidr']), s) for s in details]
+    ranges = []
+    incomplete = no_scope = 0
+    previous = None
+    for ip in hosts:
+        required = [s for network, s in networks if ip in network]
+        keys = [s['scope_id'] for s in required]
+        covered = bool(required) and all(s['covered'] for s in required)
+        incomplete += not covered
+        no_scope += not required
+        if previous is not None and ip == previous + 1 and ranges[-1]['scope_ids'] == keys:
+            ranges[-1]['last_ip'] = str(ip)
+        else:
+            status = 'NO_SCOPE' if not required else 'COVERED' if covered else 'INCOMPLETE'
+            ranges.append({'first_ip': str(ip), 'last_ip': str(ip), 'status': status, 'scope_ids': keys})
+        previous = ip
+    return {'operation': 'block-coverage', 'vrf': vrf, 'cidr': cidr, 'as_of': basis['as_of'],
+            'window_start': basis['window_start'], 'covered': incomplete == 0, 'address_count': len(hosts),
+            'not_in_inventory_count': net.num_addresses - len(hosts), 'incomplete_count': incomplete,
+            'no_scope_count': no_scope, 'scopes': details, 'ranges': ranges}
 
 
 def _batch(path):
@@ -362,6 +407,8 @@ def _execute(db, args):
         gaps = getattr(args, 'gaps', False)
         if args.operation == 'address-coverage':
             return _address_coverage(db, args.vrf, args.ip, gaps=gaps, as_of=as_of)
+        if args.operation == 'block-coverage':
+            return _block_coverage(db, args.vrf, args.cidr, gaps=gaps, as_of=as_of)
         if not LABEL.fullmatch(args.scope):
             raise Refused('INVALID_INPUT')
         summary, (detail,) = _coverage(db, [args.scope], gaps=gaps, as_of=as_of)
@@ -450,7 +497,11 @@ def main():
                                   help='Check all mandatory scopes for one inventory IPv4 address')
     address.add_argument('--vrf', required=True)
     address.add_argument('--ip', required=True)
-    for command in (scope_status, address):
+    block = commands.add_parser('block-coverage', allow_abbrev=False,
+                                help='Group inventory addresses by mandatory coverage in a /24 to /32')
+    block.add_argument('--vrf', required=True, action='append')
+    block.add_argument('--cidr', required=True, action='append', help='One canonical IPv4 CIDR (/24 to /32)')
+    for command in (scope_status, address, block):
         command.add_argument('--gaps', action='store_true',
                              help='Show up to 32 remaining intervals per scope for its selected coverage issue')
         command.add_argument('--as-of', action='append', metavar='TIME',
@@ -490,6 +541,11 @@ def main():
     try:
         if os.getenv('IPAM_DISPOSABLE') == 'yes':
             raise Refused('PROFILE_REQUIRED')
+        if args.operation == 'block-coverage':
+            # Never silently switch or widen the requested block by accepting the last value.
+            if len(args.vrf) != 1 or len(args.cidr) != 1:
+                raise Refused('INVALID_INPUT')
+            args.vrf, args.cidr = args.vrf[0], args.cidr[0]
         if args.operation == 'schedule':
             _schedule(args)
             return 0

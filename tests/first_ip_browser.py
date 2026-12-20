@@ -3,6 +3,7 @@ import json
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta, timezone
+from ipaddress import IPv4Address
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -267,6 +268,23 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         marked = manager.locator('#map [data-gap]')
         expect(marked).to_have_count(expected)
         assert marked.evaluate_all('cells => cells.map(b => b.dataset.ip)') == [row['ip'] for row in gaps]
+        # This requester can read the whole /24. Compare every host at the response instant, including SEEN.
+        block = invoke('block-coverage', '--vrf', vrf, '--cidr', '10.10.32.0/24', '--gaps',
+                       '--as-of', data['as_of'], status=2 if expected else 0)
+        if (datetime.fromisoformat(block['as_of']) != datetime.fromisoformat(data['as_of']) or
+                block['address_count'] != len(items) or block['not_in_inventory_count'] != 0 or
+                block['incomplete_count'] != expected or
+                block['no_scope_count'] != sum(row['coverage_reason'] == 'NO_SCOPE' for row in gaps)):
+            raise AssertionError('Block coverage does not match the complete HTTPS map')
+        actual = []
+        for span in block['ranges']:
+            first, last = IPv4Address(span['first_ip']), IPv4Address(span['last_ip'])
+            if not 0 <= int(last) - int(first) < 256:
+                raise AssertionError('Invalid inventory span')
+            actual.extend((str(IPv4Address(ip)), span['status']) for ip in range(int(first), int(last) + 1))
+        if actual != [(row['ip'], 'COVERED' if row['covered'] else
+                       'NO_SCOPE' if row['coverage_reason'] == 'NO_SCOPE' else 'INCOMPLETE') for row in items]:
+            raise AssertionError('Block coverage differs from the HTTPS address-by-address verdicts')
         if expected:
             part = f' · 관측 {observed}개 포함' if observed else ''
             expect(jump).to_have_accessible_name(f'수집 불완전 {expected}개{part} · 다음 IP →')
@@ -394,6 +412,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             assert not receipt['quarantined'] and receipt['sha256'] == preview['sha256']
 
         invoke('install')
+        refresh_coverage(256, 0)
         sample = event(clock() - timedelta(hours=2), 'preregistration-sample')
         baseline = interval(clock(), scope)
         digests = {}
@@ -841,6 +860,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         expect(manager.locator('#request')).to_be_enabled()
         print('PASS HTTPS coverage handoff: current and historical UI arguments → CLI, removed after recovery')
         print('PASS HTTPS address-coverage --gaps: per-scope intervals and fixed-instant recovery')
+        print('PASS HTTPS block-coverage: every /24 address at no scope, partial replay, /32 fault and recovery')
         print('PASS address-coverage: /32 outage blocks one host despite healthy /24; replay restores HTTPS review')
 
         for host, future, delay, edit in [(neighbour, True, 10, None), ('10.10.32.10', False, 10, None),
