@@ -608,6 +608,14 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
 
         def check_block_handoff(gaps):
             report = invoke('block-coverage', *block_args, '--gaps', '--impact', status=2 if gaps else 0)
+            goal = invoke('block-coverage', *block_args, '--gaps', '--impact', '--repair-target', '256',
+                          status=2 if gaps else 0)
+            assert goal.pop('recovery_target') == {
+                'target': 256, 'status': 'REACHABLE' if gaps else 'ALREADY_MET',
+                'current_covered_count': 0 if gaps else 256, 'maximum_covered_count': 256,
+                'minimum_scope_count': 1 if gaps else 0, 'scope_ids': [scope] if gaps else [],
+                'projected_covered_count': 256}
+            assert goal == report
             if gaps:
                 planned = invoke('block-coverage', *block_args, '--gaps', '--impact', '--assume-recovered', scope, status=2)
                 assert planned.pop('recovery_preview')['remaining_incomplete_count'] == 0
@@ -970,8 +978,20 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         two_scopes = invoke(*block_lookup, '--repair-budget', '2', status=2)['recovery_plan']
         assert two_scopes == {'budget': 2, 'scope_ids': [scope, extra], 'newly_covered_count': 256,
                               'remaining_incomplete_count': 0}
+        goal = invoke(*block_lookup, '--repair-target', '256', '--assume-recovered', extra, '--repair-budget', '1',
+                      status=2)
+        assert goal.pop('recovery_target') == {
+            'target': 256, 'status': 'REACHABLE', 'current_covered_count': 0, 'maximum_covered_count': 256,
+            'minimum_scope_count': 2, 'scope_ids': [scope, extra], 'projected_covered_count': 256}
+        assert goal == suggested
+        target_255 = invoke(*block_lookup, '--repair-target', '255', status=2)['recovery_target']
+        assert target_255['minimum_scope_count'] == 1 and target_255['scope_ids'] == [scope]
         apply('coverage', interval(clock(), scope))
         partial_block = invoke(*block_lookup, status=2)
+        partial_target = invoke(*block_lookup, '--repair-target', '255', status=2)['recovery_target']
+        assert partial_target['current_covered_count'] == target_255['projected_covered_count'] == 255
+        assert partial_target['status'] == 'ALREADY_MET' and partial_target['minimum_scope_count'] == 0
+        assert invoke(*block_lookup, '--repair-target', '256', status=2)['recovery_target']['scope_ids'] == [extra]
         assert partial_block['incomplete_count'] == one_scope['remaining_incomplete_count']
         assert invoke(*block_lookup, '--repair-budget', '1', status=2)['recovery_plan'] == {
             'budget': 1, 'scope_ids': [extra], 'newly_covered_count': 1, 'remaining_incomplete_count': 0}
@@ -1006,6 +1026,9 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         refresh_coverage(0, 0)
         expect(manager.locator('#ip')).to_have_text(neighbour)
         expect(manager.locator('#request')).to_be_enabled()
+        full_target = invoke(*block_lookup, '--repair-target', '256')['recovery_target']
+        assert full_target['status'] == 'ALREADY_MET' and full_target['current_covered_count'] == 256
+        print('PASS HTTPS block-coverage --repair-target: full map requires two scopes → one → none at the same instant')
         print('PASS HTTPS coverage handoff: current and historical UI arguments → CLI, removed after recovery')
         print('PASS HTTPS address-coverage --gaps: per-scope intervals and fixed-instant recovery')
         print('PASS HTTPS block-coverage: every /24 address at no scope, partial replay, /32 fault and recovery')
