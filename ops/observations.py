@@ -15,6 +15,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from auth import IDENTIFIER, INVENTORY
+from observation import _time
 from ops import accounts
 from projections.worker import refresh
 
@@ -149,12 +150,30 @@ def _scope_gaps(db, row):
             'gaps_more': len(gaps) > MAX_GAPS}
 
 
-def _coverage(db, scopes, *, vrf=None, gaps=False):
-    """Evaluate all requested scopes at one DB time, using ipam.evidence_at's issue ordering."""
+def _coverage_time(db, values):
+    if values is None:
+        return None
+    try:
+        value, = values  # Never silently replace a repeated --as-of.
+        at = _time(value)
+    except ValueError as exc:
+        raise Refused('INVALID_INPUT') from exc
+    # Use the DB clock, and keep both UTC window endpoints representable by datetime.
+    valid, = db.execute('''SELECT %s::timestamptz BETWEEN
+        timestamptz '0001-01-01 00:00:00+00' + interval '720 hours' AND transaction_timestamp()''', (at,)).fetchone()
+    if not valid:
+        raise Refused('INVALID_INPUT')
+    return at
+
+
+def _coverage(db, scopes, *, vrf=None, gaps=False, as_of=None):
+    """Use current evidence at one effective instant, matching ipam.evidence_at."""
     db.execute("SET LOCAL TIME ZONE 'UTC'")
     query = '''
-        WITH basis AS (
-            SELECT statement_timestamp() AS at, statement_timestamp() - interval '720 hours' AS since
+        WITH instant AS (
+            SELECT coalesce(%s::timestamptz, statement_timestamp()) AS at
+        ), basis AS (
+            SELECT at, at - interval '720 hours' AS since FROM instant
         ), target AS (
             SELECT s.scope_id, s.source, s.vrf, s.network, s.evidence_type, s.freshness_seconds, b.at, b.since
             FROM ipam.observation_scope s JOIN ipam.observation_audit a USING (scope_id)
@@ -192,7 +211,7 @@ def _coverage(db, scopes, *, vrf=None, gaps=False):
         SELECT b.at, b.since, min(c.issue) OVER () AS reason, c.*
         FROM basis b LEFT JOIN checks c ON true ORDER BY c.scope_id COLLATE "C"'''
     with db.cursor(row_factory=dict_row) as cur:
-        rows = cur.execute(query, (scopes,)).fetchall()
+        rows = cur.execute(query, (as_of, scopes)).fetchall()
     first = rows[0]
     # The left join preserves the basis even when the address has no required scope.
     if scopes and [r['scope_id'] for r in rows] != sorted(scopes):
@@ -217,7 +236,7 @@ def _coverage(db, scopes, *, vrf=None, gaps=False):
     return summary, details
 
 
-def _address_coverage(db, vrf, ip):
+def _address_coverage(db, vrf, ip, *, as_of=None):
     try:
         host = IPv4Address(ip)
     except ValueError as exc:
@@ -233,7 +252,7 @@ def _address_coverage(db, vrf, ip):
         raise Refused('TOO_MANY_SCOPES')
     if any(not key or not LABEL.fullmatch(key) for key, in matches):
         raise Refused('UNKNOWN_SCOPE')
-    summary, details = _coverage(db, [key for key, in matches], vrf=vrf)
+    summary, details = _coverage(db, [key for key, in matches], vrf=vrf, as_of=as_of)
     return {'operation': 'address-coverage', 'ip': ip, **summary, 'scopes': details}
 
 
@@ -326,13 +345,14 @@ def _execute(db, args):
         return _status(db)
     if args.operation == 'batch-status':
         return _batch_status(db, args)
-    if args.operation == 'scope-status':
+    if args.operation in COVERAGE_CHECKS:
+        as_of = _coverage_time(db, getattr(args, 'as_of', None))
+        if args.operation == 'address-coverage':
+            return _address_coverage(db, args.vrf, args.ip, as_of=as_of)
         if not LABEL.fullmatch(args.scope):
             raise Refused('INVALID_INPUT')
-        summary, (detail,) = _coverage(db, [args.scope], gaps=getattr(args, 'gaps', False))
+        summary, (detail,) = _coverage(db, [args.scope], gaps=getattr(args, 'gaps', False), as_of=as_of)
         return {'operation': args.operation, **summary, **detail}
-    if args.operation == 'address-coverage':
-        return _address_coverage(db, args.vrf, args.ip)
     if args.operation == 'inspect-source':
         return _inspect_source(db, args)
     if args.operation in INSPECTIONS:
@@ -414,11 +434,14 @@ def main():
                                        help='Check 30-day coverage for one registered scope (exit 2 if incomplete)')
     scope_status.add_argument('--scope', required=True)
     scope_status.add_argument('--gaps', action='store_true',
-                              help='Show up to 32 remaining intervals for the current coverage issue')
+                              help='Show up to 32 remaining intervals for the selected coverage issue')
     address = commands.add_parser('address-coverage', allow_abbrev=False,
                                   help='Check all mandatory scopes for one inventory IPv4 address')
     address.add_argument('--vrf', required=True)
     address.add_argument('--ip', required=True)
+    for command in (scope_status, address):
+        command.add_argument('--as-of', action='append', metavar='TIME',
+                             help='Evaluate current evidence at one past instant (ISO timestamp with seconds and Z or offset)')
     register = commands.add_parser('register', allow_abbrev=False, help='Register a fixed mandatory scope')
     sample = commands.add_parser('inspect-source', allow_abbrev=False,
                                  help='Check one JSONL sample before registering a mandatory scope (read only)')
