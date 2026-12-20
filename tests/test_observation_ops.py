@@ -4,7 +4,7 @@ import os
 import subprocess
 import sys
 import unittest
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from secrets import token_urlsafe
@@ -189,6 +189,89 @@ class Intake(unittest.TestCase):
             apply('wide')
             self.assertEqual([item['covered'] for item in check(None)], [True, True])
 
+    def test_coverage_as_of_uses_exact_effective_time_for_nested_scopes_and_gaps(self):
+        import psycopg
+
+        vrf, ip = 'lookback', '10.10.32.4'
+        wide, host = 'lookback-wide', 'lookback-host'
+        address = ('address-coverage', '--vrf', vrf, '--ip', ip)
+        scope = ('scope-status', '--scope', host, '--gaps')
+        tick = timedelta(microseconds=1)
+        with psycopg.connect(autocommit=True) as db:
+            key = self.coverage_target(db, vrf)
+            (now,), = db.execute('SELECT clock_timestamp()').fetchall()
+            at = now.astimezone(UTC).replace(microsecond=123456) - timedelta(days=2)
+            portal = at.isoformat().replace('+00:00', 'Z')
+            empty = invoke(*address, '--as-of', portal, status=2)
+            self.assertEqual((empty['as_of'], empty['coverage_reason'], empty['scopes']),
+                             (at.isoformat(), 'NO_SCOPE', []))
+            invoke(*registration(wide, vrf=vrf))
+            invoke(*registration(host, vrf=vrf, cidr=ip + '/32'))
+
+            def report(name, start, end, done, quality='COMPLETE'):
+                db.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                    VALUES (%s,%s,%s,%s,%s,%s)''',
+                           (name, start, end, done, quality, 'OK' if quality == 'COMPLETE' else 'PRIVATE_NOTE'))
+
+            def check(instant, reason):
+                kst = instant.astimezone(timezone(timedelta(hours=9))).isoformat()
+                status = 2 if reason else 0
+                both = invoke(*address, '--as-of', kst, status=status)
+                one = invoke(*scope, '--as-of', instant.isoformat().replace('+00:00', 'Z'), status=status)
+                expected = db.execute('SELECT covered,coverage_reason FROM ipam.evidence_at(%s,%s)',
+                                      (key, instant)).fetchone()
+                self.assertEqual(expected, (reason is None, reason))
+                self.assertEqual([s['scope_id'] for s in both['scopes']], [host, wide])
+                self.assertTrue(both['scopes'][1]['covered'])
+                for result in (both, one):
+                    self.assertEqual(result['as_of'], instant.isoformat())
+                    self.assertEqual(result['window_start'], (instant - timedelta(hours=720)).isoformat())
+                    self.assertEqual((result['covered'], result['coverage_reason']), expected)
+                    self.assertNotIn('PRIVATE_NOTE', json.dumps(result))
+                self.assertEqual(both['scopes'][0], {k: one[k] for k in both['scopes'][0]})
+                return one['gaps']
+
+            start = at - timedelta(days=31)
+            report(wide, start, now, now)
+            report(host, start, at, at)
+            limit = at + timedelta(seconds=300)
+            self.assertEqual(check(limit, None), [])
+            self.assertEqual(check(limit + tick, 'STALE'), [{'start_at': at.isoformat(),
+                'end_at': (limit + tick).isoformat(), 'start_inclusive': False, 'end_inclusive': True}])
+            # A later report corrects effective time, even though it was received after the chosen instant.
+            report(host, at, at + timedelta(hours=1), now - timedelta(hours=1), 'OUTAGE')
+            self.assertEqual(check(at - tick, None), [])
+            self.assertEqual(check(at, 'OUTAGE'), [{'start_at': at.isoformat(), 'end_at': at.isoformat(),
+                                                   'start_inclusive': True, 'end_inclusive': True}])
+            report(host, at, now, now)
+            self.assertEqual(check(at, None), [])
+            edge = at - timedelta(hours=720)
+            report(host, edge, edge, now, 'INVALID')
+            self.assertEqual(check(at, 'INVALID'), [{'start_at': edge.isoformat(), 'end_at': edge.isoformat(),
+                                                     'start_inclusive': True, 'end_inclusive': True}])
+            self.assertEqual(check(at + tick, None), [])
+            self.assertEqual(db.execute('SELECT operation FROM ipam.observation_audit WHERE scope_id=ANY(%s)',
+                                        ([host, wide],)).fetchall(), [('register',), ('register',)])
+
+    def test_coverage_as_of_rejects_invalid_or_future_instants_without_defaulting_to_now(self):
+        import psycopg
+
+        vrf = 'invalid-at'
+        with psycopg.connect(autocommit=True) as db:
+            self.coverage_target(db, vrf)
+            (future,), = db.execute("SELECT clock_timestamp() + interval '1 day'").fetchall()
+        invoke(*registration(vrf, vrf=vrf))
+        for command in [('scope-status', '--scope', vrf, '--gaps'),
+                        ('address-coverage', '--vrf', vrf, '--ip', '10.10.32.4')]:
+            for text in ['', '2026-01-02T00:00:00', '2026-01-02T00:00Z', '2026-02-30T00:00:00Z',
+                         '2026-01-02T00:00:00.1234567Z', '0001-01-01T00:00:00Z', future.isoformat()]:
+                with self.subTest(command=command[0], text=text):
+                    self.assertEqual(invoke(*command, '--as-of', text, status=1), 'INVALID_INPUT')
+            self.assertEqual(invoke(*command, '--as-of', future.isoformat(), '--as-of', '2026-01-02T00:00:00Z',
+                                    status=1), 'INVALID_INPUT')
+        earliest = invoke('scope-status', '--scope', vrf, '--as-of', '0001-01-31T00:00:00Z', status=2)
+        self.assertEqual(earliest['window_start'], '0001-01-01T00:00:00+00:00')
+
     def test_address_coverage_keeps_scope_selection_and_intervals_in_one_snapshot(self):
         from argparse import Namespace
         from unittest.mock import patch
@@ -345,6 +428,15 @@ class Intake(unittest.TestCase):
                 self.assertEqual(db.execute('SHOW transaction_read_only').fetchone(), ('on',))
                 self.assertEqual(db.execute('SHOW transaction_isolation').fetchone(), ('repeatable read',))
                 self.assertEqual([s['scope_id'] for s in report['scopes']], ['reader-32'])
+            for request in (args, Namespace(operation='scope-status', scope=scope, gaps=True)):
+                with db.transaction():
+                    db.execute('SET LOCAL ROLE scope_reader')
+                    db.execute("SET LOCAL TIME ZONE 'America/New_York'")
+                    request.as_of = ['2025-11-02T01:30:00.000001-04:00']
+                    report = observations._execute(db, request)
+                    self.assertEqual(report['as_of'], '2025-11-02T05:30:00.000001+00:00')
+                    self.assertEqual(db.execute('SHOW transaction_read_only').fetchone(), ('on',))
+                    self.assertEqual(db.execute('SHOW transaction_isolation').fetchone(), ('repeatable read',))
 
     def test_scope_status_matches_evidence_across_gaps_faults_and_partial_replays(self):
         import psycopg
@@ -511,6 +603,12 @@ class Intake(unittest.TestCase):
                                         (scope,)).fetchall(), [('register',)])
 
     def test_scope_gaps_keep_the_original_snapshot_when_recovery_commits_during_lookup(self):
+        self.check_recovery_snapshot('gap-snapshot', historical=False)
+
+    def test_coverage_as_of_keeps_one_snapshot_during_repair(self):
+        self.check_recovery_snapshot('historical-snapshot', historical=True)
+
+    def check_recovery_snapshot(self, scope, *, historical):
         from argparse import Namespace
         from unittest.mock import patch
 
@@ -518,10 +616,12 @@ class Intake(unittest.TestCase):
 
         from ops import observations
 
-        scope = 'gap-snapshot'
         invoke(*registration(scope))
         args = Namespace(operation='scope-status', scope=scope, gaps=True)
         with psycopg.connect(autocommit=True) as reader, psycopg.connect(autocommit=True) as writer:
+            if historical:
+                (now,), = writer.execute('SELECT clock_timestamp()').fetchall()
+                args.as_of = [(now.astimezone(UTC) - timedelta(hours=1)).isoformat()]
             explain = observations._scope_gaps
 
             def recover(db, row):
@@ -536,6 +636,9 @@ class Intake(unittest.TestCase):
                                                'start_inclusive': True, 'end_inclusive': True}])
             with reader.transaction():
                 after = observations._execute(reader, args)
+            if historical:
+                self.assertEqual(before['as_of'], args.as_of[0])
+                self.assertEqual(after['as_of'], before['as_of'])
             self.assertTrue(after['covered'])
             self.assertEqual(after['gaps'], [])
 

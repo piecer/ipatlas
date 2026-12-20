@@ -515,6 +515,24 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         page = replay.value.json()
         assert replay.value.ok and page['as_of'] == visit['from'] and page['items'] == [visit['item']]
         expect(manager.locator('#as-of')).to_have_text('과거 조회 · ' + kst + ' 기준')
+
+        def compare_coverage(entry, gaps):
+            # Use the exact instant returned by the HTTPS replay, not the whole-second form.
+            basis = page['as_of']
+            status = 2 if gaps else 0
+            address_report = invoke('address-coverage', '--vrf', vrf, '--ip', seen, '--as-of', basis, status=status)
+            detail = invoke('scope-status', '--scope', scope, '--gaps', '--as-of', basis, status=status)
+            assert entry['from'] == basis
+            assert address_report['as_of'] == detail['as_of'] == datetime.fromisoformat(basis).isoformat()
+            assert address_report['scopes'][0]['scope_id'] == scope
+            for result in (address_report, detail):
+                assert result['covered'] == entry['item']['covered']
+                assert result['coverage_reason'] == entry['item']['coverage_reason']
+            assert detail['gaps'] == gaps and not detail['gaps_more']
+
+        assert cutoff < start < datetime.fromisoformat(fault['end_at'])
+        compare_coverage(visit, [{'start_at': cutoff.isoformat(), 'end_at': start.astimezone(UTC).isoformat(),
+                                  'start_inclusive': False, 'end_inclusive': True}])
         expect(manager.locator('#evidence')).to_contain_text('OUTAGE')
         expect(manager.locator('#request')).to_be_hidden()
         with manager.expect_response('**/addresses?*review=true'):
@@ -617,7 +635,8 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             manager.locator('#' + field).fill(value)
         after = check_history(manager, db, vrf, seen, late_at, covered=True)
         assert (after[0]['from'], after[-1]['to']) == (window['from'], window['to'])
-        assert next(e for e in after if e['item'] is not None)['from'] == visit['from']
+        compare_coverage(next(e for e in after if e['item'] is not None), [])
+        print('PASS HTTPS coverage --as-of: same history instant, clipped outage → corrected coverage')
         print('PASS HTTPS history: /32 grant, denied neighbors, exact outage replay and corrected ledger edges')
         select(ip)
         expect(manager.locator('#timeline')).to_be_empty()
