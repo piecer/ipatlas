@@ -315,8 +315,45 @@ def _block_impact(groups: Counter[tuple[str, ...]]):
             'shared_groups': [{'scope_ids': list(keys), 'address_count': groups[keys]} for keys in shared]}
 
 
-def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False):
+def _recovery_preview(report, plan):
+    """Project the existing snapshot; a range clears only at its last missing requirement."""
+    failed = {s['scope_id'] for s in report['scopes'] if not s['covered']}
+    order = {key: i for i, key in enumerate(plan)}
+    if not failed.issuperset(order):
+        raise Refused('NOT_A_BLOCKER')
+    gains = Counter()
+    cleared = {key: [] for key in plan}
+    residual: Counter[tuple[str, ...]] = Counter()
+    for span in report['ranges']:
+        if span['status'] != 'INCOMPLETE':  # Neither COVERED nor NO_SCOPE can benefit.
+            continue
+        first, last = span['first_ip'], span['last_ip']
+        count = int(IPv4Address(last)) - int(IPv4Address(first)) + 1
+        blockers = [key for key in span['scope_ids'] if key in failed]
+        missing = tuple(key for key in blockers if key not in order)
+        if missing:
+            residual[missing] += count
+        else:
+            key = max(blockers, key=order.__getitem__)
+            gains[key] += count
+            cleared[key].append({'first_ip': first, 'last_ip': last})
+    remaining = report['incomplete_count']
+    steps = []
+    for key in plan:
+        remaining -= gains[key]
+        steps.append({'scope_id': key, 'newly_covered_count': gains[key], 'newly_covered_ranges': cleared[key],
+                      'remaining_incomplete_count': remaining})
+    return {'steps': steps, 'newly_covered_count': sum(gains.values()), 'remaining_incomplete_count': remaining,
+            'remaining_impact': _block_impact(residual)}
+
+
+def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assume_recovered=None):
     """Classify each required scope once, then group adjacent hosts with the same requirements."""
+    if assume_recovered is not None and (
+            not 1 <= len(assume_recovered) <= MAX_ADDRESS_SCOPES
+            or any(not LABEL.fullmatch(key) for key in assume_recovered)
+            or len(set(assume_recovered)) != len(assume_recovered)):
+        raise Refused('INVALID_INPUT')
     try:
         net = IPv4Network(cidr)
     except ValueError as exc:
@@ -359,6 +396,8 @@ def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False):
               'no_scope_count': no_scope, 'scopes': details, 'ranges': ranges}
     if impact:
         report['impact'] = _block_impact(blockers)
+    if assume_recovered is not None:
+        report['recovery_preview'] = _recovery_preview(report, assume_recovered)
     return report
 
 
@@ -458,7 +497,8 @@ def _execute(db, args):
             return _address_coverage(db, args.vrf, args.ip, gaps=gaps, as_of=as_of)
         if args.operation == 'block-coverage':
             return _block_coverage(db, args.vrf, args.cidr, gaps=gaps, as_of=as_of,
-                                   impact=getattr(args, 'impact', False))
+                                   impact=getattr(args, 'impact', False),
+                                   assume_recovered=getattr(args, 'assume_recovered', None))
         if not LABEL.fullmatch(args.scope):
             raise Refused('INVALID_INPUT')
         summary, (detail,) = _coverage(db, [args.scope], gaps=gaps, as_of=as_of, faults=getattr(args, 'faults', False))
@@ -555,6 +595,8 @@ def main():
     block.add_argument('--cidr', required=True, action='append', help='One canonical IPv4 CIDR (/24 to /32)')
     block.add_argument('--impact', action='store_true',
                        help='Rank scopes by the IPs that would regain coverage with that scope alone; show shared blockers')
+    block.add_argument('--assume-recovered', action='append', metavar='SCOPE',
+                       help='Preview full recovery in order (up to 32 distinct incomplete scopes). No writes or verdict changes')
     for command in (scope_status, address, block):
         command.add_argument('--gaps', action='store_true',
                              help='Show up to 32 remaining intervals per selected issue or listed fault')
