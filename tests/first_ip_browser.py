@@ -899,7 +899,43 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
                                             {**host, 'gaps': remaining, 'gaps_more': False}]}:
             raise AssertionError('Expected a clipped gap only on the required /32')
         denied(point(neighbour), 'COVERAGE_GAP')
+        # A more recent delay overlaps part of the outage on the same /32.
+        outage_end = datetime.fromisoformat(host['fault']['end_at'])
+        middle = {'start_at': (outage_end - timedelta(hours=3)).isoformat(),
+                  'end_at': (outage_end - timedelta(hours=2)).isoformat()}
+        delay_at = clock().astimezone(UTC)
+        apply('coverage', {**interval(delay_at, extra, 'DELAYED'), **middle}, target=extra, host=neighbour)
+        basis = refresh_coverage(1, 0)
+        expect(manager.locator('#ip')).to_have_text(neighbour)
+        expect(manager.locator('#evidence')).to_contain_text('DELAYED')
+        expect(manager.locator('#request')).to_be_disabled()
+        lookup = ('scope-status', '--scope', extra, '--as-of', basis, '--faults', '--gaps')
+        window_start = (datetime.fromisoformat(basis) - timedelta(hours=720)).isoformat()
+        outage = {**host['fault'], 'quality': 'OUTAGE', 'gaps_more': False,
+                  'gaps': [dict(remaining[0], start_at=window_start)]}
+        delay = {**middle, 'completed_at': delay_at.isoformat(), 'quality': 'DELAYED', 'gaps_more': False,
+                 'gaps': [dict(middle, start_inclusive=True, end_inclusive=True)]}
+        both = invoke(*lookup, status=2)
+        if (both['faults'] != [delay, outage] or both['faults_more'] or both['gaps'] != delay['gaps'] or
+                both['coverage_reason'] != point(neighbour)['coverage_reason'] or both['coverage_reason'] != 'DELAYED'):
+            raise AssertionError('Expected both faults with the newer delay selected')
+        apply('coverage', {**interval(clock(), extra), **middle}, target=extra, host=neighbour)
+        outstanding = invoke(*lookup, status=2)
+        left = dict(outage['gaps'][0], end_at=middle['start_at'], end_inclusive=False)
+        right = dict(outage['gaps'][0], start_at=middle['end_at'], start_inclusive=False)
+        if (outstanding['faults'] != [dict(outage, gaps=[left, right])] or outstanding['faults_more'] or
+                outstanding['coverage_reason'] != 'OUTAGE' or outstanding['as_of'] != both['as_of']):
+            raise AssertionError('Only the middle of the original outage was repaired')
+        refresh_coverage(1, 0)
+        expect(manager.locator('#ip')).to_have_text(neighbour)
+        expect(manager.locator('#evidence')).to_contain_text('OUTAGE')
+        expect(manager.locator('#request')).to_be_disabled()
+        denied(point(neighbour), 'COVERAGE_GAP')
         apply('coverage', interval(clock(), extra), target=extra, host=neighbour)
+        cleared = invoke(*lookup)
+        if (cleared['as_of'] != both['as_of'] or not cleared['covered'] or cleared['faults'] != [] or
+                cleared['faults_more'] or cleared['fault'] is not None or cleared['gaps'] != []):
+            raise AssertionError('Full recovery must clear both faults at the same instant')
         recovered = invoke('address-coverage', *live_args, '--gaps')
         if (recovered['as_of'] != exact['as_of'] or not recovered['covered'] or
                 [(s['scope_id'], s['gaps'], s['gaps_more']) for s in recovered['scopes']] !=
@@ -912,6 +948,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         print('PASS HTTPS coverage handoff: current and historical UI arguments → CLI, removed after recovery')
         print('PASS HTTPS address-coverage --gaps: per-scope intervals and fixed-instant recovery')
         print('PASS HTTPS block-coverage: every /24 address at no scope, partial replay, /32 fault and recovery')
+        print('PASS HTTPS scope coverage --faults: delay over outage → two remaining gaps → full recovery')
         print('PASS address-coverage: /32 outage blocks one host despite healthy /24; replay restores HTTPS review')
 
         for host, future, delay, edit in [(neighbour, True, 10, None), ('10.10.32.10', False, 10, None),
