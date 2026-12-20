@@ -28,6 +28,7 @@ READ_ONLY = ('status', 'batch-status', 'inspect-source', *COVERAGE_CHECKS, *INSP
 MAX_ADDRESS_SCOPES = 32
 MAX_BATCH_RECEIPTS = 10
 MAX_GAPS = 32
+MAX_FAULTS = 32
 
 
 class Refused(Exception):
@@ -133,16 +134,16 @@ def _gap_window(row):
 
 
 def _scope_gaps(db, rows):
-    """Explain all blockers in one statement, with a separate limit per scope."""
-    windows = [_gap_window(row) for row in rows if row['issue'] is not None]
+    """Batch by row: two faults can have the same scope and clipped window but different repair cutoffs."""
+    windows = [(i, *_gap_window(row)) for i, row in enumerate(rows) if row['issue'] is not None]
     if not windows:
         return {}
     columns = [list(column) for column in zip(*windows, strict=True)]
     # Multirange subtraction retains open boundaries, including sub-tick holes.
     found = db.execute('''
-        SELECT w.scope_id, ARRAY(SELECT gap FROM unnest(missing.spans) AS gaps(gap) ORDER BY gap LIMIT %s)
-        FROM unnest(%s::text[], %s::timestamptz[], %s::timestamptz[], %s::timestamptz[])
-             AS w(scope_id, lo, hi, fault_at)
+        SELECT w.idx, ARRAY(SELECT gap FROM unnest(missing.spans) AS gaps(gap) ORDER BY gap LIMIT %s)
+        FROM unnest(%s::int[], %s::text[], %s::timestamptz[], %s::timestamptz[], %s::timestamptz[])
+             AS w(idx, scope_id, lo, hi, fault_at)
         CROSS JOIN LATERAL (
             SELECT tstzmultirange(tstzrange(w.lo, w.hi, '[]')) -
                    coalesce(range_agg(tstzrange(start_at, end_at, '[]')), '{}'::tstzmultirange) AS spans
@@ -150,10 +151,17 @@ def _scope_gaps(db, rows):
             WHERE c.scope_id=w.scope_id AND quality='COMPLETE' AND start_at<=w.hi AND end_at>=w.lo
               AND (w.fault_at IS NULL OR completed_at>w.fault_at)
         ) missing''', (MAX_GAPS + 1, *columns)).fetchall()
-    by_scope = dict(found)
-    if any(not by_scope.get(scope) for scope, *_ in windows):
+    by_row = dict(found)
+    if any(not by_row.get(i) for i, *_ in windows):
         raise Refused('GAP_CHECK_FAILED')
-    return by_scope
+    return by_row
+
+
+def _gap_fields(intervals):
+    return {'gaps': [{'start_at': gap.lower.isoformat(), 'end_at': gap.upper.isoformat(),
+                      'start_inclusive': gap.lower_inc, 'end_inclusive': gap.upper_inc}
+                     for gap in intervals[:MAX_GAPS]],
+            'gaps_more': len(intervals) > MAX_GAPS}
 
 
 def _coverage_time(db, values):
@@ -172,8 +180,14 @@ def _coverage_time(db, values):
     return at
 
 
-def _coverage(db, scopes, *, vrf=None, gaps=False, as_of=None):
+def _fault_times(row):
+    return {key: row[key].isoformat() for key in ('start_at', 'end_at', 'completed_at')}
+
+
+def _coverage(db, scopes, *, vrf=None, gaps=False, as_of=None, faults=False):
     """Use current evidence at one effective instant, matching ipam.evidence_at."""
+    if faults and len(scopes) != 1:
+        raise Refused('INVALID_INPUT')
     db.execute("SET LOCAL TIME ZONE 'UTC'")
     query = '''
         WITH instant AS (
@@ -200,7 +214,7 @@ def _coverage(db, scopes, *, vrf=None, gaps=False, as_of=None):
             WHERE c.scope_id=s.scope_id AND c.quality='COMPLETE' AND c.start_at<=s.at AND c.end_at>=s.since
         ) good
         LEFT JOIN LATERAL (
-            SELECT bad.quality, bad.start_at, bad.end_at, bad.completed_at
+            SELECT DISTINCT bad.quality, bad.start_at, bad.end_at, bad.completed_at
             FROM ipam.coverage_interval bad
             WHERE bad.scope_id=s.scope_id AND bad.quality<>'COMPLETE'
               AND bad.start_at<=s.at AND bad.end_at>=s.since
@@ -211,40 +225,49 @@ def _coverage(db, scopes, *, vrf=None, gaps=False, as_of=None):
                   WHERE r.scope_id=bad.scope_id AND r.quality='COMPLETE' AND r.completed_at>bad.completed_at
                     AND r.start_at<=bad.end_at AND r.end_at>=bad.start_at
               ), false)
-            ORDER BY bad.completed_at DESC, bad.quality, bad.start_at, bad.end_at LIMIT 1
+            ORDER BY bad.completed_at DESC, bad.quality, bad.start_at, bad.end_at LIMIT %s
         ) fault ON true
         )
         SELECT b.at, b.since, min(c.issue) OVER () AS reason, c.*
-        FROM basis b LEFT JOIN checks c ON true ORDER BY c.scope_id COLLATE "C"'''
+        FROM basis b LEFT JOIN checks c ON true
+        ORDER BY c.scope_id COLLATE "C", c.completed_at DESC, c.issue, c.start_at, c.end_at'''
     with db.cursor(row_factory=dict_row) as cur:
-        rows = cur.execute(query, (as_of, scopes)).fetchall()
+        rows = cur.execute(query, (as_of, scopes, MAX_FAULTS + 1 if faults else 1)).fetchall()
     first = rows[0]
+    primary = rows[:1] if faults else rows
     # The left join preserves the basis even when the address has no required scope.
-    if scopes and [r['scope_id'] for r in rows] != sorted(scopes):
+    if scopes and [r['scope_id'] for r in primary] != sorted(scopes):
         # Never silently drop a legacy scope with no registration receipt.
         raise Refused('UNKNOWN_SCOPE')
+    # The minimum across scopes must never replace the most recent fault within one scope.
     reason = first['reason'] if scopes else 'NO_SCOPE'
+    if faults:
+        reason = first['issue']
     summary = {'vrf': vrf or first['vrf'], 'as_of': first['at'].isoformat(), 'window_start': first['since'].isoformat(),
                'covered': reason is None, 'coverage_reason': reason}
-    missing = _scope_gaps(db, rows) if gaps else {}
+    visible = rows[:MAX_FAULTS] if faults else rows
+    missing = _scope_gaps(db, visible) if gaps else {}
+    if faults:
+        summary['faults'] = []
+        summary['faults_more'] = len(rows) > MAX_FAULTS
+        for i, row in enumerate(visible):
+            if row['completed_at'] is not None:
+                item = {'quality': row['issue'], **_fault_times(row)}
+                if gaps:
+                    item.update(_gap_fields(missing[i]))
+                summary['faults'].append(item)
     details = []
-    for row in rows:
+    for i, row in enumerate(primary):
         if row['scope_id'] is None:
             continue
         through = row['through_at']
-        fault = None if row['completed_at'] is None else {
-            key: row[key].isoformat() for key in ('start_at', 'end_at', 'completed_at')}
+        fault = None if row['completed_at'] is None else _fault_times(row)
         details.append({'scope_id': row['scope_id'], 'source': row['source'], 'cidr': str(row['network']),
                         'evidence_type': row['evidence_type'], 'freshness_seconds': row['freshness_seconds'],
                         'last_complete_end': through.isoformat() if through else None,
                         'covered': row['issue'] is None, 'coverage_reason': row['issue'], 'fault': fault})
         if gaps:
-            intervals = missing.get(row['scope_id'], [])
-            details[-1]['gaps'] = [
-                {'start_at': gap.lower.isoformat(), 'end_at': gap.upper.isoformat(),
-                 'start_inclusive': gap.lower_inc, 'end_inclusive': gap.upper_inc}
-                for gap in intervals[:MAX_GAPS]]
-            details[-1]['gaps_more'] = len(intervals) > MAX_GAPS
+            details[-1].update(_gap_fields(missing.get(i, [])))
     return summary, details
 
 
@@ -411,7 +434,7 @@ def _execute(db, args):
             return _block_coverage(db, args.vrf, args.cidr, gaps=gaps, as_of=as_of)
         if not LABEL.fullmatch(args.scope):
             raise Refused('INVALID_INPUT')
-        summary, (detail,) = _coverage(db, [args.scope], gaps=gaps, as_of=as_of)
+        summary, (detail,) = _coverage(db, [args.scope], gaps=gaps, as_of=as_of, faults=getattr(args, 'faults', False))
         return {'operation': args.operation, **summary, **detail}
     if args.operation == 'inspect-source':
         return _inspect_source(db, args)
@@ -492,7 +515,9 @@ def main():
     batch.add_argument('--sha256', required=True, help='SHA-256 from the reviewed import file')
     scope_status = commands.add_parser('scope-status', allow_abbrev=False,
                                        help='Check 30-day coverage for one registered scope (exit 2 if incomplete)')
-    scope_status.add_argument('--scope', required=True)
+    scope_status.add_argument('--scope', required=True, action='append', help='One registered mandatory scope ID')
+    scope_status.add_argument('--faults', action='store_true',
+                              help='List up to 32 distinct unresolved faults for this scope, newest completion first')
     address = commands.add_parser('address-coverage', allow_abbrev=False,
                                   help='Check all mandatory scopes for one inventory IPv4 address')
     address.add_argument('--vrf', required=True)
@@ -503,7 +528,7 @@ def main():
     block.add_argument('--cidr', required=True, action='append', help='One canonical IPv4 CIDR (/24 to /32)')
     for command in (scope_status, address, block):
         command.add_argument('--gaps', action='store_true',
-                             help='Show up to 32 remaining intervals per scope for its selected coverage issue')
+                             help='Show up to 32 remaining intervals per selected issue or listed fault')
         command.add_argument('--as-of', action='append', metavar='TIME',
                              help='Evaluate current evidence at one past instant (ISO timestamp with seconds and Z or offset)')
     register = commands.add_parser('register', allow_abbrev=False, help='Register a fixed mandatory scope')
@@ -541,6 +566,10 @@ def main():
     try:
         if os.getenv('IPAM_DISPOSABLE') == 'yes':
             raise Refused('PROFILE_REQUIRED')
+        if args.operation == 'scope-status':
+            if len(args.scope) != 1:
+                raise Refused('INVALID_INPUT')
+            args.scope = args.scope[0]
         if args.operation == 'block-coverage':
             # Never silently switch or widen the requested block by accepting the last value.
             if len(args.vrf) != 1 or len(args.cidr) != 1:

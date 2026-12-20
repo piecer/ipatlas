@@ -56,6 +56,7 @@ class Profile(unittest.TestCase):
             self.assertEqual('INSTALL_REQUIRED', invoke(*sample, status=1))
             self.assertEqual('INSTALL_REQUIRED', invoke('scope-status', '--scope', 'test', status=1))
             self.assertEqual('INSTALL_REQUIRED', invoke('scope-status', '--scope', 'test', '--gaps', status=1))
+            self.assertEqual('INSTALL_REQUIRED', invoke('scope-status', '--scope', 'test', '--faults', status=1))
             address = ('address-coverage', '--vrf', 'core', '--ip', '10.10.32.4')
             self.assertEqual('INSTALL_REQUIRED', invoke(*address, status=1))
             self.assertEqual('INSTALL_REQUIRED', invoke(*address, '--gaps', status=1))
@@ -88,6 +89,7 @@ class Profile(unittest.TestCase):
             self.assertEqual('PROFILE_REQUIRED', invoke(*batch, status=1, env=clean))
             self.assertEqual('PROFILE_REQUIRED', invoke('scope-status', '--scope', 'test', status=1, env=clean))
             self.assertEqual('PROFILE_REQUIRED', invoke('scope-status', '--scope', 'test', '--gaps', status=1, env=clean))
+            self.assertEqual('PROFILE_REQUIRED', invoke('scope-status', '--scope', 'test', '--faults', status=1, env=clean))
             self.assertEqual('PROFILE_REQUIRED', invoke(*address, status=1, env=clean))
             self.assertEqual('PROFILE_REQUIRED', invoke(*address, '--gaps', status=1, env=clean))
             self.assertEqual('PROFILE_REQUIRED', invoke(*block, status=1, env=clean))
@@ -711,6 +713,7 @@ class Intake(unittest.TestCase):
                                 ('x' * 65, 'INVALID_INPUT'), ('a\n', 'INVALID_INPUT')]:
                 self.assertEqual(invoke('scope-status', '--scope', name, status=1), error)
                 self.assertEqual(invoke('scope-status', '--scope', name, '--gaps', status=1), error)
+                self.assertEqual(invoke('scope-status', '--scope', name, '--faults', '--gaps', status=1), error)
             self.assertEqual(invoke('scope-status', '--scope', scope, status=1,
                                     env={**os.environ, 'IPAM_DISPOSABLE': 'yes'}), 'PROFILE_REQUIRED')
             db.execute('CREATE ROLE scope_reader')
@@ -730,6 +733,19 @@ class Intake(unittest.TestCase):
                 self.assertEqual(report['coverage_reason'], 'COVERAGE_GAP')
                 self.assertTrue(report['as_of'].endswith('+00:00'))
                 self.assertEqual(report['gaps'][0]['end_at'], report['as_of'])
+            # No access to private reasons, the address ledger, observation events or write privileges.
+            db.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                SELECT %s, now(), now(), now(), q, 'PRIVATE_NOTE' FROM (VALUES ('OUTAGE'), ('INVALID')) f(q)''', (scope,))
+            with db.transaction():
+                db.execute('SET LOCAL ROLE scope_reader')
+                db.execute("SET LOCAL TIME ZONE 'America/New_York'")
+                args = Namespace(operation='scope-status', scope=scope, faults=True, gaps=True)
+                report = observations._execute(db, args)
+                self.assertEqual(db.execute('SHOW transaction_read_only').fetchone(), ('on',))
+                self.assertEqual(db.execute('SHOW transaction_isolation').fetchone(), ('repeatable read',))
+                self.assertEqual([f['quality'] for f in report['faults']], ['INVALID', 'OUTAGE'])
+                self.assertNotIn('PRIVATE_NOTE', json.dumps(report))
+                self.assertTrue(all(f['gaps'] == report['gaps'] for f in report['faults']))
             self.coverage_target(db, 'reader')
             invoke(*registration('reader-32', vrf='reader'))
             args = Namespace(operation='address-coverage', vrf='reader', ip='10.10.32.4')
@@ -901,6 +917,169 @@ class Intake(unittest.TestCase):
                  'start_inclusive': False, 'end_inclusive': False}])
             add(split - tick, split, later)
             self.assertEqual(check(None)['gaps'], [])
+
+    def test_scope_faults_preserve_the_selected_issue_and_distinguish_each_repair_window(self):
+        import psycopg
+
+        scope, peer = 'multi-fault', 'other-feed'
+        at = datetime(2025, 11, 2, 5, 30, 0, 123456, tzinfo=UTC)
+        since, tick = at - timedelta(hours=720), timedelta(microseconds=1)
+        command = ('scope-status', '--scope', scope, '--as-of', at.astimezone(timezone(timedelta(hours=9))).isoformat())
+        with psycopg.connect(autocommit=True) as db:
+            address = self.coverage_target(db, scope)
+            invoke(*registration(scope, vrf=scope))
+            invoke(*registration(peer))
+
+            def add(lo, hi, done, quality, *, target=scope, note='HIDDEN_REASON'):
+                db.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                    VALUES (%s,%s,%s,%s,%s,%s)''', (target, lo, hi, done, quality, 'OK' if quality == 'COMPLETE' else note))
+                return {'start_at': lo.isoformat(), 'end_at': hi.isoformat(), 'completed_at': done.isoformat()}
+
+            def check(reason, expected):
+                status = 2 if reason else 0
+                plain = invoke(*command, status=status)
+                self.assertNotIn('faults', plain)
+                self.assertNotIn('faults_more', plain)
+                verdict = db.execute('SELECT covered,coverage_reason FROM ipam.evidence_at(%s,%s)', (address, at)).fetchone()
+                self.assertEqual(verdict, (reason is None, reason))
+                self.assertEqual((plain['covered'], plain['coverage_reason']), verdict)
+                report = invoke(*command, '--faults', status=status)
+                self.assertEqual(report, {**plain, 'faults': expected, 'faults_more': False})
+                self.assertNotIn('HIDDEN', json.dumps(report))
+                self.assertNotIn(peer, json.dumps(report))
+
+            check('COVERAGE_GAP', [])
+            add(since, at, at, 'COMPLETE')
+            check(None, [])
+            add(since - tick, since - tick, at + 9 * tick, 'INVALID')
+            add(at + tick, at + tick, at + 9 * tick, 'SAMPLED')
+            add(since, at, at + 9 * tick, 'INVALID', target=peer)
+            old = add(since - tick, at, at, 'DELAYED')
+            add(since - tick, at, at, 'DELAYED', note='HIDDEN_DUPLICATE')
+            newer = add(since, at + tick, at + 2 * tick, 'OUTAGE')
+            add(at, at, at + tick, 'INVALID')  # Repaired by a strictly later report.
+            add(at, at, at + 2 * tick, 'COMPLETE')  # Same completion cannot repair OUTAGE.
+            add(since, at, at + 9 * tick, 'COMPLETE', target=peer)
+            expected = [dict(newer, quality='OUTAGE'), dict(old, quality='DELAYED')]
+            check('OUTAGE', expected)
+            self.assertEqual(invoke(*command, status=2)['fault'], newer)
+            add(since, at - tick, at + 3 * tick, 'COMPLETE')
+            check('OUTAGE', expected)
+            gaps = invoke(*command, '--gaps', status=2)
+            self.assertNotIn('faults', gaps)
+            self.assertNotIn('faults_more', gaps)
+            self.assertEqual(gaps['gaps'], [{'start_at': (at - tick).isoformat(), 'end_at': at.isoformat(),
+                                             'start_inclusive': False, 'end_inclusive': True}])
+            # The two windows clip to identical bounds, but only the older one has its last tick repaired.
+            expanded = invoke(*command, '--gaps', '--faults', status=2)
+            self.assertEqual(expanded, {**gaps, 'faults_more': False, 'faults': [
+                {**expected[0], 'gaps': gaps['gaps'], 'gaps_more': False},
+                {**expected[1], 'gaps': [dict(gaps['gaps'][0], end_inclusive=False)], 'gaps_more': False}]})
+            add(at - tick, at, at + 4 * tick, 'COMPLETE')
+            check(None, [])
+            self.assertEqual(invoke(*command, '--faults', '--gaps'),
+                             {**invoke(*command, '--gaps'), 'faults': [], 'faults_more': False})
+
+    def test_scope_faults_bound_reports_and_gaps_independently_in_one_batch(self):
+        from argparse import Namespace
+
+        import psycopg
+
+        from ops import observations
+
+        class CountingCursor(psycopg.Cursor):
+            def execute(self, query, *args, **kwargs):
+                calls.append(query)
+                return super().execute(query, *args, **kwargs)
+
+        calls = []
+        scope = 'bounded-faults'
+        invoke(*registration(scope))
+        at = datetime(2025, 6, 1, 12, 0, 0, 123456, tzinfo=UTC)
+        args = Namespace(operation='scope-status', scope=scope, faults=True, as_of=[at.isoformat()])
+        with psycopg.connect(autocommit=True) as db, psycopg.connect(autocommit=True, cursor_factory=CountingCursor) as reader:
+            db.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                SELECT %s, t, t, %s::timestamptz + interval '1 second', 'COMPLETE', 'OK'
+                FROM generate_series(%s::timestamptz - interval '32 hours',%s::timestamptz,interval '1 hour') p(t)''',
+                       (scope, at, at, at))
+            for count in (32, 33):
+                db.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                    SELECT %s,%s::timestamptz - n * interval '1 hour',%s,%s,'OUTAGE','HIDDEN'
+                    FROM generate_series(1,%s) AS numbers(n) ON CONFLICT DO NOTHING''', (scope, at, at, at, count))
+                calls.clear()
+                with reader.transaction():
+                    args.gaps = False
+                    plain = observations._execute(reader, args)
+                baseline = len(calls)
+                calls.clear()
+                with reader.transaction():
+                    args.gaps = True
+                    report = observations._execute(reader, args)
+                self.assertEqual(len(calls), baseline + 1)
+                self.assertIs(report['faults_more'], count > 32)
+                self.assertEqual(len(report['faults']), 32)
+                self.assertEqual(report['gaps'], report['faults'][0]['gaps'])
+                self.assertEqual(report['gaps_more'], report['faults'][0]['gaps_more'])
+                self.assertNotIn('HIDDEN', json.dumps(report))
+                for i, fault in enumerate(report['faults']):
+                    hours = count - i
+                    self.assertEqual(fault['start_at'], (at - timedelta(hours=hours)).isoformat())
+                    self.assertEqual(len(fault['gaps']), min(32, hours))
+                    self.assertIs(fault['gaps_more'], hours > 32)
+                    for j, gap in enumerate(fault['gaps']):
+                        start = at - timedelta(hours=hours - j)
+                        self.assertEqual(gap, {'start_at': start.isoformat(), 'end_at': (start + timedelta(hours=1)).isoformat(),
+                                               'start_inclusive': hours == 33 and j == 0, 'end_inclusive': False})
+                    self.assertEqual({k: v for k, v in fault.items() if k not in ('gaps', 'gaps_more')}, plain['faults'][i])
+
+    def test_scope_faults_use_one_read_snapshot_when_both_edges_are_repaired(self):
+        from argparse import Namespace
+        from unittest.mock import patch
+
+        import psycopg
+
+        from ops import observations
+
+        scope = 'edges-snapshot'
+        invoke(*registration(scope))
+        at = datetime(2025, 1, 31, tzinfo=UTC)
+        since = at - timedelta(hours=720)
+        args = Namespace(operation='scope-status', scope=scope, faults=True, gaps=True, as_of=[at.isoformat()])
+        with psycopg.connect(autocommit=True) as reader, psycopg.connect(autocommit=True) as writer:
+            writer.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                SELECT %s, t, t, %s, 'SAMPLED','HIDDEN' FROM unnest(%s::timestamptz[]) p(t)''', (scope, at, [since, at]))
+            explain = observations._scope_gaps
+
+            def recover(db, rows):
+                writer.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                    VALUES (%s,%s,%s,now(),'COMPLETE','OK')''', (scope, since, at))
+                return explain(db, rows)
+
+            with reader.transaction(), patch.object(observations, '_scope_gaps', recover):
+                before = observations._execute(reader, args)
+            self.assertEqual([f['gaps'] for f in before['faults']], [
+                [{'start_at': t.isoformat(), 'end_at': t.isoformat(), 'start_inclusive': True, 'end_inclusive': True}]
+                for t in (since, at)])
+            with reader.transaction():
+                after = observations._execute(reader, args)
+            self.assertEqual(before['as_of'], after['as_of'])
+            self.assertEqual((after['covered'], after['faults'], after['gaps']), (True, [], []))
+            self.assertEqual(writer.execute('SELECT operation FROM ipam.observation_audit WHERE scope_id=%s',
+                                            (scope,)).fetchall(), [('register',)])
+
+    def test_scope_faults_only_accept_a_single_registered_scope(self):
+        scope = 'fault-scope'
+        invoke(*registration(scope))
+        for command in [('address-coverage', '--vrf', 'west-hq', '--ip', '10.10.32.4'),
+                        ('block-coverage', '--vrf', 'west-hq', '--cidr', '10.10.32.0/24'), ('status',)]:
+            proc = subprocess.run([sys.executable, '-B', '-m', 'ops.observations', *command, '--faults'],
+                                  env=operator_env(), capture_output=True, text=True, timeout=30, check=False)
+            self.assertEqual((proc.returncode, proc.stdout), (2, ''))
+            self.assertIn('unrecognized arguments: --faults', proc.stderr)
+        invoke(*registration('another-fault-scope'))
+        for flags in [(), ('--gaps',), ('--faults',), ('--faults', '--gaps')]:
+            self.assertEqual(invoke('scope-status', *flags, '--scope', 'another-fault-scope', '--scope', scope,
+                                    status=1), 'INVALID_INPUT')
 
     def test_scope_gaps_are_ordered_and_report_if_truncated(self):
         import psycopg
