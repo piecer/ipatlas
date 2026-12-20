@@ -12,6 +12,7 @@ from pathlib import Path
 from time import monotonic, sleep
 
 import psycopg
+from psycopg import sql
 from psycopg.rows import dict_row
 
 from auth import IDENTIFIER, INVENTORY
@@ -189,7 +190,9 @@ def _coverage(db, scopes, *, vrf=None, gaps=False, as_of=None, faults=False):
     if faults and len(scopes) != 1:
         raise Refused('INVALID_INPUT')
     db.execute("SET LOCAL TIME ZONE 'UTC'")
-    query = '''
+    # Equal projected faults cannot change the first result. Only the list needs
+    # deduplication before LIMIT; otherwise PostgreSQL can keep just the best row.
+    query = sql.SQL('''
         WITH instant AS (
             SELECT coalesce(%s::timestamptz, statement_timestamp()) AS at
         ), basis AS (
@@ -214,7 +217,7 @@ def _coverage(db, scopes, *, vrf=None, gaps=False, as_of=None, faults=False):
             WHERE c.scope_id=s.scope_id AND c.quality='COMPLETE' AND c.start_at<=s.at AND c.end_at>=s.since
         ) good
         LEFT JOIN LATERAL (
-            SELECT DISTINCT bad.quality, bad.start_at, bad.end_at, bad.completed_at
+            SELECT {mode} bad.quality, bad.start_at, bad.end_at, bad.completed_at
             FROM ipam.coverage_interval bad
             WHERE bad.scope_id=s.scope_id AND bad.quality<>'COMPLETE'
               AND bad.start_at<=s.at AND bad.end_at>=s.since
@@ -231,6 +234,7 @@ def _coverage(db, scopes, *, vrf=None, gaps=False, as_of=None, faults=False):
         SELECT b.at, b.since, min(c.issue) OVER () AS reason, c.*
         FROM basis b LEFT JOIN checks c ON true
         ORDER BY c.scope_id COLLATE "C", c.completed_at DESC, c.issue, c.start_at, c.end_at'''
+    ).format(mode=sql.SQL('DISTINCT') if faults else sql.SQL('ALL'))
     with db.cursor(row_factory=dict_row) as cur:
         rows = cur.execute(query, (as_of, scopes, MAX_FAULTS + 1 if faults else 1)).fetchall()
     first = rows[0]

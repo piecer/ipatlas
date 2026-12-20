@@ -980,6 +980,50 @@ class Intake(unittest.TestCase):
             self.assertEqual(invoke(*command, '--faults', '--gaps'),
                              {**invoke(*command, '--gaps'), 'faults': [], 'faults_more': False})
 
+    def test_primary_fault_selection_does_not_spill_large_tied_histories(self):
+        import psycopg
+        from psycopg import sql
+
+        from ops import observations
+
+        # Capture the actual classification query and its binds, not a hand-written approximation.
+        statements = []
+
+        class Capture(psycopg.Cursor):
+            def execute(self, query, params=None, **kwargs):
+                result = super().execute(query, params, **kwargs)
+                if self.description and {'scope_id', 'issue', 'completed_at'} <= {col.name for col in self.description}:
+                    statements.append((sql.SQL(query) if isinstance(query, str) else query, params))
+                return result
+
+        scope = 'tied-history'
+        invoke(*registration(scope))
+        at = datetime(2025, 10, 30, 9, tzinfo=UTC)
+        start = at - timedelta(days=1)
+        with psycopg.connect(cursor_factory=Capture) as db, db.transaction(force_rollback=True):
+            db.execute("SET LOCAL work_mem='64kB'")
+            db.execute('SET LOCAL jit=off')
+            # Reverse the last tie-breaker. The first 32 reports each have two private reasons.
+            db.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                SELECT %s,%s,%s::timestamptz + n * interval '1 second',%s,'OUTAGE',note
+                FROM generate_series(4096,1,-1) numbers(n) CROSS JOIN (VALUES ('FIRST'),('SECOND')) reasons(note)
+                WHERE n<=32 OR note='FIRST' ''', (scope, start, start, at))
+            db.execute('ANALYZE ipam.coverage_interval')
+            primary, (detail,) = observations._coverage(db, [scope], gaps=True, as_of=at)
+            (query, params), = statements
+            explain = sql.SQL('EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) ') + query
+            (document,), = db.execute(explain, params, prepare=False).fetchall()
+            plan = document[0]['Plan']
+            self.assertEqual(plan['Actual Rows'], 1)
+            self.assertEqual((plan['Temp Read Blocks'], plan['Temp Written Blocks']), (0, 0))
+            self.assertEqual(detail['fault']['end_at'], (start + timedelta(seconds=1)).isoformat())
+            self.assertEqual(primary['coverage_reason'], 'OUTAGE')
+            expanded, (again,) = observations._coverage(db, [scope], gaps=True, as_of=at, faults=True)
+            self.assertEqual(again, detail)
+            self.assertTrue(expanded['faults_more'])
+            self.assertEqual([f['end_at'] for f in expanded['faults']],
+                             [(start + timedelta(seconds=n)).isoformat() for n in range(1, 33)])
+
     def test_scope_faults_bound_reports_and_gaps_independently_in_one_batch(self):
         from argparse import Namespace
 
