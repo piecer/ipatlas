@@ -65,6 +65,7 @@ class Profile(unittest.TestCase):
             self.assertEqual('INSTALL_REQUIRED', invoke(*block, status=1))
             self.assertEqual('INSTALL_REQUIRED', invoke(*block, '--assume-recovered', 'test', status=1))
             self.assertEqual('INSTALL_REQUIRED', invoke(*block, '--repair-budget', '2', status=1))
+            self.assertEqual('INSTALL_REQUIRED', invoke(*block, '--repair-target', '256', status=1))
             self.assertEqual('PROFILE_REQUIRED', invoke('install', status=1,
                              env={**os.environ, 'IPAM_DISPOSABLE': 'yes'}))
             self.assertEqual((None,), db.execute("SELECT to_regclass('ipam.observation_audit')").fetchone())
@@ -98,6 +99,7 @@ class Profile(unittest.TestCase):
             self.assertEqual('PROFILE_REQUIRED', invoke(*block, status=1, env=clean))
             self.assertEqual('PROFILE_REQUIRED', invoke(*block, '--assume-recovered', 'test', status=1, env=clean))
             self.assertEqual('PROFILE_REQUIRED', invoke(*block, '--repair-budget', '2', status=1, env=clean))
+            self.assertEqual('PROFILE_REQUIRED', invoke(*block, '--repair-target', '256', status=1, env=clean))
 
 
 def scope_options(scope, *, vrf='west-hq', cidr='10.10.32.0/24', freshness='300'):
@@ -129,7 +131,7 @@ class RepairBudget(unittest.TestCase):
         from ipaddress import IPv4Address, IPv4Network
         from itertools import combinations
 
-        from ops.observations import _recovery_plan
+        from ops.observations import _recovery_choices, _recovery_plan, _recovery_target
 
         # A broad shared root, duplicate CIDRs, nested siblings and a separate /31.
         policies = [('z', '0/29'), ('b', '0/30'), ('a', '0/30'), ('c', '1/32'),
@@ -139,14 +141,26 @@ class RepairBudget(unittest.TestCase):
         for hosts in [(0, 1, 2, 3, 4, 5, 6, 7, 8, 9), (0, 1, 3, 6, 8), (1, 4, 6, 8), (4, 5, 8, 9), (6, 7, 8, 9)]:
             needs = [{s['scope_id'] for net, s in networks if IPv4Address(f'10.10.32.{n}') in net} for n in hosts]
             groups = Counter(tuple(sorted(keys)) for keys in needs)
+            # Score every subset against individual hosts without using the CIDR tree.
+            scores = [(size, -sum(need.issubset(choice) for need in needs), choice)
+                      for size in range(len(ids) + 1) for choice in combinations(ids, size)]
+            choices = _recovery_choices(groups, networks, len(ids))
+            for target in range(1, len(hosts) + 1):
+                with self.subTest(hosts=hosts, target=target):
+                    cost, negative_gain, keys = min(row for row in scores if -row[1] >= target)
+                    self.assertEqual(_recovery_target(choices, target, 0), {
+                        'target': target, 'status': 'REACHABLE', 'current_covered_count': 0,
+                        'maximum_covered_count': len(hosts), 'minimum_scope_count': cost,
+                        'scope_ids': list(keys), 'projected_covered_count': -negative_gain})
             for budget in range(1, len(ids) + 1):
                 with self.subTest(hosts=hosts, budget=budget):
-                    # Score every subset against individual hosts without using the CIDR tree.
-                    negative_gain, _, keys = min((-sum(need.issubset(choice) for need in needs), size, choice)
-                                                 for size in range(budget + 1) for choice in combinations(ids, size))
-                    self.assertEqual(_recovery_plan(groups, networks, budget, len(hosts)), {
+                    negative_gain, _, keys = min((neg, n, keys) for n, neg, keys in scores if n <= budget)
+                    expected = {
                         'budget': budget, 'scope_ids': list(keys), 'newly_covered_count': -negative_gain,
-                        'remaining_incomplete_count': len(hosts) + negative_gain})
+                        'remaining_incomplete_count': len(hosts) + negative_gain}
+                    self.assertEqual(_recovery_plan(choices, budget, len(hosts)), expected)
+                    limited = _recovery_choices(groups, networks, budget)
+                    self.assertEqual(_recovery_plan(limited, budget, len(hosts)), expected)
 
 
 @unittest.skipUnless(DOCKER, 'requires private PostgreSQL')
@@ -243,6 +257,18 @@ class Intake(unittest.TestCase):
                 'budget': 2, 'scope_ids': ['block-host', 'block-small'], 'newly_covered_count': 2,
                 'remaining_incomplete_count': 2})  # .128 and .255 have no required scope.
             self.assertEqual(suggested, result)
+            # Five IPs already qualify. Scope repair cannot cover the two without a policy.
+            for target, status, keys, projected in [(5, 'ALREADY_MET', [], 5),
+                                                    (6, 'REACHABLE', ['block-small'], 6),
+                                                    (7, 'REACHABLE', ['block-host', 'block-small'], 7),
+                                                    (8, 'UNREACHABLE', [], None)]:
+                with self.subTest(target=target):
+                    goal = invoke(*command, *instant, '--gaps', '--repair-target', str(target), status=2)
+                    self.assertEqual(goal.pop('recovery_target'), {
+                        'target': target, 'status': status, 'current_covered_count': 5, 'maximum_covered_count': 7,
+                        'minimum_scope_count': None if projected is None else len(keys),
+                        'scope_ids': keys, 'projected_covered_count': projected})
+                    self.assertEqual(goal, result)
             for detail in result['scopes']:
                 detail.pop('gaps')
                 detail.pop('gaps_more')
@@ -256,6 +282,12 @@ class Intake(unittest.TestCase):
             self.assertEqual(healthy.pop('recovery_plan'), {
                 'budget': 1, 'scope_ids': [], 'newly_covered_count': 0, 'remaining_incomplete_count': 0})
             self.assertEqual(healthy, narrow)
+            # A sparse /30 has three inventory IPs. The real verdict remains healthy (exit 0).
+            goal = invoke('block-coverage', '--vrf', vrf, '--cidr', '10.10.32.0/30', *instant, '--repair-target', '4')
+            self.assertEqual(goal.pop('recovery_target'), {
+                'target': 4, 'status': 'UNREACHABLE', 'current_covered_count': 3, 'maximum_covered_count': 3,
+                'minimum_scope_count': None, 'scope_ids': [], 'projected_covered_count': None})
+            self.assertEqual(goal, narrow)
 
     def test_block_impact_predicts_real_repairs_without_counting_shared_hosts_twice(self):
         import psycopg
@@ -365,6 +397,7 @@ class Intake(unittest.TestCase):
             baseline = invoke(*command, status=2)
             self.assertEqual([s['sole_count'] for s in baseline['impact']['by_scope']], [2, 2, 0, 0])
             self.assertEqual((baseline['no_scope_count'], baseline['not_in_inventory_count']), (2, 2))
+            self.assertEqual((baseline['address_count'], baseline['incomplete_count']), (14, 14))
             for budget, keys, gain in [(1, ['solo-a'], 2), (2, ['pair-a', 'pair-z'], 8),
                                        (3, ['pair-a', 'pair-z', 'solo-a'], 10),
                                        (32, ['pair-a', 'pair-z', 'solo-a', 'solo-z'], 12)]:
@@ -374,12 +407,19 @@ class Intake(unittest.TestCase):
                     self.assertEqual(report, baseline)
                     self.assertEqual(plan, {'budget': budget, 'scope_ids': keys, 'newly_covered_count': gain,
                                             'remaining_incomplete_count': 14 - gain})
+                    # Aim just below the best gain, even when the comparison budget is too small.
+                    goal = invoke(*command, '--repair-budget', '1', '--repair-target', str(gain - 1), status=2)
+                    self.assertEqual(goal.pop('recovery_plan')['scope_ids'], ['solo-a'])
+                    target = goal.pop('recovery_target')
+                    self.assertEqual(goal, baseline)
+                    self.assertEqual((target['minimum_scope_count'], target['scope_ids']), (len(keys), keys))
                     db.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
                         SELECT k,%s,%s,now(),'COMPLETE','OK' FROM unnest(%s::text[]) k''',
                                (at - timedelta(hours=720), at, plan['scope_ids']))
                     (covered,), = db.execute('''SELECT count(*) FROM ipam.address a
                         CROSS JOIN LATERAL ipam.evidence_at(a.id,%s) e WHERE a.vrf=%s AND e.covered''', (at, vrf)).fetchall()
                     self.assertEqual(covered, plan['newly_covered_count'])
+                    self.assertEqual(covered, target['projected_covered_count'])
 
     def test_block_repair_budget_requires_one_bounded_decimal_count(self):
         import psycopg
@@ -394,6 +434,21 @@ class Intake(unittest.TestCase):
         self.assertEqual(invoke(*command, '1', '--repair-budget', '2', status=1), 'INVALID_INPUT')
         self.assertEqual(invoke(*command, '1', status=2)['recovery_plan'], {
             'budget': 1, 'scope_ids': [], 'newly_covered_count': 0, 'remaining_incomplete_count': 1})
+
+    def test_block_repair_target_requires_one_canonical_total(self):
+        import psycopg
+
+        vrf = 'target-limit'
+        with psycopg.connect(autocommit=True) as db:
+            self.coverage_target(db, vrf)
+        command = ('block-coverage', '--vrf', vrf, '--cidr', '10.10.32.4/32', '--repair-target')
+        for value in ('0', '257', '-1', '01', '+1', '１', '1 ', '1_0', '1.5', ''):
+            with self.subTest(value=value):
+                self.assertEqual(invoke(*command, value, status=1), 'INVALID_INPUT')
+        self.assertEqual(invoke(*command, '1', '--repair-target', '1', status=1), 'INVALID_INPUT')
+        self.assertEqual(invoke(*command, '1', status=2)['recovery_target'], {
+            'target': 1, 'status': 'UNREACHABLE', 'current_covered_count': 0, 'maximum_covered_count': 0,
+            'minimum_scope_count': None, 'scope_ids': [], 'projected_covered_count': None})
 
     def test_block_recovery_sorts_tied_remaining_groups_by_scope_ids_not_ip(self):
         import psycopg
@@ -496,7 +551,9 @@ class Intake(unittest.TestCase):
             with reader.transaction(), patch.object(observations, '_coverage', change):
                 args.assume_recovered = [scope]
                 args.repair_budget = 1
+                args.repair_target = 1
                 before = observations._execute(reader, args)
+            self.assertEqual(before.pop('recovery_target')['scope_ids'], [scope])
             self.assertEqual(before.pop('recovery_plan')['scope_ids'], [scope])
             self.assertEqual(before.pop('recovery_preview')['remaining_incomplete_count'], 0)
             self.assertEqual(before, baseline)
@@ -506,6 +563,7 @@ class Intake(unittest.TestCase):
             with reader.transaction():
                 after = observations._execute(reader, args)
             self.assertEqual(after['recovery_plan']['scope_ids'], ['block-new'])
+            self.assertEqual(after['recovery_target']['status'], 'ALREADY_MET')
             self.assertEqual(before['as_of'], after['as_of'])
             self.assertEqual((before['address_count'], after['address_count']), (1, 2))
             self.assertEqual([(r['first_ip'], r['status']) for r in before['ranges']], [('10.10.32.4', 'INCOMPLETE')])
@@ -531,6 +589,7 @@ class Intake(unittest.TestCase):
             self.assertEqual(invoke(*command, '--impact', status=1), 'UNKNOWN_SCOPE')
             self.assertEqual(invoke(*command, '--assume-recovered', 'single-0', status=1), 'UNKNOWN_SCOPE')
             self.assertEqual(invoke(*command, '--repair-budget', '1', status=1), 'UNKNOWN_SCOPE')
+            self.assertEqual(invoke(*command, '--repair-target', '1', status=1), 'UNKNOWN_SCOPE')
             db.execute('''INSERT INTO ipam.observation_audit(ticket,operation,scope_id)
                 SELECT 'TEST','register',scope_id FROM ipam.observation_scope WHERE vrf=%s''', (vrf,))
             before = db.execute('SELECT count(*) FROM ipam.observation_audit').fetchone()
@@ -545,6 +604,7 @@ class Intake(unittest.TestCase):
             self.assertEqual(invoke(*command, '--impact', status=1), 'TOO_MANY_SCOPES')
             self.assertEqual(invoke(*command, '--assume-recovered', 'single-0', status=1), 'TOO_MANY_SCOPES')
             self.assertEqual(invoke(*command, '--repair-budget', '32', status=1), 'TOO_MANY_SCOPES')
+            self.assertEqual(invoke(*command, '--repair-target', '1', status=1), 'TOO_MANY_SCOPES')
             self.assertEqual(before, db.execute('SELECT count(*) FROM ipam.observation_audit').fetchone())
 
     def test_address_coverage_matches_all_required_scopes_not_only_the_longest_prefix(self):
@@ -847,6 +907,7 @@ class Intake(unittest.TestCase):
 
     def test_address_gaps_bound_each_scope_in_one_extra_statement(self):
         from argparse import Namespace
+        from unittest.mock import patch
 
         import psycopg
 
@@ -924,6 +985,18 @@ class Intake(unittest.TestCase):
                     'budget': limit, 'scope_ids': selected, 'newly_covered_count': gain,
                     'remaining_incomplete_count': 256 - gain})
                 self.assertEqual(proposed, block)
+            calls.clear()
+            with reader.transaction(), patch.object(observations, '_recovery_choices',
+                                                    wraps=observations._recovery_choices) as solve:
+                both = observations._execute(reader, Namespace(operation='block-coverage', vrf=vrf,
+                    cidr='10.10.32.0/24', as_of=args.as_of, gaps=True, repair_budget=31, repair_target=1))
+            solve.assert_called_once()
+            self.assertEqual(len(calls), baseline + 1)
+            self.assertEqual(both.pop('recovery_plan')['scope_ids'], [])
+            self.assertEqual(both.pop('recovery_target'), {
+                'target': 1, 'status': 'REACHABLE', 'current_covered_count': 0, 'maximum_covered_count': 256,
+                'minimum_scope_count': 32, 'scope_ids': keys, 'projected_covered_count': 256})
+            self.assertEqual(both, block)
         self.assertEqual(len(expanded['scopes']), 32)
         for item in expanded['scopes']:
             more = item['scope_id'] != 'frag-1'
@@ -1037,7 +1110,8 @@ class Intake(unittest.TestCase):
             block = Namespace(operation='block-coverage', vrf='reader', cidr='10.10.32.0/24', gaps=True, impact=True)
             plan = Namespace(**vars(block), assume_recovered=['reader-32'])
             budget = Namespace(**vars(block), repair_budget=1)
-            for request in (args, block, plan, budget):
+            target = Namespace(**vars(block), repair_target=1)
+            for request in (args, block, plan, budget, target):
                 with self.assertRaises(psycopg.errors.InsufficientPrivilege), db.transaction():
                     db.execute('SET LOCAL ROLE scope_reader')
                     observations._execute(db, request)
@@ -1049,7 +1123,7 @@ class Intake(unittest.TestCase):
                 self.assertEqual(db.execute('SHOW transaction_isolation').fetchone(), ('repeatable read',))
                 self.assertEqual([s['scope_id'] for s in report['scopes']], ['reader-32'])
             args.gaps = True
-            for request in (args, block, plan, budget, Namespace(operation='scope-status', scope=scope, gaps=True)):
+            for request in (args, block, plan, budget, target, Namespace(operation='scope-status', scope=scope, gaps=True)):
                 with db.transaction():
                     db.execute('SET LOCAL ROLE scope_reader')
                     db.execute("SET LOCAL TIME ZONE 'America/New_York'")
@@ -1060,6 +1134,8 @@ class Intake(unittest.TestCase):
                         self.assertEqual(report['recovery_preview']['newly_covered_count'], 1)
                     if request is budget:
                         self.assertEqual(report['recovery_plan']['scope_ids'], ['reader-32'])
+                    if request is target:
+                        self.assertEqual(report['recovery_target']['scope_ids'], ['reader-32'])
                     self.assertEqual(report['as_of'], '2025-11-02T05:30:00.000001+00:00')
                     detail = report if request.operation == 'scope-status' else report['scopes'][0]
                     self.assertEqual(detail['gaps'], [{'start_at': report['window_start'], 'end_at': report['as_of'],

@@ -348,8 +348,8 @@ def _recovery_preview(report, plan):
             'remaining_impact': _block_impact(residual)}
 
 
-def _recovery_plan(groups: Counter[tuple[str, ...]], networks, budget: int, incomplete: int):
-    """Maximize newly covered IPs, then minimize repairs and break ties by sorted ID list."""
+def _recovery_choices(groups: Counter[tuple[str, ...]], networks, limit: int):
+    """Best gain per repair count among plans that include every failed ancestor."""
     # Overlapping IPv4 CIDRs are nested. Every host through a failed scope has
     # the same failed ancestors; equal CIDRs form one chain in ID order.
     prefixes = {s['scope_id']: network.prefixlen for network, s in networks}
@@ -362,10 +362,6 @@ def _recovery_plan(groups: Counter[tuple[str, ...]], networks, budget: int, inco
             children.setdefault(parent, set()).add(child)
         direct[chain[-1]] += count
 
-    def rank(option):
-        gain, ids = option
-        return -gain, len(ids), ids
-
     def plans(root: str | None) -> dict[int, tuple[int, tuple[str, ...]]]:
         # One best choice per exact cost. A child can only help after its
         # parent is repaired. Skipping a child skips its whole subtree.
@@ -376,20 +372,44 @@ def _recovery_plan(groups: Counter[tuple[str, ...]], networks, budget: int, inco
             for cost, (gain, ids) in best.items():
                 for extra, (added, more) in choices.items():
                     total = cost + extra
-                    if total > budget:
+                    if total > limit:
                         continue
                     candidate = gain + added, tuple(sorted(ids + more))
-                    if total not in combined or rank(candidate) < rank(combined[total]):
+                    if total not in combined or _repair_rank(candidate) < _repair_rank(combined[total]):
                         combined[total] = candidate
             best = combined
         return best
 
-    gain, ids = min(plans(None).values(), key=rank)
+    return plans(None)
+
+
+def _repair_rank(option):
+    gain, ids = option
+    return -gain, len(ids), ids
+
+
+def _recovery_plan(choices, budget: int, incomplete: int):
+    gain, ids = min((option for cost, option in choices.items() if cost <= budget), key=_repair_rank)
     return {'budget': budget, 'scope_ids': list(ids), 'newly_covered_count': gain,
             'remaining_incomplete_count': incomplete - gain}
 
 
-def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assume_recovered=None, repair_budget=None):
+def _recovery_target(choices, target: int, current: int):
+    """Count already-covered inventory once. An unreachable target has no proposed repair."""
+    maximum = current + max(gain for gain, _ in choices.values())
+    cost = min((n for n, (gain, _) in choices.items() if current + gain >= target), default=None)
+    if cost is None:
+        status, ids, projected = 'UNREACHABLE', (), None
+    else:
+        gain, ids = choices[cost]
+        status = 'ALREADY_MET' if cost == 0 else 'REACHABLE'
+        projected = current + gain
+    return {'target': target, 'status': status, 'current_covered_count': current, 'maximum_covered_count': maximum,
+            'minimum_scope_count': cost, 'scope_ids': list(ids), 'projected_covered_count': projected}
+
+
+def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assume_recovered=None,
+                    repair_budget=None, repair_target=None):
     """Classify each required scope once, then group adjacent hosts with the same requirements."""
     if assume_recovered is not None and (
             not 1 <= len(assume_recovered) <= MAX_ADDRESS_SCOPES
@@ -416,6 +436,7 @@ def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assu
     networks = [(IPv4Network(s['cidr']), s) for s in details]
     ranges = []
     blockers: Counter[tuple[str, ...]] = Counter()
+    planning = repair_budget is not None or repair_target is not None
     incomplete = no_scope = 0
     previous = None
     for ip in hosts:
@@ -424,7 +445,7 @@ def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assu
         covered = bool(required) and all(s['covered'] for s in required)
         incomplete += not covered
         no_scope += not required
-        if (impact or repair_budget is not None) and required and not covered:
+        if (impact or planning) and required and not covered:
             blockers[tuple(s['scope_id'] for s in required if not s['covered'])] += 1
         if previous is not None and ip == previous + 1 and ranges[-1]['scope_ids'] == keys:
             ranges[-1]['last_ip'] = str(ip)
@@ -440,8 +461,14 @@ def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assu
         report['impact'] = _block_impact(blockers)
     if assume_recovered is not None:
         report['recovery_preview'] = _recovery_preview(report, assume_recovered)
-    if repair_budget is not None:
-        report['recovery_plan'] = _recovery_plan(blockers, networks, repair_budget, incomplete)
+    if planning:
+        # A budget is a separate comparison, not a cap on the minimum-cost target query.
+        limit = repair_budget if repair_budget is not None and repair_target is None else MAX_ADDRESS_SCOPES
+        choices = _recovery_choices(blockers, networks, limit)
+        if repair_budget is not None:
+            report['recovery_plan'] = _recovery_plan(choices, repair_budget, incomplete)
+        if repair_target is not None:
+            report['recovery_target'] = _recovery_target(choices, repair_target, len(hosts) - incomplete)
     return report
 
 
@@ -543,7 +570,8 @@ def _execute(db, args):
             return _block_coverage(db, args.vrf, args.cidr, gaps=gaps, as_of=as_of,
                                    impact=getattr(args, 'impact', False),
                                    assume_recovered=getattr(args, 'assume_recovered', None),
-                                   repair_budget=getattr(args, 'repair_budget', None))
+                                   repair_budget=getattr(args, 'repair_budget', None),
+                                   repair_target=getattr(args, 'repair_target', None))
         if not LABEL.fullmatch(args.scope):
             raise Refused('INVALID_INPUT')
         summary, (detail,) = _coverage(db, [args.scope], gaps=gaps, as_of=as_of, faults=getattr(args, 'faults', False))
@@ -614,6 +642,14 @@ def _schedule(args):
             signal.signal(sig, handler)
 
 
+def _planning_count(values, maximum):
+    if values is None:
+        return None
+    if len(values) != 1 or values[0] not in {str(n) for n in range(1, maximum + 1)}:
+        raise Refused('INVALID_INPUT')
+    return int(values[0])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest='operation', required=True)
@@ -644,6 +680,8 @@ def main():
                        help='Preview full recovery in order (up to 32 distinct incomplete scopes). No writes or verdict changes')
     block.add_argument('--repair-budget', action='append', metavar='N',
                        help='Find up to N scopes (1..32) that restore the most IPs, independently of --assume-recovered')
+    block.add_argument('--repair-target', action='append', metavar='N',
+                       help='Find the fewest repairs for at least N covered inventory IPs (1..256), including healthy IPs')
     for command in (scope_status, address, block):
         command.add_argument('--gaps', action='store_true',
                              help='Show up to 32 remaining intervals per selected issue or listed fault')
@@ -693,11 +731,8 @@ def main():
             if len(args.vrf) != 1 or len(args.cidr) != 1:
                 raise Refused('INVALID_INPUT')
             args.vrf, args.cidr = args.vrf[0], args.cidr[0]
-            if args.repair_budget is not None:
-                allowed = {str(n) for n in range(1, MAX_ADDRESS_SCOPES + 1)}
-                if len(args.repair_budget) != 1 or args.repair_budget[0] not in allowed:
-                    raise Refused('INVALID_INPUT')
-                args.repair_budget = int(args.repair_budget[0])
+            args.repair_budget = _planning_count(args.repair_budget, MAX_ADDRESS_SCOPES)
+            args.repair_target = _planning_count(args.repair_target, 256)
         if args.operation == 'schedule':
             _schedule(args)
             return 0

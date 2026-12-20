@@ -12,7 +12,11 @@ IPAtlas는 관리 부서·사용 부서·할당 이력과 관측 근거를 구�
 
 반입 후 계정 포털의 주소 지도에서 **수집 불완전 → 다음 IP**로 점검할 주소를 찾는다. 관측 기록이 있어도 수집 공백이 남을 수 있다. 운영자는 `address-coverage --vrf VRF명 --ip IPv4주소`로 해당 주소의 필수 수집 범위를 확인한다. `scope-status --scope 범위ID --gaps`는 한 범위의 최근 30일 판정과 현재 보류 원인에서 복구되지 않은 시간 구간을 보여 준다. 같은 범위에서 장애가 겹치면 `--faults`를 추가해 [미복구 장애별로 남은 구간](docs/Observation-Intake.md#같은-범위에서-장애가-겹쳤다면)을 확인한다.
 
-대역 조회 승인을 받은 운영자는 `block-coverage --vrf VRF명 --cidr 대역 --impact`로 [단독 복구 효과와 중첩 장애](docs/Observation-Intake.md#어떤-범위를-먼저-복구할지-정하려면)를 확인한다. `--repair-budget 2`를 붙이면 [최대 두 범위로 가장 많은 IP의 수집 보류를 풀 수 있는 조합](docs/Observation-Intake.md#복구할-수-있는-범위-수가-제한된-경우)을 찾는다. `--assume-recovered 범위ID`를 순서대로 붙이면 [단계별로 보류가 풀릴 IP 구간](docs/Observation-Intake.md#복구-순서별-효과-미리-보기)을 미리 볼 수 있다.
+대역 조회 승인을 받은 운영자는 `block-coverage --vrf VRF명 --cidr 대역 --impact`로 [단독 복구 효과와 중첩 장애](docs/Observation-Intake.md#어떤-범위를-먼저-복구할지-정하려면)를 확인한다. 필요한 조회에 따라 다음 옵션을 붙인다.
+
+- `--repair-budget 2` · [최대 두 범위로 가장 많은 IP의 수집 보류를 풀 수 있는 조합](docs/Observation-Intake.md#복구할-수-있는-범위-수가-제한된-경우)
+- `--repair-target 255` · [원장 IP 255개 이상의 수집 요건을 충족하는 데 필요한 최소 복구 범위](docs/Observation-Intake.md#목표-ip-수에-필요한-최소-복구-범위)
+- `--assume-recovered 범위ID` · 순서대로 반복해 [단계별로 보류가 풀릴 IP 구간](docs/Observation-Intake.md#복구-순서별-효과-미리-보기) 확인
 
 반입 결과를 받지 못했다면 파일을 다시 넣기 전에 `batch-status`로 같은 DB 로그인 역할·티켓·범위·파일 종류·해시에 해당하는 감사 기록을 확인한다.
 
