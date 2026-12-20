@@ -33,6 +33,7 @@
 ## 실행 경계
 
 - [실행 명령](../README.md) · [계약](../contracts/openapi-v2.yaml) · [시연 절차](../portal/live.md). 브라우저는 별도 빌드 없는 ES 모듈을 사용한다. 서버는 `127.0.0.1`에만 바인딩하며 `IPAM_DISPOSABLE=yes`와 합성 DB 표식을 모두 요구한다. Docker 데몬은 로컬이어야 하며 Unix 소켓 경로를 공유할 수 있어야 한다. DB 포트는 공개하지 않는다.
+- `ops.local.private_postgres`는 실행마다 비공개 임시 폴더(`0700`) 안에 소켓용 `pg` 폴더(`1770`)를 만들고 이 하위 폴더만 공유한다. 컨테이너는 처음부터 `postgres` 사용자로 실행하며 하위 폴더의 숫자 GID를 보조 그룹으로 사용한다. 이 GID로 바인드 마운트에 쓸 수 있는 로컬 Linux 파일 시스템이 필요하다. 폴더 소유자는 호스트 실행자로 유지하므로 DB가 강제 종료되어 소켓과 잠금 파일이 남아도 실행기가 종료 처리 중에 정리할 수 있다. 실행기 자체가 강제 종료되거나 Docker 데몬에 접근할 수 없는 경우까지 보장하지 않는다. 이전 실행의 임시 폴더는 검색하거나 삭제하지 않는다.
 - `python -m ops.local demo`는 매번 새 DB에 `ops/local.py`의 `MIGRATIONS` 순서로 설치한다. v1 테이블에 v2 이력을 임의로 채우지 않는다. `ops.seed`는 `core`, `lab`의 합성 레코드만 시연용으로 만들고, 관측의 경과 시간을 실행 시각에 맞춘다. 이후 약 30초마다 별도 프로세스 `ops.simulation`이 **합성** IPFIX·ARP의 무이벤트 구간만 추가하고 집계를 갱신한다. 지점 수집 공백은 유지하며 300초보다 긴 중단은 자동 복구하지 않는다. 실제 반입에는 이 시뮬레이터를 쓰지 않는다.
 - 독립 DB 시험은 폐기용 빈 PostgreSQL 16 이상에서 `ops.local.MIGRATIONS`의 순서대로 적용한다. [이관](../importers/README.md), [파일 재생](../connectors/README.md), [집계](../projections/README.md)는 각각 독립적으로 사용할 수 있다. `python -m projections.worker`는 단발 실행이다. `check --browser`는 별도 DB에서 작동하며 사용자가 열어 둔 데모를 변경하지 않는다.
 
