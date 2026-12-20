@@ -582,7 +582,8 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         # including one free, observed host whose activity never changed.
         with manager.expect_response('**/addresses?*review=true') as current:
             manager.locator('#show-dashboard').click()
-        live = current.value.json()['items']
+        ledger = current.value.json()
+        live = ledger['items']
         assert current.value.ok and len(live) == 256 and all(not row['covered'] for row in live)
         assert [row['ip'] for row in live if row['activity'] == 'SEEN'] == [seen]
         generation = f"세대 {first['generation']}"
@@ -593,6 +594,25 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         expect(jumps).to_have_text(['수집 불완전 256개', '그중 관측 1개'])
         expect(manager.locator('#dash-grid [data-gap]')).to_have_count(256)
         expect(manager.locator('#dash-grid [data-match]')).to_have_count(0)
+        handoff.locator('summary').press('Enter')
+        field = handoff.get_by_role('textbox', name='운영자에게 전달할 대역 조회 조건')
+        expect(field).to_be_visible()
+        expect(field).not_to_be_editable()
+        block_args = field.input_value().split(' ')
+        if block_args != ['--vrf', vrf, '--cidr', '10.10.32.0/24', '--as-of', ledger['as_of']]:
+            raise AssertionError('Expected only the selected live block and its exact response instant')
+
+        def check_block_handoff(gaps):
+            report = invoke('block-coverage', *block_args, '--gaps', status=2 if gaps else 0)
+            expected = {'first_ip': '10.10.32.0', 'last_ip': '10.10.32.255', 'scope_ids': [scope],
+                        'status': 'INCOMPLETE' if gaps else 'COVERED'}
+            if (datetime.fromisoformat(report['as_of']) != datetime.fromisoformat(ledger['as_of']) or
+                    report['ranges'] != [expected] or report['incomplete_count'] != (256 if gaps else 0) or
+                    [(s['scope_id'], s['coverage_reason'], s['gaps'], s['gaps_more']) for s in report['scopes']]
+                    != [(scope, 'OUTAGE' if gaps else None, gaps, False)]):
+                raise AssertionError('Dashboard handoff differs from the expected repair interval')
+
+        check_block_handoff(partial['gaps'])
         jumps.last.press('Enter')
         observed = manager.locator('[data-host="4"]')
         expect(observed).to_be_focused()
@@ -639,6 +659,8 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         manager.keyboard.press('Escape')
         expect(team).to_be_focused()
         expect(jumps).to_have_text(['수집 불완전 256개', '그중 관측 1개'])
+        expect(field).to_have_value(' '.join(block_args))
+        check_block_handoff([])  # Late repair, same effective instant. Dashboard has not reloaded yet.
         print('PASS HTTPS department review: no published UNKNOWN → observed outage → independent recovery')
         with manager.expect_response('**/addresses?*review=true') as recovered:
             manager.get_by_role('button', name='원장만 새로고침').click()
@@ -648,6 +670,8 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         expect(manager.locator('#dash-grid [data-gap]')).to_have_count(0)
         expect(manager.locator('#dash-grid [data-match]')).to_have_count(4)
         expect(jumps).to_have_count(0)
+        expect(handoff).to_have_count(0)
+        print('PASS HTTPS dashboard coverage: live /24 arguments → CLI outage → same-time repair → handoff retired')
         expect(manager.locator('#as-of')).to_contain_text(generation)
         expect(manager.locator('[data-open=UNKNOWN]')).to_be_disabled()
         expect(manager.locator('[data-signal=UNKNOWN] strong')).to_have_text('0')

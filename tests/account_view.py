@@ -390,7 +390,8 @@ class AccountView(unittest.TestCase):
         self.assertNotEqual(button.evaluate(bg), original)
         self.assertIn('내 계정', button.aria_snapshot())
 
-    def open_map(self, items, *, flags=None, requester=True, map_time=lambda: NOW):
+    def open_map(self, items, *, flags=None, requester=True, map_time=lambda: NOW,
+                 origin='https://atlas.invalid', account=True):
         from api.signin import portal
 
         p = self.browser.new_page(offline=True, service_workers='block')
@@ -399,15 +400,17 @@ class AccountView(unittest.TestCase):
         self.addCleanup(self.assertEqual, errors, [])
         p.on('pageerror', lambda error: errors.append(error.name))
         p.set_default_timeout(2000)
-        origin = 'https://atlas.invalid'
-        p.route(origin + '/', lambda r: r.fulfill(content_type='text/html; charset=utf-8', body=portal(PORTAL, False)))
+        if account:
+            p.route(origin + '/', lambda r: r.fulfill(content_type='text/html; charset=utf-8', body=portal(PORTAL, False)))
+        else:
+            p.route(origin + '/', lambda r: r.fulfill(path=PORTAL / 'live.html'))
         p.route(origin + '/*.{css,js}', lambda r: r.fulfill(path=PORTAL / r.request.url.rsplit('/', 1)[-1]))
         p.route(origin + '/api/v2/auth/{me,touch}', lambda r: r.fulfill(json={
             'as_of': NOW, 'subject': 'operator', 'name': '담당자', 'admin': False, 'must_change': False,
             'csrf_token': '0' * 64, 'idle_at': '2026-12-17T17:00:00Z', 'expires_at': '2026-12-18T09:00:00Z'}))
         actions = ['read', 'history'] + (['request'] if requester else [])
         p.route(origin + '/api/v2/session', lambda r: r.fulfill(json={
-            'as_of': NOW, 'subject': 'operator', 'name': '담당자', 'actions': actions, 'vrfs': ['core'],
+            'as_of': NOW, 'subject': 'operator' if account else 'manager', 'name': '담당자', 'actions': actions, 'vrfs': ['core'],
             'write_enabled': True, 'groups': [], 'grants': [{'vrf': 'core', 'cidr': '10.10.0.0/16',
                 'department_code': None, 'actions': actions, 'group_name': '운영팀', 'group_id': 'ops'}]}))
 
@@ -964,13 +967,13 @@ class AccountView(unittest.TestCase):
         expect(p.locator('#map [data-gap]')).to_have_count(0)
         expect(details).to_be_empty()
 
-    def open_coverage_dashboard(self, *, requester=True):
+    def open_coverage_dashboard(self, **options):
         from tests.portal_browser import SUBNET, address
 
         items = [address('core', 112), address('core', 6), address('core', 5),
                  dict(address('core', 4), covered=False, coverage_reason='OUTAGE'),
                  dict(address('core', 2), covered=False, coverage_reason='DELAYED')]
-        p = self.open_map(items, requester=requester)
+        p = self.open_map(items, **options)
         # The published snapshot predates the outage. Only .112 changed activity.
         groups = [{'key': SUBNET, 'allocation': a, 'activity': b, 'count': n}
                   for a, b, n in [('FREE', 'QUIET', 2), ('FREE', 'SEEN', 2), ('ASSIGNED', 'SEEN', 1)]]
@@ -982,6 +985,151 @@ class AccountView(unittest.TestCase):
         p.locator('#show-dashboard').click()
         expect(p.locator('#dash-grid [data-host]')).to_have_count(len(items))
         return p, items
+
+    def test_dashboard_coverage_handoff_copies_only_the_complete_live_block(self):
+        from tests.portal_browser import SUBNET, address
+
+        basis = '2026-12-17T16:00:00.123456Z'
+        p, items = self.open_coverage_dashboard(requester=False, map_time=lambda: basis)
+        panel = p.locator('#dashboard #coverage-handoff')
+        expect(panel).to_have_count(0)
+        # Five addresses were published, but the current read includes all 256.
+        items[:] = [address('core', n) for n in range(256)]
+        items[112].update(covered=True, coverage_reason=None, activity='QUIET', reason=None)
+        items[4].update(covered=False, coverage_reason='OUTAGE')  # SEEN is the only gap.
+        items.reverse()
+        with p.expect_request('**/addresses?*') as read:
+            p.locator('#dash-reload').click()
+        self.assertEqual(parse_qs(urlsplit(read.value.url).query),
+                         {'vrf': ['core'], 'cidr': [SUBNET], 'limit': ['500']})
+        expect(p.locator('#dash-grid button')).to_have_count(256)
+        expect(p.locator('#dash-grid [data-gap]')).to_have_text(['4'])
+        self.assertEqual(panel.count(), 1)
+        p.evaluate('''() => {
+            window.copies = [];
+            Object.defineProperty(navigator, 'clipboard', {value: {writeText: async text => copies.push(text)}});
+        }''')
+        requests = []
+        p.on('request', lambda req: requests.append(urlsplit(req.url).path))
+        p.keyboard.press('Tab')
+        expect(panel.locator('summary')).to_be_focused()
+        p.keyboard.press('Enter')
+        expect(panel).to_contain_text('2026-12-18 01:00:00.123456 KST')
+        field = panel.get_by_role('textbox', name='운영자에게 전달할 대역 조회 조건')
+        args = f'--vrf core --cidr {SUBNET} --as-of {basis}'
+        expect(field).to_have_value(args)
+        expect(field).not_to_be_editable()
+        for width in (1366, 320):
+            p.set_viewport_size({'width': width, 'height': 720})
+            self.assertTrue(p.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+            self.assertTrue(field.evaluate('''e => e.scrollWidth <= e.clientWidth && e.scrollHeight <= e.clientHeight &&
+                e.getBoundingClientRect().left >= 0 && e.getBoundingClientRect().right <= innerWidth'''))
+        p.keyboard.press('Tab')
+        expect(field).to_be_focused()
+        p.keyboard.press('Tab')
+        copy = panel.get_by_role('button', name='대역 조회 조건 복사')
+        expect(copy).to_be_focused()
+        copy.dispatch_event('click')
+        self.assertEqual(p.evaluate('copies'), [])
+        p.keyboard.press('Space')
+        expect(panel.get_by_role('status')).to_contain_text('복사했습니다')
+        self.assertEqual(p.evaluate('copies'), [args])
+        self.assertEqual(requests, [])
+
+    def test_dashboard_coverage_handoff_requires_both_https_and_account_mode(self):
+        from tests.portal_browser import address
+
+        for origin, account in [('https://atlas.invalid', False), ('http://atlas.invalid', True)]:
+            with self.subTest(origin=origin, account=account):
+                p, items = self.open_coverage_dashboard(origin=origin, account=account)
+                items[:] = [address('core', n) for n in range(256)]
+                p.locator('#dash-reload').click()
+                expect(p.locator('#dash-grid button')).to_have_count(256)
+                expect(p.locator('#dash-grid [data-gap]')).to_have_text(['112'])
+                expect(p.locator('#coverage-handoff')).to_have_count(0)
+                p.locator('[data-host="112"]').click()
+                expect(p.locator('#ip')).to_have_text('10.10.10.112')
+                expect(p.locator('#coverage-handoff')).to_have_count(0)
+
+    def test_dashboard_coverage_handoff_retires_incomplete_and_invalid_reads(self):
+        from tests.portal_browser import address
+
+        basis = NOW
+        p, items = self.open_coverage_dashboard(requester=False, map_time=lambda: basis)
+        reload = p.locator('#dash-reload')
+        panel = p.locator('#dashboard #coverage-handoff')
+        items[:] = [address('core', n) for n in range(256)]
+        reload.click()
+        expect(panel).to_be_visible()
+        pending = []
+
+        def hold(route):
+            pending.append(route)
+            p.evaluate('window.heldAddressRead = true')
+
+        p.route('**/api/v2/addresses?*', hold, times=1)
+        reload.click()
+        p.wait_for_function('() => window.heldAddressRead')
+        expect(panel).to_have_count(0)
+        pending.pop().fulfill(json={'as_of': basis, 'vrf': 'core', 'next_cursor': 'more', 'items': items})
+        expect(p.locator('#dash-live')).to_contain_text('현재 주소를 확인하지 못했습니다')
+        expect(panel).to_have_count(0)
+        items[-1] = items[0]
+        reload.click()
+        expect(reload).to_be_enabled()
+        expect(p.locator('#dash-grid')).to_be_empty()
+        expect(panel).to_have_count(0)
+        items.pop()
+        reload.click()
+        expect(p.locator('#dash-grid button')).to_have_count(255)
+        expect(p.locator('#dash-grid [data-gap]')).to_have_text(['112'])
+        expect(panel).to_have_count(0)
+        items.append(address('core', 255))
+        basis = '2026-12-17T16:00:00.1234567Z'
+        reload.click()
+        expect(p.locator('#dash-grid button')).to_have_count(256)
+        expect(panel).to_have_count(0)
+        basis = NOW
+        reload.click()
+        expect(panel).to_be_visible()
+        items[112].update(covered=True, coverage_reason=None, activity='QUIET', reason=None)
+        reload.click()
+        expect(p.locator('#dash-grid button')).to_have_count(256)
+        expect(p.locator('#dash-grid [data-gap]')).to_have_count(0)
+        expect(panel).to_have_count(0)
+
+    def test_dashboard_coverage_handoff_does_not_race_single_address_copy(self):
+        from tests.portal_browser import SUBNET, address
+
+        p, items = self.open_coverage_dashboard()
+        items[:] = [address('core', n) for n in range(256)]
+        p.locator('#dash-reload').click()
+        panel = p.locator('#dashboard #coverage-handoff')
+        panel.locator('summary').click()
+        p.evaluate('''() => {
+            window.copies = [];
+            Object.defineProperty(navigator, 'clipboard', {value: {writeText(text) {
+                copies.push(text);
+                return new Promise((ok, fail) => { window.denyCopy = fail; });
+            }}});
+        }''')
+        panel.locator('button').click()
+        expect(panel.locator('button')).to_be_disabled()
+        p.locator('[data-host="112"]').click()
+        single = p.locator('#evidence #coverage-handoff')
+        single.locator('summary').click()
+        expect(panel).to_have_count(0)
+        copy = single.locator('button')
+        copy.click()
+        expect(single.get_by_role('status')).to_contain_text('다시 시도')
+        p.evaluate('denyCopy()')
+        expect(copy).to_be_focused()
+        expect(single.get_by_role('status')).to_contain_text('다시 시도')
+        copy.click()
+        p.evaluate('denyCopy()')
+        expect(single.get_by_role('status')).to_contain_text('직접 복사')
+        self.assertEqual(p.evaluate('copies'), [f'--vrf core --cidr {SUBNET} --as-of {NOW}',
+                                                f'--vrf core --ip 10.10.10.112 --as-of {NOW}'])
 
     def test_dashboard_coverage_is_independent_of_published_unknown_and_cell_state(self):
         p, _ = self.open_coverage_dashboard(requester=False)

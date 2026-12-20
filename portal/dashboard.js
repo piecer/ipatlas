@@ -263,7 +263,9 @@ function detail(context, vrf) {
   }
   function clearCurrent() {
     update = null;
-    for (const id of ['dash-coverage', 'dash-grid', 'dash-hover', 'dash-colors', 'dash-proposal']) $(id).replaceChildren();
+    for (const id of ['dash-handoff', 'dash-coverage', 'dash-grid', 'dash-hover', 'dash-colors', 'dash-proposal']) {
+      $(id).replaceChildren();
+    }
   }
   function readCurrent(g, demand) {
     const cidr = g.key;
@@ -281,6 +283,10 @@ function detail(context, vrf) {
       live.textContent = `현재 원장 ${stamp(data.as_of)} · ${items.length}개` +
         (changed ? ' · 위 집계와 수량 차이' : '') + (flags.size < items.length ? ' · 일부 보호 정보 미확인' : '');
       const cells = addressGrid(context, cidr, items, flags, runs);
+      // reviewBlock checks uniqueness and containment. Never widen a partial read to the whole /24.
+      if (items.length === 256 && items.some(row => !row.covered)) {
+        context.appendCoverageHandoff($('dash-handoff'), vrf, data.as_of, {cidr});
+      }
       const unverified = [...cells.values()].some(cell => cell.dataset.state === 'unverified');
       update = n => proposal(node, cells, runs, n, unverified);
       update(demand());
