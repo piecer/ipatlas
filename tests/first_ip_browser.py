@@ -536,7 +536,11 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             basis = page['as_of']
             status = 2 if gaps else 0
             address_report = invoke('address-coverage', *historical_args, status=status)
+            expanded = invoke('address-coverage', *historical_args, '--gaps', status=status)
             detail = invoke('scope-status', '--scope', scope, '--gaps', '--as-of', basis, status=status)
+            expected = [{**address_report['scopes'][0], 'gaps': gaps, 'gaps_more': False}]
+            if expanded != {**address_report, 'scopes': expected}:
+                raise AssertionError('Historical address gaps disagree with the replay window')
             assert entry['from'] == basis
             assert address_report['as_of'] == detail['as_of'] == datetime.fromisoformat(basis).isoformat()
             assert address_report['scopes'][0]['scope_id'] == scope
@@ -813,16 +817,30 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         expect(manager.locator('#ip')).to_have_text(neighbour)
         expect(manager.locator('#request')).to_be_disabled()
         expect(manager.locator('#evidence')).to_contain_text('OUTAGE')
-        exact = invoke('address-coverage', *handoff_args(neighbour, live_at), status=2)
+        live_args = handoff_args(neighbour, live_at)
+        exact = invoke('address-coverage', *live_args, status=2)
         assert datetime.fromisoformat(exact['as_of']) == datetime.fromisoformat(live_at)
         assert exact['scopes'] == report['scopes'] and exact['coverage_reason'] == 'OUTAGE'
+        expanded = invoke('address-coverage', *live_args, '--gaps', status=2)
+        wide, host = exact['scopes']
+        remaining = [{'start_at': exact['window_start'], 'end_at': host['fault']['end_at'],
+                      'start_inclusive': True, 'end_inclusive': True}]
+        if expanded != {**exact, 'scopes': [{**wide, 'gaps': [], 'gaps_more': False},
+                                            {**host, 'gaps': remaining, 'gaps_more': False}]}:
+            raise AssertionError('Expected a clipped gap only on the required /32')
         denied(point(neighbour), 'COVERAGE_GAP')
         apply('coverage', interval(clock(), extra), target=extra, host=neighbour)
+        recovered = invoke('address-coverage', *live_args, '--gaps')
+        if (recovered['as_of'] != exact['as_of'] or not recovered['covered'] or
+                [(s['scope_id'], s['gaps'], s['gaps_more']) for s in recovered['scopes']] !=
+                [(scope, [], False), (extra, [], False)]):
+            raise AssertionError('Late repair did not clear the same address at the same instant')
         assert invoke(*command)['covered'] and point(neighbour)['covered']
         refresh_coverage(0, 0)
         expect(manager.locator('#ip')).to_have_text(neighbour)
         expect(manager.locator('#request')).to_be_enabled()
         print('PASS HTTPS coverage handoff: current and historical UI arguments → CLI, removed after recovery')
+        print('PASS HTTPS address-coverage --gaps: per-scope intervals and fixed-instant recovery')
         print('PASS address-coverage: /32 outage blocks one host despite healthy /24; replay restores HTTPS review')
 
         for host, future, delay, edit in [(neighbour, True, 10, None), ('10.10.32.10', False, 10, None),
