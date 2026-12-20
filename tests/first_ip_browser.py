@@ -255,7 +255,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             raise AssertionError('Unexpected coverage handoff')
         return args
 
-    def refresh_coverage(expected, observed):
+    def refresh_coverage(expected, observed, *, impact=None):
         with manager.expect_response('**/addresses?*review=true') as reply:
             manager.locator('#refresh').click()
         assert reply.value.ok
@@ -269,8 +269,12 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         expect(marked).to_have_count(expected)
         assert marked.evaluate_all('cells => cells.map(b => b.dataset.ip)') == [row['ip'] for row in gaps]
         # This requester can read the whole /24. Compare every host at the response instant, including SEEN.
-        block = invoke('block-coverage', '--vrf', vrf, '--cidr', '10.10.32.0/24', '--gaps',
+        block = invoke('block-coverage', '--vrf', vrf, '--cidr', '10.10.32.0/24', '--gaps', '--impact',
                        '--as-of', data['as_of'], status=2 if expected else 0)
+        counts = block['impact']
+        assert counts['single_scope_count'] + counts['multi_scope_count'] + block['no_scope_count'] == len(gaps)
+        if impact is not None:
+            assert counts == impact
         if (datetime.fromisoformat(block['as_of']) != datetime.fromisoformat(data['as_of']) or
                 block['address_count'] != len(items) or block['not_in_inventory_count'] != 0 or
                 block['incomplete_count'] != expected or
@@ -603,7 +607,10 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             raise AssertionError('Expected only the selected live block and its exact response instant')
 
         def check_block_handoff(gaps):
-            report = invoke('block-coverage', *block_args, '--gaps', status=2 if gaps else 0)
+            report = invoke('block-coverage', *block_args, '--gaps', '--impact', status=2 if gaps else 0)
+            assert report['impact'] == {
+                'single_scope_count': 256 if gaps else 0, 'multi_scope_count': 0, 'shared_groups': [],
+                'by_scope': [{'scope_id': scope, 'sole_count': 256, 'affected_count': 256}] if gaps else []}
             expected = {'first_ip': '10.10.32.0', 'last_ip': '10.10.32.255', 'scope_ids': [scope],
                         'status': 'INCOMPLETE' if gaps else 'COVERED'}
             if (datetime.fromisoformat(report['as_of']) != datetime.fromisoformat(ledger['as_of']) or
@@ -926,7 +933,18 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         if (outstanding['faults'] != [dict(outage, gaps=[left, right])] or outstanding['faults_more'] or
                 outstanding['coverage_reason'] != 'OUTAGE' or outstanding['as_of'] != both['as_of']):
             raise AssertionError('Only the middle of the original outage was repaired')
-        refresh_coverage(1, 0)
+        # A second outage on the /24 affects every IP, but recovering it cannot clear the /32.
+        apply('coverage', interval(clock(), scope, 'OUTAGE'))
+        refresh_coverage(256, 2, impact={
+            'single_scope_count': 255, 'multi_scope_count': 1,
+            'by_scope': [{'scope_id': scope, 'sole_count': 255, 'affected_count': 256},
+                         {'scope_id': extra, 'sole_count': 0, 'affected_count': 1}],
+            'shared_groups': [{'scope_ids': [scope, extra], 'address_count': 1}]})
+        apply('coverage', interval(clock(), scope))
+        refresh_coverage(1, 0, impact={
+            'single_scope_count': 1, 'multi_scope_count': 0, 'shared_groups': [],
+            'by_scope': [{'scope_id': extra, 'sole_count': 1, 'affected_count': 1}]})
+        print('PASS HTTPS block-coverage --impact: 255 sole + 1 shared → only the /32 remains')
         expect(manager.locator('#ip')).to_have_text(neighbour)
         expect(manager.locator('#evidence')).to_contain_text('OUTAGE')
         expect(manager.locator('#request')).to_be_disabled()
