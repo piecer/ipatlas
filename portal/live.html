@@ -307,10 +307,11 @@
         <div id="inspection-controls" hidden>
           <label>확인 항목<select id="plan-reason"></select></label>
           <label>대역 · 집계 수<select id="plan-block"></select></label>
-          <button id="plan-reload" aria-controls="plan-live-time plan-addresses">원장만 새로고침</button>
+          <button id="plan-reload" aria-controls="plan-live-time plan-handoff plan-addresses">원장만 새로고침</button>
         </div>
         <p id="review-rule"></p>
         <p id="plan-live-time" role="status"></p>
+        <div id="plan-handoff"></div>
         <div id="plan-addresses" class="scroll" role="region" aria-label="현재 조건에 맞는 IP 주소" tabindex="0"></div>
       </dialog>
     </template>

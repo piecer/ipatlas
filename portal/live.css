@@ -137,14 +137,16 @@ body[data-pilot] .account label { display: none; }
 dl { clear: both; display: grid; grid-template-columns: minmax(94px, 32%) 1fr; gap: 6px 8px; font-size: 13px; }
 dt { color: var(--dim); }
 dd { overflow-wrap: anywhere; text-align: right; font-weight: 550; }
-#coverage-handoff { margin-top: 12px; padding: 10px 12px; background: var(--pale); border-radius: 7px; font-size: 13px; word-break: keep-all; overflow-wrap: anywhere; }
-#coverage-handoff summary { color: var(--blue); line-height: 1.8; }
-#coverage-handoff p { font-weight: 600; margin: 8px 0 4px; }
-#coverage-handoff small { display: block; }
-#coverage-handoff textarea { display: block; width: 100%; resize: vertical; field-sizing: content; line-height: 1.5; word-break: normal; margin: 8px 0; }
-#coverage-handoff button { color: var(--blue); }
-#coverage-handoff button[aria-disabled] { color: var(--dim); cursor: progress; }
-#coverage-handoff [role=status]:not(:empty) { margin-top: 6px; }
+.coverage-handoff { margin-top: 12px; padding: 10px 12px; background: var(--pale); border-radius: 7px; font-size: 13px; word-break: keep-all; overflow-wrap: anywhere; }
+.coverage-handoff summary { color: var(--blue); line-height: 1.8; }
+.coverage-handoff p { font-weight: 600; margin: 8px 0 4px; }
+.coverage-handoff small { display: block; }
+.coverage-handoff textarea { display: block; width: 100%; resize: vertical; field-sizing: content; line-height: 1.5; word-break: normal; margin: 8px 0; }
+.coverage-handoff button { color: var(--blue); }
+.coverage-handoff button[aria-disabled] { color: var(--dim); cursor: progress; }
+.coverage-handoff [role=status]:not(:empty) { margin-top: 6px; }
+#plan-coverage-handoff { margin-bottom: 10px; }
+#plan-coverage-handoff label { grid-template-columns: auto minmax(0, 220px); justify-content: start; gap: 10px; }
 #details h4, #history { border-top: 1px solid var(--line); padding-top: 12px; }
 #history { margin-top: 14px; display: grid; gap: 8px; }
 #history h4 { border: 0; padding: 0; margin: 0; }

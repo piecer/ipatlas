@@ -493,18 +493,39 @@ function coverageFacts(row) {
 
 // Clipboard writes cannot be cancelled. Do not race one from a previous selection.
 let copyingCoverage = false;
-function appendCoverageHandoff(target, vrf, mapAt, {ip, cidr}) {
+function appendCoverageHandoff(target, vrf, mapAt, {ip, cidr, ips}) {
   // The HTTP account demo and non-account profiles have no corresponding operator database.
   if (!accountMode || location.protocol !== 'https:' || typeof vrf !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(vrf) ||
       !utc(mapAt) || mapAt.slice(0, 10) < '0001-01-31') return;
   const block = cidr !== undefined;
   if (block) {
     if (typeof cidr !== 'string' || network(cidr)?.bits !== 24 || !cidr.startsWith('10.10.')) return;
-  } else if (!validIP(ip) || !ip.startsWith('10.10.')) return;
-  const args = `--vrf ${vrf} ${block ? '--cidr ' + cidr : '--ip ' + ip} --as-of ${mapAt}`;
-  const label = block ? '운영자에게 전달할 대역 조회 조건' : '운영자에게 전달할 조회 조건';
-  const panel = node('details'), field = node('textarea', '', 'mono');
-  panel.id = 'coverage-handoff';
+  } else if (!(ips ?? [ip]).every(value => validIP(value) && value.startsWith('10.10.'))) return;
+  const label = block ? '운영자에게 전달할 대역 조회 조건' : ips ? '운영자에게 전달할 IP 조회 조건' : '운영자에게 전달할 조회 조건';
+  const panel = node('details', '', 'coverage-handoff');
+  panel.id = ips ? 'plan-coverage-handoff' : 'coverage-handoff';
+  panel.append(node('summary', label), node('p', `${block || ips ? '현재 원장' : '지도'} 기준 · ${exactStamp(mapAt)}`),
+    node('small', block ? '대역 전체 조회가 승인된 운영자에게만 전달하세요. 자동으로 전송되지 않습니다.' :
+      'VRF, IP, 기준 시각만 담습니다. 복사해도 자동으로 전송되지 않습니다.'));
+  const controls = address => coverageControls(panel, label, block,
+    `--vrf ${vrf} ${block ? '--cidr ' + cidr : '--ip ' + address} --as-of ${mapAt}`);
+  if (ips) {
+    const prompt = node('label', '점검할 IP'), picker = node('select'), selection = node('div');
+    picker.autocomplete = 'off';
+    picker.append(new Option('목록에서 IP 선택', ''), ...ips.map(value => new Option(value, value)));
+    picker.onchange = () => {
+      if (!picker.isConnected) return;
+      selection.replaceChildren(...(ips.includes(picker.value) ? controls(picker.value) : []));
+    };
+    prompt.append(picker);
+    panel.append(prompt, selection);
+  } else panel.append(...controls(ip));
+  panel.ontoggle = () => { if (!panel.open) panel.querySelector('[role=status]')?.replaceChildren(); };
+  target.append(panel);
+}
+
+function coverageControls(panel, label, block, args) {
+  const field = node('textarea', '', 'mono');
   field.readOnly = true;
   field.spellcheck = false;
   field.autocomplete = 'off';
@@ -514,9 +535,10 @@ function appendCoverageHandoff(target, vrf, mapAt, {ip, cidr}) {
   const copy = node('button', block ? '대역 조회 조건 복사' : '조회 조건 복사'), status = node('small');
   copy.type = 'button';
   status.setAttribute('role', 'status');
-  panel.ontoggle = () => { if (!panel.open) status.textContent = ''; };
+  // Changing the IP retires the controls even while the same disclosure remains open.
+  const active = () => copy.isConnected && panel.open;
   copy.onclick = async event => {
-    if (!event.isTrusted || !panel.isConnected || !panel.open || copy.hasAttribute('aria-disabled')) return;
+    if (!event.isTrusted || !active() || copy.hasAttribute('aria-disabled')) return;
     if (copyingCoverage) {
       status.textContent = '앞선 복사가 끝나지 않아 복사하지 않았습니다. 잠시 후 다시 시도하세요.';
       return;
@@ -526,9 +548,9 @@ function appendCoverageHandoff(target, vrf, mapAt, {ip, cidr}) {
     status.textContent = '복사 중…';
     try {
       await navigator.clipboard.writeText(args);
-      if (panel.isConnected && panel.open) status.textContent = '조회 조건을 복사했습니다.';
+      if (active()) status.textContent = '조회 조건을 복사했습니다.';
     } catch {
-      if (!panel.isConnected || !panel.open) return;
+      if (!active()) return;
       status.textContent = '위의 조회 조건을 직접 복사하세요.';
       if (document.activeElement === copy) field.select();
     } finally {
@@ -536,10 +558,7 @@ function appendCoverageHandoff(target, vrf, mapAt, {ip, cidr}) {
       copy.removeAttribute('aria-disabled');
     }
   };
-  panel.append(node('summary', label), node('p', `${block ? '현재 원장' : '지도'} 기준 · ${exactStamp(mapAt)}`),
-    node('small', block ? '대역 전체 조회가 승인된 운영자에게만 전달하세요. 자동으로 전송되지 않습니다.' :
-      'VRF, IP, 기준 시각만 담습니다. 복사해도 자동으로 전송되지 않습니다.'), field, copy, status);
-  target.append(panel);
+  return [field, copy, status];
 }
 
 function evidence(row, hold = '', release = null) {
@@ -821,6 +840,7 @@ function load(registration = null) {
   if (state.view === 'plan') {
     clearBlocks();
     unmountPlanning = mountPlanning({state, session, api, cancel, navigate, save, stamp, node, inside, validateRow,
+      appendCoverageHandoff,
       inspect: ip => {
         navigate({...initial, vrf: state.vrf, cidr: `${ip}/32`, ip});
         $('query').focus();

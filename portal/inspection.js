@@ -135,6 +135,10 @@ function renderAddresses(context, data, query, key, basis, snapshotCount, covera
   const empty = coverage && members.length ? '조회한 부서 주소 중 수집이 불완전한 주소가 없습니다.' : '현재 조건에 맞는 주소가 없습니다.';
   $('plan-addresses').replaceChildren(rows.length ? table : node('p', empty));
   $('plan-addresses').scrollTop = 0;
+  if (coverage && rows.length) {
+    // Only offer the visible gaps after public department matching, never the entire block.
+    context.appendCoverageHandoff($('plan-handoff'), data.vrf, data.as_of, {ips: rows.map(row => row.ip)});
+  }
 }
 
 export function openInspection(context, {vrf, basis, range, key, label, snapshot, group}) {
@@ -187,6 +191,7 @@ export function openInspection(context, {vrf, basis, range, key, label, snapshot
       if (basis === 'department') query.department_code = key ?? '-';
       if (session.actions.includes('request')) query.review = 'true';
       reload.setAttribute('aria-disabled', 'true');
+      $('plan-handoff').replaceChildren();
       $('plan-addresses').replaceChildren();
       status.textContent = '현재 원장을 확인하고 있습니다.';
       const snapshotCount = count(cidr);

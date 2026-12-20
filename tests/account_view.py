@@ -1260,10 +1260,10 @@ class AccountView(unittest.TestCase):
             self.assertEqual(parse_qs(url.query), {'vrf': ['core'], 'cidr': ['10.10.10.0/24'],
                                                    'limit': ['500'], 'review': ['true']})
 
-    def open_department_review(self, *, requester=False):
+    def open_department_review(self, *, requester=False, review_time=lambda: NOW, **options):
         from tests.portal_browser import SUBNET
 
-        p, items = self.open_coverage_dashboard(requester=requester)
+        p, items = self.open_coverage_dashboard(requester=requester, **options)
         blocks = {'vrf': 'core', 'as_of': '2026-12-17T15:59:00Z', 'generation': 7, 'lag_seconds': 60,
                   'group_by': 'block', 'total': 4, 'groups': [
                       {'key': SUBNET, 'allocation': 'FREE', 'activity': state, 'count': 2}
@@ -1278,7 +1278,7 @@ class AccountView(unittest.TestCase):
                     for k in ('department_code', 'allocation', 'activity') if k in query)]
             if query['cidr'] != [SUBNET]:
                 rows = [row for row in rows if query['cidr'] == [row['ip'] + '/32']]
-            data = {'as_of': NOW, 'vrf': 'core', 'items': rows, 'next_cursor': None}
+            data = {'as_of': review_time(), 'vrf': 'core', 'items': rows, 'next_cursor': None}
             if 'review' in query:
                 data['restrictions'] = [{'ip': r['ip'], 'protected': True, 'scheduled': False} for r in rows]
             route.fulfill(json=data)
@@ -1287,6 +1287,146 @@ class AccountView(unittest.TestCase):
         p.locator('[data-team="IDC"]').click()
         expect(p.locator('#plan-addresses button')).to_have_text(['10.10.10.6'])
         return p, items, reads
+
+    def test_department_coverage_handoff_uses_one_visible_gap_at_the_review_instant(self):
+        at = '2026-12-17T16:01:02.000007Z'
+        p, _, reads = self.open_department_review(review_time=lambda: at)
+        panel = p.locator('#plan-coverage-handoff')
+        expect(panel).to_have_count(0)
+        p.locator('#plan-reason').select_option('coverage')
+        ips = ['10.10.10.4', '10.10.10.112']
+        expect(p.locator('#plan-addresses button')).to_have_text(ips)
+        self.assertEqual(panel.count(), 1)
+        p.evaluate('''() => {
+            window.copies = [];
+            Object.defineProperty(navigator, 'clipboard', {value: {writeText: async text => copies.push(text)}});
+        }''')
+        requests = []
+        p.on('request', lambda req: requests.append(urlsplit(req.url).path))
+        p.set_viewport_size({'width': 320, 'height': 720})
+        p.locator('#plan-reload').focus()
+        p.keyboard.press('Tab')
+        expect(panel.locator('summary')).to_be_focused()
+        p.keyboard.press('Enter')
+        expect(panel).to_contain_text('2026-12-18 01:01:02.000007 KST')
+        p.keyboard.press('Tab')
+        picker = panel.get_by_role('combobox', name='점검할 IP')
+        expect(picker).to_be_focused()
+        self.assertEqual(picker.locator('option').evaluate_all('opts => opts.map(o => o.value)'), ['', *ips])
+        expect(picker).to_have_value('')
+        expect(panel.locator('textarea,button')).to_have_count(0)
+        p.keyboard.press('End')
+        expect(picker).to_have_value(ips[-1])
+        field = panel.get_by_role('textbox', name='운영자에게 전달할 IP 조회 조건')
+        args = f'--vrf core --ip {ips[-1]} --as-of {at}'
+        expect(field).to_have_value(args)
+        expect(field).not_to_be_editable()
+        self.assertEqual(p.evaluate('copies'), [])
+        for width in (320, 721, 1366):
+            p.set_viewport_size({'width': width, 'height': 720})
+            for el in (p.locator('#plan-inspection'), panel, picker, field, panel.locator('button')):
+                self.assertTrue(el.evaluate('''e => e.scrollWidth <= e.clientWidth &&
+                    e.getBoundingClientRect().left >= 0 && e.getBoundingClientRect().right <= innerWidth'''), width)
+            self.assertTrue(field.evaluate('e => e.scrollHeight <= e.clientHeight'))
+        p.keyboard.press('Tab')
+        expect(field).to_be_focused()
+        p.keyboard.press('Tab')
+        expect(panel.get_by_role('button', name='조회 조건 복사')).to_be_focused()
+        p.keyboard.press('Space')
+        expect(panel.get_by_role('status')).to_contain_text('복사했습니다')
+        self.assertEqual(p.evaluate('copies'), [args])
+        picker.select_option(ips[0])
+        expect(field).to_have_value(f'--vrf core --ip {ips[0]} --as-of {at}')
+        expect(panel.get_by_role('status')).to_be_empty()
+        picker.select_option('')
+        expect(panel.locator('textarea,button')).to_have_count(0)
+        self.assertEqual(requests, [])
+        self.assertEqual(len(reads), 2)
+
+    def test_department_coverage_handoff_matches_public_planning_roles(self):
+        p, items, reads = self.open_department_review()
+        p.keyboard.press('Escape')
+        # Both managing and using drills read all five rows, including .2 from SEC.
+        # The public manager of .112 is now masked, despite the older published counts.
+        for row in items:
+            if row['ip'] in ('10.10.10.2', '10.10.10.112'):
+                row.update(managing_department_code=None, managing_department_name=None)
+
+        def rollup(route):
+            role = parse_qs(urlsplit(route.request.url).query)['group_by'][0]
+            if role == 'block':
+                return route.fallback()
+            free = None if role == 'using' else 'IDC'
+            other = None if role == 'managing' else 'SEC'
+            groups = [{'key': free, 'allocation': 'FREE', 'activity': state, 'count': 2}
+                      for state in ('QUIET', 'SEEN')]
+            groups.append({'key': other, 'allocation': 'ASSIGNED', 'activity': 'SEEN', 'count': 1})
+            route.fulfill(json={'vrf': 'core', 'as_of': '2026-12-17T15:59:00Z', 'generation': 7,
+                                'lag_seconds': 60, 'group_by': role, 'total': 5, 'groups': groups})
+
+        p.route('**/api/v2/rollups?*', rollup)
+        p.locator('#show-plan').click()
+        expect(p.locator('#planning')).to_be_visible()
+        for role, name, expected in [('managing', 'IDC', ['10.10.10.4']),
+                                     ('using', '미지정·비공개', ['10.10.10.4', '10.10.10.112'])]:
+            with self.subTest(role=role):
+                p.locator(f'[data-basis={role}]').click()
+                p.locator('#plan-rows').get_by_role('button', name=name, exact=True).click()
+                p.locator('#inspect-plan').click()
+                expect(p.locator('#plan-addresses button')).to_have_text(['10.10.10.6'])
+                p.locator('#plan-reason').select_option('coverage')
+                expect(p.locator('#plan-addresses button')).to_have_text(expected)
+                self.assertEqual(reads[-1], {'vrf': ['core'], 'cidr': ['10.10.10.0/24']})
+                panel = p.locator('#planning #plan-coverage-handoff')
+                panel.locator('summary').click()
+                expect(panel.locator('option').filter(has_text='10.10.')).to_have_text(expected)
+                panel.locator('select').select_option(expected[-1])
+                expect(panel.locator('textarea')).to_have_value(f'--vrf core --ip {expected[-1]} --as-of {NOW}')
+                p.keyboard.press('Escape')
+                expect(panel).to_have_count(0)
+
+    def test_department_coverage_handoff_retires_pending_copies_on_selection_and_close(self):
+        p, _, _ = self.open_department_review()
+        p.locator('#plan-reason').select_option('coverage')
+        panel = p.locator('#plan-coverage-handoff')
+        panel.locator('summary').click()
+        p.evaluate('''() => {
+            window.copies = [];
+            Object.defineProperty(navigator, 'clipboard', {value: {writeText(text) {
+                copies.push(text);
+                return new Promise((ok, fail) => { window.finishCopy = success => success ? ok() : fail(); });
+            }}});
+        }''')
+        picker, copy = panel.locator('select'), panel.locator('button')
+        for success in (True, False):
+            picker.select_option('10.10.10.4')
+            copy.click()
+            expect(copy).to_be_disabled()
+            picker.select_option('10.10.10.112')
+            copy.click()
+            expect(panel.get_by_role('status')).to_contain_text('다시 시도')
+            p.evaluate('ok => finishCopy(ok)', success)
+            expect(panel.get_by_role('status')).to_contain_text('다시 시도')
+            expect(copy).to_be_focused()
+        self.assertEqual(p.evaluate('copies'), [f'--vrf core --ip 10.10.10.4 --as-of {NOW}'] * 2)
+        copy.click()
+        p.evaluate('finishCopy(false)')
+        expect(panel.get_by_role('status')).to_contain_text('직접 복사')
+        expect(panel.locator('textarea')).to_be_focused()
+        copy.click()
+        p.keyboard.press('Escape')
+        expect(panel).to_have_count(0)
+        p.evaluate('finishCopy(true)')
+        expect(p.locator('[data-team="IDC"]')).to_be_focused()
+
+    def test_department_coverage_handoff_requires_https_account_and_exact_time(self):
+        for options in [{'account': False}, {'origin': 'http://atlas.invalid'},
+                        {'review_time': lambda: '2026-12-17T16:00:00.1234567Z'}]:
+            with self.subTest(case=next(iter(options))):
+                p, _, _ = self.open_department_review(**options)
+                p.locator('#plan-reason').select_option('coverage')
+                expect(p.locator('#plan-addresses button')).to_have_count(2)
+                expect(p.locator('#plan-coverage-handoff')).to_have_count(0)
 
     def test_department_coverage_includes_seen_without_a_published_unknown_bucket(self):
         p, items, reads = self.open_department_review()
@@ -1333,18 +1473,30 @@ class AccountView(unittest.TestCase):
         self.assertEqual(refresh.count(), 1)
         self.assertEqual(reads[-1]['review'], ['true'])
         old = table.locator('button').first.element_handle()
-        # A cursor means a partial response: this must not be interpreted as no gaps.
-        p.route('**/api/v2/addresses?*', lambda r: r.fulfill(json={
-            'as_of': NOW, 'vrf': 'core', 'items': [], 'restrictions': [], 'next_cursor': 'more'}), times=1)
-        refresh.press('Enter')
-        expect(status).to_contain_text('응답을 확인하지 못했습니다')
-        expect(table).to_be_empty()
-        expect(refresh).to_be_enabled()
+        panel = dialog.locator('#plan-coverage-handoff')
+        panel.locator('summary').click()
+        panel.locator('select').select_option('10.10.10.4')
+        expect(panel.locator('textarea')).to_be_visible()
+        # Neither an empty nor a nonempty partial response can establish the handoff list.
+        for partial in ([items[0]], []):
+            def truncated(route, *, rows=partial):
+                reads.append(parse_qs(urlsplit(route.request.url).query))
+                route.fulfill(json={'as_of': NOW, 'vrf': 'core', 'items': rows, 'restrictions': [], 'next_cursor': 'more'})
+
+            p.route('**/api/v2/addresses?*', truncated, times=1)
+            with p.expect_response('**/addresses?*'):
+                refresh.press('Enter')
+            expect(refresh).to_be_enabled()
+            expect(status).to_contain_text('응답을 확인하지 못했습니다')
+            expect(panel).to_have_count(0)
+            expect(table).to_be_empty()
+            self.assertEqual(reads[-1], reads[-2])
         old.evaluate('b => b.click()')
         expect(dialog).to_be_visible()
         items[:] = [row for row in items if row['covered']]
         refresh.click()
         expect(status).to_contain_text('부서 주소 2개 · 수집 불완전 0개')
+        expect(panel).to_have_count(0)
         expect(status).to_contain_text('집계 4개와 다릅니다')
         expect(table).to_contain_text('수집이 불완전한 주소가 없습니다')
         self.assertEqual(reads[-1], reads[-2])
@@ -1359,12 +1511,7 @@ class AccountView(unittest.TestCase):
         expect(dialog).to_have_count(0)
         expect(p.locator('[data-team="IDC"]')).to_be_focused()
 
-    def test_department_coverage_late_response_cannot_repopulate_another_condition(self):
-        p, _, reads = self.open_department_review()
-        reason, refresh = p.locator('#plan-reason'), p.locator('#plan-reload')
-        table = p.locator('#plan-addresses')
-        reason.select_option('coverage')
-        expect(table.locator('button')).to_have_count(2)
+    def hold_department_refresh(self, p):
         p.evaluate('''() => {
             const original = Response.prototype.json;
             Response.prototype.json = async function() {
@@ -1374,8 +1521,45 @@ class AccountView(unittest.TestCase):
                 return new Promise(resolve => { window.releaseCoverage = () => resolve(data); });
             };
         }''')
-        refresh.press('Enter')
+        p.locator('#plan-reload').press('Enter')
         p.wait_for_function('() => Boolean(window.releaseCoverage)')
+        expect(p.locator('#plan-coverage-handoff')).to_have_count(0)
+
+    def test_department_coverage_handoff_rejects_retired_dialog_and_lost_access(self):
+        at = NOW
+        p, items, _ = self.open_department_review(review_time=lambda: at)
+        reason, panel = p.locator('#plan-reason'), p.locator('#plan-coverage-handoff')
+        reason.select_option('coverage')
+        expect(panel).to_be_visible()
+        self.hold_department_refresh(p)
+        p.keyboard.press('Escape')
+        at = '2026-12-17T16:01:02.000009Z'
+        items[:] = [row for row in items if row['ip'] != '10.10.10.4']
+        p.locator('[data-team="IDC"]').click()
+        expect(p.locator('#plan-addresses button')).to_have_text(['10.10.10.6'])
+        reason.select_option('coverage')
+        panel.locator('summary').click()
+        panel.locator('select').select_option('10.10.10.112')
+        p.evaluate('releaseCoverage()')
+        expect(panel.locator('textarea')).to_have_value(f'--vrf core --ip 10.10.10.112 --as-of {at}')
+        expect(panel.locator('option')).to_have_count(2)
+        expect(p.locator('#plan-addresses button')).to_have_text(['10.10.10.112'])
+        p.route('**/api/v2/session', lambda r: r.fulfill(json={
+            'as_of': at, 'subject': 'operator', 'name': '담당자', 'revision': 9, 'actions': [], 'vrfs': [],
+            'write_enabled': False, 'groups': [], 'grants': []}))
+        p.route('**/api/v2/addresses?*', lambda r: r.fulfill(
+            status=403, headers={'X-Access-Revision': '9'}, json={'code': 'FORBIDDEN'}), times=1)
+        p.locator('#plan-reload').click()
+        expect(p.locator('#message')).to_contain_text('조회 권한이 없습니다')
+        expect(p.locator('#plan-inspection, .coverage-handoff')).to_have_count(0)
+
+    def test_department_coverage_late_response_cannot_repopulate_another_condition(self):
+        p, _, reads = self.open_department_review()
+        reason, refresh = p.locator('#plan-reason'), p.locator('#plan-reload')
+        table = p.locator('#plan-addresses')
+        reason.select_option('coverage')
+        expect(table.locator('button')).to_have_count(2)
+        self.hold_department_refresh(p)
         expect(refresh).to_be_disabled()
         expect(table).to_be_empty()
         refresh.dispatch_event('click')
@@ -1384,6 +1568,7 @@ class AccountView(unittest.TestCase):
         expect(table.locator('button')).to_have_text(['10.10.10.5', '10.10.10.4'])
         p.evaluate('releaseCoverage()')
         expect(table.locator('button')).to_have_text(['10.10.10.5', '10.10.10.4'])
+        expect(p.locator('#plan-coverage-handoff')).to_have_count(0)
         expect(table.locator('.coverage-advice')).to_have_count(0)
         expect(refresh).to_be_enabled()
         retired = refresh.element_handle()
