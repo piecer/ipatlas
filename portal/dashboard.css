@@ -100,6 +100,11 @@
 #dash-verify .verify-head button[aria-disabled=true] { cursor: wait; color: var(--dim); }
 #dash-verify > p { color: #455f7d; margin-top: 4px; font-size: 12px; }
 .verify-report { margin-top: 10px; }
+.verify-change { color: #214e80; font-weight: 600; margin-bottom: 8px; }
+#verify-handoff { background: white; border: 1px solid #d4e2f2; }
+.verify-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; }
+#dash-verify .verify-again { color: #174e8f; border-color: #abc5df; flex: auto; }
+#dash-verify > div > .verify-again { margin-top: 8px; }
 .verify-report .dash-track i:first-child { --tone: #178974; }
 .verify-report .dash-track i:nth-child(2) { --tone: #d7643b; }
 .verify-report .dash-track i:last-child { --tone: #8a74bb; }

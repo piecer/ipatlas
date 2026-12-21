@@ -967,7 +967,7 @@ class AccountView(unittest.TestCase):
         expect(p.locator('#map [data-gap]')).to_have_count(0)
         expect(details).to_be_empty()
 
-    def open_coverage_dashboard(self, **options):
+    def open_coverage_dashboard(self, *, publication=None, **options):
         from tests.portal_browser import SUBNET, address
 
         items = [address('core', 112), address('core', 6), address('core', 5),
@@ -981,6 +981,9 @@ class AccountView(unittest.TestCase):
                   'generation': 7, 'lag_seconds': 60, 'total': 5, 'blocks': groups, 'department_names': [],
                   'departments': [dict(row, key='SEC' if row['allocation'] == 'ASSIGNED' else 'IDC') for row in groups],
                   'spans': [{'block': SUBNET, 'longest': 1}]}
+        if publication is not None:
+            publication.update(report)
+            report = publication
         p.route('**/api/v2/dashboard?*', lambda r: r.fulfill(json=report))
         p.locator('#show-dashboard').click()
         expect(p.locator('#dash-grid [data-host]')).to_have_count(len(items))
@@ -1042,6 +1045,214 @@ class AccountView(unittest.TestCase):
         run.click()
         expect(panel).to_contain_text('상단 새로고침')
         expect(p.locator('#dash-grid [data-host]')).to_have_count(5)
+
+    def test_dashboard_verification_handoff_binds_the_accepted_comparison_only(self):
+        from tests.portal_browser import SUBNET
+
+        p, _ = self.open_coverage_dashboard(requester=False)
+        report = {'vrf': 'core', 'cidr': SUBNET, 'as_of': '2026-12-17T15:59:00Z', 'generation': 7,
+                  'matched_count': 4, 'difference_count': 1, 'history_incomplete_count': 0,
+                  'details': [{'ip': '10.10.10.112', 'reason': 'CHANGED', 'ledger_status': 'COMPLETE',
+                               'published_memberships': 1, 'changed_fields': ['department_code']}]}
+        p.route('**/api/v2/dashboard/verification?*', lambda r: r.fulfill(json=report))
+        p.evaluate('''() => {
+            window.copies = [];
+            Object.defineProperty(navigator, 'clipboard', {value: {writeText: async text => copies.push(text)}});
+        }''')
+        panel = p.locator('#dash-verify')
+        run = panel.get_by_role('button', name='발행 시점 대조')
+        handoff = panel.locator('#verify-handoff')
+        expect(handoff).to_have_count(0)
+        run.press('Enter')
+        expect(panel.locator('[data-issue]')).to_have_count(1)
+        expect(handoff.locator('summary')).to_be_visible(timeout=1500)
+        requests = []
+        p.on('request', lambda req: requests.append(urlsplit(req.url).path))
+        handoff.locator('summary').press('Enter')
+        field = handoff.get_by_role('textbox', name='운영자에게 전달할 대조 조건')
+        args = f'--vrf core --cidr {SUBNET} --expect-generation 7'
+        expect(field).to_have_value(args)
+        expect(field).not_to_be_editable()
+        expect(handoff).to_contain_text('verify-rollup')
+        for width in (1280, 320):
+            p.set_viewport_size({'width': width, 'height': 720})
+            self.assertTrue(p.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+            self.assertTrue(field.evaluate('e => e.scrollWidth <= e.clientWidth && e.scrollHeight <= e.clientHeight'))
+        p.keyboard.press('Tab')
+        expect(field).to_be_focused()
+        p.keyboard.press('Tab')
+        copy = handoff.get_by_role('button', name='대조 조건 복사')
+        expect(copy).to_be_focused()
+        copy.dispatch_event('click')
+        self.assertEqual(p.evaluate('copies'), [])
+        copy.press('Space')
+        expect(handoff.get_by_role('status')).to_contain_text('복사했습니다')
+        self.assertEqual(p.evaluate('copies'), [args])
+        self.assertEqual(requests, [])
+        report['generation'] = 8
+        run.click()
+        expect(panel).to_contain_text('대조하지 못했습니다')
+        expect(handoff).to_have_count(0)
+
+    def test_dashboard_verification_handoff_requires_https_and_accounts(self):
+        from tests.portal_browser import SUBNET
+
+        for origin, account in [('https://atlas.invalid', False), ('http://atlas.invalid', True)]:
+            with self.subTest(origin=origin, account=account):
+                p, _ = self.open_coverage_dashboard(origin=origin, account=account)
+                p.route('**/api/v2/dashboard/verification?*', lambda r: r.fulfill(json={
+                    'vrf': 'core', 'cidr': SUBNET, 'as_of': '2026-12-17T15:59:00Z', 'generation': 7,
+                    'matched_count': 5, 'difference_count': 0, 'history_incomplete_count': 0, 'details': []}))
+                panel = p.locator('#dash-verify')
+                panel.get_by_role('button', name='발행 시점 대조').click()
+                expect(panel).to_contain_text('모두 일치')
+                expect(panel.locator('textarea')).to_have_count(0)
+
+    def test_dashboard_recheck_rejects_regressed_or_rewritten_publications(self):
+        from tests.portal_browser import SUBNET
+
+        for generation, instant in [(6, NOW), (7, '2026-12-17T15:59:00.000001Z'),
+                                    (8, '2026-12-17T15:58:59.999999Z')]:
+            with self.subTest(generation=generation):
+                current, calls = {}, []
+                p, _ = self.open_coverage_dashboard(publication=current, requester=False)
+                p.on('request', lambda req, *, log=calls: log.append(req.method) if '/verification?' in req.url else None)
+                p.route('**/api/v2/dashboard/verification?*', lambda r: r.fulfill(json={
+                    'vrf': 'core', 'cidr': SUBNET, 'as_of': '2026-12-17T15:59:00Z', 'generation': 7,
+                    'matched_count': 5, 'difference_count': 0, 'history_incomplete_count': 0, 'details': []}))
+                panel = p.locator('#dash-verify')
+                panel.get_by_role('button', name='발행 시점 대조').click()
+                expect(panel).to_contain_text('모두 일치')
+                current.update(generation=generation, as_of=instant)
+                panel.get_by_role('button', name='최신 집계로 같은 범위 재대조').click()
+                expect(p.locator('#message')).to_contain_text('대시보드를 표시하지 못했습니다', timeout=1500)
+                expect(p.locator('#dashboard')).to_be_empty()
+                self.assertEqual(calls, ['GET'])
+
+    def test_dashboard_recheck_retires_pending_copy_and_cannot_follow_a_later_view(self):
+        from tests.portal_browser import SUBNET, address
+
+        p, items = self.open_coverage_dashboard(requester=False)
+        items[:] = [address('core', n) for n in range(256)]
+        p.locator('#dash-reload').click()
+        coverage = p.locator('#coverage-handoff')
+        expect(coverage).to_have_count(1)
+        calls = []
+        p.on('request', lambda req: calls.append(req.method) if '/verification?' in req.url else None)
+        p.route('**/api/v2/dashboard/verification?*', lambda r: r.fulfill(json={
+            'vrf': 'core', 'cidr': SUBNET, 'as_of': '2026-12-17T15:59:00Z', 'generation': 7,
+            'matched_count': 5, 'difference_count': 0, 'history_incomplete_count': 0, 'details': []}))
+        p.evaluate('''() => {
+            window.copies = [];
+            Object.defineProperty(navigator, 'clipboard', {value: {writeText(text) {
+                copies.push(text);
+                return new Promise((ok, fail) => { window.rejectCopy = fail; });
+            }}});
+        }''')
+        panel = p.locator('#dash-verify')
+        panel.get_by_role('button', name='발행 시점 대조').press('Enter')
+        handoff = panel.locator('#verify-handoff')
+        handoff.locator('summary').click()
+        copy = handoff.get_by_role('button', name='대조 조건 복사')
+        copy.press('Enter')
+        expect(copy).to_be_disabled()
+        coverage.locator('summary').click()
+        coverage.locator('button').click()
+        expect(coverage.get_by_role('status')).to_contain_text('다시 시도')
+        p.evaluate('rejectCopy()')
+        expect(handoff.get_by_role('status')).to_contain_text('직접 복사')
+        expect(coverage.locator('button')).to_be_focused()
+        copy.click()
+        p.evaluate('''() => {
+            const original = Response.prototype.json;
+            Response.prototype.json = async function() {
+                const data = await original.call(this);
+                if (!this.url.includes('/api/v2/dashboard?')) return data;
+                Response.prototype.json = original;
+                return new Promise(resolve => { window.finishDashboard = () => resolve(data); });
+            };
+        }''')
+        panel.get_by_role('button', name='최신 집계로 같은 범위 재대조').press('Enter')
+        p.wait_for_function('Boolean(window.finishDashboard)')
+        expect(handoff).to_have_count(0)
+        p.locator('#show-map').click()
+        expect(p.locator('#map button:enabled')).to_have_count(256)
+        p.locator('#show-dashboard').click()
+        expect(panel).to_be_visible()
+        p.locator('#dash-demand').focus()
+        p.evaluate('() => { rejectCopy(); finishDashboard(); }')
+        expect(p.locator('#dash-demand')).to_be_focused()
+        expect(handoff).to_have_count(0)
+        expect(panel).not_to_contain_text('모두 일치')
+        self.assertEqual(calls, ['GET'])
+        self.assertEqual(p.evaluate('copies'), [f'--vrf core --cidr {SUBNET} --expect-generation 7'] * 2)
+
+    def test_dashboard_recheck_uses_the_same_slice_and_stops_on_another_publication(self):
+        current, calls = {}, []
+        p, _ = self.open_coverage_dashboard(publication=current, requester=False)
+        left, right = '10.10.10.4/31', '10.10.10.112/32'
+        grants = [{'vrf': 'core', 'cidr': cidr, 'department_code': None, 'group_name': '운영팀', 'group_id': 'ops',
+                   'actions': ['read'] if cidr.endswith('/16') else ['read', 'history']}
+                  for cidr in ('10.10.0.0/16', left, right)]
+        p.route('**/api/v2/session', lambda r: r.fulfill(json={
+            'as_of': NOW, 'subject': 'operator', 'name': '담당자', 'revision': 9, 'actions': ['read', 'history'],
+            'vrfs': ['core'], 'write_enabled': False, 'groups': [], 'grants': grants}))
+        p.locator('#refresh').click()
+        panel = p.locator('#dash-verify')
+        select = panel.locator('select')
+        select.select_option(right)
+        p.locator('#dash-demand').fill('3')
+
+        def verify(r):
+            query = parse_qs(urlsplit(r.request.url).query)
+            calls.append((r.request.method, query))
+            if current['generation'] == 8:
+                r.fulfill(status=409, json={'code': 'GENERATION_MISMATCH'})
+                return
+            different = current['generation'] == 7 and len(calls) == 1
+            r.fulfill(json={'vrf': 'core', 'cidr': right, 'as_of': current['as_of'], 'generation': current['generation'],
+                            'matched_count': int(not different), 'difference_count': int(different),
+                            'history_incomplete_count': 0, 'details': [] if not different else [
+                                {'ip': '10.10.10.112', 'reason': 'CHANGED', 'ledger_status': 'COMPLETE',
+                                 'published_memberships': 1, 'changed_fields': ['activity']}]})
+
+        p.route('**/api/v2/dashboard/verification?*', verify)
+        run = panel.get_by_role('button', name='발행 시점 대조')
+        again = panel.get_by_role('button', name='최신 집계로 같은 범위 재대조')
+        run.click()
+        expect(panel).to_contain_text('차이 1개')
+        expect(again).to_be_visible(timeout=1500)
+        with p.expect_request('**/api/v2/dashboard?*'):
+            again.press('Enter')
+        expect(panel).to_contain_text('같은 세대 7')
+        expect(panel).to_contain_text('차이 1개 → 0개')
+        expect(panel).to_contain_text('모두 일치')
+        expect(select).to_have_value(right)
+        expect(run).to_be_focused()
+        current.update(generation=8, as_of='2026-12-17T15:59:01.000001Z')
+        again.click()
+        expect(panel).to_contain_text('발행 세대가 바뀌었습니다')
+        expect(panel.locator('#verify-handoff')).to_have_count(0)
+        expect(panel.locator('[data-issue]')).to_have_count(0)
+        current.update(generation=9, as_of='2026-12-17T15:59:01.000002Z')
+        again.click()
+        expect(panel).to_contain_text('세대 8 → 9')
+        expect(panel).to_contain_text('모두 일치')
+        expect(select).to_have_value(right)
+        expect(p.locator('#dash-demand')).to_have_value('3')
+        expect(p.locator('#as-of')).to_contain_text('세대 9')
+        expect(panel.locator('#verify-handoff textarea')).to_have_value(f'--vrf core --cidr {right} --expect-generation 9')
+        self.assertEqual(calls, [('GET', {'vrf': ['core'], 'cidr': [right], 'generation': [str(n)]}) for n in (7, 7, 8, 9)])
+        self.assertNotIn('112', p.url)
+        # No replay when the selected block has vanished. A different tile is not a substitute.
+        current.update(generation=10, as_of=NOW)
+        for group in current['blocks']:
+            group['key'] = '10.10.11.0/24'
+        current['spans'][0]['block'] = '10.10.11.0/24'
+        again.click()
+        expect(p.locator('#message')).to_contain_text('같은 범위를 찾을 수 없습니다')
+        expect(p.locator('#dashboard')).to_be_empty()
+        self.assertEqual(len(calls), 4)
 
     def test_dashboard_verification_retires_a_pending_slice_on_selection_and_revocation(self):
         p, _ = self.open_coverage_dashboard(requester=False)

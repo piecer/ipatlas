@@ -319,11 +319,11 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
             for host in sorted(changed_ips, key=IPv4Address)]
         return counts
 
-    def verify_panel(page, published, cidr, expected):
+    def verify_panel(page, published, cidr, expected, *, again=False):
         panel = page.locator('#dash-verify')
         expect(panel).to_contain_text(cidr)
         with page.expect_response('**/api/v2/dashboard/verification?*') as reply:
-            panel.get_by_role('button', name='발행 시점 대조').press('Enter')
+            panel.get_by_role('button', name='최신 집계로 같은 범위 재대조' if again else '발행 시점 대조').press('Enter')
         assert reply.value.ok and reply.value.request.method == 'GET'
         assert reply.value.headers['cache-control'] == 'no-store' and len(reply.value.body()) < 65536
         data = reply.value.json()
@@ -333,6 +333,20 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
             assert data[field] == expected[field], field
         expect(panel).to_contain_text(f"차이 {expected['difference_count']}개")
         return panel
+
+    def verification_args(panel, published, cidr, expected):
+        disclosure = panel.locator('#verify-handoff')
+        disclosure.locator('summary').press('Enter')
+        field = disclosure.get_by_role('textbox', name='운영자에게 전달할 대조 조건')
+        expect(field).to_be_visible()
+        expect(field).not_to_be_editable()
+        args = field.input_value().split(' ')
+        assert args == ['--vrf', vrf, '--cidr', cidr, '--expect-generation', str(published['generation'])]
+        result = invoke('verify-rollup', *args, status=2 if expected['difference_count'] else 0)
+        assert result['comparison'] == {k: v for k, v in expected.items() if k != 'details'}
+        assert result['generation'] == published['generation']
+        assert datetime.fromisoformat(result['as_of']) == datetime.fromisoformat(published['as_of'])
+        return args
 
     def check_dashboard(published, assigned, quiet):
         with manager.expect_response('**/api/v2/dashboard?*') as reply:
@@ -771,10 +785,12 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         single_panel = verify_panel(manager, first, seen + '/32', one['comparison'])
         expect(single_panel).to_contain_text('일치 1개')
         expect(single_panel.locator('[data-issue]')).to_have_count(0)
+        single_args = verification_args(single_panel, first, seen + '/32', one['comparison'])
         inspector.locator('#show-dashboard').click()
         full = verify_panel(inspector, first, verify[-1], compared)
         expect(full.locator('[data-issue]')).to_have_count(8)
         expect(full).to_contain_text('항목 차이 255개')
+        original_args = verification_args(full, first, verify[-1], compared)
         if screenshots:
             full.screenshot(path=str(Path(screenshots) / 'dashboard-verification.png'))
         width = inspector.viewport_size
@@ -793,6 +809,8 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         inspector.go_back()
         expect(full.locator('.verify-head')).to_be_visible()
         expect(full.locator('[data-issue]')).to_have_count(0)
+        expect(full.locator('#verify-handoff')).to_have_count(0)
+        verify_panel(inspector, first, verify[-1], compared)
         print('PASS HTTPS dashboard verification: /32 only vs 255 real /24 changes and exact historical drill-down')
         generation = f"세대 {first['generation']}"
         expect(manager.locator('#as-of')).to_contain_text(generation)
@@ -989,16 +1007,40 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         pending = '''SELECT requester,approver,published_at IS NOT NULL FROM ipam.change_request
                      JOIN ipam.outbox USING(audit_id) WHERE change_id=%s'''
         assert db.execute(pending, (key,)).fetchall() == [('dana', 'mina', False)]
+        # Preserve a separate old view to exercise the 409 recovery path too.
+        stale_tab = inspector.context.new_page()
+        stale_tab.set_default_timeout(8000)
+        stale_tab.goto(inspector.url)
+        old_panel = stale_tab.locator('#dash-verify')
+        expect(old_panel).to_be_visible()
+        expect(stale_tab.locator('#as-of')).to_contain_text(f"세대 {first['generation']}")
         final = invoke('publish', '--ticket', 'NOC-38')
         assert final['generation'] == first['generation'] + 1
         assert db.execute(pending, (key,)).fetchall() == [('dana', 'mina', True)]
         check_dashboard(final, 1, 252)
-        with inspector.expect_response('**/api/v2/dashboard/verification?*') as stale:
-            full.get_by_role('button', name='발행 시점 대조').click()
+        for previous_args in (original_args, single_args):
+            assert invoke('verify-rollup', *previous_args, status=1) == 'GENERATION_MISMATCH'
+        matched = check_generation(final)
+        verify_panel(inspector, final, verify[-1], matched, again=True)
+        expect(full).to_contain_text('차이 255개 → 0개')
+        expect(full).to_contain_text('일치 256개')
+        expect(full.locator('[data-issue]')).to_have_count(0)
+        new_args = verification_args(full, final, verify[-1], matched)
+        assert original_args[:-1] == new_args[:-1] and original_args[-1] != new_args[-1]
+        if screenshots:
+            full.screenshot(path=str(Path(screenshots) / 'dashboard-recheck.png'))
+        with stale_tab.expect_response('**/api/v2/dashboard/verification?*') as stale:
+            old_panel.get_by_role('button', name='발행 시점 대조').click()
         assert stale.value.status == 409 and stale.value.json()['code'] == 'GENERATION_MISMATCH'
-        expect(full).to_contain_text('상단 새로고침')
+        expect(old_panel).to_contain_text('상단 새로고침')
+        expect(old_panel.locator('#verify-handoff')).to_have_count(0)
+        verify_panel(stale_tab, final, verify[-1], matched, again=True)
+        expect(old_panel).to_contain_text('일치 256개')
+        stale_tab.close()
+        print('PASS HTTPS verify-rollup handoff: /32 and /24 pinned CLI, old pins refused, 255 → 0, 409 recovery')
         inspector.locator('#refresh').click()
         expect(inspector.locator('#as-of')).to_contain_text(f"세대 {final['generation']}")
+        expect(full.locator('#verify-handoff')).to_have_count(0)
         verify_panel(inspector, final, verify[-1], check_generation(final))
         expect(full).to_contain_text('일치 256개')
         print('PASS HTTPS dashboard verification: stale generation refused, refreshed publication matches')
