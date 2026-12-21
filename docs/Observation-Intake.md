@@ -89,12 +89,30 @@ python -m ops.observations inspect-coverage --scope branch-32 coverage.jsonl
 - 같은 `scope_id`에서 시작·종료·완료 시각과 품질·사유가 모두 같으면 중복이다. 시간대 표기가 달라도 같은 순간이면 같은 시각이다. DB에 없는 구간이 파일에서 반복되면 첫 행만 신규다.
 - **종료 코드 0은 복구 판정이 아니다.** 예를 들어 유효한 장애 보고 한 줄도 `quality_counts`가 `{"OUTAGE": 1}`로 나오며 0으로 종료한다. `COMPLETE` 건수만으로는 30일 연속성, 다른 필수 원천의 공백, 지연 한도나 할당 가능 여부를 알 수 없다. 검사는 장애를 등록하거나 해제하지 않는다.
 
+#### 구간 파일로 복구될지 미리 확인하기
+
+등록된 필수 범위 한 곳에 대해, 조회한 지도나 이력의 기준 시각을 `--preview-at`에 넣어 같은 시점의 실제 판정과 예상 판정을 비교한다. 파일을 읽기만 하며 장애 등록·복구·발행·승인은 하지 않는다.
+
+```sh
+python -m ops.observations inspect-coverage --scope branch-32 \
+  --preview-at 2026-12-17T15:00:00.000001Z coverage.jsonl
+```
+
+- 옵션을 붙이면 기존 검사 결과에 `coverage_preview`만 추가된다. `before`는 현재 DB의 근거, `after`는 같은 읽기 전용 스냅샷에 **검사한 파일**을 더한 결과다. 두 값은 `scope-status --gaps --as-of`의 `operation`을 제외한 전체 필드다. `covered`, `coverage_reason`, `fault`, `last_complete_end`와 대표 원인에 남은 `gaps`(최대 32개, 양 끝 포함 여부 표시), `gaps_more`를 비교한다.
+- 예를 들어 `before.coverage_reason`과 `after.coverage_reason`이 모두 `OUTAGE`여도 남은 구간이 줄 수 있다. 완료 시각이 장애 보고와 같으면 복구되지 않는다. 중복만 있으면 전후가 같고, 새 장애 보고를 반영해 수집이 불완전해질 수도 있다. 다른 필수 범위나 IP 할당 가능 여부는 예측하지 않는다.
+- 격리 예상 행이 하나라도 있으면 실제 반입 시 `INVALID` 구간이 추가될 수 있어 `coverage_preview`는 `null`이고 종료 2다. 유효한 파일이면 복구 여부와 무관하게 종료 0이다. `--preview-at` 없이 실행하면 기존 파일 검사 결과만 나온다.
+- `--preview-at`은 `inspect-coverage` 전용이다. `--scope`와 시각을 각각 한 번만 지정한다. 시각은 `--as-of`와 같은 형식·범위(초와 시간대 필수, 소수 초 최대 6자리, DB 트랜잭션 시작 이후 및 720시간 창을 만들 수 없는 과거 제외)다. 중복 지정·잘못된 시각은 `INVALID_INPUT`으로 종료 1, 값 누락 등 구문 오류는 JSON 없이 종료 2다.
+
+#### 검토한 구간 파일 반입하기
+
 원천과 구간을 확인한 뒤 `REVIEWED_COVERAGE_SHA256`에 **구간 검사 결과**의 `sha256`을 설정한다. 이벤트 파일의 해시를 재사용하지 않는다.
 
 ```sh
 python -m ops.observations coverage --ticket NOC-34 --scope branch-32 \
   --expect-sha256 "${REVIEWED_COVERAGE_SHA256:?구간 검사 결과의 sha256을 먼저 설정하세요}" coverage.jsonl
 ```
+
+미리 보기는 예약이 아니다. 다른 작업자가 반입하면 결과가 달라질 수 있다. 실제 반입 후 `python -m ops.observations scope-status --scope branch-32 --gaps --as-of 2026-12-17T15:00:00.000001Z`처럼 미리 본 시각으로 다시 대조하고 현재 상태도 별도로 확인한다.
 
 장애 복구 시 지연된 이벤트를 원래 관측 시각과 ID로 재생하고 반입 결과를 대조한다. 같은 이벤트나 과거 완료 파일을 다시 넣어도 장애는 해제되지 않는다. 실제 복구 구간이 확인되면 더 늦은 완료 시각의 구간 파일을 새로 검사·반입하고 주소 탐색에서 갱신된 수집 상태와 관측 기록을 함께 확인한다.
 
@@ -354,7 +372,7 @@ python -m ops.observations status
 - `batch-status`는 프로필 외에 `observation_audit(id,at,actor,ticket,operation,scope_id,sha256,accepted,duplicates,quarantined)` 조회가 필요하다. 명령은 `actor=session_user`로 제한한다. 역할 전환(`SET ROLE`)은 로그인 역할을 바꾸지 않는다. 이 조건은 직접 SQL에 대한 접근 제어가 아니다. 감사 열 조회가 승인된 담당자만 사용하며 공용 로그인 계정을 사용하지 않는다.
 - **등록 전** `inspect-source`는 프로필 외에 `pool_leaf(vrf,cidr,state)`, `observation_scope(scope_id,vrf,network,mandatory)` 및 파일 종류에 따른 아래 대조용 조회 권한을 사용한다. 감사 테이블 설치 여부는 확인하지만 감사 행은 읽지 않는다.
 - `scope-status`는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality` 열 조회만 추가한다. `address-coverage`와 `block-coverage`는 여기에 `address`의 `vrf`, `ip` 열 조회를 추가한다. 세 명령 모두 관측 이벤트·격리 내역·티켓을 읽지 않는다.
-- 이벤트 검사는 `address`와 `observation_event`, 구간 검사는 `coverage_interval`의 대조에 필요한 조회 권한만 추가한다. 직접 SQL을 실행할 수 있는 계정의 변경까지 차단하는 장치는 아니므로 DB 권한과 감사 기록 보존을 별도로 통제한다.
+- 이벤트 검사는 `address`와 `observation_event`, 구간 검사(`--preview-at` 포함)는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality`, `reason` 조회 권한만 추가한다. 직접 SQL을 실행할 수 있는 계정의 변경까지 차단하는 장치는 아니므로 DB 권한과 감사 기록 보존을 별도로 통제한다.
 
 ## 범위와 인수 기준
 
@@ -375,6 +393,12 @@ python -m ops.observations status
 1. 등록 전 표본 검사, 등록 후 검사, 실제 반입과 합성 반입이 동일한 파일 읽기 규칙을 사용한다. 최종 파일명의 심볼릭 링크와 일반 파일이 아닌 입력을 거절하고, 열기 직전에 FIFO로 교체돼도 작성자를 기다리지 않는다.
 2. 경로 검사와 열기 사이의 파일 교체, 읽기 중 크기·변경 시각 등의 차이를 감지하면 파일 전체를 거절한다. 기존 크기·행 수 상한, 줄바꿈을 포함한 해시와 정상 파일의 행별 격리 규칙은 유지한다.
 3. 격리 DB에서 거절 시 관측·구간·격리·감사 기록이 그대로인지 대조한다. HTTPS에서 거절된 완료 파일은 할당 보류를 해제하지 못하고, 검토한 일반 파일로 다시 반입한 뒤에만 상태가 바뀌는지 확인한다.
+
+### B03 · 구간 파일 반입 효과 검증 계획
+
+1. 반입과 같은 검증·중복 규칙으로 파일을 한 번 읽고 같은 바이트의 해시와 예상 건수를 유지한다. 격리가 예상되면 일부 행만으로 복구를 예측하지 않는다.
+2. 읽기 전용 스냅샷에서 장애·중복·시각 동률·부분 복구·동시 반입·파일 교체를 확인한다. 1행과 10,000행의 공백 진단 쿼리 수와 결과 상한을 대조한다. 서로 다른 장애 5,000건보다 나중에 완료된 복구 구간 5,000건이 겹칠 때 장애마다 파일 전체를 다시 읽지 않는지 PostgreSQL 실행계획으로 확인한다. 완료 시각이 섞인 부분 복구는 장애별로 다시 계산할 수 있다.
+3. 격리 HTTPS에서 확인한 기준 시각으로 예상 판정을 구하고, 해시를 대조해 실제 반입한 뒤 같은 시각의 범위 조회 결과와 대조한다. 지도와 승인 상태는 실제 반입을 기준으로 확인한다.
 
 ### B03 · 재생 구간 진단 계획
 

@@ -136,24 +136,48 @@ def _gap_window(row):
     return row['scope_id'], lo, hi, fault_at
 
 
-def _scope_gaps(db, rows):
+def _intervals(proposal):
+    """Use the same facts for classification, repair cutoffs and gap subtraction."""
+    if proposal is None:
+        return sql.SQL(''), sql.SQL('ipam.coverage_interval'), ()
+    scope, candidates = proposal
+    columns = [list(column) for column in zip(*candidates, strict=True)]
+    # An already committed fact cannot change a maximum, range union or first fault.
+    # Keep the stored side inline so the scope and time filters can use its indexes.
+    extra = sql.SQL('''batch AS MATERIALIZED (
+            SELECT %s::text AS scope_id, b.*
+            FROM unnest(%s::timestamptz[], %s::timestamptz[], %s::timestamptz[], %s::text[])
+                 AS b(start_at, end_at, completed_at, quality)
+        ), intervals AS NOT MATERIALIZED (
+            SELECT scope_id, start_at, end_at, completed_at, quality FROM ipam.coverage_interval
+            UNION ALL SELECT * FROM batch
+        ), ''')
+    return extra, sql.SQL('intervals'), (scope, *columns)
+
+
+def _scope_gaps(db, rows, *, proposal=None):
     """Batch by row: two faults can have the same scope and clipped window but different repair cutoffs."""
     windows = [(i, *_gap_window(row)) for i, row in enumerate(rows) if row['issue'] is not None]
     if not windows:
         return {}
     columns = [list(column) for column in zip(*windows, strict=True)]
     # Multirange subtraction retains open boundaries, including sub-tick holes.
-    found = db.execute('''
+    extra, intervals, params = _intervals(proposal)
+    query = sql.SQL('''
+        WITH {extra} windows AS (
+            SELECT * FROM unnest(%s::int[], %s::text[], %s::timestamptz[], %s::timestamptz[], %s::timestamptz[])
+                 AS w(idx, scope_id, lo, hi, fault_at)
+        )
         SELECT w.idx, ARRAY(SELECT gap FROM unnest(missing.spans) AS gaps(gap) ORDER BY gap LIMIT %s)
-        FROM unnest(%s::int[], %s::text[], %s::timestamptz[], %s::timestamptz[], %s::timestamptz[])
-             AS w(idx, scope_id, lo, hi, fault_at)
+        FROM windows w
         CROSS JOIN LATERAL (
             SELECT tstzmultirange(tstzrange(w.lo, w.hi, '[]')) -
-                   coalesce(range_agg(tstzrange(start_at, end_at, '[]')), '{}'::tstzmultirange) AS spans
-            FROM ipam.coverage_interval c
+                   coalesce(range_agg(tstzrange(start_at, end_at, '[]')), '{{}}'::tstzmultirange) AS spans
+            FROM {intervals} c
             WHERE c.scope_id=w.scope_id AND quality='COMPLETE' AND start_at<=w.hi AND end_at>=w.lo
               AND (w.fault_at IS NULL OR completed_at>w.fault_at)
-        ) missing''', (MAX_GAPS + 1, *columns)).fetchall()
+        ) missing''').format(extra=extra, intervals=intervals)
+    found = db.execute(query, (*params, *columns, MAX_GAPS + 1)).fetchall()
     by_row = dict(found)
     if any(not by_row.get(i) for i, *_ in windows):
         raise Refused('GAP_CHECK_FAILED')
@@ -171,7 +195,7 @@ def _coverage_time(db, values):
     if values is None:
         return None
     try:
-        value, = values  # Never silently replace a repeated --as-of.
+        value, = values  # Never silently replace a repeated instant.
         at = _time(value)
     except ValueError as exc:
         raise Refused('INVALID_INPUT') from exc
@@ -187,15 +211,16 @@ def _fault_times(row):
     return {key: row[key].isoformat() for key in ('start_at', 'end_at', 'completed_at')}
 
 
-def _coverage(db, scopes, *, vrf=None, gaps=False, as_of=None, faults=False):
+def _coverage(db, scopes, *, vrf=None, gaps=False, as_of=None, faults=False, proposal=None):
     """Use current evidence at one effective instant, matching ipam.evidence_at."""
     if faults and len(scopes) != 1:
         raise Refused('INVALID_INPUT')
     db.execute("SET LOCAL TIME ZONE 'UTC'")
+    extra, intervals, params = _intervals(proposal)
     # Equal projected faults cannot change the first result. Only the list needs
     # deduplication before LIMIT; otherwise PostgreSQL can keep just the best row.
     query = sql.SQL('''
-        WITH instant AS (
+        WITH {extra} instant AS (
             SELECT coalesce(%s::timestamptz, statement_timestamp()) AS at
         ), basis AS (
             SELECT at, at - interval '720 hours' AS since FROM instant
@@ -214,31 +239,36 @@ def _coverage(db, scopes, *, vrf=None, gaps=False, as_of=None, faults=False):
                END AS issue
         FROM target s
         CROSS JOIN LATERAL (
-            SELECT range_agg(tstzrange(c.start_at, c.end_at, '[]')) AS spans, max(c.end_at) AS through_at
-            FROM ipam.coverage_interval c
+            SELECT range_agg(tstzrange(c.start_at, c.end_at, '[]')) AS spans, max(c.end_at) AS through_at,
+                   min(c.completed_at) AS first_done, max(c.completed_at) AS last_done,
+                   max(c.completed_at) FILTER (WHERE c.start_at<=s.since AND c.end_at>=s.at) AS last_full
+            FROM {intervals} c
             WHERE c.scope_id=s.scope_id AND c.quality='COMPLETE' AND c.start_at<=s.at AND c.end_at>=s.since
         ) good
         LEFT JOIN LATERAL (
             SELECT {mode} bad.quality, bad.start_at, bad.end_at, bad.completed_at
-            FROM ipam.coverage_interval bad
+            FROM {intervals} bad
             WHERE bad.scope_id=s.scope_id AND bad.quality<>'COMPLETE'
               AND bad.start_at<=s.at AND bad.end_at>=s.since
-              AND NOT coalesce((
-                  SELECT range_agg(tstzrange(r.start_at, r.end_at, '[]')) @>
-                         (tstzrange(bad.start_at, bad.end_at, '[]') * tstzrange(s.since, s.at, '[]'))
-                  FROM ipam.coverage_interval r
-                  WHERE r.scope_id=bad.scope_id AND r.quality='COMPLETE' AND r.completed_at>bad.completed_at
-                    AND r.start_at<=bad.end_at AND r.end_at>=bad.start_at
-              ), false)
+              -- Only mixed completion cutoffs without a full replay need another range union.
+              AND NOT coalesce(CASE
+                  WHEN good.last_done IS NULL OR good.last_done<=bad.completed_at THEN NULL
+                  WHEN good.first_done>bad.completed_at OR good.last_full>bad.completed_at THEN good.spans
+                  ELSE (
+                      SELECT range_agg(tstzrange(r.start_at, r.end_at, '[]'))
+                      FROM {intervals} r
+                      WHERE r.scope_id=bad.scope_id AND r.quality='COMPLETE' AND r.completed_at>bad.completed_at
+                        AND r.start_at<=bad.end_at AND r.end_at>=bad.start_at
+                  ) END @> (tstzrange(bad.start_at, bad.end_at, '[]') * tstzrange(s.since, s.at, '[]')), false)
             ORDER BY bad.completed_at DESC, bad.quality, bad.start_at, bad.end_at LIMIT %s
         ) fault ON true
         )
         SELECT b.at, b.since, min(c.issue) OVER () AS reason, c.*
         FROM basis b LEFT JOIN checks c ON true
         ORDER BY c.scope_id COLLATE "C", c.completed_at DESC, c.issue, c.start_at, c.end_at'''
-    ).format(mode=sql.SQL('DISTINCT') if faults else sql.SQL('ALL'))
+    ).format(extra=extra, intervals=intervals, mode=sql.SQL('DISTINCT') if faults else sql.SQL('ALL'))
     with db.cursor(row_factory=dict_row) as cur:
-        rows = cur.execute(query, (as_of, scopes, MAX_FAULTS + 1 if faults else 1)).fetchall()
+        rows = cur.execute(query, (*params, as_of, scopes, MAX_FAULTS + 1 if faults else 1)).fetchall()
     first = rows[0]
     primary = rows[:1] if faults else rows
     # The left join preserves the basis even when the address has no required scope.
@@ -252,7 +282,9 @@ def _coverage(db, scopes, *, vrf=None, gaps=False, as_of=None, faults=False):
     summary = {'vrf': vrf or first['vrf'], 'as_of': first['at'].isoformat(), 'window_start': first['since'].isoformat(),
                'covered': reason is None, 'coverage_reason': reason}
     visible = rows[:MAX_FAULTS] if faults else rows
-    missing = _scope_gaps(db, visible) if gaps else {}
+    missing = {}
+    if gaps:
+        missing = _scope_gaps(db, visible, proposal=proposal) if proposal else _scope_gaps(db, visible)
     if faults:
         summary['faults'] = []
         summary['faults_more'] = len(rows) > MAX_FAULTS
@@ -506,6 +538,23 @@ def _inspect_source(db, args):
             'overlaps_mandatory': overlap, 'freshness_seconds': args.freshness_seconds, **counts}
 
 
+def _preview_coverage(db, raw, scope, at):
+    from connectors.preview import inspect_coverage_candidates
+
+    counts, candidates = inspect_coverage_candidates(db, raw, scope_id=scope)
+    if counts['would_quarantine']:
+        # A new rejection can create an INVALID interval at the writer's receipt time.
+        return {**counts, 'coverage_preview': None}
+
+    def status(proposal=None):
+        summary, (detail,) = _coverage(db, [scope], gaps=True, as_of=at, proposal=proposal)
+        return {**summary, **detail}
+
+    before = status()
+    after = status((scope, candidates)) if counts['would_accept'] else before
+    return {**counts, 'coverage_preview': {'before': before, 'after': after}}
+
+
 def _ingest(db, args):
     from connectors.ingest import ingest_batch
 
@@ -523,7 +572,9 @@ def _ingest(db, args):
     digest = sha256(raw).hexdigest()
     if expected is not None and digest != expected:
         raise Refused('FILE_CHANGED')
-    if args.operation in INSPECTIONS:
+    if args.operation == 'inspect-coverage' and getattr(args, 'preview_at', None) is not None:
+        counts = _preview_coverage(db, raw, args.scope, _coverage_time(db, args.preview_at))
+    elif args.operation in INSPECTIONS:
         from connectors.preview import inspect_coverage, inspect_events
 
         inspect = inspect_events if args.operation == 'inspect-events' else inspect_coverage
@@ -706,7 +757,10 @@ def main():
     coverage = commands.add_parser('coverage', allow_abbrev=False, help='Import scoped collection intervals (JSONL)')
     for operation in INSPECTIONS:
         inspect = commands.add_parser(operation, allow_abbrev=False, help='Check a scoped JSONL file without writing')
-        inspect.add_argument('--scope', required=True)
+        inspect.add_argument('--scope', required=True, action='append' if operation == 'inspect-coverage' else 'store')
+        if operation == 'inspect-coverage':
+            inspect.add_argument('--preview-at', action='append', metavar='TIME',
+                                 help='Compare scope coverage and gaps before and after this file at one past instant')
         inspect.add_argument('path', type=Path)
     for command in (register, publish, schedule, events, coverage):
         command.add_argument('--ticket', required=True)
@@ -726,6 +780,10 @@ def main():
             if len(args.scope) != 1:
                 raise Refused('INVALID_INPUT')
             args.scope = args.scope[0]
+        if args.operation == 'inspect-coverage':
+            if args.preview_at is not None and len(args.scope) != 1:
+                raise Refused('INVALID_INPUT')
+            args.scope = args.scope[-1]  # Preserve unflagged inspection behavior.
         if args.operation == 'block-coverage':
             # Never silently switch or widen the requested block by accepting the last value.
             if len(args.vrf) != 1 or len(args.cidr) != 1:

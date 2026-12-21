@@ -82,6 +82,20 @@ def inspect_coverage(db, data: bytes, *, scope_id: str):
     return _coverage(db, data, _scope(db, data, scope_id))
 
 
+def inspect_coverage_candidates(db, data: bytes, *, scope_id: str):
+    """Keep receipt counts exact, but project only facts needed for the primary verdict."""
+    summary, keys = _coverage_keys(db, data, _scope(db, data, scope_id))
+    if summary['would_quarantine'] or not summary['would_accept']:
+        return summary, set()
+    # On the identical span a later COMPLETE repairs at least as much. For any
+    # other quality, clearing the newest fault also clears every older one.
+    latest = {}
+    for start, end, done, quality, _ in keys:
+        key = start, end, quality
+        latest[key] = max(done, latest.get(key, done))
+    return summary, {(start, end, done, quality) for (start, end, quality), done in latest.items()}
+
+
 def inspect_sample(db, data: bytes, *, scope: Scope, kind: str):
     """Check a proposed scope supplied by the operator, never inferred from a sample row."""
     _checked_batch(data)
@@ -92,6 +106,11 @@ def inspect_sample(db, data: bytes, *, scope: Scope, kind: str):
 
 
 def _coverage(db, data, scope):
+    summary, _ = _coverage_keys(db, data, scope)
+    return summary
+
+
+def _coverage_keys(db, data, scope):
     issues = {}
     qualities = Counter()
     keys = set()
@@ -115,4 +134,4 @@ def _coverage(db, data, scope):
                 USING (start_at,end_at,completed_at,quality,reason)
             WHERE c.scope_id=%s''', (*columns, scope.scope_id)).fetchone()
     new = len(keys) - existing
-    return {**_summary(scope, issues, new, qualities.total() - new), 'quality_counts': dict(qualities)}
+    return {**_summary(scope, issues, new, qualities.total() - new), 'quality_counts': dict(qualities)}, keys
