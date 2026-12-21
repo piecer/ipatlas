@@ -497,6 +497,37 @@ python -m ops.observations status
 | `scheduler_locked` | 조회 시점의 주기 작업자 잠금이다. `true`만으로 정상 동작을 보장하지 않는다. 간격과 처리 시간을 고려해 세대가 실제로 전진하는지 확인한다. |
 | `pending`, `pending_more` | 전체 미발행 outbox 행 수를 1,024개까지 센다. 더 있으면 `pending_more=true`다. [집계 작업자](../projections/README.md)는 회차당 최대 1,024개를 처리한다. 잠긴 행이나 아직 발행 시각이 되지 않은 행도 대기에 포함된다. 0이어도 새 관측 반영이나 수집 완전성을 뜻하지 않는다. |
 
+### 발행 세대와 원장 대조
+
+`status`의 `pending`이 0이어도 뒤늦게 반입한 관측이나 장애 보고로 과거 판정이 바뀔 수 있다. DB 운영자는 조회를 승인받은 VRF와 `10.10.0.0/16` 안의 정규 IPv4 대역 한 곳(`/24`~`/32`)을 지정한다. 예를 들어 대시보드에 **세대 42**가 표시됐다면 다음과 같이 확인한다.
+
+```sh
+python -m ops.observations verify-rollup --vrf west-hq --cidr 10.10.32.0/24 --expect-generation 42
+```
+
+`--expect-generation`을 생략하면 조회 스냅샷의 최신 커밋 세대를 사용한다. 세대와 원장은 한 읽기 전용 트랜잭션에서 읽는다. 조회 도중 교체된 세대는 다음 조회에서 보인다. 명령은 이전 세대를 보관하거나 재발행하지 않고, 감사·outbox·원장을 변경하지 않는다.
+
+검사는 발행 당시 DB 사본이 아니라 **지금까지 들어온 근거를 발행 기준 시각(`as_of`, UTC)에 적용**한다. 해당 대역의 발행 비트맵과 `ipam.inventory_at` 결과를 IP별로 비교한다. 총수가 그대로여도 서로 다른 그룹의 주소가 뒤바뀌면 차이를 찾는다. 기준 시각 이후에 관측된 이벤트, `/16` 요약, 웹 사용자별 필터, 그룹에 저장되지 않는 수집 완전성(`covered`) 자체는 검증하지 않는다. 예를 들어 256개 중 하나가 이미 `SEEN`이면 늦은 장애 보고로 256개 모두 수집 불완전이 되어도 활동 상태가 달라진 주소는 255개일 수 있다.
+
+| `status` | 종료 | 확인할 내용 |
+|---|---|---|
+| `UNPUBLISHED` | 2 | 첫 발행 전이다. `generation`, `as_of`, `comparison`이 `null`이다. |
+| `DIFFERENT` | 2 | 하나 이상의 차이가 있다. 지연 반입·소급 정정 및 발행 이력을 먼저 확인한다. 차이만으로 집계 손상을 단정하지 않는다. |
+| `HISTORY_INCOMPLETE` | 2 | 차이는 없지만 발행 시각에 이력이 불완전한 주소가 있다. 당시 관리 대상 여부와 정책·부서 이력을 확인한다. |
+| `EMPTY` | 2 | 선택 범위에 원장 주소도 발행 주소도 없다. VRF와 대역을 확인한다. |
+| `MATCH` | 0 | 이력이 완전한 주소가 있고 차이와 제외된 주소가 없다. 수집 정상이나 할당 가능 판정은 아니다. |
+
+`comparison`의 `ledger_count`는 발행 대상인 이력 완전 주소 수, `history_incomplete_count`는 원장에 있지만 이력이 불완전해 발행 대상에서 제외한 수다. `published_count`는 발행된 서로 다른 주소 수다. `matched_count`는 양쪽에 한 번씩 있고 아래 다섯 값이 모두 일치한 수다.
+
+`difference_count`는 아래 네 건수의 합이다. 주소 하나를 다음 순서로 한 번만 센다.
+
+1. `duplicate_count`: 두 개 이상 발행 그룹에 포함된 주소. 발행 대상이 아닌 경우에도 중복으로 먼저 센다.
+2. `unexpected_count`: 발행 그룹 하나에 있지만 발행 대상 원장에 없는 주소.
+3. `missing_count`: 발행 대상인데 발행 그룹에 없는 주소.
+4. `changed_count`: 양쪽에 한 번씩 있으나 값이 다른 주소. `field_differences`는 관리·사용·담당 부서 코드(`managing_department_code`, `using_department_code`, `department_code`), 할당(`allocation`), 활동(`activity`)별 차이 건수다. 한 주소가 여러 항목에 해당하므로 이 값들은 합산하지 않는다.
+
+`--expect-generation`은 선행 0 없는 1~9223372036854775807의 십진수다. 지정 세대가 없거나 달라졌으면 `GENERATION_MISMATCH`로 중단한다. 화면을 새로고침하고 세대를 다시 확인한다. 중복·잘못된 값은 `INVALID_INPUT`, 미래이거나 UTC 720시간 창을 만들 수 없는 발행 시각은 `INVALID_ROLLUP_TIME`이다. 권한 부족이나 대상 IP를 포함한 발행 그룹이 256개를 넘는 비정상 데이터는 `OPERATION_FAILED`다. 모두 JSON 없이 종료 1이다. 필수 인자 누락, `--as-of` 등 지원하지 않는 옵션은 JSON 없이 종료 2다.
+
 ### 감사와 권한
 
 등록·반입과 각 발행 회차가 성공하면 `ipam.observation_audit`에 DB 로그인 역할(`session_user`), 티켓, 시각, 작업과 해당 범위 또는 발행 세대가 저장된다. 파일은 처리한 바이트의 SHA-256과 건수를 남기며 감사 테이블에 파일 경로나 원문을 넣지 않는다. 결과의 `audit_id`로 확인한다. 응답 유실 시 재실행 전에 티켓과 해당 이력을 대조한다. 감사 저장 실패 시 해당 작업도 롤백한다.
@@ -505,8 +536,9 @@ python -m ops.observations status
 
 **기존 운영 역할도 업그레이드 전에 확인한다.** 설치·등록·반입·발행 트랜잭션은 전용 프로필 행을 `FOR SHARE`로 다시 확인하고 커밋까지 잠근다. PostgreSQL 행 잠금을 위해 위 조회 권한 외에 `ipam.login_profile`의 `UPDATE (version)` 열 권한이 필요하다. 016에서 `version`은 1로 고정된다. `local_only` 변경 권한이나 테이블 전체 수정 권한은 주지 않는다.
 
-`status`, `batch-status`, `scope-status`, `address-coverage`, `block-coverage`, `inspect-source`, `inspect-events`, `inspect-coverage`, `inspect-replay`는 행 잠금용 수정 권한이 필요 없다. 수집 상태 조회와 **등록 후** 파일 검사 역할에는 프로필 조회 외에 등록 이력(`observation_audit.operation`, `scope_id`)과 `observation_scope` 조회가 필요하다.
+`status`, `verify-rollup`, `batch-status`, `scope-status`, `address-coverage`, `block-coverage`, `inspect-source`, `inspect-events`, `inspect-coverage`, `inspect-replay`는 행 잠금용 수정 권한이 필요 없다. 수집 상태 조회와 **등록 후** 파일 검사 역할에는 프로필 조회 외에 등록 이력(`observation_audit.operation`, `scope_id`)과 `observation_scope` 조회가 필요하다.
 
+- `verify-rollup`은 프로필과 017 설치 확인 외에 `rollup_head(generation,as_of)`, `rollup(generation,vrf,block,members,managing_department_code,using_department_code,department_code,allocation,activity)` 조회 및 [지도 조회 함수와 그 원장·관측 이력 접근 권한](Account-Login.md#기존-원장-갱신)이 필요하다. 발행 권한이나 outbox·감사 행 조회 권한은 필요 없다. 지정 대역 전체를 대조할 권한이 있는 DB 역할만 사용한다. 출력에 부서명·코드 값, 개별 주소 목록, 비트맵은 없지만 작은 대역의 건수로 개별 상태 차이를 알 수 있다.
 - `batch-status`는 프로필 외에 `observation_audit(id,at,actor,ticket,operation,scope_id,sha256,accepted,duplicates,quarantined)` 조회가 필요하다. 명령은 `actor=session_user`로 제한한다. 역할 전환(`SET ROLE`)은 로그인 역할을 바꾸지 않는다. 이 조건은 직접 SQL에 대한 접근 제어가 아니다. 감사 열 조회가 승인된 담당자만 사용하며 공용 로그인 계정을 사용하지 않는다.
 - **등록 전** `inspect-source`는 프로필 외에 `pool_leaf(vrf,cidr,state)`, `observation_scope(scope_id,vrf,network,mandatory)` 및 파일 종류에 따른 아래 대조용 조회 권한을 사용한다. 감사 테이블 설치 여부는 확인하지만 감사 행은 읽지 않는다.
 - `scope-status`는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality` 열 조회만 추가한다. `address-coverage`와 `block-coverage`는 여기에 `address`의 `vrf`, `ip` 열 조회를 추가한다. 세 명령 모두 기본적으로 관측 이벤트·격리 내역·티켓을 읽지 않는다.

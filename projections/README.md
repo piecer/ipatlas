@@ -2,6 +2,8 @@
 
 관측 감사 원장(017)을 설치한 전용 DB는 아래 단독 CLI 대신 [티켓을 남기는 발행 명령](../docs/Observation-Intake.md)을 사용한다. `python -m ops.observations publish --ticket NOC-38`은 한 번 발행하고, `python -m ops.observations schedule --ticket NOC-AUTO --interval-seconds 60`은 포그라운드에서 발행 후 60초씩 기다린다. 둘 다 `--bulk`를 지원한다. 별도 터미널에서 `python -m ops.observations status`로 확인한다.
 
+발행 후에는 [verify-rollup](../docs/Observation-Intake.md#발행-세대와-원장-대조)으로 승인된 `/24` 또는 그 하위 대역의 발행 그룹을 같은 시각의 원장과 대조할 수 있다. `members`의 각 비트를 기준으로 세 부서 코드와 할당·활동 상태를 비교한다. 이력 불완전 주소는 발행 대상에서 제외하되 별도 집계한다. `/16` 요약이나 현재 수집 상태를 검증하는 명령은 아니다.
+
 PostgreSQL에 `db/005_read.sql`까지 적용하고 psycopg 3 및 libpq 접속 환경변수를 준비한다. 합성 시험 DB에서 다음을 실행한다. `006`은 최초 한 번만 적용한다.
 
 ```bash

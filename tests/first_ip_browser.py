@@ -300,11 +300,24 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             expect(handoff).to_have_count(0)
         return data['as_of']
 
+    verify = ('verify-rollup', '--vrf', vrf, '--cidr', '10.10.32.0/24')
+
+    def check_generation(published, changed=0):
+        result = invoke(*verify, '--expect-generation', str(published['generation']), status=2 if changed else 0)
+        assert result['generation'] == published['generation']
+        assert datetime.fromisoformat(result['as_of']) == datetime.fromisoformat(published['as_of'])
+        assert result['status'] == ('DIFFERENT' if changed else 'MATCH')
+        counts = result['comparison']
+        assert counts['ledger_count'] == counts['published_count'] == 256
+        assert counts['matched_count'] == 256 - changed
+        assert counts['difference_count'] == counts['changed_count'] == counts['field_differences']['activity'] == changed
+
     def check_dashboard(published, assigned, quiet):
         with manager.expect_response('**/api/v2/dashboard?*') as reply:
             manager.locator('#show-dashboard').click()
         data = reply.value.json()
         assert reply.value.ok and data['generation'] == published['generation'] and data['total'] == 256
+        check_generation(data)
         expect(manager.locator('#dash-total')).to_have_text('256')
         expect(manager.locator('#dash-legend [data-tone=ASSIGNED] b')).to_have_text(str(assigned))
         expect(manager.locator('[data-signal=freeQuiet] strong')).to_have_text(str(quiet))
@@ -560,6 +573,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         assert eligible['activity'] == 'QUIET' and eligible['covered']
         print('PASS HTTPS intake: linked completion refused, checked regular file clears the hold')
         assert not db.execute('SELECT FROM ipam.rollup_head').fetchall()
+        assert invoke(*verify, status=2)['status'] == 'UNPUBLISHED'
         first = invoke('publish', '--ticket', 'NOC-34')
         check_dashboard(first, 0, 253)
         manager.locator('[data-host="4"]').click()
@@ -722,6 +736,10 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         live = ledger['items']
         assert current.value.ok and len(live) == 256 and all(not row['covered'] for row in live)
         assert [row['ip'] for row in live if row['activity'] == 'SEEN'] == [seen]
+        # The late outage corrects the generation instant. Coverage itself is
+        # not published, so the observed host still agrees with its group.
+        assert sum(row['activity'] == 'UNKNOWN' for row in live) == 255
+        check_generation(first, changed=255)
         generation = f"세대 {first['generation']}"
         expect(manager.locator('#as-of')).to_contain_text(generation)
         expect(manager.locator('[data-open=UNKNOWN]')).to_be_disabled()
@@ -1001,6 +1019,9 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             manager.locator('#refresh').click()
         data = refreshed.value.json()
         assert refreshed.value.ok and data['generation'] == latest['generation'] and data['total'] == 256
+        check_generation(data)
+        assert invoke(*verify, '--expect-generation', str(final['generation']), status=1) == 'GENERATION_MISMATCH'
+        print('PASS HTTPS verify-rollup: manual generation → late outage changes 255 → scheduled generation matches')
         assert [(r['activity'], r['count']) for r in data['blocks'] if r['allocation'] == 'ASSIGNED'] == [('SEEN', 1)]
         expect(manager.locator('#as-of')).to_contain_text(f"세대 {latest['generation']}")
         expect(manager.locator('[data-signal=assignedQuiet] strong')).to_have_text('0')
