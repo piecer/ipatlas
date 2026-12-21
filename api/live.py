@@ -372,6 +372,12 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None):
     def allocation_dashboard(request: Request):
         return read(request, 'read', dashboard.report)
 
+    @app.get('/api/v2/dashboard/verification')
+    def verify_dashboard(request: Request):
+        if pilot or app.state.cutover:
+            raise Problem(404, 'NOT_FOUND')
+        return read(request, 'history', dashboard.verification)
+
     @app.get('/api/v2/followup')
     def followup_report(request: Request):
         return read(request, 'history', followup.report, app.state.followup)

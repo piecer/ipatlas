@@ -214,7 +214,7 @@ def check_history(manager, db, vrf, address, late_at, *, covered):
     return entries
 
 
-def exercise(manager, approver, base, screenshots, unrelated_edit):
+def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
     import psycopg
     from playwright.sync_api import expect
 
@@ -317,6 +317,22 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             {'ip': host, 'reason': 'CHANGED', 'ledger_status': 'COMPLETE',
              'published_memberships': 1, 'changed_fields': ['activity']}
             for host in sorted(changed_ips, key=IPv4Address)]
+        return counts
+
+    def verify_panel(page, published, cidr, expected):
+        panel = page.locator('#dash-verify')
+        expect(panel).to_contain_text(cidr)
+        with page.expect_response('**/api/v2/dashboard/verification?*') as reply:
+            panel.get_by_role('button', name='발행 시점 대조').press('Enter')
+        assert reply.value.ok and reply.value.request.method == 'GET'
+        assert reply.value.headers['cache-control'] == 'no-store' and len(reply.value.body()) < 65536
+        data = reply.value.json()
+        assert datetime.fromisoformat(data['as_of']) == datetime.fromisoformat(published['as_of'])
+        assert (data['generation'], data['vrf'], data['cidr']) == (published['generation'], vrf, cidr)
+        for field in ('matched_count', 'difference_count', 'history_incomplete_count', 'details'):
+            assert data[field] == expected[field], field
+        expect(panel).to_contain_text(f"차이 {expected['difference_count']}개")
+        return panel
 
     def check_dashboard(published, assigned, quiet):
         with manager.expect_response('**/api/v2/dashboard?*') as reply:
@@ -746,7 +762,38 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         # not published, so the observed host still agrees with its group.
         changed_ips = [row['ip'] for row in live if row['activity'] == 'UNKNOWN']
         assert len(changed_ips) == 255
-        check_generation(first, changed_ips)
+        compared = check_generation(first, changed_ips)
+        # The requester can read the live block but has history only for .4.
+        args = {'vrf': vrf, 'cidr': verify[-1], 'generation': first['generation']}
+        assert manager.request.get(api + 'dashboard/verification', params=args).status == 404
+        assert approver.request.get(api + 'dashboard/verification', params=args).status == 403
+        one = invoke(*verify[:-1], seen + '/32', '--details', '--expect-generation', str(first['generation']))
+        single_panel = verify_panel(manager, first, seen + '/32', one['comparison'])
+        expect(single_panel).to_contain_text('일치 1개')
+        expect(single_panel.locator('[data-issue]')).to_have_count(0)
+        inspector.locator('#show-dashboard').click()
+        full = verify_panel(inspector, first, verify[-1], compared)
+        expect(full.locator('[data-issue]')).to_have_count(8)
+        expect(full).to_contain_text('항목 차이 255개')
+        if screenshots:
+            full.screenshot(path=str(Path(screenshots) / 'dashboard-verification.png'))
+        width = inspector.viewport_size
+        inspector.set_viewport_size({'width': 320, 'height': 720})
+        assert inspector.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        assert full.evaluate('e => e.scrollWidth <= e.clientWidth')
+        if screenshots:
+            full.screenshot(path=str(Path(screenshots) / 'dashboard-verification-mobile.png'))
+        inspector.set_viewport_size(width)
+        with inspector.expect_response('**/addresses?*as_of=*') as drill:
+            full.get_by_role('button', name=ip + ' · 발행 시점 원장 보기').press('Enter')
+        historical = drill.value.json()
+        assert drill.value.ok and len(historical['items']) == 1 and historical['items'][0]['ip'] == ip
+        assert datetime.fromisoformat(historical['as_of']) == datetime.fromisoformat(first['as_of'])
+        expect(inspector.locator('#as-of')).to_contain_text('과거 조회')
+        inspector.go_back()
+        expect(full.locator('.verify-head')).to_be_visible()
+        expect(full.locator('[data-issue]')).to_have_count(0)
+        print('PASS HTTPS dashboard verification: /32 only vs 255 real /24 changes and exact historical drill-down')
         generation = f"세대 {first['generation']}"
         expect(manager.locator('#as-of')).to_contain_text(generation)
         expect(manager.locator('[data-open=UNKNOWN]')).to_be_disabled()
@@ -946,6 +993,15 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         assert final['generation'] == first['generation'] + 1
         assert db.execute(pending, (key,)).fetchall() == [('dana', 'mina', True)]
         check_dashboard(final, 1, 252)
+        with inspector.expect_response('**/api/v2/dashboard/verification?*') as stale:
+            full.get_by_role('button', name='발행 시점 대조').click()
+        assert stale.value.status == 409 and stale.value.json()['code'] == 'GENERATION_MISMATCH'
+        expect(full).to_contain_text('상단 새로고침')
+        inspector.locator('#refresh').click()
+        expect(inspector.locator('#as-of')).to_contain_text(f"세대 {final['generation']}")
+        verify_panel(inspector, final, verify[-1], check_generation(final))
+        expect(full).to_contain_text('일치 256개')
+        print('PASS HTTPS dashboard verification: stale generation refused, refreshed publication matches')
         if screenshots:
             manager.screenshot(path=str(Path(screenshots) / 'first-allocation.png'), full_page=True)
         print('PASS first IP: no scope → observed/quiet → outage refused → recovery → approved → published dashboard')
