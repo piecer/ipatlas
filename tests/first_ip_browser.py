@@ -270,7 +270,10 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         assert marked.evaluate_all('cells => cells.map(b => b.dataset.ip)') == [row['ip'] for row in gaps]
         # This requester can read the whole /24. Compare every host at the response instant, including SEEN.
         block = invoke('block-coverage', '--vrf', vrf, '--cidr', '10.10.32.0/24', '--gaps', '--impact',
-                       '--as-of', data['as_of'], status=2 if expected else 0)
+                       '--activity', '--as-of', data['as_of'], status=2 if expected else 0)
+        states = [row['activity'] for row in items]
+        assert block['activity'] == {'seen_count': states.count('SEEN'), 'quiet_count': states.count('QUIET'),
+                                     'unknown_count': states.count('UNKNOWN'), 'seen_incomplete_count': observed}
         counts = block['impact']
         assert counts['single_scope_count'] + counts['multi_scope_count'] + block['no_scope_count'] == len(gaps)
         if impact is not None:
@@ -365,6 +368,9 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             block = forecast['block']
             exact = block_evidence(forecast['as_of'])
             assert len(exact) == block['address_count']
+            committed = invoke('block-coverage', '--vrf', vrf, '--cidr', block['cidr'], '--as-of', forecast['as_of'],
+                               '--activity', status=2 if block['incomplete_count'] else 0)
+            assert committed['activity'] == block[side]
             states = [state for state, _ in exact.values()]
             assert block[side] == {'seen_count': states.count('SEEN'), 'quiet_count': states.count('QUIET'),
                                    'unknown_count': states.count('UNKNOWN'),
@@ -1150,6 +1156,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         check_file_impact(host_file, marked_before)
         assert host_file['activity']['unknown_to_quiet_count'] == 1 and not any(partial_file['activity'].values())
         print('PASS HTTPS inspect-coverage --activity: 253 QUIET ↔ UNKNOWN, 2 stay SEEN, 1 separate recovery')
+        print('PASS HTTPS block-coverage --activity: no scope, events, overlapping gaps and recovery match all 256 rows')
         print('PASS HTTPS inspect-coverage --faults: second fault, two residual gaps, then none after checked imports')
         print('PASS HTTPS inspect-coverage --impact-cidr: no change, 255 newly blocked, then 255 + 1 recovered')
         print('PASS HTTPS inspect-coverage --preview-at: outage, partial replay and recovery match checked imports')

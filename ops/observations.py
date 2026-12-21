@@ -451,7 +451,7 @@ def _block_network(cidr):
 
 
 def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assume_recovered=None,
-                    repair_budget=None, repair_target=None, checked_scope=None):
+                    repair_budget=None, repair_target=None, checked_scope=None, activity=False):
     """Classify each required scope once, then group adjacent hosts with the same requirements."""
     if assume_recovered is not None and (
             not 1 <= len(assume_recovered) <= MAX_ADDRESS_SCOPES
@@ -480,13 +480,15 @@ def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assu
     ranges = []
     blockers: Counter[tuple[str, ...]] = Counter()
     planning = repair_budget is not None or repair_target is not None
-    incomplete = no_scope = 0
+    incomplete_hosts = []
+    no_scope = 0
     previous = None
     for ip in hosts:
         required = [s for network, s in networks if ip in network]
         keys = [s['scope_id'] for s in required]
         covered = bool(required) and all(s['covered'] for s in required)
-        incomplete += not covered
+        if not covered:
+            incomplete_hosts.append(ip)
         no_scope += not required
         if (impact or planning) and required and not covered:
             blockers[tuple(s['scope_id'] for s in required if not s['covered'])] += 1
@@ -496,6 +498,7 @@ def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assu
             status = 'NO_SCOPE' if not required else 'COVERED' if covered else 'INCOMPLETE'
             ranges.append({'first_ip': str(ip), 'last_ip': str(ip), 'status': status, 'scope_ids': keys})
         previous = ip
+    incomplete = len(incomplete_hosts)
     report = {'operation': 'block-coverage', 'vrf': vrf, 'cidr': cidr, 'as_of': basis['as_of'],
               'window_start': basis['window_start'], 'covered': incomplete == 0, 'address_count': len(hosts),
               'not_in_inventory_count': net.num_addresses - len(hosts), 'incomplete_count': incomplete,
@@ -512,7 +515,19 @@ def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assu
             report['recovery_plan'] = _recovery_plan(choices, repair_budget, incomplete)
         if repair_target is not None:
             report['recovery_target'] = _recovery_target(choices, repair_target, len(hosts) - incomplete)
+    if activity:
+        from connectors.preview import seen_counts
+
+        # Use the committed verdicts and their DB instant, never a repair plan or a second clock.
+        seen, seen_incomplete = seen_counts(db, vrf, hosts, _time(basis['as_of']), incomplete=incomplete_hosts)
+        report['activity'] = _activity_totals(len(hosts), incomplete, seen, seen_incomplete)
     return report
+
+
+def _activity_totals(addresses, incomplete, seen, seen_incomplete):
+    unknown = incomplete - seen_incomplete
+    return {'seen_count': seen, 'quiet_count': addresses - seen - unknown,
+            'unknown_count': unknown, 'seen_incomplete_count': seen_incomplete}
 
 
 def _block_scope_ids(db, vrf, net, hosts):
@@ -658,8 +673,7 @@ def _preview_event_block(db, raw, scope, at, cidr):
     activity, before, after = project_activity(db, accepted, at, block_ids=ids)
 
     def states(seen):
-        return {'seen_count': len(seen), 'quiet_count': len(ids - incomplete - seen),
-                'unknown_count': len(incomplete - seen), 'seen_incomplete_count': len(seen & incomplete)}
+        return _activity_totals(len(ids), len(incomplete), len(seen), len(seen & incomplete))
 
     gained = after - before
     activity['block'] = {'cidr': cidr, 'address_count': len(ids), 'not_in_inventory_count': net.num_addresses - len(ids),
@@ -746,6 +760,7 @@ def _execute(db, args):
             return _address_coverage(db, args.vrf, args.ip, gaps=gaps, as_of=as_of)
         if args.operation == 'block-coverage':
             return _block_coverage(db, args.vrf, args.cidr, gaps=gaps, as_of=as_of,
+                                   activity=getattr(args, 'activity', False),
                                    impact=getattr(args, 'impact', False),
                                    assume_recovered=getattr(args, 'assume_recovered', None),
                                    repair_budget=getattr(args, 'repair_budget', None),
@@ -852,6 +867,8 @@ def main():
                                 help='Group inventory addresses by mandatory coverage in a /24 to /32')
     block.add_argument('--vrf', required=True, action='append')
     block.add_argument('--cidr', required=True, action='append', help='One canonical IPv4 CIDR (/24 to /32)')
+    block.add_argument('--activity', action='store_true',
+                       help='Count SEEN, QUIET and UNKNOWN at the coverage instant, before any hypothetical repairs')
     block.add_argument('--impact', action='store_true',
                        help='Rank scopes by the IPs that would regain coverage with that scope alone; show shared blockers')
     block.add_argument('--assume-recovered', action='append', metavar='SCOPE',

@@ -54,7 +54,7 @@ def inspect_event_candidates(db, data: bytes, *, scope_id: str):
 
 
 # A newer maximum can hide an earlier event or a displaced legacy observation.
-# Both file previews need at most one positive per target, from any source.
+# File previews and block checks need at most one positive per target, from any source.
 _ACTIVITY_WINDOW = timedelta(hours=720)
 _RECENT = '''
         CROSS JOIN LATERAL (
@@ -70,11 +70,18 @@ _RECENT = '''
         ) AS recent'''
 
 
+def seen_counts(db, vrf, ips, at, *, incomplete=()):
+    """Return total positives and the subset lacking coverage, never individual observations."""
+    query = '''SELECT count(*), count(*) FILTER (WHERE target.ip=ANY(%(incomplete)s::inet[]))
+        FROM ipam.address AS target''' + _RECENT + '''
+        WHERE target.vrf=%(vrf)s AND target.ip=ANY(%(ips)s::inet[])'''
+    return db.execute(query, {'vrf': vrf, 'ips': ips, 'incomplete': list(incomplete),
+                              'since': at - _ACTIVITY_WINDOW, 'at': at}).fetchone()
+
+
 def count_seen(db, vrf, ips, at):
     """Count positives only among inventory hosts whose coverage would change."""
-    query = 'SELECT count(*) FROM ipam.address AS target' + _RECENT + '''
-        WHERE target.vrf=%(vrf)s AND target.ip=ANY(%(ips)s::inet[])'''
-    (seen,) = db.execute(query, {'vrf': vrf, 'ips': ips, 'since': at - _ACTIVITY_WINDOW, 'at': at}).fetchone()
+    seen, _ = seen_counts(db, vrf, ips, at)
     return seen
 
 

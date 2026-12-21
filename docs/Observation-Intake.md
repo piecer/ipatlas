@@ -310,10 +310,28 @@ python -m ops.observations block-coverage --vrf west-hq --cidr 10.10.32.0/24 --a
 ```
 
 1. `address_count`는 현재 `address` 원장에 있는 IP 수다. `not_in_inventory_count`는 요청 대역에서 원장에 없는 수로, 정상이나 수집 불완전으로 세지 않는다. 원장이 비어 있으면 `EMPTY_BLOCK`으로 종료 1이다. 과거 시각을 지정해도 당시 관리 대상이나 할당 이력을 복원하지 않는다.
-2. `incomplete_count`는 수집 요건을 충족하지 못한 원장 IP 수다. 그중 필수 범위가 전혀 없는 주소가 `no_scope_count`다. 두 수를 더하지 않는다. `covered=true`와 종료 0은 **원장에 있는 주소**가 모두 요건을 충족한다는 뜻이다. 하나라도 미충족이면 종료 2와 JSON을 반환한다. 관측 여부나 할당 가능 여부는 판정하지 않는다.
+2. `incomplete_count`는 수집 요건을 충족하지 못한 원장 IP 수다. 그중 필수 범위가 전혀 없는 주소가 `no_scope_count`다. 두 수를 더하지 않는다. `covered=true`와 종료 0은 **원장에 있는 주소**가 모두 요건을 충족한다는 뜻이다. 하나라도 미충족이면 종료 2와 JSON을 반환한다. 종료 코드로 관측 여부나 할당 가능 여부를 판단하지 않는다.
 3. `ranges`는 IP 순으로, 필수 범위 목록(`scope_ids`)이 같은 인접 주소만 묶는다. `first_ip`와 `last_ip`는 모두 포함한다. 원장에 없는 IP를 건너뛰어 연결하지 않는다. `NO_SCOPE`는 필수 범위가 없고, `INCOMPLETE`는 필수 범위 중 하나 이상이 미충족이며, `COVERED`는 모두 충족한 경우다. 예를 들어 정상 `/24` 위에 `.9`만 필수 `/32` 장애가 있다면 `.9`만 `INCOMPLETE`다.
 4. `scopes`에서 해당 `scope_ids`를 찾아 원천과 사유를 확인한다. 한 범위가 여러 주소에 걸쳐도 한 번만 판정하며 `--gaps`를 붙이면 위와 같은 시간 구간을 범위별로 표시한다. 필수 범위의 원래 `cidr`은 요청 대역보다 넓을 수 있지만 `ranges`에는 요청 대역의 원장 주소만 나온다.
 5. 한 조회에서 원장 주소와 겹치는 서로 다른 필수 범위는 총 32개까지다. 초과하면 `TOO_MANY_SCOPES`, 등록 이력이 없거나 범위 식별자가 유효하지 않으면 `UNKNOWN_SCOPE`로 부분 결과 없이 종료 1이다. 필요하면 승인된 더 작은 대역으로 나누어 같은 `--as-of`를 사용하되, 명령마다 DB 스냅샷은 다르다. 중복 VRF·CIDR이나 잘못된 대상은 `INVALID_INPUT`으로 거부한다.
+
+#### 반입 전후의 관측 상태를 원장과 대조하려면
+
+대역과 관측 이력 조회 승인을 받은 운영자는 `--activity`를 붙인다. 파일 없이도 같은 VRF·대역·기준 시각으로 반입 전후에 각각 실행할 수 있다. 현재 상태는 `--as-of`를 빼고 조회한다.
+
+```sh
+python -m ops.observations block-coverage --vrf west-hq --cidr 10.10.32.0/24 \
+  --as-of 2026-12-17T15:00:00.000001Z --activity
+```
+
+결과의 `activity`는 수집 판정과 같은 읽기 전용 스냅샷과 기준 시각을 사용한다. `window_start`부터 `as_of`까지 720시간 동안 양 끝을 포함해 어느 원천에서든 관측된 원장 IP는 한 번만 센다.
+
+- `seen_count`는 관측된 IP 수다. 이 중 수집이 불완전한 IP 수가 `seen_incomplete_count`다. 수집 장애가 있거나 필수 범위가 없어도 관측은 유효하다.
+- 관측되지 않은 IP는 수집 요건을 충족하면 `quiet_count`, 아니면 `unknown_count`에 포함한다. `seen_count + quiet_count + unknown_count`는 `address_count`와, `unknown_count + seen_incomplete_count`는 `incomplete_count`와 같다. 원장에 없는 주소는 제외한다.
+- 이벤트 파일은 [대역별 미리보기](#대역별-관측-상태-변화-확인하기)의 `activity_preview.block.before`와 `after`를 각각 반입 전후의 `activity`와 비교한다. 구간 파일의 [관측 상태 변화](#수집-판정과-관측-상태-변화-구분하기)는 **변화량**이다. 예를 들어 255개가 복구되고 그중 2개가 이미 관측됐다면 `seen_count`는 그대로이고 `seen_incomplete_count`는 2 감소한다. `unknown_count`는 253 감소하고 `quiet_count`는 253 증가한다.
+- `--impact`나 복구 계획과 함께 사용해도 `activity`는 가정이 아닌 실제 원장 집계다. `covered`와 종료 코드는 수집 요건만 따른다. `ranges`에는 개별 관측 여부를 추가하지 않지만 `/32`처럼 대상이 하나면 집계로 알 수 있다.
+
+명령 사이에 다른 반입이나 정책 변경이 있으면 같은 기준 시각의 결과도 달라질 수 있다. 집계 일치만으로 특정 파일 반입을 증명할 수 없다. 반입 여부는 감사 기록과 `batch-status`로 확인한다.
 
 #### 어떤 범위를 먼저 복구할지 정하려면
 
@@ -456,7 +474,8 @@ python -m ops.observations status
 
 - `batch-status`는 프로필 외에 `observation_audit(id,at,actor,ticket,operation,scope_id,sha256,accepted,duplicates,quarantined)` 조회가 필요하다. 명령은 `actor=session_user`로 제한한다. 역할 전환(`SET ROLE`)은 로그인 역할을 바꾸지 않는다. 이 조건은 직접 SQL에 대한 접근 제어가 아니다. 감사 열 조회가 승인된 담당자만 사용하며 공용 로그인 계정을 사용하지 않는다.
 - **등록 전** `inspect-source`는 프로필 외에 `pool_leaf(vrf,cidr,state)`, `observation_scope(scope_id,vrf,network,mandatory)` 및 파일 종류에 따른 아래 대조용 조회 권한을 사용한다. 감사 테이블 설치 여부는 확인하지만 감사 행은 읽지 않는다.
-- `scope-status`는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality` 열 조회만 추가한다. `address-coverage`와 `block-coverage`는 여기에 `address`의 `vrf`, `ip` 열 조회를 추가한다. 세 명령 모두 관측 이벤트·격리 내역·티켓을 읽지 않는다.
+- `scope-status`는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality` 열 조회만 추가한다. `address-coverage`와 `block-coverage`는 여기에 `address`의 `vrf`, `ip` 열 조회를 추가한다. 세 명령 모두 기본적으로 관측 이벤트·격리 내역·티켓을 읽지 않는다.
+- 수집 상태 조회 중 `block-coverage --activity`에만 `address(id)`, `observation_event(address_id,observed_at)`, `last_observation(address_id,seen_at)`, `observation_legacy(address_id,seen_at)` 조회를 추가한다. 이벤트 ID나 관측 원문은 필요 없다. 조회 권한이 없으면 일부 집계로 대신하지 않고 `OPERATION_FAILED`로 종료 1이다.
 - 이벤트 검사는 `address(id,vrf,ip)`와 `observation_event(source,event_id,address_id,observed_at,scope_id,evidence_type)` 조회 권한을 추가한다. `--activity-at`에는 `last_observation`과 `observation_legacy`의 `address_id`, `seen_at` 열 조회도 필요하다. 이벤트 검사 중 `--activity-cidr`에만 `observation_scope(mandatory,freshness_seconds)`와 `coverage_interval(scope_id,start_at,end_at,completed_at,quality)` 조회 권한이 추가로 필요하다. 격리 테이블과 구간 사유는 읽지 않는다.
 - 구간 검사(`--preview-at` 포함)는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality`, `reason` 조회 권한을 추가한다. `--impact-cidr`에는 `address(vrf,ip)` 조회도 필요하다. 구간 검사 중 `--activity`에만 `address(id)`, `observation_event(address_id,observed_at)`, `last_observation(address_id,seen_at)`, `observation_legacy(address_id,seen_at)` 조회를 추가한다. 이벤트 ID와 격리 내역은 읽지 않는다. 직접 SQL에 대한 접근 제어와 감사 기록 보존은 별도로 관리한다.
 
@@ -524,6 +543,7 @@ python -m ops.observations status
 5. `--assume-recovered` 순서를 바꿔 단계별 신규 충족 수와 잔여 조합을 확인한다. 격리 HTTPS 지도 시각에 맞춰 `/24`와 `/32`의 정상 구간을 차례로 반입하고 각 단계의 예상과 실제 잔여 수·영향을 대조한다.
 6. `--repair-budget`은 소규모 중첩 사례의 모든 조합과 대조한다. 단독 효과 상위 조합보다 공동 복구가 유리한 경우, 동률, 한도 내 효과가 없는 경우, 32개 범위에서의 SQL 횟수를 확인한다. 격리 DB에서 추천 조합을 복구한 뒤 `ipam.evidence_at`과 대조하고 HTTPS 지도 시각에 맞춰 남은 복구 대상이 바뀌는지 확인한다.
 7. `--repair-target`은 각 목표를 달성하는 최소 조합을 전수 비교한다. 이미 달성한 목표, 초과 달성, 미등록·희소 원장으로 인한 달성 불가를 구분한다. 예산과 목표를 함께 요청해도 조합 계산은 한 번만 하고, 격리 HTTPS 지도 시각으로 복구 전후의 최소 범위 수를 대조한다.
+8. `--activity`는 현재·과거 기준 시각의 `ipam.evidence_at`, 이벤트·구간 반입 미리보기 및 격리 HTTPS 지도 256개 주소와 대조한다. 중복 관측, 범위 미등록, 원장 공백, 동시 반입과 복구 가정을 구분한다. 기본 권한을 유지하고 필수 범위 32개에서도 이력 집계를 위한 추가 SQL은 한 번만 실행한다.
 
 ### D03 · 주소 지도 수집 점검 인수 계획
 
