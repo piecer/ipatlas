@@ -348,7 +348,16 @@ function verification(context, {key: block, total}) {
   }
   reset();
   selector.onchange = () => { if (selector.isConnected) reset(); };
-  run.onclick = () => {
+  function refreshButton(cidr, differences, gaps) {
+    const again = node('button', '최신 집계로 같은 범위 재대조', 'verify-again');
+    again.onclick = () => {
+      if (!again.isConnected || selector.value !== cidr) return;
+      // Carry only the requested scope and counters across this one dashboard reload.
+      context.refreshComparison({vrf, range: snapshot.cidr, block, cidr, generation, as_of, differences, gaps});
+    };
+    return again;
+  }
+  function compare(previous) {
     const cidr = selector.value;
     if (!run.isConnected || run.hasAttribute('aria-disabled') || !choices.includes(cidr)) return;
     run.setAttribute('aria-disabled', 'true');
@@ -357,25 +366,44 @@ function verification(context, {key: block, total}) {
     api('dash-verify', 'dashboard/verification', {vrf, cidr, generation}, data => {
       const model = verificationModel(data, {vrf, cidr, generation, as_of}, cidr === block ? total : undefined);
       const report = comparisonReport(context, model, as_of);
+      if (previous) {
+        const change = previous.generation === generation ? `같은 세대 ${generation}` : `세대 ${previous.generation} → ${generation}`;
+        const counts = previous.differences === undefined ? '' :
+          ` · 차이 ${previous.differences}개 → ${model.differences}개 · 이력 불완전 ${previous.gaps}개 → ${model.gaps}개`;
+        report.prepend(node('p', change + counts, 'verify-change'));
+      }
+      context.appendVerificationHandoff(report, data);
       const close = node('button', '결과 닫기');
       close.onclick = () => { if (close.isConnected) { reset(); run.focus(); } };
-      report.append(close);
+      const actions = node('div', '', 'verify-actions');
+      actions.append(refreshButton(cidr, model.differences, model.gaps), close);
+      report.append(actions);
       body.replaceChildren(report);
       status.textContent = `${basis} · ${model.details.length ? `확인할 IP ${model.details.length}개` :
         model.matched ? '모두 일치' : '대상 없음'}`;
       run.removeAttribute('aria-disabled');
-    }, (error, code) => {
+    }, (error, code, httpStatus) => {
       run.removeAttribute('aria-disabled');
-      status.textContent = code === 'GENERATION_MISMATCH' ? '발행 세대가 바뀌었습니다. 상단 새로고침 후 다시 대조하세요.' :
-        `대조하지 못했습니다. ${error}`;
+      if (httpStatus === 409 && code === 'GENERATION_MISMATCH') {
+        status.textContent = '발행 세대가 바뀌었습니다. 같은 범위를 재대조하거나 상단 새로고침으로 집계를 다시 읽으세요.';
+        body.append(refreshButton(cidr));
+      } else status.textContent = `대조하지 못했습니다. ${error}`;
     });
+  }
+  run.onclick = () => compare();
+  return previous => {
+    if (previous.block !== block || !choices.includes(previous.cidr)) return false;
+    selector.value = previous.cidr;
+    compare(previous);
+    if (document.activeElement === document.body) run.focus();
+    return true;
   };
 }
 
 function detail(context, vrf) {
   const {node, api, stamp, session, openMap} = context;
   const live = $('dash-live'), reload = $('dash-reload');
-  let update;
+  let update, recheck;
   function select(g, demand) {
     const cidr = g.key;
     $('dash-links').replaceChildren();
@@ -392,7 +420,7 @@ function detail(context, vrf) {
     reload.onclick = () => {
       if (reload.isConnected && reload.getAttribute('aria-disabled') !== 'true') readCurrent(g, demand);
     };
-    verification(context, g);
+    recheck = verification(context, g);
     readCurrent(g, demand);
   }
   function clearCurrent() {
@@ -431,7 +459,7 @@ function detail(context, vrf) {
       reload.removeAttribute('aria-disabled');
     });
   }
-  return {select, resize: n => update?.(n)};
+  return {select, resize: n => update?.(n), recheck: previous => recheck?.(previous)};
 }
 
 function regions(context, blocks, vrf, draft) {
@@ -502,12 +530,13 @@ function regions(context, blocks, vrf, draft) {
   best.onclick = () => sortBy('longest');
   for (const card of $('dash-signals').children) card.onclick = () => sortBy(card.dataset.signal);
   draw(0, !selected);
+  return view;
 }
 
 // Only the active identity can restore choices after drilling into a map and going Back.
 const drafts = new WeakMap();
 
-export function mountDashboard(context) {
+export function mountDashboard(context, recheck = null) {
   const {state, session, node, api, stamp, save, navigate, cancel} = context;
   const {vrf} = state, root = $('dashboard'), selector = $('dash-range');
   const ranges = new Set((session.grants || []).filter(g => g.vrf === vrf && g.actions.includes('read')).map(g => region(g.cidr)));
@@ -520,11 +549,21 @@ export function mountDashboard(context) {
   selector.onchange = () => navigate({range: selector.value});
   let close, stopClock;
   $('message').textContent = cidr ? '할당과 관측 정보를 비교하고 있습니다.' : '분석할 수 있는 대역이 없습니다.';
+  if (recheck) $('message').textContent = '같은 범위를 재대조하기 위해 최신 집계를 읽고 있습니다.';
   if (cidr) api('dashboard', 'dashboard', {vrf, cidr}, (data, receivedAt) => {
     const model = dashboardModel(data, vrf, cidr);
     const {blocks, totals, departments} = model;
+    if (recheck && (data.generation < recheck.generation || context.timeKey(data.as_of) < context.timeKey(recheck.as_of) ||
+        (data.generation === recheck.generation && data.as_of !== recheck.as_of))) {
+      throw new Error('Inconsistent publication');
+    }
     stopClock = showPublication($('as-of'), `조회 권한 내 · ${stamp(data.as_of)} · 세대 ${data.generation}`,
       data.lag_seconds, receivedAt, '상단 새로고침 후 집계 세대를 확인하세요.');
+    const missing = '최신 집계에서 같은 범위를 찾을 수 없습니다. 상단 새로고침 후 대역을 다시 선택하세요.';
+    if (recheck && (vrf !== recheck.vrf || cidr !== recheck.range || !blocks.some(g => g.key === recheck.block))) {
+      $('message').textContent = missing;
+      return;
+    }
     if (!totals.total) {
       $('message').textContent = '집계된 관리 주소가 없습니다. 범위나 VRF를 바꿔 보세요.';
       return;
@@ -536,10 +575,11 @@ export function mountDashboard(context) {
     drafts.set(session, draft);
     const team = teams({...context, root}, departments, data, draft);
     close = team.close;
-    regions({...context, snapshot: data}, blocks, vrf, draft);
+    if (recheck) draft.block = recheck.block;
+    const view = regions({...context, snapshot: data}, blocks, vrf, draft);
     priorities(node, model, team);
-    $('message').textContent = '';
     root.hidden = false;
+    $('message').textContent = recheck && !view.recheck(recheck) ? missing : '';
   }, error => {
     stopClock?.();
     root.replaceChildren();

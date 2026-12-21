@@ -176,9 +176,11 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
         expect(admin.locator('#setup-group')).to_have_value('other-team')
 
     from tests.first_ip_browser import exercise as first_ip
-    inspector = browser.new_page(ignore_https_errors=True)
+    # Two tabs share this inspector's session, separate from the requester and approver.
+    inspection_context = browser.new_context(ignore_https_errors=True)
+    inspection_context.on('page', lambda page: page.on('pageerror', lambda exc: errors.append(type(exc).__name__)))
+    inspector = inspection_context.new_page()
     inspector.set_default_timeout(8000)
-    inspector.on('pageerror', lambda exc: errors.append(type(exc).__name__))
     inspector.goto(base)
     first_login(inspector, 'iris', inspection)
     expect(inspector.locator('#show-dashboard')).to_be_visible()
