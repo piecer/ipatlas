@@ -450,6 +450,19 @@ def _block_network(cidr):
     return net
 
 
+def _block_checks(db, vrf, ids, at, *, gaps=False, checked_scope=None):
+    if checked_scope is None:
+        return _coverage(db, ids, vrf=vrf, gaps=gaps, as_of=at)
+    # The full membership limit was checked before excluding the scoped preview from the peer query.
+    if checked_scope['scope_id'] not in ids:
+        raise Refused('OUT_OF_SCOPE')
+    others = [key for key in ids if key != checked_scope['scope_id']]
+    if not others:
+        return checked_scope, [checked_scope]
+    _, peers = _coverage(db, others, vrf=vrf, gaps=gaps, as_of=at)
+    return checked_scope, sorted([checked_scope, *peers], key=lambda s: s['scope_id'])
+
+
 def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assume_recovered=None,
                     repair_budget=None, repair_target=None, checked_scope=None, activity=False):
     """Classify each required scope once, then group adjacent hosts with the same requirements."""
@@ -464,18 +477,7 @@ def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assu
     hosts = [ip for ip, in db.execute('''SELECT ip FROM ipam.address
         WHERE vrf=%s AND ip BETWEEN %s AND %s ORDER BY ip''', (vrf, net.network_address, net.broadcast_address))]
     ids = _block_scope_ids(db, vrf, net, hosts)
-    if checked_scope is None:
-        basis, details = _coverage(db, ids, vrf=vrf, gaps=gaps, as_of=as_of)
-    else:
-        # An expanded file preview already classified this scope in the same snapshot.
-        # Check the full membership and limit before excluding it from the peer query.
-        if checked_scope['scope_id'] not in ids:
-            raise Refused('OUT_OF_SCOPE')
-        ids.remove(checked_scope['scope_id'])
-        basis, details = checked_scope, [checked_scope]
-        if ids:
-            _, peers = _coverage(db, ids, vrf=vrf, gaps=gaps, as_of=as_of)
-            details = sorted([checked_scope, *peers], key=lambda s: s['scope_id'])
+    basis, details = _block_checks(db, vrf, ids, as_of, gaps=gaps, checked_scope=checked_scope)
     networks = [(IPv4Network(s['cidr']), s) for s in details]
     ranges = []
     blockers: Counter[tuple[str, ...]] = Counter()
@@ -613,6 +615,11 @@ def _file_activity(db, vrf, impact, at):
             'seen_newly_incomplete_count': seen if lost else 0}
 
 
+def _scope_status(db, scope, at, *, gaps=True, faults=False, proposal=None):
+    summary, (detail,) = _coverage(db, [scope], gaps=gaps, as_of=at, faults=faults, proposal=proposal)
+    return {**summary, **detail}
+
+
 def _preview_coverage(db, raw, scope, at, *, impact_cidr=None, faults=False, activity=False):
     from connectors.preview import inspect_coverage_candidates
 
@@ -623,12 +630,8 @@ def _preview_coverage(db, raw, scope, at, *, impact_cidr=None, faults=False, act
         # A new rejection can create an INVALID interval at the writer's receipt time.
         return {**counts, 'coverage_preview': None}
 
-    def status(proposal=None):
-        summary, (detail,) = _coverage(db, [scope], gaps=True, as_of=at, faults=faults, proposal=proposal)
-        return {**summary, **detail}
-
     if impact_cidr is None or faults:
-        before = status()
+        before = _scope_status(db, scope, at, faults=faults)
         if impact_cidr is not None:
             block = _block_coverage(db, counts['vrf'], impact_cidr, as_of=at, checked_scope=before)
     else:
@@ -638,7 +641,7 @@ def _preview_coverage(db, raw, scope, at, *, impact_cidr=None, faults=False, act
         if detail is None:
             raise Refused('OUT_OF_SCOPE')
         before = {'vrf': block['vrf'], 'as_of': block['as_of'], 'window_start': block['window_start'], **detail}
-    after = status((scope, candidates)) if counts['would_accept'] else before
+    after = _scope_status(db, scope, at, faults=faults, proposal=(scope, candidates)) if candidates else before
     preview = {'before': before, 'after': after}
     if impact_cidr is not None:
         preview['block'] = _file_impact(block, before, after)
@@ -647,13 +650,14 @@ def _preview_coverage(db, raw, scope, at, *, impact_cidr=None, faults=False, act
     return {**counts, 'coverage_preview': preview}
 
 
-def _activity_block(db, vrf, net, scope, at):
+def _activity_block(db, vrf, net, scope, at, *, faults=False):
     hosts = dict(db.execute('''SELECT ip,id FROM ipam.address
         WHERE vrf=%s AND ip BETWEEN %s AND %s''', (vrf, net.network_address, net.broadcast_address)))
     scopes = _block_scope_ids(db, vrf, net, list(hosts))
     if scope not in scopes:
         raise Refused('OUT_OF_SCOPE')
-    _, details = _coverage(db, scopes, vrf=vrf, as_of=at)
+    selected = _scope_status(db, scope, at, faults=True) if faults else None
+    _, details = _block_checks(db, vrf, scopes, at, checked_scope=selected)
     return hosts, details
 
 
@@ -709,8 +713,9 @@ def _inspect_replay(db, args):
     _require_registration(db, scope)
     events = _batch(args.events)
     coverage = _batch(args.coverage)
+    faults = getattr(args, 'faults', False)
     (event_counts, accepted), (interval_counts, intervals) = inspect_replay_candidates(
-        db, events, coverage, scope_id=scope)
+        db, events, coverage, scope_id=scope, faults=faults)
     if not net.subnet_of(IPv4Network(event_counts['cidr'])):
         raise Refused('OUT_OF_SCOPE')
 
@@ -722,15 +727,17 @@ def _inspect_replay(db, args):
     if event_counts['would_quarantine'] or interval_counts['would_quarantine']:
         return result  # Either writer can record an INVALID interval on rejection.
 
-    hosts, details = _activity_block(db, event_counts['vrf'], net, scope, at)
+    hosts, details = _activity_block(db, event_counts['vrf'], net, scope, at, faults=faults)
     ids = set(hosts.values())
     # Receipts cover both entire files. Only the selected block needs a history probe.
     local = [row for row in accepted if row[0] in ids]
     activity, before, seen = project_activity(db, local, at, block_ids=ids)
     incomplete = _incomplete_ids(hosts, details)
+    current = next(s for s in details if s['scope_id'] == scope)
+    updated = current
     final = incomplete
     if intervals:
-        _, (updated,) = _coverage(db, [scope], as_of=at, proposal=(scope, intervals))
+        updated = _scope_status(db, scope, at, gaps=faults, faults=faults, proposal=(scope, intervals))
         final = _incomplete_ids(hosts, [updated if s['scope_id'] == scope else s for s in details])
 
     def stage(positives, missing):
@@ -742,6 +749,8 @@ def _inspect_replay(db, args):
         'as_of': activity['as_of'], 'window_start': activity['window_start'], 'cidr': str(net),
         'address_count': len(ids), 'not_in_inventory_count': net.num_addresses - len(ids),
         'before': stage(before, incomplete), 'after_events': stage(seen, incomplete), 'after_coverage': stage(seen, final)}
+    if faults:
+        result['replay_preview']['scope_coverage'] = {'before': current, 'after': updated}
     return result
 
 
@@ -826,8 +835,8 @@ def _execute(db, args):
                                    repair_target=getattr(args, 'repair_target', None))
         if not LABEL.fullmatch(args.scope):
             raise Refused('INVALID_INPUT')
-        summary, (detail,) = _coverage(db, [args.scope], gaps=gaps, as_of=as_of, faults=getattr(args, 'faults', False))
-        return {'operation': args.operation, **summary, **detail}
+        status = _scope_status(db, args.scope, as_of, gaps=gaps, faults=getattr(args, 'faults', False))
+        return {'operation': args.operation, **status}
     if args.operation == 'inspect-source':
         return _inspect_source(db, args)
     if args.operation == 'inspect-replay':
@@ -985,6 +994,8 @@ def main():
     replay.add_argument('--preview-at', required=True, action='append', metavar='TIME', help='One past ISO timestamp')
     replay.add_argument('--events', required=True, action='append', type=Path, metavar='FILE', help='Event JSONL')
     replay.add_argument('--coverage', required=True, action='append', type=Path, metavar='FILE', help='Interval JSONL')
+    replay.add_argument('--faults', action='store_true',
+                        help='Show unresolved faults and gaps for the selected scope before and after coverage')
     for command in (register, publish, schedule, events, coverage):
         command.add_argument('--ticket', required=True)
         if command in (publish, schedule):
