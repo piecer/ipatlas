@@ -84,10 +84,14 @@ def assert_bounded(db):
             scans = {}
             while nodes:
                 node = nodes.pop()
-                if node.get('Alias') in ('a', 'l', 'c', 'allocation', 'address_lifecycle') and node.get('Relation Name') in (
-                        'address', 'allocation', 'address_lifecycle'):
+                # PostgreSQL can rename the inlined address scan (a, a_1, ...).
+                # Count all host and lifecycle reads, but not separate previous
+                # assignment and future reservation probes on allocation.
+                relation = node.get('Relation Name')
+                if relation in ('address', 'address_lifecycle') or (
+                        relation == 'allocation' and node.get('Alias') in ('a', 'l', 'c', 'allocation', 'address_lifecycle')):
                     size = node['Actual Loops'] * (node['Actual Rows'] + node.get('Rows Removed by Filter', 0))
-                    scans[node['Relation Name']] = scans.get(node['Relation Name'], 0) + size
+                    scans[relation] = scans.get(relation, 0) + size
                 nodes.extend(node.get('Plans', ()))
             if (plan['Actual Rows'] != net.num_addresses or len(scans) != 3
                     or any(n > net.num_addresses * 2 for n in scans.values())):

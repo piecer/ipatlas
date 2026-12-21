@@ -167,6 +167,77 @@ class BulkProjectionTest(test_projections.ProjectionTest):
         self.assertEqual(self.groups(self.vrf), [('10.1.2.0/24', None, None, None, 'FREE', 'QUIET', 1)])
         self.compare(at)
 
+    def test_interleaved_fragment_replay_bounds_point_and_publisher_reads(self):
+        self.db.execute("SET LOCAL statement_timeout = '30s'")
+        self.db.execute('SET LOCAL jit = off')
+        self.db.execute('DELETE FROM ipam.rollup_head')
+        at = self.at - timedelta(days=1)
+        start = at - timedelta(hours=720)
+        tick = timedelta(microseconds=1)
+        address = self.address('10.1.2.3')
+        scope = self.scope('fragments', '10.1.2.0/24')
+        self.coverage(scope, start, at, at)
+        # Each fault has a different cutoff. Later pairs of adjacent reports
+        # repair it, but no one common set of late reports repairs all faults.
+        n = 1024
+        pivot = at - timedelta(hours=1)
+        self.db.execute("""INSERT INTO ipam.coverage_interval
+                (scope_id,start_at,end_at,completed_at,quality,reason)
+            SELECT %s, CASE WHEN d = 2 THEN %s ELSE lo END, CASE WHEN d = 1 THEN %s ELSE %s END,
+                   done + d * interval '1 microsecond', quality, reason
+            FROM (SELECT %s::timestamptz + i * interval '1 second' AS lo,
+                         %s::timestamptz + i * interval '3 microseconds' AS done
+                  FROM generate_series(1,%s) i) facts
+            CROSS JOIN (VALUES (0,'OUTAGE','FAULT'), (1,'COMPLETE','OK'),
+                               (2,'COMPLETE','OK')) parts(d,quality,reason)""", (scope, pivot, pivot, at, start, at, n))
+        self.db.execute('ANALYZE ipam.coverage_interval')
+
+        def reads():
+            (count,), = self.db.execute("""SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_xact_user_tables
+                WHERE relid = 'ipam.coverage_interval'::regclass""").fetchall()
+            return count
+
+        for publisher in (False, True):
+            with self.subTest(publisher=publisher):
+                before = reads()
+                if publisher:
+                    bulk(self.db, at)
+                    self.assertEqual(self.groups(self.vrf), [('10.1.2.0/24', None, None, None, 'FREE', 'QUIET', 1)])
+                else:
+                    self.assertEqual(self.db.execute('SELECT * FROM ipam.evidence_at(%s,%s)',
+                                                     (address, at)).fetchall(), [(None, None, True, 'QUIET', None)])
+                visits = reads() - before
+                self.assertGreaterEqual(visits, 3 * n)
+                self.assertLess(visits, 30 * n)
+
+        # Distinct host policies must not multiply the shared scope's work.
+        for i in range(4, 36):
+            self.address(f'10.1.2.{i}')
+            host = self.scope(f'host-{i}', f'10.1.2.{i}/32')
+            if i % 2:
+                self.coverage(host, start, at, at)
+        self.db.execute('ANALYZE ipam.coverage_interval')
+        before = reads()
+        rows = self.db.execute("""SELECT ip,activity,coverage_reason
+            FROM ipam.inventory_at(%s,'10.1.2.0/24',%s) ORDER BY ip""", (self.vrf, at)).fetchall()
+        self.assertEqual([(str(ip), state, reason) for ip, state, reason in rows], [
+            (f'10.1.2.{i}', 'QUIET' if i % 2 else 'UNKNOWN', None if i % 2 else 'COVERAGE_GAP')
+            for i in range(3, 36)])
+        visits = reads() - before
+        self.assertGreaterEqual(visits, 3 * n)
+        self.assertLess(visits, 30 * n)
+
+        # A tie at one endpoint reopens only that fault; an optional scope
+        # cannot repair it. The fully covered ledger must still be withheld.
+        lo = start + timedelta(seconds=1)
+        self.coverage(scope, lo, lo, at + 4 * tick, 'INVALID')
+        optional = self.scope('optional', '10.1.2.0/24', mandatory=False)
+        self.coverage(optional, start, at, at + 5 * tick)
+        self.assertEqual(self.db.execute('SELECT coverage_reason FROM ipam.evidence_at(%s,%s)',
+                                         (address, at)).fetchall(), [('INVALID',)])
+        self.compare(at)
+        self.assertEqual(self.groups(self.vrf), [('10.1.2.0/24', None, None, None, 'FREE', 'UNKNOWN', 33)])
+
     def test_mixed_replay_cannot_use_an_older_full_window_to_fill_a_one_tick_hole(self):
         self.db.execute('DELETE FROM ipam.rollup_head')
         at = self.at - timedelta(days=1)

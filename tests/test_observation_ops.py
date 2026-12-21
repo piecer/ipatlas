@@ -1542,6 +1542,18 @@ class Intake(unittest.TestCase):
             self.assertEqual([f['end_at'] for f in expanded['faults']],
                              [(start + timedelta(seconds=n)).isoformat() for n in range(1, 33)])
 
+            # Mixed completions but only one fault cutoff: one shared union
+            # still suffices. The first 16 are repaired, the 17th is not.
+            db.execute("""INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                VALUES (%s,%s,%s,%s,'COMPLETE','OK'), (%s,%s,%s,%s,'COMPLETE','OK')""",
+                       (scope, at - timedelta(hours=720), at, at, scope, start,
+                        start + timedelta(seconds=16), at + timedelta(microseconds=1)))
+            _, (detail,) = observations._coverage(db, [scope], gaps=True, as_of=at)
+            self.assertEqual(detail['fault']['end_at'], (start + timedelta(seconds=17)).isoformat())
+            (document,), = db.execute(explain, params, prepare=False).fetchall()
+            plan = document[0]['Plan']
+            self.assertEqual((plan['Temp Read Blocks'], plan['Temp Written Blocks']), (0, 0))
+
     def test_scope_faults_bound_reports_and_gaps_independently_in_one_batch(self):
         from argparse import Namespace
 
@@ -3862,6 +3874,55 @@ class Intake(unittest.TestCase):
             (document,), = db.execute(explain, params, prepare=False).fetchall()
             # Guard physical work, not a particular plan shape, query count or wall clock.
             self.assertLess(visits(document[0]['Plan']), MAX_LINES * 20)
+
+    def test_mixed_preview_does_not_rescan_the_batch_for_each_repaired_fault(self):
+        import psycopg
+        from psycopg import sql
+
+        from ops import observations
+
+        statements = []
+
+        class Capture(psycopg.Cursor):
+            def execute(self, query, params=None, **kwargs):
+                result = super().execute(query, params, **kwargs)
+                if self.description and {'scope_id', 'issue', 'completed_at'} <= {c.name for c in self.description}:
+                    statements.append((query, params))
+                return result
+
+        def visits(node):
+            rows = node['Actual Rows'] + node.get('Rows Removed by Filter', 0)
+            return rows * node['Actual Loops'] + sum(visits(child) for child in node.get('Plans', []))
+
+        scope = 'mixed-recovery'
+        invoke(*registration(scope))
+        at = datetime(2025, 2, 1, tzinfo=UTC)
+        tick = timedelta(microseconds=1)
+        start, pivot = at - timedelta(hours=720), at - timedelta(hours=1)
+        n = 1024
+        with psycopg.connect(cursor_factory=Capture) as db:
+            db.execute("SET LOCAL statement_timeout = '30s'")
+            db.execute('SET LOCAL jit = off')
+            db.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                VALUES (%s,%s,%s,%s,'COMPLETE','OK'), (%s,%s,%s,%s,'COMPLETE','OK')''',
+                       (scope, start, at, at, scope, pivot, at, at + 3 * n * tick))
+            facts = {(start - i * tick, at, at + i * tick, 'OUTAGE') for i in range(1, n + 1)}
+            facts.update((start - i * tick, pivot, at + (n + i) * tick, 'COMPLETE') for i in range(1, n + 1))
+            # Both the DB and file are needed to close this window. Equal-time
+            # failures must stay distinct even when their clipped spans match.
+            facts.update((start - i * tick, at, at + 2 * n * tick, 'DELAYED') for i in (0, 1))
+            result, _ = observations._coverage(db, [scope], as_of=at, faults=True, gaps=True, proposal=(scope, facts))
+            self.assertEqual([f['start_at'] for f in result['faults']], [(start - tick).isoformat(), start.isoformat()])
+            self.assertFalse(result['faults_more'])
+            for fault in result['faults']:
+                self.assertEqual(fault['gaps'], [{'start_at': start.isoformat(), 'end_at': pivot.isoformat(),
+                                                  'start_inclusive': True, 'end_inclusive': False}])
+            (query, params), = statements
+            explain = sql.SQL('EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) ') + query
+            (document,), = db.execute(explain, params, prepare=False).fetchall()
+            work = visits(document[0]['Plan'])
+            self.assertGreaterEqual(work, len(facts))
+            self.assertLess(work, len(facts) * 30)
 
     def test_coverage_preview_at_uses_the_checked_bytes_and_one_snapshot_during_recovery(self):
         from argparse import Namespace

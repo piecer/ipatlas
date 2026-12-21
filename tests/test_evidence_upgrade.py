@@ -8,6 +8,83 @@ from tests.test_live_read import CORE, Client
 
 @unittest.skipUnless(os.getenv('IPATLAS_TEST_DOCKER') == 'yes', 'requires private PostgreSQL')
 class ReplayUpgrade(Client):
+    def test_operator_preview_across_upgrade_with_different_row_factories(self):
+        import psycopg
+        from psycopg import sql
+        from psycopg.rows import dict_row, tuple_row
+
+        from ops import local, observations, recovery
+
+        queries = []
+
+        class Capture(psycopg.Cursor):
+            def execute(self, query, params=None, **kwargs):
+                result = super().execute(query, params, **kwargs)
+                if self.description and {'scope_id', 'issue', 'completed_at'} <= {c.name for c in self.description}:
+                    queries.append((query, params))
+                return result
+
+        def visits(node):
+            rows = node['Actual Rows'] + node.get('Rows Removed by Filter', 0)
+            return rows * node['Actual Loops'] + sum(visits(child) for child in node.get('Plans', []))
+
+        def connect(factory):
+            return psycopg.connect(row_factory=factory, cursor_factory=Capture)
+
+        end = local.MIGRATIONS.index('db/020_mixed_replay.sql')
+        with local.private_engine(), local.private_postgres() as config:
+            recovery._private_container(config)
+            os.environ.update(config)
+            local.install(config, (*local.MIGRATIONS[:end], 'db/017_observation_audit.sql'))
+            with psycopg.connect() as db:
+                db.execute("INSERT INTO ipam.vrf VALUES ('old')")
+                db.execute("""INSERT INTO ipam.observation_scope(scope_id,source,vrf,network)
+                    VALUES ('old','old','old','10.10.10.0/24')""")
+                db.execute("INSERT INTO ipam.observation_audit(ticket,operation,scope_id) VALUES ('T','register','old')")
+                (at,), = db.execute("SELECT transaction_timestamp() - interval '1 day'").fetchall()
+            start, pivot = at - timedelta(hours=720), at - timedelta(hours=1)
+            tick = timedelta(microseconds=1)
+            # A full report repairs all the older faults. The one newer
+            # fault has only been partially repaired, even on the legacy DB.
+            n = 512
+            facts = {(start, at, at + i * tick, 'OUTAGE') for i in range(n)}
+            facts.update([(start, at, at + n * tick, 'COMPLETE'),
+                          (start, at, at + (n + 1) * tick, 'INVALID'),
+                          (start, pivot, at + (n + 2) * tick, 'COMPLETE')])
+            recent = [at + (n + 3 + i) * tick for i in range(32)]
+            overflow = facts | {(start, at, done, 'DELAYED') for done in recent}
+            expected = None
+            for upgraded in (False, True):
+                if upgraded:
+                    local.install(config, local.MIGRATIONS[end:])
+                for factory in (tuple_row, dict_row):
+                    with self.subTest(upgraded=upgraded, factory=factory.__name__), connect(factory) as db:
+                        db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+                        db.execute("SET LOCAL TIME ZONE 'America/New_York'")
+                        db.execute('SET LOCAL jit=off')
+                        queries.clear()
+                        result = observations._coverage(db, ['old'], faults=True, gaps=True, as_of=at,
+                                                        proposal=('old', facts))
+                        summary, _ = result
+                        self.assertFalse(summary['faults_more'])
+                        self.assertEqual([f['quality'] for f in summary['faults']], ['INVALID'])
+                        self.assertEqual(summary['faults'][0]['gaps'], [
+                            {'start_at': pivot.isoformat(), 'end_at': at.isoformat(),
+                             'start_inclusive': False, 'end_inclusive': True}])
+                        (query, params), = queries
+                        capped, _ = observations._coverage(db, ['old'], faults=True, gaps=True, as_of=at,
+                                                           proposal=('old', overflow))
+                        self.assertTrue(capped['faults_more'])
+                        self.assertEqual([f['completed_at'] for f in capped['faults']],
+                                         [done.isoformat() for done in reversed(recent)])
+                        if expected is None:
+                            expected = result, capped
+                        self.assertEqual((result, capped), expected)
+                        with db.cursor(row_factory=tuple_row) as cur:
+                            explain = sql.SQL('EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) ') + query
+                            (doc,), = cur.execute(explain, params, prepare=False).fetchall()
+                        self.assertLess(visits(doc[0]['Plan']), 30 * len(facts))
+
     def test_upgrade_preserves_acl_and_map_across_dense_recovery(self):
         import psycopg
 
@@ -30,24 +107,51 @@ class ReplayUpgrade(Client):
                 db.execute('GRANT EXECUTE ON FUNCTION ipam.evidence_at(bigint,timestamptz) TO evidence_reader')
                 db.execute('CREATE ROLE bulk_writer')
                 db.execute('GRANT EXECUTE ON FUNCTION ipam.refresh_rollup_bulk(timestamptz) TO bulk_writer')
+                db.execute('CREATE ROLE map_reader')
+                db.execute('GRANT USAGE ON SCHEMA ipam TO map_reader')
+                db.execute('GRANT SELECT ON ALL TABLES IN SCHEMA ipam TO map_reader')
+                db.execute('GRANT map_reader TO evidence_reader')
+                db.execute('REVOKE EXECUTE ON FUNCTION ipam.inventory_at(text,cidr,timestamptz) FROM PUBLIC')
+                db.execute('GRANT EXECUTE ON FUNCTION ipam.inventory_at(text,cidr,timestamptz) TO map_reader')
                 (now,), = db.execute('SELECT transaction_timestamp()').fetchall()
                 at = now - timedelta(hours=1)
                 generation = refresh(db, at, bulk=True)
+                (pending,), = db.execute("""INSERT INTO ipam.audit(address_id,version,actor,reason,before_data,after_data)
+                    SELECT min(id),1,'test','pending','{}','{}' FROM ipam.address RETURNING id""").fetchall()
+                db.execute('INSERT INTO ipam.outbox(audit_id) VALUES (%s)', (pending,))
 
             def snapshot(db):
                 functions = db.execute('''SELECT oid,proowner,proacl,prosecdef,provolatile,proconfig
                     FROM pg_proc WHERE oid IN ('ipam.evidence_at(bigint,timestamptz)'::regprocedure,
-                                              'ipam.refresh_rollup_bulk(timestamptz)'::regprocedure)
+                                              'ipam.refresh_rollup_bulk(timestamptz)'::regprocedure,
+                                              'ipam.inventory_at(text,cidr,timestamptz)'::regprocedure)
                     ORDER BY oid''').fetchall()
-                self.assertEqual(len(functions), 2)
+                self.assertEqual(len(functions), 3)
                 self.assertEqual(db.execute('SELECT * FROM ipam.rollup_head').fetchall(), [(generation, at)])
-                return functions, db.execute('SELECT * FROM ipam.rollup ORDER BY 1,2,3,4,5,6,7,8').fetchall()
+                outbox = db.execute('SELECT * FROM ipam.outbox ORDER BY audit_id').fetchall()
+                self.assertIn((pending, None, None), outbox)
+                regions = db.execute('SELECT * FROM ipam.rollup_region ORDER BY 1,2,3,4,5,6,7,8').fetchall()
+                self.assertTrue(regions)
+                return functions, outbox, regions, db.execute('SELECT * FROM ipam.rollup ORDER BY 1,2,3,4,5,6,7,8').fetchall()
 
             params = {**CORE, 'as_of': at.isoformat()}
             with psycopg.connect(autocommit=True) as db, serve() as self.url:
                 original = snapshot(db)
                 expected = self.call('addresses', params)
                 self.assertEqual(len(expected['items']), 256)
+
+                def check_access():
+                    query = "SELECT ip,activity FROM ipam.inventory_at('core','10.10.10.0/24',%s) ORDER BY ip"
+                    with self.assertRaises(psycopg.errors.InsufficientPrivilege), db.transaction():
+                        db.execute('SET LOCAL ROLE map_reader')
+                        db.execute(query, (at,))
+                    with db.transaction():
+                        db.execute('SET LOCAL ROLE evidence_reader')
+                        rows = db.execute(query, (at,)).fetchall()
+                        self.assertEqual([(str(ip), state) for ip, state in rows],
+                                         [(r['ip'], r['activity']) for r in expected['items']])
+
+                check_access()
                 local.install(config, upgrade)
                 self.assertEqual(snapshot(db), original)
                 self.assertEqual(self.call('addresses', params), expected)
@@ -63,4 +167,35 @@ class ReplayUpgrade(Client):
                                CASE WHEN i < 5000 THEN 'FAULT' ELSE 'OK' END
                         FROM generate_series(0,9999) i""", (at, at, at))
                 self.assertEqual(self.call('addresses', params), expected)
+                self.assertEqual(snapshot(db), original)
+
+                # Mixed cutoffs: an old COMPLETE and many faults followed by
+                # two partial replays. Use the real map's DB deadline, not a
+                # larger test-only timeout for 256 successive point checks.
+                mixed = ('db/020_mixed_replay.sql', 'db/021_bulk_mixed_replay.sql', 'db/022_inventory_replay.sql')
+                self.assertEqual(local.MIGRATIONS[end + len(upgrade):end + len(upgrade) + len(mixed)], mixed)
+                local.install(config, mixed)
+                self.assertEqual(snapshot(db), original)
+                pivot = at - timedelta(hours=1)
+                start = at - timedelta(hours=720)
+                with db.transaction():
+                    db.execute("""INSERT INTO ipam.observation_scope(scope_id,source,vrf,network)
+                        VALUES ('partial','partial','core','10.10.10.0/24')""")
+                    db.execute("""INSERT INTO ipam.coverage_interval
+                            (scope_id,start_at,end_at,completed_at,quality,reason)
+                        SELECT 'partial', %s::timestamptz - i * interval '1 microsecond',
+                               CASE WHEN i >= 5000 THEN %s ELSE %s END,
+                               %s::timestamptz + i * interval '1 microsecond',
+                               CASE WHEN i BETWEEN 1 AND 4999 THEN 'OUTAGE' ELSE 'COMPLETE' END,
+                               CASE WHEN i BETWEEN 1 AND 4999 THEN 'FAULT' ELSE 'OK' END
+                        FROM generate_series(0,9998) i""", (start, pivot, at, at))
+                affected = next(r['ip'] for r in expected['items'] if r['activity'] == 'QUIET')
+                single = {**params, 'cidr': affected + '/32'}
+                (blocked,) = self.call('addresses', single)['items']
+                self.assertEqual((blocked['activity'], blocked['coverage_reason']), ('UNKNOWN', 'OUTAGE'))
+                db.execute("""INSERT INTO ipam.coverage_interval
+                        (scope_id,start_at,end_at,completed_at,quality,reason)
+                    VALUES ('partial',%s,%s,%s,'COMPLETE','OK')""", (pivot, at, at + timedelta(seconds=1)))
+                self.assertEqual(self.call('addresses', params), expected)
+                check_access()
                 self.assertEqual(snapshot(db), original)
