@@ -1,5 +1,6 @@
 """Predict normalized observation intake against one caller-owned, read-only database snapshot."""
 from collections import Counter
+from datetime import timedelta
 
 from connectors.ingest import (
     Rejected,
@@ -34,12 +35,38 @@ def _summary(scope, issues, new, duplicate):
             'would_quarantine': rejected, 'issues': issues}
 
 
-def inspect_events(db, data: bytes, *, scope_id: str):
+def inspect_events(db, data: bytes, *, scope_id: str, activity_at=None):
     """No speculative writes, even rolled-back ones. Return no record values or foreign scope IDs."""
-    return _events(db, data, _scope(db, data, scope_id))
+    return _events(db, data, _scope(db, data, scope_id), activity_at=activity_at)
 
 
-def _events(db, data, scope):
+def _activity_preview(db, accepted, at):
+    """Only positive evidence can change SEEN; this does not assess coverage or eligibility."""
+    since = at - timedelta(hours=720)
+    addresses = {address for address, observed in accepted if since <= observed <= at}
+    earlier = sum(observed < since for _, observed in accepted)
+    later = sum(observed > at for _, observed in accepted)
+    # As in evidence_at, a newer maximum can hide an earlier event or a displaced
+    # legacy observation. Probe all sources for each distinct address, stopping at one hit.
+    already, = db.execute('''SELECT count(*) FROM unnest(%(ids)s::bigint[]) AS target(id)
+        CROSS JOIN LATERAL (
+            SELECT 1 FROM ipam.observation_event
+            WHERE address_id=target.id AND observed_at BETWEEN %(since)s AND %(at)s
+            UNION ALL
+            SELECT 1 FROM ipam.last_observation
+            WHERE address_id=target.id AND seen_at BETWEEN %(since)s AND %(at)s
+            UNION ALL
+            SELECT 1 FROM ipam.observation_legacy
+            WHERE address_id=target.id AND seen_at BETWEEN %(since)s AND %(at)s
+            LIMIT 1
+        ) AS recent''', {'ids': list(addresses), 'since': since, 'at': at}).fetchone()
+    return {'as_of': at.isoformat(), 'window_start': since.isoformat(),
+            'accepted_before_window': earlier, 'accepted_in_window': len(accepted) - earlier - later,
+            'accepted_after_as_of': later, 'in_window_address_count': len(addresses),
+            'already_seen_count': already, 'newly_seen_count': len(addresses) - already}
+
+
+def _events(db, data, scope, *, activity_at=None):
     issues = {}
     # Keep only validated key material, bounded by the same byte and row limits as the writer.
     candidates = []
@@ -59,6 +86,7 @@ def _events(db, data, scope):
         SELECT event_id,address_id,observed_at,scope_id,evidence_type FROM ipam.observation_event
         WHERE source=%s AND event_id=ANY(%s::text[])''', (scope.source, list({key for _, key, _, _ in candidates})))}
     new = duplicate = 0
+    accepted = []
     for number, key, ip, observed in candidates:
         address = addresses.get(ip)
         if address is None:
@@ -67,6 +95,8 @@ def _events(db, data, scope):
             # Only a successful insertion binds an ID. Later rows see the first winner, even on conflict.
             owners[key] = [address, observed, scope.scope_id, scope.evidence_type]
             new += 1
+            if activity_at is not None:
+                accepted.append((address, observed))
         else:
             try:
                 _replay(scope, owners[key], address, observed)
@@ -74,7 +104,10 @@ def _events(db, data, scope):
                 _reject(issues, number, str(error))
             else:
                 duplicate += 1
-    return _summary(scope, issues, new, duplicate)
+    summary = _summary(scope, issues, new, duplicate)
+    if activity_at is not None:
+        summary['activity_preview'] = None if issues else _activity_preview(db, accepted, activity_at)
+    return summary
 
 
 def inspect_coverage(db, data: bytes, *, scope_id: str):

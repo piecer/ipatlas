@@ -350,7 +350,21 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             # The actual export differs from the preregistration sample. Only its own review applies.
             actual = event(clock() - timedelta(hours=2), 'fixture-32-4')
             path.write_text(json.dumps(actual) + '\n', encoding='utf-8')
-            reviewed = invoke('inspect-events', '--scope', scope, str(path))
+            instant = clock().astimezone(UTC).isoformat()
+
+            def replay_activity():
+                response = manager.request.get(api + 'addresses', params={'vrf': vrf, 'ip': seen, 'as_of': instant})
+                if not response.ok or datetime.fromisoformat(response.json()['as_of']) != datetime.fromisoformat(instant):
+                    raise AssertionError('Expected the authorized address at the preview instant')
+                item, = response.json()['items']
+                if item['ip'] != seen or item['covered']:
+                    raise AssertionError('Event import must not close the coverage gap')
+                return item['activity']
+
+            reviewed = invoke('inspect-events', '--scope', scope, '--activity-at', instant, str(path))
+            forecast = reviewed['activity_preview']
+            if forecast['as_of'] != instant or forecast['newly_seen_count'] != 1 or replay_activity() != 'UNKNOWN':
+                raise AssertionError('Expected one new positive observation without changing the HTTPS result')
             assert reviewed['would_accept'] == 1 and reviewed['sha256'] != sample_digest
             args = ('--scope', scope, '--ticket', 'NOC-33')
             check = ('batch-status', *args, '--kind', 'events', '--sha256')
@@ -365,6 +379,8 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             subprocess.run([sys.executable, '-B', '-m', 'ops.observations', *command, digest],
                            env=operator_env(), stdout=subprocess.DEVNULL, check=True, timeout=30)
             path.rename(path.with_suffix('.processed'))
+            if replay_activity() != 'SEEN':
+                raise AssertionError('Checked event import did not match the fixed-instant forecast')
             before = point(seen)
             assert before['activity'] == 'SEEN' and not before['covered']
             assert datetime.fromisoformat(before['last_seen']) == datetime.fromisoformat(actual['observed_at'])
@@ -406,7 +422,13 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
                 flags.extend(['--impact-cidr', '10.10.32.0/24'])
             if faults:
                 flags.append('--faults')
+            if kind == 'events':
+                flags.extend(['--activity-at', clock().isoformat()])
             preview = invoke('inspect-' + kind, '--scope', target, str(path), *flags)
+            if kind == 'events':
+                activity = preview['activity_preview']
+                if (activity['already_seen_count'], activity['newly_seen_count']) != (int(not duplicate), 0):
+                    raise AssertionError('Delayed observation or duplicate counted as a newly seen address')
             if preview_at is not None:
                 check = ('scope-status', '--scope', target, '--as-of', preview_at, '--gaps')
                 if faults:
@@ -861,12 +883,15 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             for ident in (release, restore):
                 assert db.execute(pending, (ident,)).fetchall() == [('dana', 'mina', True)]
             path.write_text(json.dumps(event(clock(), 'fixture-32-8', ip)) + '\n', encoding='utf-8')
-            preview = invoke('inspect-events', '--scope', scope, str(path))
+            preview = invoke('inspect-events', '--scope', scope, '--activity-at', clock().isoformat(), str(path))
+            if preview['activity_preview']['newly_seen_count'] != 1:
+                raise AssertionError('Expected the quiet address to become seen')
             assert preview['would_accept'] == 1 and not preview['issues'] and point(ip)['activity'] == 'QUIET'
             receipt = invoke('events', '--scope', scope, '--ticket', 'NOC-40',
                              '--expect-sha256', preview['sha256'], str(path))
             assert receipt['accepted'] == 1 and receipt['sha256'] == preview['sha256'] and not receipt['quarantined']
             assert point(ip)['activity'] == 'SEEN'
+            print('PASS HTTPS inspect-events --activity-at: UNKNOWN and QUIET become SEEN, late replay adds no IP')
             committed = clock()
             assert not db.execute('SELECT FROM ipam.outbox WHERE published_at IS NULL').fetchall()
             for _ in range(5):
