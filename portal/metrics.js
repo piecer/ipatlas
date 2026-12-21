@@ -89,6 +89,27 @@ export function dashboardModel(data, vrf, cidr) {
 export const comparisonFields = {managing_department_code: '관리 부서', using_department_code: '사용 부서',
   department_code: '담당 부서', allocation: '할당', activity: '활동'};
 
+// UTC wire timestamps can differ by a single microsecond.
+export const timeKey = iso => iso.slice(0, 19) + iso.slice(20, -1).padEnd(6, '0');
+
+export function ledgerPairModel(data, target) {
+  const {vrf, ip, generation, published_at} = target;
+  const {at_publication: prior, current, as_of} = data;
+  check(Object.keys(data).length === 7 && data.vrf === vrf && data.ip === ip && data.generation === generation &&
+    data.published_at === published_at && utc(published_at) && utc(as_of) && timeKey(as_of) >= timeKey(published_at));
+  const keys = Object.keys(comparisonFields);
+  for (const row of [prior, current]) {
+    check(Object.keys(row).length === keys.length && keys.every(key => Object.hasOwn(row, key)) &&
+      ['ASSIGNED', 'RESERVED', 'BLOCKED', 'FREE'].includes(row.allocation) &&
+      ['SEEN', 'QUIET', 'UNKNOWN'].includes(row.activity) &&
+      [row.managing_department_code, row.using_department_code, row.department_code].every(v => v === null || text(v)) &&
+      row.using_department_code === (row.allocation === 'ASSIGNED' ? row.department_code : null));
+  }
+  const rows = keys.map(key => ({key, before: prior[key], after: current[key], changed: prior[key] !== current[key]}));
+  check(timeKey(as_of) !== timeKey(published_at) || rows.every(row => !row.changed));
+  return rows;
+}
+
 // A gap may itself be published incorrectly. Count the IP once in the list,
 // but reconcile both counters before exposing any address or drill-down.
 export function verificationModel(data, target, publishedTotal, prior) {

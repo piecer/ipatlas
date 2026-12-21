@@ -3,7 +3,8 @@ import {readFile} from 'node:fs/promises';
 import {test} from 'node:test';
 
 const source = await readFile(new URL('../portal/metrics.js', import.meta.url));
-const {dashboardModel, candidateRuns, verificationModel} = await import(`data:text/javascript;base64,${source.toString('base64')}`);
+const {dashboardModel, candidateRuns, verificationModel, ledgerPairModel} =
+  await import(`data:text/javascript;base64,${source.toString('base64')}`);
 const cidr = '10.10.0.0/16', block = '10.10.10.0/24';
 const bucket = (key, allocation = 'FREE', activity = 'QUIET', count = 3) => ({key, allocation, activity, count});
 const sample = {
@@ -110,6 +111,29 @@ test('persistent checks use the latest reason once per IP and count overlapping 
   assert.equal(verificationModel({...empty, matched_ips: []}, target, 0, first.baseline).triage, undefined);
   assert.equal(verificationModel({...empty, difference_count: 1, details: [issue(1)], matched_ips: []},
     target, 0, first.baseline).triage, undefined);
+});
+
+test('ledger comparison requires both closed states for the same IP, generation and exact instant', () => {
+  const target = {vrf: 'core', ip: '10.10.10.255', generation: 7, published_at: '2026-12-01T00:00:00.000001Z'};
+  const old = {managing_department_code: 'OPS', using_department_code: null, department_code: 'OPS',
+    allocation: 'FREE', activity: 'UNKNOWN'};
+  const current = {...old, allocation: 'ASSIGNED', using_department_code: 'DEV', department_code: 'DEV', activity: 'QUIET'};
+  const data = {...target, as_of: '2026-12-01T00:00:00.000002Z', at_publication: old, current};
+  const inspect = extra => ledgerPairModel({...data, ...extra}, target);
+  assert.deepEqual(inspect({}).map(r => [r.key, r.changed]), [
+    ['managing_department_code', false], ['using_department_code', true], ['department_code', true],
+    ['allocation', true], ['activity', true],
+  ]);
+  assert.equal(inspect({current: old}).some(row => row.changed), false);
+  assert.equal(inspect({as_of: '2026-12-01T00:00:01Z', current: {...old, department_code: null}})[2].after, null);
+  for (const extra of [{generation: 6}, {ip: '10.10.10.254'}, {vrf: 'lab'}, {published_at: data.as_of}, {extra: 0},
+    {as_of: '2026-12-01T00:00:00Z'}, {as_of: target.published_at}, {as_of: '2026-12-01T00:00:00.0000021Z'},
+    {as_of: '2026-12-01'}, {current: null}, {at_publication: []}]) assert.throws(() => inspect(extra));
+  for (const extra of [{activity: 'OTHER'}, {activity: ['QUIET']}, {allocation: 'OTHER'}, {department_code: 1},
+    {managing_department_code: 'x'.repeat(129)}, {department_code: ''}, {using_department_code: 'wrong'},
+    {purpose: 'private'}, {department_code: 'bad\n'}]) {
+    for (const key of ['at_publication', 'current']) assert.throws(() => inspect({[key]: {...data[key], ...extra}}));
+  }
 });
 
 test('supply is not the longest contiguous interval; unknown is not releasable', () => {

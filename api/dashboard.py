@@ -5,7 +5,7 @@ from ipaddress import IPv4Network
 
 from projections.verification import compare_block
 
-from .inputs import Problem, check_keys, network
+from .inputs import Problem, check_keys, host, network
 from .inventory import rollups, scope, utc
 from .spacing import spans
 
@@ -43,13 +43,7 @@ def report(db, actor, params):
             'department_names': departments['department_names'], 'spans': runs}
 
 
-def verification(db, actor, params):
-    """Check only the displayed generation, inside the caller's policy snapshot."""
-    check_keys(params, ('vrf', 'cidr', 'generation'), ('include_matches',))
-    include_matches = 'include_matches' in params
-    if include_matches and params['include_matches'] != 'true':
-        raise Problem()
-    vrf, net, pin = params['vrf'], network(params['cidr']), params['generation']
+def _pinned_head(db, actor, vrf, net, pin):
     if net.prefixlen < 24 or not re.fullmatch('[1-9][0-9]{0,15}', pin) or int(pin) > 2**53 - 1:
         raise Problem()
     # A missing host has no department to authorize. Never infer permission
@@ -59,12 +53,46 @@ def verification(db, actor, params):
         raise Problem(404, 'NOT_FOUND')
     head = db.execute('''SELECT generation, CASE WHEN as_of BETWEEN
         timestamptz '0001-01-01 00:00:00+00' + interval '720 hours' AND statement_timestamp()
-        THEN as_of END FROM ipam.rollup_head''').fetchone()
+        THEN as_of END, statement_timestamp() FROM ipam.rollup_head''').fetchone()
     if not head or head[0] != int(pin):
         raise Problem(409, 'GENERATION_MISMATCH')
-    generation, instant = head
-    if instant is None:
+    if head[1] is None:
         raise Problem(503, 'ROLLUP_NOT_READY')
+    return head
+
+
+def _ledger_at(db, vrf, net, instant):
+    row = db.execute('''SELECT history_complete, managing_department_code, using_department_code,
+        department_code, allocation, activity FROM ipam.inventory_at(%s, %s, %s)''', (vrf, net, instant)).fetchone()
+    if row is None:
+        raise Problem(404, 'NOT_FOUND')
+    if not row[0]:
+        raise Problem(409, 'HISTORY_INCOMPLETE')
+    if any(code is not None and (not 1 <= len(code) <= 128 or not code.isprintable() or code != code.strip())
+           for code in row[1:4]):
+        raise Problem(503, 'ROLLUP_NOT_READY')
+    return {'managing_department_code': row[1], 'using_department_code': row[2], 'department_code': row[3],
+            'allocation': row[4], 'activity': row[5]}
+
+
+def ledger_pair(db, actor, params):
+    """Reconstruct both instants in this read snapshot; never return stored rollup values."""
+    check_keys(params, ('vrf', 'ip', 'generation'))
+    vrf, net = params['vrf'], IPv4Network(host(params['ip']))
+    generation, published, now = _pinned_head(db, actor, vrf, net, params['generation'])
+    return {'vrf': vrf, 'ip': str(net.network_address), 'generation': generation,
+            'published_at': utc(published), 'as_of': utc(now),
+            'at_publication': _ledger_at(db, vrf, net, published), 'current': _ledger_at(db, vrf, net, now)}
+
+
+def verification(db, actor, params):
+    """Check only the displayed generation, inside the caller's policy snapshot."""
+    check_keys(params, ('vrf', 'cidr', 'generation'), ('include_matches',))
+    include_matches = 'include_matches' in params
+    if include_matches and params['include_matches'] != 'true':
+        raise Problem()
+    vrf, net = params['vrf'], network(params['cidr'])
+    generation, instant, _ = _pinned_head(db, actor, vrf, net, params['generation'])
     try:
         counts = compare_block(db, vrf, net, generation, instant, details=True, include_matches=include_matches)
     except ValueError as exc:

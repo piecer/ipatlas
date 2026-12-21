@@ -1382,6 +1382,167 @@ class AccountView(unittest.TestCase):
         expect(changes).to_have_count(0)
         self.assertEqual(reads, [('GET', {'vrf': ['core'], 'cidr': [SUBNET], 'limit': ['500']}), ('GET', historical)])
 
+    def open_ledger_pair(self):
+        from tests.portal_browser import SUBNET
+
+        p, _ = self.open_coverage_dashboard(requester=False)
+        calls = []
+        instant = '2026-12-17T15:59:00Z'
+        missing = [{'ip': f'10.10.10.{n}', 'reason': 'MISSING', 'ledger_status': 'COMPLETE',
+                    'published_memberships': 0, 'changed_fields': []} for n in range(1, 11)]
+        report = {'vrf': 'core', 'cidr': SUBNET, 'as_of': instant, 'generation': 7,
+                  'matched_count': 5, 'difference_count': 10, 'history_incomplete_count': 0, 'details': missing}
+        p.route('**/dashboard/verification?*', lambda r: r.fulfill(json=report))
+        before = {'managing_department_code': 'OPS', 'using_department_code': None, 'department_code': 'OPS',
+                  'allocation': 'FREE', 'activity': 'UNKNOWN'}
+        current = dict(before, using_department_code='DEV', department_code='DEV', allocation='ASSIGNED', activity='SEEN')
+        data = {'vrf': 'core', 'published_at': instant, 'as_of': NOW, 'generation': 7,
+                'at_publication': before, 'current': current}
+
+        def respond(route):
+            query = parse_qs(urlsplit(route.request.url).query)
+            calls.append((route.request.method, query))
+            route.fulfill(json={'ip': query['ip'][0], **data})
+
+        p.route('**/dashboard/ledger-pair?*', respond)
+        panel = p.locator('#dash-verify')
+        panel.get_by_role('button', name='발행 시점 대조').press('Enter')
+        again = panel.get_by_role('button', name='최신 집계로 같은 범위 재대조')
+        expect(again).to_be_visible()
+        expect(panel.locator('.ledger-toggle')).to_have_count(0)
+        report['matched_ips'] = [f'10.10.10.{n}' for n in range(11, 16)]
+        again.press('Enter')
+        panel.get_by_role('button', name='지속 10개').press('Enter')
+        expect(panel.locator('.ledger-toggle')).to_have_count(8, timeout=1500)
+        self.assertFalse(calls)
+        return p, panel, data, calls
+
+    def test_dashboard_ledger_pair_exact_values_and_no_partial_state_on_error(self):
+        p, panel, data, calls = self.open_ledger_pair()
+        first = panel.get_by_role('button', name='10.10.10.1 · 두 시점 원장 비교')
+        pair = panel.get_by_role('region', name='10.10.10.1 두 시점 원장')
+        first.press('Enter')
+        expect(first).to_be_focused()
+        expect(first).to_have_attribute('aria-expanded', 'true')
+        expect(pair).to_contain_text('원장 변화 4개')
+        expect(pair).to_contain_text('2026-12-18 00:59:00 KST')
+        expect(pair).to_contain_text('2026-12-18 01:00:00.000000 KST')
+        expect(pair.locator('tbody tr')).to_have_count(5)
+        expect(pair.locator('tr[data-changed=true]')).to_have_count(4)
+        expect(pair.locator('td')).to_have_text(['OPS', 'OPS', '미지정', 'DEV', 'OPS', 'DEV',
+                                                '미할당', '할당', '판정 불가', '관측'])
+        expect(pair.locator('tbody th')).to_contain_text(['관리 부서', '사용 부서', '담당 부서', '할당', '활동'])
+        self.assertEqual(calls, [('GET', {'vrf': ['core'], 'ip': ['10.10.10.1'], 'generation': ['7']})])
+        self.assertNotIn('10.10.10.1', p.url)
+        expect(panel.locator('#verify-handoff textarea')).to_have_value('--vrf core --cidr 10.10.10.0/24 --expect-generation 7')
+        first.press('Enter')
+        expect(pair).to_have_count(0)
+        data['current'] = {**data['at_publication'], 'managing_department_code': '<b>QA</b>' + '나' * 119}
+        p.set_viewport_size({'width': 320, 'height': 720})
+        first.press('Enter')
+        expect(pair).to_contain_text('원장 변화 1개')
+        expect(pair.locator('td b')).to_have_count(0)
+        expect(pair.locator('td').nth(1)).to_have_text(data['current']['managing_department_code'])
+        self.assertTrue(p.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+        self.assertTrue(panel.evaluate('e => e.scrollWidth <= e.clientWidth'))
+        p.locator('#dash-reload').click()
+        expect(pair).to_have_count(0)
+        data.update(ip='10.10.10.2')
+        first.click()
+        expect(pair).to_contain_text('원장을 비교하지 못했습니다')
+        expect(pair.locator('table')).to_have_count(0)
+        expect(panel).not_to_contain_text('<b>QA</b>')
+        first.click()
+        path = '**/dashboard/ledger-pair?*'
+        p.route(path, lambda r: r.fulfill(status=409, json={'code': 'HISTORY_INCOMPLETE'}), times=1)
+        first.click()
+        expect(pair).to_contain_text('이력 불완전')
+        expect(pair.locator('table')).to_have_count(0)
+        first.click()
+        p.route(path, lambda r: r.fulfill(status=409, json={'code': 'GENERATION_MISMATCH'}), times=1)
+        first.click()
+        expect(panel).to_contain_text('발행 세대가 바뀌었습니다')
+        expect(panel.locator('.verify-report')).to_have_count(0)
+        expect(panel.get_by_role('button', name='최신 집계로 같은 범위 재대조')).to_be_visible()
+
+    def test_dashboard_ledger_pair_late_conflict_and_updated_permissions(self):
+        p, panel, _, calls = self.open_ledger_pair()
+        path = '**/dashboard/ledger-pair?*'
+        p.route(path, lambda r: r.fulfill(status=409, json={'code': 'GENERATION_MISMATCH'}), times=1)
+        p.evaluate('''() => {
+            const original = Response.prototype.json;
+            Response.prototype.json = async function() {
+                const data = await original.call(this);
+                if (!this.url.includes('/dashboard/ledger-pair?')) return data;
+                Response.prototype.json = original;
+                return new Promise(resolve => { window.finishConflict = () => resolve(data); });
+            };
+        }''')
+        button = panel.locator('.ledger-toggle').first
+        button.press('Enter')
+        p.wait_for_function('Boolean(window.finishConflict)')
+        panel.get_by_role('button', name='최신 집계로 같은 범위 재대조').press('Enter')
+        panel.get_by_role('button', name='지속 10개').press('Enter')
+        button.press('Enter')
+        expect(panel.locator('.ledger-pair')).to_contain_text('원장 변화 4개')
+        p.evaluate('finishConflict()')
+        expect(button).to_be_focused()
+        expect(panel.locator('.ledger-pair')).to_contain_text('원장 변화 4개')
+        self.assertEqual(len(calls), 1)
+        p.route(path, lambda r: r.fulfill(status=403, headers={'X-Access-Revision': '9'},
+                                         json={'code': 'FORBIDDEN'}), times=1)
+        with p.expect_response('**/api/v2/session'):
+            panel.locator('.ledger-toggle').nth(1).press('Enter')
+        expect(p.locator('#dashboard')).to_be_empty()
+        expect(p.locator('#workspace')).to_be_visible()
+        expect(p.locator('.ledger-pair')).to_have_count(0)
+
+    def test_dashboard_ledger_pair_discards_late_bodies_on_ip_page_filter_close_and_exit(self):
+        p, panel, data, calls = self.open_ledger_pair()
+        data['current'] = data['at_publication']
+        first = panel.locator('.ledger-toggle').first
+        second = panel.locator('.ledger-toggle').nth(1)
+        next_page = panel.get_by_role('button', name='변화 다음')
+        prev = panel.get_by_role('button', name='변화 이전')
+        for action in ('ip', 'page', 'filter', 'collapse', 'close', 'exit'):
+            p.evaluate('''() => {
+                const original = Response.prototype.json;
+                Response.prototype.json = async function() {
+                    const data = await original.call(this);
+                    if (!this.url.includes('/dashboard/ledger-pair?')) return data;
+                    Response.prototype.json = original;
+                    return new Promise(resolve => { window.releasePair = () => resolve(data); });
+                };
+            }''')
+            first.press('Enter')
+            p.wait_for_function('Boolean(window.releasePair)')
+            expect(panel.locator('.ledger-pair')).to_contain_text('조회 중')
+            if action == 'ip':
+                second.press('Enter')
+                expect(panel.locator('.ledger-pair')).to_contain_text('원장 변화 0개')
+                expect(first).to_have_attribute('aria-expanded', 'false')
+            elif action == 'page':
+                next_page.press('Enter')
+                prev.press('Enter')
+            elif action == 'filter':
+                panel.locator('.verify-triage').get_by_role('button', name='발행 누락 10개').press('Enter')
+            elif action == 'collapse':
+                panel.get_by_role('button', name='지속 10개').press('Enter')
+                panel.get_by_role('button', name='지속 10개').press('Enter')
+            elif action == 'close':
+                first.press('Enter')
+            else:
+                p.locator('#show-map').click()
+                expect(p.locator('#workspace')).to_be_visible()
+            p.evaluate('() => { releasePair(); delete window.releasePair; }')
+            if action == 'ip':
+                expect(panel.locator('.ledger-pair')).to_have_count(1)
+                expect(second).to_be_focused()
+                expect(panel.locator('.ledger-pair')).to_have_attribute('aria-label', '10.10.10.2 두 시점 원장')
+            else:
+                expect(p.locator('.ledger-pair')).to_have_count(0)
+        self.assertEqual(len(calls), 7)
+
     def test_dashboard_recheck_uses_the_same_slice_and_stops_on_another_publication(self):
         current, calls = {}, []
         p, _ = self.open_coverage_dashboard(publication=current, requester=False)

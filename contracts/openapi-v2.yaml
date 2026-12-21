@@ -649,6 +649,39 @@ paths:
         '422': {$ref: '#/components/responses/InvalidInput'}
         '429': {$ref: '#/components/responses/RateLimited'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v2/dashboard/ledger-pair:
+    get:
+      operationId: getDashboardLedgerPair
+      summary: 발행 시각과 현재 시각의 단일 IP 원장 비교
+      description: |
+        단일 무부서 제한 규칙에 조회·이력이 함께 허용된 IP만 가능하다. 두 값을 한 스냅샷에서
+        재계산하며 발행 그룹의 저장 값은 반환하지 않는다. 시범 및 전환 전용 환경에서는 제공하지 않는다.
+      parameters:
+        - {$ref: '#/components/parameters/vrf'}
+        - {name: ip, in: query, required: true, schema: {type: string, format: ipv4}}
+        - name: generation
+          in: query
+          required: true
+          schema: {type: integer, minimum: 1, maximum: 9007199254740991}
+      responses:
+        '200':
+          description: published_at은 해당 세대의 발행 기준 시각, as_of는 두 원장을 함께 조회한 기준 시각이다.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DashboardLedgerPair'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 발행 세대 불일치 또는 한쪽 이상의 이력 불명
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties: {code: {enum: [GENERATION_MISMATCH, HISTORY_INCOMPLETE]}}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /api/v2/followup:
     get:
       operationId: getCutoverFollowup
@@ -1230,6 +1263,28 @@ components:
       if: {properties: {item: {type: 'null'}}}
       then: {properties: {code: {const: HISTORY_INCOMPLETE}}}
       else: {properties: {code: {type: 'null'}}}
+    DashboardLedgerPair:
+      type: object
+      additionalProperties: false
+      required: [vrf, ip, generation, published_at, as_of, at_publication, current]
+      properties:
+        vrf: {type: string, minLength: 1, maxLength: 128}
+        ip: {type: string, format: ipv4}
+        generation: {type: integer, minimum: 1, maximum: 9007199254740991}
+        published_at: {$ref: '#/components/schemas/UTC'}
+        as_of: {$ref: '#/components/schemas/UTC'}
+        at_publication: {$ref: '#/components/schemas/LedgerValues'}
+        current: {$ref: '#/components/schemas/LedgerValues'}
+    LedgerValues:
+      type: object
+      additionalProperties: false
+      required: [managing_department_code, using_department_code, department_code, allocation, activity]
+      properties:
+        managing_department_code: {type: [string, 'null'], minLength: 1, maxLength: 128}
+        using_department_code: {type: [string, 'null'], minLength: 1, maxLength: 128}
+        department_code: {type: [string, 'null'], minLength: 1, maxLength: 128}
+        allocation: {$ref: '#/components/schemas/Allocation'}
+        activity: {$ref: '#/components/schemas/Activity'}
     DashboardVerification:
       type: object
       additionalProperties: false
