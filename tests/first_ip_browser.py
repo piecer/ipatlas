@@ -396,11 +396,18 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             expect(manager.locator('#evidence')).to_contain_text('COVERAGE_GAP')
             expect(manager.locator('#request')).to_be_disabled()
 
-        def apply(kind, row, *, duplicate=False, target=scope, host=ip, sample_digest=None):
+        def apply(kind, row, *, duplicate=False, target=scope, host=ip, sample_digest=None, preview_at=None):
             path.write_text(json.dumps(row) + '\n', encoding='utf-8')
             address = row.get('ip', host)
             before = point(address)
-            preview = invoke('inspect-' + kind, '--scope', target, str(path))
+            flags = [] if preview_at is None else ['--preview-at', preview_at]
+            preview = invoke('inspect-' + kind, '--scope', target, str(path), *flags)
+            if preview_at is not None:
+                check = ('scope-status', '--scope', target, '--as-of', preview_at, '--gaps')
+                projection = preview['coverage_preview']
+                current = projection['before']
+                if invoke(*check, status=0 if current['covered'] else 2) != {'operation': 'scope-status', **current}:
+                    raise AssertionError('File preview must start from the committed scope at the selected instant')
             assert not preview['issues'] and preview['rows'] == 1
             if sample_digest is not None:
                 assert preview['sha256'] == sample_digest
@@ -414,6 +421,11 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
                              '--expect-sha256', preview['sha256'], str(path))
             assert receipt['accepted'] == int(not duplicate) and receipt['duplicate'] == int(duplicate)
             assert not receipt['quarantined'] and receipt['sha256'] == preview['sha256']
+            if preview_at is not None:
+                predicted = projection['after']
+                actual = invoke(*check, status=0 if predicted['covered'] else 2)
+                if actual != {'operation': 'scope-status', **predicted} or receipt['sha256'] != preview['sha256']:
+                    raise AssertionError('Checked import differs from the predicted scope or gaps')
 
         invoke('install')
         refresh_coverage(256, 0)
@@ -495,7 +507,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         approver.locator('#lookup').click()
         expect(approver.locator('#diff')).to_contain_text(ip)
         expect(approver.locator('#approval-time')).to_contain_text('남은 시간')
-        apply('coverage', interval(clock(), scope, 'OUTAGE'))
+        apply('coverage', interval(clock(), scope, 'OUTAGE'), preview_at=clock().isoformat())
         with approver.expect_response(f'**/changes/{key}/approve') as refused:
             approver.locator('#approve').click()
         assert refused.value.status == 409 and refused.value.json()['code'] == 'COVERAGE_GAP'
@@ -520,7 +532,8 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         denied(point(ip), 'COVERAGE_GAP')
         # Repair only the prefix of the selected outage, then check the precise remaining tail.
         cutoff = datetime.fromisoformat(fault['end_at']) - timedelta(hours=2)
-        apply('coverage', {**interval(clock(), scope), 'start_at': fault['start_at'], 'end_at': cutoff.isoformat()})
+        apply('coverage', {**interval(clock(), scope), 'start_at': fault['start_at'], 'end_at': cutoff.isoformat()},
+              preview_at=fault['end_at'])
         command = ('scope-status', '--scope', scope, '--gaps')
         partial = invoke(*command, status=2)
         assert partial['fault'] == fault and not partial['gaps_more']
@@ -687,7 +700,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         assert blocked_again.value.status == 409 and blocked_again.value.json()['code'] == 'COVERAGE_GAP'
         expect(approver.locator('#change-error')).to_contain_text('수집 공백')
         assert db.execute('SELECT audit_id FROM ipam.change_request WHERE change_id=%s', (key,)).fetchone() == (None,)
-        apply('coverage', {**interval(clock(), scope), 'start_at': cutoff.isoformat()})
+        apply('coverage', {**interval(clock(), scope), 'start_at': cutoff.isoformat()}, preview_at=ledger['as_of'])
         repaired = invoke(*command)
         assert repaired['covered'] and repaired['gaps'] == [] and not repaired['gaps_more']
         assert check_scope(None) is None
@@ -942,7 +955,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         if (both['faults'] != [delay, outage] or both['faults_more'] or both['gaps'] != delay['gaps'] or
                 both['coverage_reason'] != point(neighbour)['coverage_reason'] or both['coverage_reason'] != 'DELAYED'):
             raise AssertionError('Expected both faults with the newer delay selected')
-        apply('coverage', {**interval(clock(), extra), **middle}, target=extra, host=neighbour)
+        apply('coverage', {**interval(clock(), extra), **middle}, target=extra, host=neighbour, preview_at=basis)
         outstanding = invoke(*lookup, status=2)
         left = dict(outage['gaps'][0], end_at=middle['start_at'], end_inclusive=False)
         right = dict(outage['gaps'][0], start_at=middle['end_at'], start_inclusive=False)
@@ -986,7 +999,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         assert goal == suggested
         target_255 = invoke(*block_lookup, '--repair-target', '255', status=2)['recovery_target']
         assert target_255['minimum_scope_count'] == 1 and target_255['scope_ids'] == [scope]
-        apply('coverage', interval(clock(), scope))
+        apply('coverage', interval(clock(), scope), preview_at=outage_basis)
         partial_block = invoke(*block_lookup, status=2)
         partial_target = invoke(*block_lookup, '--repair-target', '255', status=2)['recovery_target']
         assert partial_target['current_covered_count'] == target_255['projected_covered_count'] == 255
@@ -1005,7 +1018,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         expect(manager.locator('#evidence')).to_contain_text('OUTAGE')
         expect(manager.locator('#request')).to_be_disabled()
         denied(point(neighbour), 'COVERAGE_GAP')
-        apply('coverage', interval(clock(), extra), target=extra, host=neighbour)
+        apply('coverage', interval(clock(), extra), target=extra, host=neighbour, preview_at=outage_basis)
         repaired = invoke(*block_lookup)
         assert repaired['incomplete_count'] == two_scopes['remaining_incomplete_count']
         assert invoke(*block_lookup, '--repair-budget', '2')['recovery_plan']['scope_ids'] == []
@@ -1026,6 +1039,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         refresh_coverage(0, 0)
         expect(manager.locator('#ip')).to_have_text(neighbour)
         expect(manager.locator('#request')).to_be_enabled()
+        print('PASS HTTPS inspect-coverage --preview-at: outage, partial replay and recovery match checked imports')
         full_target = invoke(*block_lookup, '--repair-target', '256')['recovery_target']
         assert full_target['status'] == 'ALREADY_MET' and full_target['current_covered_count'] == 256
         print('PASS HTTPS block-coverage --repair-target: full map requires two scopes → one → none at the same instant')

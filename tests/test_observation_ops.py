@@ -2129,6 +2129,55 @@ class Intake(unittest.TestCase):
                 WHERE scope_id=%s GROUP BY reason ORDER BY reason''', (scope,)).fetchall(),
                              sorted((reason, info['count'], info['first_line']) for reason, info in result['issues'].items()))
 
+    def test_coverage_preview_at_matches_each_checked_import_at_the_same_instant(self):
+        import psycopg
+
+        scope = 'inspect-effect'
+        at = datetime.fromisoformat('2025-03-01T06:00:00.123456Z')
+        tick = timedelta(microseconds=1)
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as folder:
+            address = self.coverage_target(db, scope)
+            invoke(*registration(scope, vrf=scope))
+            path = Path(folder, 'intervals.jsonl')
+            inspect = ('inspect-coverage', '--scope', scope, str(path))
+            status = ('scope-status', '--scope', scope, '--gaps', '--as-of', at.isoformat())
+            previous = invoke(*status, status=2)
+            self.assertEqual(previous['coverage_reason'], 'COVERAGE_GAP')
+
+            def check(reason, *rows):
+                nonlocal previous
+                path.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+                plain = invoke(*inspect)
+                result = invoke(*inspect, '--preview-at', '2025-03-01T15:00:00.123456+09:00')
+                projection = result.pop('coverage_preview')
+                self.assertEqual(result, plain)
+                self.assertNotIn('LINK_DOWN', json.dumps(projection))
+                self.assertEqual({'operation': 'scope-status', **projection['before']}, previous)
+                self.assertEqual(projection['after']['coverage_reason'], reason)
+                receipt = invoke('coverage', '--ticket', 'NOC-48', '--scope', scope,
+                                 '--expect-sha256', result['sha256'], str(path))
+                self.assertEqual((receipt['accepted'], receipt['duplicate']),
+                                 (result['would_accept'], result['would_duplicate']))
+                previous = invoke(*status, status=2 if reason else 0)
+                self.assertEqual({'operation': 'scope-status', **projection['after']}, previous)
+                self.assertEqual(db.execute('SELECT covered,coverage_reason FROM ipam.evidence_at(%s,%s)',
+                                            (address, at)).fetchone(), (reason is None, reason))
+                return previous['gaps']
+
+            whole = interval(at, scope)
+            check('STALE', interval(at - timedelta(hours=1), scope))
+            check(None, whole, whole)
+            check(None, whole)  # Already committed.
+            outage = interval(at, scope, 'OUTAGE')
+            check('OUTAGE', outage, whole)  # Equal completion cannot repair a fault.
+            repair = {**whole, 'completed_at': (at + tick).isoformat()}
+            split = at - timedelta(hours=2)
+            gaps = check('OUTAGE', {**repair, 'end_at': split.isoformat()},
+                         {**repair, 'start_at': (split + tick).isoformat()})
+            self.assertEqual(gaps, [{'start_at': split.isoformat(), 'end_at': (split + tick).isoformat(),
+                                     'start_inclusive': False, 'end_inclusive': False}])
+            check(None, {**repair, 'start_at': split.isoformat(), 'end_at': (split + tick).isoformat()})
+
     def test_coverage_preview_matches_scoped_writer_and_reports_quality_without_raw_rows(self):
         import psycopg
 
@@ -2169,6 +2218,8 @@ class Intake(unittest.TestCase):
                            'FUTURE': {'count': 1, 'first_line': 13},
                            'LINE_TOO_LONG': {'count': 1, 'first_line': 15}},
             })
+            projected = invoke('inspect-coverage', '--scope', scope, '--preview-at', at.isoformat(), str(path), status=2)
+            self.assertEqual(projected, {**preview, 'coverage_preview': None})
             self.assertEqual(db.execute(query).fetchone(), before)
             self.assertEqual(path.read_bytes(), raw)
             receipt = intake('coverage', scope, path, status=2)
@@ -2177,6 +2228,127 @@ class Intake(unittest.TestCase):
             self.assertEqual(db.execute('''SELECT reason, count(*), min(line_no) FROM ipam.observation_quarantine
                 WHERE scope_id=%s GROUP BY reason ORDER BY reason''', (scope,)).fetchall(),
                              sorted((key, v['count'], v['first_line']) for key, v in preview['issues'].items()))
+
+    def test_coverage_preview_at_requires_one_registered_scope_and_one_past_instant(self):
+        scope = 'inspect-instant'
+        invoke(*registration(scope))
+        with TemporaryDirectory() as folder:
+            path = Path(folder, 'batch.jsonl')
+            at = '2025-01-31T00:00:00Z'
+            path.write_text(json.dumps(interval(datetime.fromisoformat(at), scope)), encoding='utf-8')
+            command = ('inspect-coverage', str(path), '--scope', scope, '--preview-at')
+            for args in [('2025-01-31T00:00:00',), ('2025-01-31T00:00:00.1234567Z',), ('9999-01-01T00:00:00Z',),
+                         (at, '--preview-at', at), (at, '--scope', scope)]:
+                with self.subTest(args=args):
+                    self.assertEqual(invoke(*command, *args, status=1), 'INVALID_INPUT')
+            self.assertEqual(invoke('inspect-coverage', str(path), '--scope', 'absent', '--preview-at', at,
+                                    status=1), 'UNKNOWN_SCOPE')
+            for args in [command, ('inspect-events', str(path), '--scope', scope, '--preview-at', at)]:
+                proc = subprocess.run([sys.executable, '-B', '-m', 'ops.observations', *args],
+                                      env=operator_env(), capture_output=True, timeout=20, check=False)
+                self.assertEqual((proc.returncode, proc.stdout), (2, b''))
+                self.assertIn(b'--preview-at', proc.stderr)
+
+    def test_coverage_preview_at_projects_only_latest_completion_per_span_and_quality(self):
+        import psycopg
+
+        from connectors.ingest import MAX_LINES
+        from connectors.preview import inspect_coverage_candidates
+
+        scope = 'inspect-repeat'
+        invoke(*registration(scope))
+        at = datetime(2025, 2, 1, tzinfo=UTC)
+        start = at - timedelta(days=31)
+        tick = timedelta(microseconds=1)
+        with psycopg.connect() as db, TemporaryDirectory() as folder:
+            path = Path(folder, 'batch.jsonl')
+            rows = [{**interval(at, scope, 'OUTAGE' if i % 2 else 'COMPLETE'),
+                     'completed_at': (at + i * tick).isoformat()} for i in reversed(range(MAX_LINES))]
+            data = b'\n'.join(json.dumps(row).encode() for row in rows)
+            path.write_bytes(data)
+            counts, facts = inspect_coverage_candidates(db, data, scope_id=scope)
+            self.assertEqual(counts['would_accept'], MAX_LINES)
+            self.assertEqual(facts, {(start, at, at + (MAX_LINES - 1) * tick, 'OUTAGE'),
+                                     (start, at, at + (MAX_LINES - 2) * tick, 'COMPLETE')})
+            report = invoke('inspect-coverage', '--scope', scope, '--preview-at', at.isoformat(), str(path))
+            after = report['coverage_preview']['after']
+            self.assertEqual(after['coverage_reason'], 'OUTAGE')
+            self.assertEqual(after['fault']['completed_at'], rows[0]['completed_at'])
+            self.assertEqual(after['last_complete_end'], at.isoformat())
+
+    def test_coverage_preview_at_does_not_rescan_a_wholly_later_replay_per_fault(self):
+        import psycopg
+        from psycopg import sql
+
+        from connectors.ingest import MAX_LINES
+        from ops import observations
+
+        statements = []
+
+        class Capture(psycopg.Cursor):
+            def execute(self, query, params=None, **kwargs):
+                result = super().execute(query, params, **kwargs)
+                if self.description and {'scope_id', 'issue', 'completed_at'} <= {c.name for c in self.description}:
+                    statements.append((query, params))
+                return result
+
+        def visits(node):
+            rows = node['Actual Rows'] + node.get('Rows Removed by Filter', 0)
+            return rows * node['Actual Loops'] + sum(visits(child) for child in node.get('Plans', []))
+
+        scope = 'inspect-overlap'
+        invoke(*registration(scope))
+        at = datetime(2025, 2, 1, tzinfo=UTC)
+        # Distinct overlapping intervals, not repeated copies of the same span.
+        facts = {(at - timedelta(hours=720, seconds=i), at, at + timedelta(microseconds=i),
+                  'OUTAGE' if i < MAX_LINES // 2 else 'COMPLETE') for i in range(MAX_LINES)}
+        with psycopg.connect(cursor_factory=Capture) as db:
+            db.execute('SET TRANSACTION READ ONLY')
+            summary, _ = observations._coverage(db, [scope], as_of=at, proposal=(scope, facts))
+            self.assertTrue(summary['covered'])
+            (query, params), = statements
+            explain = sql.SQL('EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) ') + query
+            (document,), = db.execute(explain, params, prepare=False).fetchall()
+            # Guard physical work, not a particular plan shape, query count or wall clock.
+            self.assertLess(visits(document[0]['Plan']), MAX_LINES * 20)
+
+    def test_coverage_preview_at_uses_the_checked_bytes_and_one_snapshot_during_recovery(self):
+        from argparse import Namespace
+        from unittest.mock import patch
+
+        import psycopg
+
+        from ops import observations
+
+        scope = 'inspect-snapshot'
+        invoke(*registration(scope))
+        at = datetime(2025, 6, 1, tzinfo=UTC)
+        split = at - timedelta(hours=1)
+        with psycopg.connect(autocommit=True) as reader, TemporaryDirectory() as folder:
+            path = Path(folder, 'batch.jsonl')
+            raw = json.dumps(interval(split, scope)).encode() + b'\r\n'
+            path.write_bytes(raw)
+            args = Namespace(operation='inspect-coverage', scope=scope, path=path, preview_at=[at.isoformat()])
+            read = observations._batch
+
+            def replace(file):
+                data = read(file)
+                file.write_text(json.dumps(interval(at, scope)), encoding='utf-8')
+                self.assertEqual(intake('coverage', scope, file)['accepted'], 1)
+                return data
+
+            with reader.transaction(), patch.object(observations, '_batch', side_effect=replace) as load:
+                result = observations._execute(reader, args)
+            load.assert_called_once_with(path)
+            self.assertEqual(result['sha256'], sha256(raw).hexdigest())
+            report = result['coverage_preview']
+            self.assertEqual(report['before']['coverage_reason'], 'COVERAGE_GAP')
+            self.assertEqual(report['after']['coverage_reason'], 'STALE')
+            self.assertEqual(report['after']['gaps'], [{'start_at': split.isoformat(), 'end_at': at.isoformat(),
+                                                       'start_inclusive': False, 'end_inclusive': True}])
+            self.assertTrue(invoke('scope-status', '--scope', scope, '--as-of', at.isoformat())['covered'])
+            self.assertEqual(invoke('coverage', '--scope', scope, '--ticket', 'NOC-48', '--expect-sha256',
+                                    result['sha256'], str(path), status=1), 'FILE_CHANGED')
 
     def test_coverage_digest_guards_reviewed_outage_before_any_writes(self):
         import psycopg
@@ -2240,7 +2412,9 @@ class Intake(unittest.TestCase):
             db.execute('GRANT SELECT(version,local_only) ON ipam.login_profile TO interval_reader')
             db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO interval_reader')
             db.execute('GRANT SELECT(operation,scope_id) ON ipam.observation_audit TO interval_reader')
-            db.execute('GRANT SELECT ON ipam.observation_scope,ipam.coverage_interval TO interval_reader')
+            db.execute('GRANT SELECT ON ipam.observation_scope TO interval_reader')
+            db.execute('''GRANT SELECT(scope_id,start_at,end_at,completed_at,quality,reason)
+                          ON ipam.coverage_interval TO interval_reader''')
             with db.transaction():
                 db.execute('SET LOCAL ROLE interval_reader')
                 db.execute("SET LOCAL TIME ZONE 'America/New_York'")
@@ -2250,6 +2424,43 @@ class Intake(unittest.TestCase):
                 self.assertEqual((report['would_accept'], report['would_duplicate']), (MAX_LINES - 1, 1))
                 self.assertEqual(report['quality_counts'], {'COMPLETE': MAX_LINES})
                 self.assertLess(len(json.dumps(report)), 1024)
+
+            calls = []
+
+            class CountingCursor(psycopg.Cursor):
+                def execute(self, query, *args, **kwargs):
+                    calls.append(query)
+                    return super().execute(query, *args, **kwargs)
+
+            def fragmented(count):
+                # Point reports leave open gaps after the previously committed interval.
+                end = at + timedelta(seconds=MAX_LINES)
+                points = [(at + timedelta(seconds=i)).isoformat() for i in range(1, count + 1)]
+                path.write_text(''.join(json.dumps({**interval(end, scope), 'start_at': t, 'end_at': t}) + '\n'
+                                        for t in points), encoding='utf-8')
+                calls.clear()
+                with db.transaction():
+                    db.execute('SET LOCAL ROLE interval_reader')
+                    db.execute("SET LOCAL TIME ZONE 'America/New_York'")
+                    args = Namespace(operation='inspect-coverage', scope=scope, path=path, preview_at=[end.isoformat()])
+                    result = observations._execute(db, args)
+                    self.assertEqual(db.execute('SHOW transaction_read_only').fetchone(), ('on',))
+                    self.assertEqual(db.execute('SHOW transaction_isolation').fetchone(), ('repeatable read',))
+                self.assertEqual(result['would_accept'], count)
+                self.assertLess(len(json.dumps(result)), 8192)
+                projected = result['coverage_preview']
+                self.assertEqual(projected['before']['coverage_reason'], 'STALE')
+                after = projected['after']
+                self.assertEqual(after['coverage_reason'], 'COVERAGE_GAP')
+                self.assertEqual(after['gaps_more'], count > 32)
+                self.assertEqual(after['gaps'][0], {'start_at': at.isoformat(), 'end_at': points[0],
+                                                   'start_inclusive': False, 'end_inclusive': False})
+                return len(calls), len(after['gaps'])
+
+            db.cursor_factory = CountingCursor
+            single, _ = fragmented(1)
+            self.assertGreater(single, 0)
+            self.assertEqual(fragmented(MAX_LINES), (single, 32))
 
     def test_interrupted_and_continuous_exports_converge_at_the_same_cutoff(self):
         import psycopg
