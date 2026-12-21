@@ -354,9 +354,11 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
             expect(triage.get_by_role('button', name='항목 차이 255개')).to_be_visible()
             triage.get_by_role('button', name='활동 255개').press('Enter')
             expect(triage.locator('[aria-pressed=true]')).to_have_text('활동 255개')
-            expect(group.locator('li button')).to_have_count(8)
+            expect(group.locator('li button.mono')).to_have_count(8)
+            expect(group.locator('li .ledger-toggle')).to_have_count(8)
         else:
             expect(group.locator('.verify-priority')).to_have_count(0)
+            expect(group.locator('.ledger-toggle')).to_have_count(0)
         assert group.evaluate('e => e.scrollWidth <= e.clientWidth')
         assert panel.evaluate('e => e.scrollWidth <= e.clientWidth')
         if screenshots:
@@ -374,6 +376,44 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         assert group.locator('li .mono').all_text_contents() == expected[offset - 8:offset]
         toggle.press('Enter')
         expect(group.locator('li')).to_have_count(0)
+
+    def compare_times(panel, published, host, expected_changes):
+        button = panel.get_by_role('button', name=host + ' · 두 시점 원장 비교')
+        with inspector.expect_response('**/api/v2/dashboard/ledger-pair?*') as read:
+            button.press('Enter')
+        response = read.value
+        assert response.ok and response.request.method == 'GET'
+        assert response.headers['cache-control'] == 'no-store' and len(response.body()) < 8192
+        assert parse_qs(urlsplit(response.url).query) == {
+            'vrf': [vrf], 'ip': [host], 'generation': [str(published['generation'])]}
+        data = response.json()
+        assert (data['vrf'], data['ip'], data['generation']) == (vrf, host, published['generation'])
+        assert datetime.fromisoformat(data['published_at']) == datetime.fromisoformat(published['as_of'])
+        fields = ('managing_department_code', 'using_department_code', 'department_code', 'allocation', 'activity')
+        for side, when in [('at_publication', 'published_at'), ('current', 'as_of')]:
+            reply = inspector.request.get(api + 'addresses', params={'vrf': vrf, 'ip': host, 'as_of': data[when]})
+            assert reply.ok and reply.json()['as_of'] == data[when]
+            item, = reply.json()['items']
+            assert data[side] == {key: item[key] for key in fields}
+        changed = [key for key in fields if data['at_publication'][key] != data['current'][key]]
+        assert changed == expected_changes, changed
+        pair = panel.get_by_role('region', name=host + ' 두 시점 원장')
+        expect(pair).to_contain_text(f'원장 변화 {len(changed)}개')
+        expect(pair.locator('tr[data-changed=true]')).to_have_count(len(changed))
+        names = {'allocation': {'BLOCKED': '할당 제외', 'FREE': '미할당', 'ASSIGNED': '할당'},
+                 'activity': {'QUIET': '미관측', 'UNKNOWN': '판정 불가'}}
+        cells = []
+        for key in fields:
+            for side in ('at_publication', 'current'):
+                value = data[side][key]
+                cells.append(names[key][value] if key in names else value or '미지정')
+        expect(pair.locator('td')).to_have_text(cells)
+        assert pair.evaluate('e => e.scrollWidth <= e.clientWidth')
+        if screenshots:
+            pair.screenshot(path=str(Path(screenshots) / f'ledger-pair-{len(changed)}.png'))
+        button.press('Enter')
+        expect(pair).to_have_count(0)
+        print('PASS HTTPS ledger pair: both five-field states match independent point reads, changed fields:', changed)
 
     def verification_args(panel, published, cidr, expected):
         disclosure = panel.locator('#verify-handoff')
@@ -828,6 +868,10 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         rich = {**args, 'include_matches': 'true'}
         assert manager.request.get(api + 'dashboard/verification', params=rich).status == 404
         assert approver.request.get(api + 'dashboard/verification', params=rich).status == 403
+        pair_query = {'vrf': vrf, 'ip': ip, 'generation': first['generation']}
+        assert manager.request.get(api + 'dashboard/ledger-pair', params=pair_query).status == 404
+        assert manager.request.get(api + 'dashboard/ledger-pair', params={**pair_query, 'ip': seen}).ok
+        assert approver.request.get(api + 'dashboard/ledger-pair', params=pair_query).status == 403
         one = invoke(*verify[:-1], seen + '/32', '--details', '--expect-generation', str(first['generation']))
         single_panel = verify_panel(manager, first, seen + '/32', one['comparison'])
         expect(single_panel).to_contain_text('일치 1개')
@@ -851,6 +895,8 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         focus = full.get_by_role('button', name=priority_ip + ' · 지속 차이 원장 보기')
         expect(focus).to_be_focused()
         expect(full.locator('.verify-triage [aria-pressed=true]')).to_have_text('항목 차이 255개')
+        compare_times(full, first, ip, [])
+        expect(full.locator('#verify-handoff textarea')).to_have_value(' '.join(original_args))
         assert inspector.evaluate('document.documentElement.scrollWidth <= innerWidth')
         assert full.evaluate('e => e.scrollWidth <= e.clientWidth')
         if screenshots:
@@ -882,6 +928,8 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         expect(full.locator('[data-issue]')).to_have_count(0)
         expect(full.locator('#verify-handoff')).to_have_count(0)
         verify_panel(inspector, first, verify[-1], compared)
+        verify_panel(inspector, first, verify[-1], compared, again=True, matches=True)
+        full.get_by_role('button', name='지속 255개').press('Enter')
         print('PASS HTTPS dashboard verification: /32 only vs 255 real /24 changes and exact historical drill-down')
         generation = f"세대 {first['generation']}"
         expect(manager.locator('#as-of')).to_contain_text(generation)
@@ -1075,6 +1123,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         row = point(ip)
         assert row['allocation'] == 'ASSIGNED' and row['using_department_code'] == 'HQ-ENG'
         assert row['address_version'] == initial['address_version'] + 1
+        compare_times(full, first, ip, ['using_department_code', 'allocation'])
         pending = '''SELECT requester,approver,published_at IS NOT NULL FROM ipam.change_request
                      JOIN ipam.outbox USING(audit_id) WHERE change_id=%s'''
         assert db.execute(pending, (key,)).fetchall() == [('dana', 'mina', False)]
@@ -1087,6 +1136,8 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         expect(stale_tab.locator('#as-of')).to_contain_text(f"세대 {first['generation']}")
         final = invoke('publish', '--ticket', 'NOC-38')
         assert final['generation'] == first['generation'] + 1
+        stale_pair = inspector.request.get(api + 'dashboard/ledger-pair', params=pair_query)
+        assert stale_pair.status == 409 and stale_pair.json()['code'] == 'GENERATION_MISMATCH'
         assert db.execute(pending, (key,)).fetchall() == [('dana', 'mina', True)]
         check_dashboard(final, 1, 252)
         for previous_args in (original_args, single_args):

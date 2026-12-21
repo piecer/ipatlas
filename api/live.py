@@ -378,6 +378,12 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None):
             raise Problem(404, 'NOT_FOUND')
         return read(request, 'history', dashboard.verification)
 
+    @app.get('/api/v2/dashboard/ledger-pair')
+    def dashboard_ledger_pair(request: Request):
+        if pilot or app.state.cutover:
+            raise Problem(404, 'NOT_FOUND')
+        return read(request, 'history', dashboard.ledger_pair)
+
     @app.get('/api/v2/followup')
     def followup_report(request: Request):
         return read(request, 'history', followup.report, app.state.followup)

@@ -83,6 +83,7 @@ class PilotHTTP(unittest.TestCase):
         self.assertNotIn('followup', info)
         self.call('followup', authorization=auth, status=403)
         self.call('dashboard/verification?vrf=core&cidr=10.10.10.0/24&generation=1', authorization=auth, status=403)
+        self.call('dashboard/ledger-pair?vrf=core&ip=10.10.10.2&generation=1', authorization=auth, status=403)
         report = self.call('pilot/status', authorization=auth)
         self.assertIsNone(report['comparison'])
         self.assertEqual(1, report['visible'])

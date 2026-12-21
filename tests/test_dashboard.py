@@ -72,6 +72,43 @@ class Dashboard(SeededHTTP):
                     *({**query, 'generation': n} for n in ('0', '01', '１', '+1', 2**53))]:
             self.call(path, bad, status=422)
 
+    def test_ledger_pair_is_one_pinned_ip_under_one_unrestricted_grant(self):
+        from datetime import datetime
+
+        from jsonschema import ValidationError
+
+        from contracts.check_v2 import validate
+
+        head = self.call('dashboard', AREA)
+        path = 'dashboard/ledger-pair'
+        query = {'vrf': 'core', 'ip': '10.10.10.2', 'generation': head['generation']}
+        result = self.call(path, query, role='soc')
+        self.assertGreaterEqual(datetime.fromisoformat(result['as_of']), datetime.fromisoformat(head['as_of']))
+        fields = ('managing_department_code', 'using_department_code', 'department_code', 'allocation', 'activity')
+        expected = {**query, 'published_at': head['as_of'], 'as_of': result['as_of']}
+        for name, when in [('at_publication', head['as_of']), ('current', result['as_of'])]:
+            item, = self.call('addresses', {'vrf': 'core', 'ip': query['ip'], 'as_of': when}, role='soc')['items']
+            expected[name] = {key: item[key] for key in fields}
+        self.assertEqual(result, expected)
+        for key in ('at_publication', 'current'):
+            for invalid in [None, {**result[key], 'purpose': 'private'}, {**result[key], 'activity': 'OTHER'},
+                            {**result[key], 'department_code': 'x' * 129}]:
+                with self.assertRaises(ValidationError):
+                    validate('/api/v2/' + path, 'get', 200, {**result, key: invalid})
+        with self.assertRaises(ValidationError):
+            validate('/api/v2/' + path, 'get', 200, {**result, 'published_group': {}})
+        for role, code in [(None, 401), ('viewer', 403), ('access', 403), ('auditor', 403), ('security', 404)]:
+            self.call(path, query, role=role, status=code)
+        self.call(path, {**query, 'vrf': 'lab'}, role='soc', status=404)
+        stale = {**query, 'generation': head['generation'] + 1}
+        self.call(path, stale, role='security', status=404)
+        self.assertEqual(self.call(path, stale, status=409)['code'], 'GENERATION_MISMATCH')
+        for invalid in [{**query, 'as_of': head['as_of']}, {**query, 'cidr': CORE['cidr']},
+                        {**query, 'ip': '10.10.10.2/32'}, {**query, 'ip': '10.10.10.02'}, {**query, 'ip': '::1'},
+                        {**query, 'include_matches': 'true'}, [*query.items(), ('ip', query['ip'])],
+                        *({**query, 'generation': n} for n in ('0', '01', '１', '+1', 2**53))]:
+            self.call(path, invalid, status=422)
+
     def test_incomplete_spatial_view_does_not_mean_zero_capacity(self):
         with patch('api.dashboard.spans', return_value=[]):
             self.call('dashboard', AREA, status=503)
@@ -110,6 +147,69 @@ class Dashboard(SeededHTTP):
 
 @unittest.skipUnless(DOCKER, 'requires private PostgreSQL')
 class VerificationSnapshot(Client):
+    def test_ledger_pair_does_not_mix_publications_or_return_one_sided_history(self):
+        import psycopg
+
+        from api import dashboard
+        from ops.http_test import serve
+        from projections.worker import refresh
+        from tests.test_pools import sandbox
+
+        self.enterContext(sandbox())
+        db = self.enterContext(psycopg.connect(autocommit=True))
+        self.url = self.enterContext(serve())
+        ip = '10.10.22.255'
+        db.execute("""INSERT INTO ipam.access_grant(group_id,vrf,cidr,actions) VALUES
+            ('security-team','core','10.10.22.0/24',ARRAY['read']),
+            ('security-team','core','10.10.22.255/32',ARRAY['read','history'])""")
+        (aid,), = db.execute("INSERT INTO ipam.address(vrf,ip) VALUES ('core',%s) RETURNING id", (ip,)).fetchall()
+        path = 'dashboard/ledger-pair'
+        head = self.call('dashboard', AREA)
+        query = {'vrf': 'core', 'ip': ip, 'generation': head['generation']}
+        self.call(path, {**query, 'ip': '10.10.22.254'}, role='security', status=404)
+        self.assertEqual(self.call(path, query, role='security', status=409)['code'], 'HISTORY_INCOMPLETE')
+        db.execute('INSERT INTO ipam.address_lifecycle(address_id,valid_from) VALUES (%s,clock_timestamp())', (aid,))
+        self.assertEqual(self.call(path, query, status=409)['code'], 'HISTORY_INCOMPLETE')
+        db.execute("UPDATE ipam.address_lifecycle SET valid_from='2020-01-01Z',valid_to=now() WHERE address_id=%s", (aid,))
+        self.assertEqual(self.call(path, query, status=409)['code'], 'HISTORY_INCOMPLETE')
+        db.execute('UPDATE ipam.address_lifecycle SET valid_to=NULL WHERE address_id=%s', (aid,))
+        db.execute("""INSERT INTO ipam.allocation(address_id,state,department_code,purpose,valid_from)
+            VALUES (%s,'ASSIGNED','SEC','private-purpose',clock_timestamp())""", (aid,))
+        read = dashboard._ledger_at
+
+        def replace(reader, *args):
+            result = read(reader, *args)
+            if args[-1].isoformat().replace('+00:00', 'Z') == head['as_of']:
+                self.assertEqual(reader.execute('SHOW transaction_isolation').fetchone(), ('repeatable read',))
+                db.execute("UPDATE ipam.allocation SET department_code='DEV' WHERE address_id=%s", (aid,))
+                (now,), = db.execute('SELECT clock_timestamp()').fetchall()
+                self.assertGreater(refresh(db, now, bulk=True), head['generation'])
+            return result
+
+        with patch('api.dashboard._ledger_at', side_effect=replace) as lookup:
+            result = self.call(path, query, role='security')
+            self.assertEqual(lookup.call_count, 2)
+        self.assertEqual(result['published_at'], head['as_of'])
+        self.assertEqual(result['at_publication']['allocation'], 'FREE')
+        self.assertIsNone(result['at_publication']['using_department_code'])
+        self.assertEqual(result['current']['allocation'], 'ASSIGNED')
+        self.assertEqual(result['current']['using_department_code'], 'SEC')
+        self.assertNotIn('private-purpose', str(result))
+        self.assertEqual(self.call(path, query, status=409)['code'], 'GENERATION_MISMATCH')
+        query['generation'] = self.call('dashboard', AREA)['generation']
+        self.assertEqual(self.call(path, query)['current']['using_department_code'], 'DEV')
+        self.call(path, {**query, 'ip': '10.10.22.253'}, status=404)
+        for length in (128, 129):
+            code = '부' * length
+            db.execute('INSERT INTO ipam.department VALUES (%s, %s)', (code, '테스트'))
+            db.execute("INSERT INTO ipam.department_history(code,name,valid_from) VALUES (%s,'테스트','2020-01-01Z')",
+                       (code,))
+            db.execute('UPDATE ipam.allocation SET department_code=%s WHERE address_id=%s', (code, aid))
+            if length == 128:
+                self.assertEqual(self.call(path, query)['current']['using_department_code'], code)
+            else:
+                self.assertNotIn(code, str(self.call(path, query, status=503)))
+
     def test_match_evidence_is_opt_in_and_bound_to_the_authorized_slice(self):
         import psycopg
 

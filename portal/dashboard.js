@@ -1,6 +1,6 @@
 // Published counts and one current /24. No client-side enumeration of a /16.
-import {candidateRuns, comparisonFields, dashboardModel, verificationModel} from './metrics.js';
-import {openInspection, reviewBlock, showPublication} from './inspection.js';
+import {candidateRuns, comparisonFields, dashboardModel, ledgerPairModel, verificationModel} from './metrics.js';
+import {activity, allocation, openInspection, reviewBlock, showPublication} from './inspection.js';
 
 const $ = id => document.getElementById(id);
 const fmt = n => n.toLocaleString('ko-KR');
@@ -242,7 +242,7 @@ function proposal(node, cells, runs, demand, unverified) {
 const issueLabels = {MISSING: '발행 누락', UNEXPECTED: '예상 외 발행', DUPLICATE: '중복 소속',
   CHANGED: '항목 차이', HISTORY_INCOMPLETE: '이력 부족으로 제외'};
 
-function verificationList(node, render, prefix = '') {
+function verificationList(node, render, prefix = '', beforeDraw) {
   const list = node('ul'), pages = node('div', '', 'dash-pages');
   const prev = node('button', '이전'), next = node('button', '다음'), counter = node('span');
   if (prefix) {
@@ -254,6 +254,7 @@ function verificationList(node, render, prefix = '') {
   const size = 8;
   let rows, page;
   function draw(index) {
+    beforeDraw?.();
     page = index;
     list.replaceChildren(...rows.slice(index * size, (index + 1) * size).map(render));
     list.hidden = !rows.length;
@@ -325,7 +326,80 @@ function persistentFilters(node, {rows, groups, fields}, list, show) {
   return {panel, all, priority};
 }
 
-function changeReport(context, {changes, triage}, instant) {
+function ledgerTable(node, rows) {
+  const table = node('table');
+  table.setAttribute('aria-label', '발행 시점과 현재 원장 값');
+  const header = table.createTHead().insertRow(), body = table.createTBody();
+  for (const label of ['항목', '발행 시점', '현재']) {
+    const th = node('th', label);
+    th.scope = 'col';
+    header.append(th);
+  }
+  for (const {key, before, after, changed} of rows) {
+    const row = body.insertRow(), th = node('th', comparisonFields[key]);
+    th.scope = 'row';
+    row.dataset.changed = String(changed);
+    if (changed) th.append(node('span', '변경'));
+    row.append(th);
+    for (const value of [before, after]) {
+      const cell = row.insertCell();
+      cell.textContent = key === 'activity' ? activity[value] : key === 'allocation' ? allocation[value] : value ?? '미지정';
+      if (value === null) cell.className = 'ledger-empty';
+    }
+  }
+  return table;
+}
+
+// One disclosure owns one read. Retire the channel as well as the row so
+// a delayed body cannot act on a replacement view of the very same IP.
+function ledgerComparison({node, api, cancel, exactStamp, snapshot}) {
+  const {vrf, generation, as_of: published_at} = snapshot;
+  let active;
+  function clear() {
+    cancel('dash-pair');
+    if (!active) return;
+    active.button.setAttribute('aria-expanded', 'false');
+    active.button.removeAttribute('aria-controls');
+    active.panel.remove();
+    active = null;
+  }
+  function toggle(line, ip, stale) {
+    const button = node('button', '두 시점 원장 비교', 'ledger-toggle');
+    button.setAttribute('aria-label', `${ip} · 두 시점 원장 비교`);
+    button.setAttribute('aria-expanded', 'false');
+    button.onclick = () => {
+      if (!button.isConnected) return;
+      const closing = active?.button === button;
+      clear();
+      if (closing) return;
+      const panel = node('section', '', 'ledger-pair'), status = node('b', '두 시점 원장 조회 중…');
+      panel.id = 'dash-ledger-pair';
+      panel.setAttribute('aria-label', `${ip} 두 시점 원장`);
+      status.setAttribute('role', 'status');
+      panel.append(status);
+      line.append(panel);
+      active = {button, panel};
+      button.setAttribute('aria-expanded', 'true');
+      button.setAttribute('aria-controls', panel.id);
+      api('dash-pair', 'dashboard/ledger-pair', {vrf, ip, generation}, data => {
+        const rows = ledgerPairModel(data, {vrf, ip, generation, published_at});
+        const count = rows.filter(row => row.changed).length;
+        const table = ledgerTable(node, rows);
+        panel.append(node('p', `발행 시점 · ${exactStamp(published_at)}`), node('p', `현재 · ${exactStamp(data.as_of)}`),
+          table, node('p', '발행 집계가 아니라 두 시점의 원장을 비교합니다. 변화가 없어도 집계와의 차이는 남을 수 있습니다.'));
+        status.textContent = `원장 변화 ${count}개`;
+      }, (_, code, httpStatus) => {
+        if (httpStatus === 409 && code === 'GENERATION_MISMATCH') return stale();
+        status.textContent = code === 'HISTORY_INCOMPLETE' ? '이력 불완전 · 두 시점의 원장을 확인할 수 없습니다.' :
+          '원장을 비교하지 못했습니다. 접근 권한과 대조 결과를 확인하세요.';
+      });
+    };
+    return button;
+  }
+  return {clear, toggle};
+}
+
+function changeReport(context, {changes, triage}, instant, stale) {
   const {node} = context;
   const group = node('div', '', 'verify-delta'), buttons = node('div', '', 'verify-types');
   const title = 'IP별 차이 변화';
@@ -338,9 +412,10 @@ function changeReport(context, {changes, triage}, instant) {
     if (item) {
       line.tabIndex = -1;
       line.append(issueAddress(context, item, instant, '지속 차이 원장 보기'), node('span', issueFacts(item, change)));
+      if (item.ledger_status === 'COMPLETE') line.append(context.pair.toggle(line, ip, stale));
     } else line.append(node('b', ip, 'mono'), node('span', change));
     return line;
-  }, '변화');
+  }, '변화', context.pair.clear);
   show([]);
   list.id = 'verify-transitions';
   const checks = triage && persistentFilters(node, triage, list, show);
@@ -434,6 +509,7 @@ function verification(context, {key: block, total}) {
   const {api, cancel, session, node, network, numericIP, intersects, snapshot, exactStamp} = context;
   const {vrf, as_of, generation} = snapshot;
   const root = $('dash-verify');
+  context.pair.clear();
   cancel('dash-verify');
   root.replaceChildren();
   root.hidden = true;
@@ -456,6 +532,7 @@ function verification(context, {key: block, total}) {
   root.hidden = false;
   const basis = `세대 ${generation} · ${exactStamp(as_of)}`;
   function reset() {
+    context.pair.clear();
     cancel('dash-verify');
     body.replaceChildren();
     run.removeAttribute('aria-disabled');
@@ -475,6 +552,15 @@ function verification(context, {key: block, total}) {
   function compare(previous) {
     const cidr = selector.value;
     if (!run.isConnected || run.hasAttribute('aria-disabled') || !choices.includes(cidr)) return;
+    function stale() {
+      const restore = body.contains(document.activeElement);
+      reset();
+      status.textContent = '발행 세대가 바뀌었습니다. 같은 범위를 재대조하거나 상단 새로고침으로 집계를 다시 읽으세요.';
+      const retry = refreshButton(cidr);
+      body.append(retry);
+      if (restore) retry.focus();
+    }
+    context.pair.clear();
     run.setAttribute('aria-disabled', 'true');
     body.replaceChildren();
     status.textContent = `${basis} · 대조 중…`;
@@ -483,7 +569,7 @@ function verification(context, {key: block, total}) {
     api('dash-verify', 'dashboard/verification', params, data => {
       const model = verificationModel(data, {vrf, cidr, generation, as_of}, cidr === block ? total : undefined, prior);
       const report = comparisonReport(context, model, as_of);
-      if (model.changes) report.prepend(changeReport(context, model, as_of), node('b', '이번 대조 결과', 'verify-current'));
+      if (model.changes) report.prepend(changeReport(context, model, as_of, stale), node('b', '이번 대조 결과', 'verify-current'));
       context.appendVerificationHandoff(report, data);
       const close = node('button', '결과 닫기');
       close.onclick = () => { if (close.isConnected) { reset(); run.focus(); } };
@@ -504,10 +590,8 @@ function verification(context, {key: block, total}) {
       run.removeAttribute('aria-disabled');
     }, (error, code, httpStatus) => {
       run.removeAttribute('aria-disabled');
-      if (httpStatus === 409 && code === 'GENERATION_MISMATCH') {
-        status.textContent = '발행 세대가 바뀌었습니다. 같은 범위를 재대조하거나 상단 새로고침으로 집계를 다시 읽으세요.';
-        body.append(refreshButton(cidr));
-      } else status.textContent = `대조하지 못했습니다. ${error}`;
+      if (httpStatus === 409 && code === 'GENERATION_MISMATCH') return stale();
+      status.textContent = `대조하지 못했습니다. ${error}`;
     });
   }
   run.onclick = () => compare();
@@ -523,6 +607,7 @@ function verification(context, {key: block, total}) {
 function detail(context, vrf) {
   const {node, api, stamp, session, openMap} = context;
   const live = $('dash-live'), reload = $('dash-reload');
+  const pair = ledgerComparison(context);
   let update, recheck;
   function select(g, demand) {
     const cidr = g.key;
@@ -540,7 +625,7 @@ function detail(context, vrf) {
     reload.onclick = () => {
       if (reload.isConnected && reload.getAttribute('aria-disabled') !== 'true') readCurrent(g, demand);
     };
-    recheck = verification(context, g);
+    recheck = verification({...context, pair}, g);
     readCurrent(g, demand);
   }
   function clearCurrent() {
@@ -551,6 +636,7 @@ function detail(context, vrf) {
   }
   function readCurrent(g, demand) {
     const cidr = g.key;
+    pair.clear();
     clearCurrent();
     reload.setAttribute('aria-disabled', 'true');
     live.textContent = '현재 원장을 확인하고 있습니다.';
@@ -709,6 +795,7 @@ export function mountDashboard(context, recheck = null) {
   return () => {
     cancel('dashboard');
     cancel('dash-verify');
+    cancel('dash-pair');
     cancel('dash-live');
     stopClock?.();
     close?.();
