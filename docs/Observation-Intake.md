@@ -103,6 +103,23 @@ python -m ops.observations inspect-coverage --scope branch-32 \
 - 격리 예상 행이 하나라도 있으면 실제 반입 시 `INVALID` 구간이 추가될 수 있어 `coverage_preview`는 `null`이고 종료 2다. 유효한 파일이면 복구 여부와 무관하게 종료 0이다. `--preview-at` 없이 실행하면 기존 파일 검사 결과만 나온다.
 - `--preview-at`은 `inspect-coverage` 전용이다. `--scope`와 시각을 각각 한 번만 지정한다. 시각은 `--as-of`와 같은 형식·범위(초와 시간대 필수, 소수 초 최대 6자리, DB 트랜잭션 시작 이후 및 720시간 창을 만들 수 없는 과거 제외)다. 중복 지정·잘못된 시각은 `INVALID_INPUT`으로 종료 1, 값 누락 등 구문 오류는 JSON 없이 종료 2다.
 
+#### 파일 반입으로 판정이 바뀌는 IP 확인하기
+
+대역 전체의 조회 승인을 받았다면 `--preview-at`과 함께 `--impact-cidr`를 한 번 지정한다. `block-coverage --assume-recovered`처럼 완전 복구를 가정하지 않고 **검사한 구간 파일 한 개**가 실제로 바꿀 수집 판정만 예측한다. VRF는 파일의 대상 범위에 등록된 값을 사용한다.
+
+```sh
+python -m ops.observations inspect-coverage --scope branch-32 \
+  --preview-at 2026-12-17T15:00:00.000001Z --impact-cidr 10.10.32.0/24 coverage.jsonl
+```
+
+기존 `before`, `after`는 한 수집 범위의 판정이다. `coverage_preview.block`은 같은 기준 시각·읽기 전용 스냅샷에서 대역의 다른 필수 범위까지 반영한 결과다.
+
+- `cidr`, `address_count`, `not_in_inventory_count`, `no_scope_count`는 조회 대역, 원장 IP 수, 원장에 없는 주소 수, 필수 범위가 없는 원장 IP 수다. `before_incomplete_count`와 `after_incomplete_count`는 반입 전후 수집 불완전 IP 수다. 필수 범위가 없는 IP는 두 수에 모두 포함하고 원장에 없는 주소는 제외한다.
+- `newly_covered_count`와 `newly_incomplete_count`는 수집 보류가 풀리거나 새로 생길 IP 수다. 각각 `newly_covered_ranges`, `newly_incomplete_ranges`에 `first_ip`부터 `last_ip`까지 양 끝을 포함한 구간을 IP 순으로 표시한다. 실제로 연속되고 필수 범위 조합이 같은 주소만 묶는다. 변화가 없으면 두 숫자는 0, 목록은 빈 배열이다.
+- 예를 들어 원장 256개가 있는 `/24` 안에 `/32` 한 곳의 별도 장애가 남았다면 `/24` 정상화로 255개만 복구된다. 반대로 `/24`에 새 장애가 생겨도 이미 보류 중인 `/32`는 새로 세지 않는다. 수집 공백이 줄어도 판정이 그대로일 수 있으며 **수집 요건 충족은 할당 승인이나 미관측을 뜻하지 않는다**.
+- `--preview-at` 누락, 대역 중복, 정규 IPv4 `/24`~`/32` 형식 또는 관리 대역 위반은 `INVALID_INPUT`이다. 등록 범위와 겹치지 않으면 `OUT_OF_SCOPE`다. 격리 예상 행이 있으면 원장을 조회하지 않고 기존과 똑같이 `coverage_preview: null`로 종료 2다.
+- 정상 파일의 경우 빈 원장은 `EMPTY_BLOCK`, 대역에 원장이 있어도 검사 범위가 적용되는 IP가 없으면 `OUT_OF_SCOPE`다. 원장에 적용되는 필수 범위가 32개를 넘으면 `TOO_MANY_SCOPES`, 등록 이력이 빠지면 `UNKNOWN_SCOPE`다. 오류 시 부분 예측 없이 종료 1이다. 실제 반입 뒤에는 같은 시각의 `block-coverage --vrf west-hq --cidr 10.10.32.0/24 --as-of 2026-12-17T15:00:00.000001Z`로 대조한다.
+
 #### 검토한 구간 파일 반입하기
 
 원천과 구간을 확인한 뒤 `REVIEWED_COVERAGE_SHA256`에 **구간 검사 결과**의 `sha256`을 설정한다. 이벤트 파일의 해시를 재사용하지 않는다.
@@ -372,7 +389,7 @@ python -m ops.observations status
 - `batch-status`는 프로필 외에 `observation_audit(id,at,actor,ticket,operation,scope_id,sha256,accepted,duplicates,quarantined)` 조회가 필요하다. 명령은 `actor=session_user`로 제한한다. 역할 전환(`SET ROLE`)은 로그인 역할을 바꾸지 않는다. 이 조건은 직접 SQL에 대한 접근 제어가 아니다. 감사 열 조회가 승인된 담당자만 사용하며 공용 로그인 계정을 사용하지 않는다.
 - **등록 전** `inspect-source`는 프로필 외에 `pool_leaf(vrf,cidr,state)`, `observation_scope(scope_id,vrf,network,mandatory)` 및 파일 종류에 따른 아래 대조용 조회 권한을 사용한다. 감사 테이블 설치 여부는 확인하지만 감사 행은 읽지 않는다.
 - `scope-status`는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality` 열 조회만 추가한다. `address-coverage`와 `block-coverage`는 여기에 `address`의 `vrf`, `ip` 열 조회를 추가한다. 세 명령 모두 관측 이벤트·격리 내역·티켓을 읽지 않는다.
-- 이벤트 검사는 `address`와 `observation_event`, 구간 검사(`--preview-at` 포함)는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality`, `reason` 조회 권한만 추가한다. 직접 SQL을 실행할 수 있는 계정의 변경까지 차단하는 장치는 아니므로 DB 권한과 감사 기록 보존을 별도로 통제한다.
+- 이벤트 검사는 `address`와 `observation_event`, 구간 검사(`--preview-at` 포함)는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality`, `reason` 조회 권한을 추가한다. 구간 검사에서 `--impact-cidr`로 대역 영향을 조회할 때만 `address`의 `vrf`, `ip` 열 조회 권한도 필요하다. 직접 SQL을 실행할 수 있는 계정의 변경까지 차단하는 장치는 아니므로 DB 권한과 감사 기록 보존을 별도로 통제한다.
 
 ## 범위와 인수 기준
 
@@ -399,6 +416,7 @@ python -m ops.observations status
 1. 반입과 같은 검증·중복 규칙으로 파일을 한 번 읽고 같은 바이트의 해시와 예상 건수를 유지한다. 격리가 예상되면 일부 행만으로 복구를 예측하지 않는다.
 2. 읽기 전용 스냅샷에서 장애·중복·시각 동률·부분 복구·동시 반입·파일 교체를 확인한다. 1행과 10,000행의 공백 진단 쿼리 수와 결과 상한을 대조한다. 서로 다른 장애 5,000건보다 나중에 완료된 복구 구간 5,000건이 겹칠 때 장애마다 파일 전체를 다시 읽지 않는지 PostgreSQL 실행계획으로 확인한다. 완료 시각이 섞인 부분 복구는 장애별로 다시 계산할 수 있다.
 3. 격리 HTTPS에서 확인한 기준 시각으로 예상 판정을 구하고, 해시를 대조해 실제 반입한 뒤 같은 시각의 범위 조회 결과와 대조한다. 지도와 승인 상태는 실제 반입을 기준으로 확인한다.
+4. `--impact-cidr`의 양방향 변화 구간을 희소 원장의 `ipam.evidence_at` 반입 전후 결과 및 격리 HTTPS 지도의 IP별 표시 변화와 대조한다. 원장 256개·필수 범위 32개에서 주소별 SQL 반복이 없는지, 동시 복구와 조회 권한 누락 때 부분 결과가 나오지 않는지 확인한다.
 
 ### B03 · 재생 구간 진단 계획
 
