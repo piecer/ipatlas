@@ -38,6 +38,8 @@ IPAtlas는 관리 부서·사용 부서·할당 이력과 관측 근거를 구�
 
 대시보드 수치가 원장과 다르면 조회 승인을 받은 DB 운영자가 `verify-rollup --vrf west-hq --cidr 10.10.32.0/24`로 [발행 세대와 같은 시각의 원장을 대조](docs/Observation-Intake.md#발행-세대와-원장-대조)한다. `--expect-generation`에 화면의 세대 번호를 지정하면 다른 세대로 바뀌었을 때 검사를 중단한다. 자동으로 재발행하지 않는다.
 
+개별 IP 조회도 승인받았다면 `--details`로 [어떤 IP가 누락·중복됐는지, 어떤 항목이 다른지](docs/Observation-Intake.md#ip별-차이와-이력-공백-확인하기) 확인한다. 기본 출력에는 IP 목록이 없다.
+
 아래 의존성을 설치한 뒤 **합성 데이터로 로그인 절차만** 확인하려면 `python -m ops.local demo --accounts --integrated --enable-writes --port 18769`를 대화형 터미널에서 실행한다. 터미널에서 시험 전용 비밀번호를 설정한 다음 `http://127.0.0.1:18769/`에 `access`로 로그인한다. 이 DB는 종료 시 삭제된다. `--accounts` 없는 체험 사용자 모드는 운영용 인증이 아니다.
 
 ## v2 바로 실행

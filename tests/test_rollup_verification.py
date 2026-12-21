@@ -13,6 +13,7 @@ from tests.test_rollup_schedule import enqueue, setup_database
 
 BLOCK = '10.10.32.0/24'
 COMMAND = ('verify-rollup', '--vrf', 'west-hq', '--cidr', BLOCK)
+ALL_FIELDS = ['managing_department_code', 'using_department_code', 'department_code', 'allocation', 'activity']
 
 
 def enroll(db, hosts):
@@ -24,6 +25,49 @@ def enroll(db, hosts):
 
 @unittest.skipUnless(DOCKER, 'requires private PostgreSQL')
 class RollupVerification(unittest.TestCase):
+    def test_details_distinguish_absent_incomplete_and_duplicate_hosts_without_double_counting(self):
+        db = setup_database(self)
+        invoke('install')
+        self.assertEqual(invoke(*COMMAND, '--details', status=2), invoke(*COMMAND, status=2))
+        enroll(db, [0, 2, 10, 255])
+        pin = ('--expect-generation', '1')
+        db.execute('INSERT INTO ipam.rollup_head VALUES (1,statement_timestamp())')
+        db.execute("""INSERT INTO ipam.address(vrf,ip) VALUES
+            ('west-hq','10.10.32.1'),('west-hq','10.10.32.3'),('west-hq','10.10.32.8')""")
+        # Seed the full generation in one INSERT, just like the regional trigger expects.
+        db.execute('''INSERT INTO ipam.rollup(generation,vrf,block,department_code,allocation,activity,count,members)
+            SELECT 1,'west-hq','10.10.32.0/24',dept,state,activity,count(*),bit_or(set_bit(B'0'::bit(256),n,1))
+            FROM (VALUES (NULL,'FREE','UNKNOWN',ARRAY[1,2,3,255]),
+                         ('private-1','RESERVED','SEEN',ARRAY[0,3,4,255]),
+                         ('private-2','RESERVED','SEEN',ARRAY[4]),
+                         ('private-3','RESERVED','SEEN',ARRAY[4])) AS groups(dept,state,activity,hosts)
+            CROSS JOIN unnest(hosts) n GROUP BY dept,state,activity''')
+        self.assertEqual(invoke(*COMMAND[:-1], '10.10.32.2/32', *pin, '--details')['comparison']['details'], [])
+        plain = invoke(*COMMAND, *pin, status=2)
+        detailed = invoke(*COMMAND, *pin, '--details', status=2)
+        self.assertNotIn('private-', json.dumps(detailed))
+        counts = detailed['comparison']
+        issues = counts.pop('details')
+        self.assertEqual(detailed, plain)
+        self.assertEqual((counts['difference_count'], counts['history_incomplete_count']), (6, 3))
+        self.assertEqual(issues, [
+            {'ip': f'10.10.32.{host}', 'reason': reason, 'ledger_status': ledger,
+             'published_memberships': memberships, 'changed_fields': changes}
+            for host, reason, ledger, memberships, changes in [
+                (0, 'CHANGED', 'COMPLETE', 1, ['department_code', 'allocation', 'activity']),
+                (1, 'UNEXPECTED', 'INCOMPLETE', 1, []),
+                (3, 'DUPLICATE', 'INCOMPLETE', 2, []),
+                (4, 'DUPLICATE', 'ABSENT', 3, []),
+                (8, 'HISTORY_INCOMPLETE', 'INCOMPLETE', 0, []),
+                (10, 'MISSING', 'COMPLETE', 0, []),
+                (255, 'DUPLICATE', 'COMPLETE', 2, []),
+            ]])
+        for cidr, status, subset in [('10.10.32.8/31', 'HISTORY_INCOMPLETE', issues[4:5]),
+                                     ('10.10.32.6/31', 'EMPTY', []),
+                                     ('10.10.32.254/31', 'DIFFERENT', issues[-1:])]:
+            part = invoke(*COMMAND[:-1], cidr, *pin, '--details', status=2)
+            self.assertEqual((part['status'], part['comparison']['details']), (status, subset))
+
     def test_one_scope_one_generation_and_no_caller_chosen_clock(self):
         db = setup_database(self)
         invoke('install')
@@ -87,7 +131,11 @@ class RollupVerification(unittest.TestCase):
         changed = {**counts, 'matched_count': 2, 'difference_count': 1, 'changed_count': 1,
                    'field_differences': {**fields, 'activity': 1}}
         self.assertEqual(invoke(*COMMAND, status=2), {**base, 'status': 'DIFFERENT', 'comparison': changed})
+        self.assertEqual(invoke(*COMMAND, '--details', status=2)['comparison']['details'], [
+            {'ip': '10.10.32.4', 'reason': 'CHANGED', 'ledger_status': 'COMPLETE',
+             'published_memberships': 1, 'changed_fields': ['activity']}])
         second = invoke('publish', '--ticket', 'NOC-3', '--bulk')
+        self.assertEqual(invoke(*COMMAND, '--details')['comparison']['details'], [])
         self.assertEqual(invoke(*COMMAND), {**matched, 'generation': second['generation'],
                                            'as_of': datetime.fromisoformat(second['as_of']).astimezone(UTC).isoformat()})
 
@@ -117,8 +165,11 @@ class RollupVerification(unittest.TestCase):
         self.assertEqual(counts['field_differences'], {'managing_department_code': 2, 'using_department_code': 2,
                                                        'department_code': 2, 'allocation': 2, 'activity': 2})
         for host in (0, 255):
-            one = invoke(*COMMAND[:-1], f'10.10.32.{host}/32', status=2)
+            one = invoke(*COMMAND[:-1], f'10.10.32.{host}/32', '--details', status=2)
             self.assertEqual(one['comparison']['changed_count'], 1)
+            self.assertEqual(one['comparison']['details'], [
+                {'ip': f'10.10.32.{host}', 'reason': 'CHANGED', 'ledger_status': 'COMPLETE',
+                 'published_memberships': 1, 'changed_fields': ALL_FIELDS}])
         self.assertEqual(invoke(*COMMAND[:-1], '10.10.32.128/26')['comparison']['matched_count'], 1)
         self.assertEqual(invoke(*COMMAND[:-1], '10.10.32.2/31', status=2)['status'], 'EMPTY')
         db.execute("INSERT INTO ipam.address(vrf,ip) VALUES ('west-hq','10.10.32.254')")
@@ -147,6 +198,7 @@ class RollupVerification(unittest.TestCase):
             FROM generate_series(0,257) n''')
         for net in (BLOCK, '10.10.32.0/32'):
             self.assertEqual(invoke(*COMMAND[:-1], net, status=1), 'OPERATION_FAILED')
+            self.assertEqual(invoke(*COMMAND[:-1], net, '--details', status=1), 'OPERATION_FAILED')
         self.assertEqual(invoke(*COMMAND[:-1], '10.10.32.255/32')['comparison']['matched_count'], 1)
         db.execute("DELETE FROM ipam.rollup WHERE department_code='private-257'")
         counts = invoke(*COMMAND[:-1], '10.10.32.0/32', status=2)['comparison']
@@ -166,7 +218,8 @@ class RollupVerification(unittest.TestCase):
         enroll(db, list(range(256)))
         first = invoke('publish', '--ticket', 'T')
         enqueue(db, 1)
-        db.execute("UPDATE ipam.rollup SET activity='SEEN'")
+        db.execute("""UPDATE ipam.rollup SET activity='SEEN', allocation='ASSIGNED',
+            managing_department_code='private-owner', using_department_code='private-user', department_code='private'""")
         before = invoke(*COMMAND, status=2)
         self.assertEqual(before['comparison']['changed_count'], 256)
         self.assertEqual(invoke('status')['pending'], 1)
@@ -185,8 +238,8 @@ class RollupVerification(unittest.TestCase):
                 calls.append(query)
                 return super().execute(query, params, **kwargs)
 
-        def read(net):
-            args = Namespace(operation='verify-rollup', vrf='west-hq', cidr=net, expect_generation=['1'])
+        def read(net, *, details=False):
+            args = Namespace(operation='verify-rollup', vrf='west-hq', cidr=net, expect_generation=['1'], details=details)
             with reader.transaction():
                 reader.execute('SET LOCAL ROLE verifier')
                 calls.clear()
@@ -194,16 +247,18 @@ class RollupVerification(unittest.TestCase):
 
         original = verification.compare_block
 
-        def publish_between(connection, *args):
+        def publish_between(connection, *args, **kwargs):
             self.assertEqual(connection.execute('SHOW transaction_read_only').fetchone(), ('on',))
             self.assertEqual(connection.execute('SHOW transaction_isolation').fetchone(), ('repeatable read',))
             self.assertEqual(invoke('publish', '--ticket', 'T', '--bulk')['generation'], 2)
-            return original(connection, *args)
+            return original(connection, *args, **kwargs)
 
         with psycopg.connect(autocommit=True, cursor_factory=Trace) as reader:
             reader.execute("SET TIME ZONE 'America/New_York'")
             with self.assertRaises(psycopg.errors.InsufficientPrivilege):
                 read(BLOCK)
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                read(BLOCK, details=True)
             db.execute('''GRANT SELECT(generation,vrf,block,members,managing_department_code,using_department_code,
                 department_code,allocation,activity) ON ipam.rollup TO verifier''')
             self.assertEqual(read('10.10.32.255/32')['comparison']['changed_count'], 1)
@@ -211,11 +266,23 @@ class RollupVerification(unittest.TestCase):
             self.assertEqual(read(BLOCK), before)
             self.assertEqual(len(calls), cost)
             self.assertEqual(sum('ipam.inventory_at' in str(q) for q in calls), 1)
+            detailed = read(BLOCK, details=True)
+            self.assertEqual(len(calls), cost)
+            self.assertEqual(sum('ipam.inventory_at' in str(q) for q in calls), 1)
+            expected = [{'ip': f'10.10.32.{n}', 'reason': 'CHANGED', 'ledger_status': 'COMPLETE',
+                         'published_memberships': 1, 'changed_fields': ALL_FIELDS} for n in range(256)]
+            self.assertEqual(detailed, {**before, 'comparison': {**before['comparison'], 'details': expected}})
+            proc = subprocess.run([sys.executable, '-B', '-m', 'ops.observations', *COMMAND, '--details'],
+                                  env=operator_env(), capture_output=True, timeout=15, check=False)
+            self.assertEqual((proc.returncode, proc.stderr), (2, b''))
+            self.assertLess(len(proc.stdout), 64 * 1024)
+            self.assertEqual(json.loads(proc.stdout), detailed)
+            self.assertNotIn(b'private', proc.stdout)
             self.assertEqual(invoke('status')['pending'], 1)
             with patch.object(verification, 'compare_block', side_effect=publish_between) as check:
-                self.assertEqual(read(BLOCK), before)
+                self.assertEqual(read(BLOCK, details=True), detailed)
                 check.assert_called_once()
             with self.assertRaisesRegex(observations.Refused, '^GENERATION_MISMATCH$'):
-                read(BLOCK)
+                read(BLOCK, details=True)
         self.assertEqual(invoke(*COMMAND)['comparison']['matched_count'], 256)
         self.assertEqual(invoke('status')['pending'], 0)

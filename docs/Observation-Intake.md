@@ -528,6 +528,28 @@ python -m ops.observations verify-rollup --vrf west-hq --cidr 10.10.32.0/24 --ex
 
 `--expect-generation`은 선행 0 없는 1~9223372036854775807의 십진수다. 지정 세대가 없거나 달라졌으면 `GENERATION_MISMATCH`로 중단한다. 화면을 새로고침하고 세대를 다시 확인한다. 중복·잘못된 값은 `INVALID_INPUT`, 미래이거나 UTC 720시간 창을 만들 수 없는 발행 시각은 `INVALID_ROLLUP_TIME`이다. 권한 부족이나 대상 IP를 포함한 발행 그룹이 256개를 넘는 비정상 데이터는 `OPERATION_FAILED`다. 모두 JSON 없이 종료 1이다. 필수 인자 누락, `--as-of` 등 지원하지 않는 옵션은 JSON 없이 종료 2다.
 
+#### IP별 차이와 이력 공백 확인하기
+
+개별 IP 조회가 승인된 경우에만 `--details`를 붙인다. 같은 세대라도 두 명령 사이에 지연 반입이 있을 수 있으므로 **상세와 건수는 같은 응답에서** 확인한다.
+
+```sh
+python -m ops.observations verify-rollup --vrf west-hq --cidr 10.10.32.0/24 --expect-generation 42 --details
+```
+
+`comparison.details`에는 차이가 있거나 이력이 불완전한 IP만 숫자 오름차순으로 한 번씩 나온다. 요청 대역의 첫 주소와 마지막 주소를 포함해 최대 256개이며 중간에 자르지 않는다. `MATCH`와 `EMPTY`는 빈 목록, `UNPUBLISHED`는 기존처럼 `comparison: null`이다. 옵션을 생략하면 `details` 키가 없다. 상태와 종료 코드는 바뀌지 않는다.
+
+| `reason` | 의미와 다음 확인 사항 |
+|---|---|
+| `DUPLICATE` | 발행 그룹이 둘 이상이다. `published_memberships`로 중복 규모를 확인하고 해당 세대의 그룹 구성을 점검한다. |
+| `UNEXPECTED` | 발행 대상이 아닌데 한 그룹에 들어갔다. `ledger_status`로 원장 부재와 이력 부족을 구분한다. |
+| `MISSING` | 이력은 완전하지만 발행 그룹에 없다. 해당 시각의 주소 등록·소급 정정 이력을 확인한다. |
+| `CHANGED` | 발행 그룹 하나와 원장 값이 다르다. `changed_fields`에 표시된 부서·할당 이력 또는 관측 자료를 대조한다. |
+| `HISTORY_INCOMPLETE` | 이력이 불완전하고 발행 그룹에 없다. 발행 대상에서 제외됐으므로 `difference_count`에는 넣지 않는다. |
+
+`ip`는 해당 주소, `ledger_status`는 발행 기준 시각의 이력 완전(`COMPLETE`)·불완전(`INCOMPLETE`) 또는 원장에 주소가 없음(`ABSENT`)을 나타낸다. 수집 상태가 아니다. `published_memberships`는 해당 IP가 들어간 발행 그룹 수다. `changed_fields`는 `CHANGED`일 때만 관리·사용·담당 부서 코드, 할당, 활동 순으로 다른 **필드 이름**을 담고, 그 외에는 빈 목록이다. 실제 부서 코드나 값은 출력하지 않는다.
+
+예를 들어 이력이 불완전한 IP가 두 그룹에 들어갔다면 `DUPLICATE` 한 줄에 `ledger_status: INCOMPLETE`와 `published_memberships: 2`가 함께 나온다. `history_incomplete_count`에도 포함되므로 이 건수를 `difference_count`에 더하면 중복될 수 있다. `reason`은 차이의 유형이지 발생 원인의 확정 판정은 아니다.
+
 ### 감사와 권한
 
 등록·반입과 각 발행 회차가 성공하면 `ipam.observation_audit`에 DB 로그인 역할(`session_user`), 티켓, 시각, 작업과 해당 범위 또는 발행 세대가 저장된다. 파일은 처리한 바이트의 SHA-256과 건수를 남기며 감사 테이블에 파일 경로나 원문을 넣지 않는다. 결과의 `audit_id`로 확인한다. 응답 유실 시 재실행 전에 티켓과 해당 이력을 대조한다. 감사 저장 실패 시 해당 작업도 롤백한다.
@@ -538,7 +560,7 @@ python -m ops.observations verify-rollup --vrf west-hq --cidr 10.10.32.0/24 --ex
 
 `status`, `verify-rollup`, `batch-status`, `scope-status`, `address-coverage`, `block-coverage`, `inspect-source`, `inspect-events`, `inspect-coverage`, `inspect-replay`는 행 잠금용 수정 권한이 필요 없다. 수집 상태 조회와 **등록 후** 파일 검사 역할에는 프로필 조회 외에 등록 이력(`observation_audit.operation`, `scope_id`)과 `observation_scope` 조회가 필요하다.
 
-- `verify-rollup`은 프로필과 017 설치 확인 외에 `rollup_head(generation,as_of)`, `rollup(generation,vrf,block,members,managing_department_code,using_department_code,department_code,allocation,activity)` 조회 및 [지도 조회 함수와 그 원장·관측 이력 접근 권한](Account-Login.md#기존-원장-갱신)이 필요하다. 발행 권한이나 outbox·감사 행 조회 권한은 필요 없다. 지정 대역 전체를 대조할 권한이 있는 DB 역할만 사용한다. 출력에 부서명·코드 값, 개별 주소 목록, 비트맵은 없지만 작은 대역의 건수로 개별 상태 차이를 알 수 있다.
+- `verify-rollup`은 프로필과 017 설치 확인 외에 `rollup_head(generation,as_of)`, `rollup(generation,vrf,block,members,managing_department_code,using_department_code,department_code,allocation,activity)` 조회 및 [지도 조회 함수와 그 원장·관측 이력 접근 권한](Account-Login.md#기존-원장-갱신)이 필요하다. 발행 권한이나 outbox·감사 행 조회 권한은 필요 없다. 지정 대역 전체를 대조할 권한이 있는 DB 역할만 사용한다. 기본 출력에는 개별 IP 목록이 없지만 작은 대역의 건수로 개별 상태 차이를 알 수 있다. `--details`는 추가 DB 권한 없이 IP를 표시하므로 결과 공유 범위도 확인한다. 두 방식 모두 부서명·코드 값과 비트맵은 출력하지 않는다.
 - `batch-status`는 프로필 외에 `observation_audit(id,at,actor,ticket,operation,scope_id,sha256,accepted,duplicates,quarantined)` 조회가 필요하다. 명령은 `actor=session_user`로 제한한다. 역할 전환(`SET ROLE`)은 로그인 역할을 바꾸지 않는다. 이 조건은 직접 SQL에 대한 접근 제어가 아니다. 감사 열 조회가 승인된 담당자만 사용하며 공용 로그인 계정을 사용하지 않는다.
 - **등록 전** `inspect-source`는 프로필 외에 `pool_leaf(vrf,cidr,state)`, `observation_scope(scope_id,vrf,network,mandatory)` 및 파일 종류에 따른 아래 대조용 조회 권한을 사용한다. 감사 테이블 설치 여부는 확인하지만 감사 행은 읽지 않는다.
 - `scope-status`는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality` 열 조회만 추가한다. `address-coverage`와 `block-coverage`는 여기에 `address`의 `vrf`, `ip` 열 조회를 추가한다. 세 명령 모두 기본적으로 관측 이벤트·격리 내역·티켓을 읽지 않는다.

@@ -130,7 +130,7 @@ def _verify_rollup(db, args):
     generation, at = head
     if at is None:
         raise Refused('INVALID_ROLLUP_TIME')
-    comparison = compare_block(db, args.vrf, net, generation, at)
+    comparison = compare_block(db, args.vrf, net, generation, at, details=getattr(args, 'details', False))
     if comparison['difference_count']:
         status = 'DIFFERENT'
     elif comparison['history_incomplete_count']:
@@ -1010,6 +1010,8 @@ def main():
     verify.add_argument('--cidr', required=True, action='append', help='One canonical IPv4 CIDR (/24 to /32)')
     verify.add_argument('--expect-generation', action='append', metavar='N',
                         help='Refuse a missing or different generation instead of checking another publication')
+    verify.add_argument('--details', action='store_true',
+                        help='List differing IPs and incomplete histories with field names, not department values')
     batch = commands.add_parser('batch-status', allow_abbrev=False,
                                 help='Find matching file imports for this DB login without replaying the file')
     batch.add_argument('--ticket', required=True)
