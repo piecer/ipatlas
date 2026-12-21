@@ -48,6 +48,32 @@ python -m ops.observations register --ticket NOC-32 --scope branch-32 \
 
 운영자가 출처·VRF·시각·누락 여부를 확인한 로컬 일반 파일만 사용한다. 이벤트를 먼저 넣고, 해당 구간의 모든 파일과 격리 내역을 대조한 뒤에만 완료 구간을 넣는다. **입력 파일이 없다는 이유로 완료 구간을 생성하지 않는다.** 시각을 현재로 덮어쓰거나 30일을 임의로 채우지 않는다. CLI는 원천의 진위나 수집 완전성을 대신 보증하지 않는다.
 
+### 이벤트와 구간을 순서대로 미리 보기
+
+같은 필수 범위의 지연 이벤트와 구간 보고가 모두 준비됐다면, 대역과 관측 이력 조회 승인을 받은 DB 운영자가 `inspect-replay`로 순서에 따른 변화를 확인할 수 있다. **검사만 하며 두 파일을 반입하거나 완료 구간을 만들지 않는다.** 장애 신고를 이 검사 때문에 미루지 않는다.
+
+```sh
+python -m ops.observations inspect-replay --scope branch-32 --cidr 10.10.32.0/24 \
+  --preview-at 2026-12-17T15:00:00.000001Z --events events.jsonl --coverage coverage.jsonl
+```
+
+`events`와 `coverage`는 각 파일 전체에 대한 기본 `inspect-events`, `inspect-coverage`와 같은 형식의 검사 결과다. 두 파일에 같은 등록 범위와 DB 수신 기준 시각을 적용하고 각 파일을 한 번씩 읽는다. `events.sha256`과 `coverage.sha256`은 각각 읽은 바이트의 해시다. 두 파일이 동시에 생성됐거나 같은 구간의 모든 이벤트가 도착했음을 보장하지 않는다.
+
+`replay_preview`는 지정 대역의 원장 IP만 한 읽기 전용 스냅샷에서 계산한다. `as_of`와 `window_start`는 기준 시각과 그 720시간 전이다. 두 시각을 포함한다. `address_count`는 원장 IP 수, `not_in_inventory_count`는 원장에 없는 주소 수다.
+
+| 단계 | 반영하는 근거 |
+|---|---|
+| `before` | 현재 DB에 있는 관측과 수집 구간 |
+| `after_events` | 이벤트 파일의 신규 관측 추가. 수집 공백은 그대로 유지 |
+| `after_coverage` | 앞 단계에 구간 보고 추가. 다른 필수 범위의 장애는 그대로 유지 |
+
+각 단계는 [원장 대조](#반입-전후의-관측-상태를-원장과-대조하려면)의 `activity` 네 값과 `incomplete_count`를 보여 준다. 예를 들어 미관측 여부를 알 수 없던 256개 중 1개가 새로 관측되면 `SEEN`은 1개지만 256개 모두 수집 불완전이다. 이후 수집이 완전히 복구되면 1개는 `SEEN`을 유지하고 나머지 255개만 `QUIET`가 된다. **독립적으로 검사한 두 파일의 변화량을 더하지 않는다.**
+
+- 다섯 인자는 각 한 번씩 필요하다. `--cidr`은 등록 범위 안에 완전히 포함되는 정규 IPv4 `/24`~`/32` 한 곳이다. 두 JSONL 경로는 다르게 지정하고 파일별로 8 MiB·10,000행 한도를 지킨다. `--cidr`은 두 파일의 검사나 실제 반입 범위를 줄이지 않는다.
+- 종료 0은 두 파일 모두 격리 예상 행이 없다는 뜻이다. 복구 성공이나 할당 승인이 아니다. 한 파일이라도 격리가 예상되면 두 검사 결과를 모두 반환하되 `replay_preview`는 `null`이고 종료 2다. 필수 인자 누락 등 구문 오류는 JSON 없이 종료 2다.
+- 중복 인자·동일 경로 지정·잘못된 시각 또는 대역은 `INVALID_INPUT`, 등록 범위를 벗어나면 `OUT_OF_SCOPE`다. 정상 파일이어도 원장이 비면 `EMPTY_BLOCK`, 필수 범위 32개 초과 시 `TOO_MANY_SCOPES`, 등록 이력이 빠지면 `UNKNOWN_SCOPE`다. 파일·권한 오류와 마찬가지로 부분 결과 없이 종료 1이다.
+- 실제 반입은 아래 절차대로 **이벤트부터** 검토한 해시로 실행한다. 결과와 해당 구간의 모든 이벤트·격리 내역을 원천과 대조한 뒤에만 완료 보고를 별도 해시로 반입한다. 두 작업은 하나의 트랜잭션이 아니다. 중간에 다른 반입이 있었다면 다시 검사하고 각 단계에서 같은 시각의 `block-coverage --activity`와 비교한다.
+
 ### 등록 후 이벤트 파일 읽기 전용 검사
 
 원천 담당자와 먼저 제품·내보내기 형식, VRF·CIDR, 증거 종류와 방향, 수집 주기, 누락·표본 수집 여부 및 재생 방법을 확정한다. 승인된 수집기에서 내보낸 **정규화 이벤트 JSONL** 한 파일을 닫은 뒤 검사한다. 원본 패킷이나 장비별 로그를 자동 변환하지 않는다. 발신 기록은 관리망 내부 발신과 VRF를 원천에서 확인한다. 고객 식별자를 이벤트 ID로 쓰지 않는다.
@@ -103,7 +129,7 @@ python -m ops.observations events --ticket NOC-33 --scope branch-32 \
   --expect-sha256 "${REVIEWED_SHA256:?검사 결과의 sha256을 먼저 설정하세요}" events.jsonl
 ```
 
-`inspect-source`, `inspect-events`, `inspect-coverage`, `events`, `coverage`는 파일 오류 시 종료 1로 중단하며 반입·격리·감사 기록을 남기지 않는다.
+`inspect-source`, `inspect-events`, `inspect-coverage`, `inspect-replay`, `events`, `coverage`는 파일 오류 시 종료 1로 중단하며 반입·격리·감사 기록을 남기지 않는다.
 
 - `FILE_FAILED`: 열기 실패, 최종 파일명의 심볼릭 링크, FIFO 등 일반 파일이 아닌 입력, 읽기 전후에 감지된 파일 교체·크기·수정 시각·메타데이터 변경 또는 불완전한 읽기다. 원천이 파일을 닫았는지 확인하고 실제 일반 파일부터 다시 검사한다. 해시가 일치해도 링크는 허용하지 않는다.
 - `EMPTY_BATCH` 또는 `FILE_TOO_LARGE`: 빈 파일이거나 용량·행 수 상한을 초과했다.
@@ -135,7 +161,7 @@ python -m ops.observations inspect-coverage --scope branch-32 \
 - 옵션을 붙이면 기존 검사 결과에 `coverage_preview`만 추가된다. `before`는 현재 DB의 근거, `after`는 같은 읽기 전용 스냅샷에 **검사한 파일**을 더한 결과다. 두 값은 `scope-status --gaps --as-of`의 `operation`을 제외한 전체 필드다. `covered`, `coverage_reason`, `fault`, `last_complete_end`와 대표 원인에 남은 `gaps`(최대 32개, 양 끝 포함 여부 표시), `gaps_more`를 비교한다.
 - 예를 들어 `before.coverage_reason`과 `after.coverage_reason`이 모두 `OUTAGE`여도 남은 구간이 줄 수 있다. 완료 시각이 장애 보고와 같으면 복구되지 않는다. 중복만 있으면 전후가 같고, 새 장애 보고를 반영해 수집이 불완전해질 수도 있다. 다른 필수 범위나 IP 할당 가능 여부는 예측하지 않는다.
 - 격리 예상 행이 하나라도 있으면 실제 반입 시 `INVALID` 구간이 추가될 수 있어 `coverage_preview`는 `null`이고 종료 2다. 유효한 파일이면 복구 여부와 무관하게 종료 0이다. `--preview-at` 없이 실행하면 기존 파일 검사 결과만 나온다.
-- `--preview-at`은 `inspect-coverage` 전용이다. `--scope`와 시각을 각각 한 번만 지정한다. 시각은 `--as-of`와 같은 형식·범위(초와 시간대 필수, 소수 초 최대 6자리, DB 트랜잭션 시작 이후 및 720시간 창을 만들 수 없는 과거 제외)다. 중복 지정·잘못된 시각은 `INVALID_INPUT`으로 종료 1, 값 누락 등 구문 오류는 JSON 없이 종료 2다.
+- `--preview-at`은 `inspect-coverage`에서 선택 사항이고 `inspect-replay`에서는 필수다. `--scope`와 시각을 각각 한 번만 지정한다. 시각은 `--as-of`와 같은 형식·범위(초와 시간대 필수, 소수 초 최대 6자리, DB 트랜잭션 시작 이후 및 720시간 창을 만들 수 없는 과거 제외)다. 중복 지정·잘못된 시각은 `INVALID_INPUT`으로 종료 1, 값 누락 등 구문 오류는 JSON 없이 종료 2다.
 
 #### 반입 후에도 남을 장애별 공백 확인하기
 
@@ -329,7 +355,7 @@ python -m ops.observations block-coverage --vrf west-hq --cidr 10.10.32.0/24 \
 - `seen_count`는 관측된 IP 수다. 이 중 수집이 불완전한 IP 수가 `seen_incomplete_count`다. 수집 장애가 있거나 필수 범위가 없어도 관측은 유효하다.
 - 관측되지 않은 IP는 수집 요건을 충족하면 `quiet_count`, 아니면 `unknown_count`에 포함한다. `seen_count + quiet_count + unknown_count`는 `address_count`와, `unknown_count + seen_incomplete_count`는 `incomplete_count`와 같다. 원장에 없는 주소는 제외한다.
 - 이벤트 파일은 [대역별 미리보기](#대역별-관측-상태-변화-확인하기)의 `activity_preview.block.before`와 `after`를 각각 반입 전후의 `activity`와 비교한다. 구간 파일의 [관측 상태 변화](#수집-판정과-관측-상태-변화-구분하기)는 **변화량**이다. 예를 들어 255개가 복구되고 그중 2개가 이미 관측됐다면 `seen_count`는 그대로이고 `seen_incomplete_count`는 2 감소한다. `unknown_count`는 253 감소하고 `quiet_count`는 253 증가한다.
-- `--impact`나 복구 계획과 함께 사용해도 `activity`는 가정이 아닌 실제 원장 집계다. `covered`와 종료 코드는 수집 요건만 따른다. `ranges`에는 개별 관측 여부를 추가하지 않지만 `/32`처럼 대상이 하나면 집계로 알 수 있다.
+- `--impact`나 복구 계획과 함께 사용해도 `activity`는 가정이 아닌 실제 원장 집계다. `covered`와 종료 코드는 수집 요건만 따른다. `ranges`에는 개별 관측 여부를 추가하지 않는다. 다만 `/32`이거나 더 큰 대역에서도 수집 정상 또는 불완전인 IP가 하나뿐이면 집계로 해당 IP의 관측 여부를 알 수 있다.
 
 명령 사이에 다른 반입이나 정책 변경이 있으면 같은 기준 시각의 결과도 달라질 수 있다. 집계 일치만으로 특정 파일 반입을 증명할 수 없다. 반입 여부는 감사 기록과 `batch-status`로 확인한다.
 
@@ -470,7 +496,7 @@ python -m ops.observations status
 
 **기존 운영 역할도 업그레이드 전에 확인한다.** 설치·등록·반입·발행 트랜잭션은 전용 프로필 행을 `FOR SHARE`로 다시 확인하고 커밋까지 잠근다. PostgreSQL 행 잠금을 위해 위 조회 권한 외에 `ipam.login_profile`의 `UPDATE (version)` 열 권한이 필요하다. 016에서 `version`은 1로 고정된다. `local_only` 변경 권한이나 테이블 전체 수정 권한은 주지 않는다.
 
-`status`, `batch-status`, `scope-status`, `address-coverage`, `block-coverage`, `inspect-source`, `inspect-events`, `inspect-coverage`는 행 잠금용 수정 권한이 필요 없다. 수집 상태 조회와 **등록 후** 두 파일 검사 역할에는 프로필 조회 외에 등록 이력(`observation_audit.operation`, `scope_id`)과 `observation_scope` 조회가 필요하다.
+`status`, `batch-status`, `scope-status`, `address-coverage`, `block-coverage`, `inspect-source`, `inspect-events`, `inspect-coverage`, `inspect-replay`는 행 잠금용 수정 권한이 필요 없다. 수집 상태 조회와 **등록 후** 파일 검사 역할에는 프로필 조회 외에 등록 이력(`observation_audit.operation`, `scope_id`)과 `observation_scope` 조회가 필요하다.
 
 - `batch-status`는 프로필 외에 `observation_audit(id,at,actor,ticket,operation,scope_id,sha256,accepted,duplicates,quarantined)` 조회가 필요하다. 명령은 `actor=session_user`로 제한한다. 역할 전환(`SET ROLE`)은 로그인 역할을 바꾸지 않는다. 이 조건은 직접 SQL에 대한 접근 제어가 아니다. 감사 열 조회가 승인된 담당자만 사용하며 공용 로그인 계정을 사용하지 않는다.
 - **등록 전** `inspect-source`는 프로필 외에 `pool_leaf(vrf,cidr,state)`, `observation_scope(scope_id,vrf,network,mandatory)` 및 파일 종류에 따른 아래 대조용 조회 권한을 사용한다. 감사 테이블 설치 여부는 확인하지만 감사 행은 읽지 않는다.
@@ -478,6 +504,8 @@ python -m ops.observations status
 - 수집 상태 조회 중 `block-coverage --activity`에만 `address(id)`, `observation_event(address_id,observed_at)`, `last_observation(address_id,seen_at)`, `observation_legacy(address_id,seen_at)` 조회를 추가한다. 이벤트 ID나 관측 원문은 필요 없다. 조회 권한이 없으면 일부 집계로 대신하지 않고 `OPERATION_FAILED`로 종료 1이다.
 - 이벤트 검사는 `address(id,vrf,ip)`와 `observation_event(source,event_id,address_id,observed_at,scope_id,evidence_type)` 조회 권한을 추가한다. `--activity-at`에는 `last_observation`과 `observation_legacy`의 `address_id`, `seen_at` 열 조회도 필요하다. 이벤트 검사 중 `--activity-cidr`에만 `observation_scope(mandatory,freshness_seconds)`와 `coverage_interval(scope_id,start_at,end_at,completed_at,quality)` 조회 권한이 추가로 필요하다. 격리 테이블과 구간 사유는 읽지 않는다.
 - 구간 검사(`--preview-at` 포함)는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality`, `reason` 조회 권한을 추가한다. `--impact-cidr`에는 `address(vrf,ip)` 조회도 필요하다. 구간 검사 중 `--activity`에만 `address(id)`, `observation_event(address_id,observed_at)`, `last_observation(address_id,seen_at)`, `observation_legacy(address_id,seen_at)` 조회를 추가한다. 이벤트 ID와 격리 내역은 읽지 않는다. 직접 SQL에 대한 접근 제어와 감사 기록 보존은 별도로 관리한다.
+
+- `inspect-replay`는 `inspect-events --activity-at … --activity-cidr …`와 기본 `inspect-coverage`의 조회 권한이 모두 필요하다. 격리 내역이나 감사 티켓은 읽지 않는다. 검사 대상 대역과 두 파일 전체의 조회 승인을 먼저 확인한다.
 
 ## 범위와 인수 기준
 
@@ -505,6 +533,12 @@ python -m ops.observations status
 2. 1행과 10,000행의 SQL 실행 횟수와 출력 크기를 확인한다. 기본 검사 권한, 추가 이력 조회 권한, 격리 예상 시 예측 생략, 동시 반입과 파일 교체를 각각 검증한다.
 3. 격리 HTTPS에서 미관측과 수집 불완전 상태의 주소가 실제 반입 후에만 `SEEN`으로 바뀌고 지연 이벤트 재생으로 관측 주소가 중복 집계되지 않는지 확인한다.
 4. `--activity-cidr`의 대역 전후 집계를 같은 시각의 `ipam.evidence_at` 및 HTTPS 응답과 대조한다. 다른 VRF의 동일 IP, 원장 공백, 파일과 대역의 차집합, 동시 복구·관측 및 256개 원장 IP·32개 필수 범위·10,000행의 조회 상한을 검증한다.
+
+### B03 · 이벤트와 구간 연속 반입 검증 계획
+
+1. 두 파일의 기본 검사 결과와 해시를 각각 대조한다. 한쪽이라도 격리가 예상되면 모든 단계의 예측을 생략하고, 경로 교체와 동시 반입이 있어도 처음 읽은 바이트와 한 스냅샷만 사용한다.
+2. 반입 전과 해시를 대조한 각 반입 직후의 `ipam.evidence_at`, `block-coverage --activity`, 격리 HTTPS 조회를 같은 기준으로 비교한다. 중복·시각 경계·중첩 장애·부분 복구·새 장애를 구분한다.
+3. 각 파일 10,000행, 원장 256개, 필수 범위 32개에서 SQL 호출 수와 이력 조회 대상을 대조한다. 기본 검사 권한, 이력 조회 권한 부족, 등록 이력 누락, 범위 한도 초과를 확인한다.
 
 ### B03 · 구간 파일 반입 효과 검증 계획
 

@@ -27,7 +27,7 @@ LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}')
 SCHEDULER_LOCK = (0x4950414D, 17)  # PostgreSQL two-int advisory key: IPAM, audited rollups
 INSPECTIONS = ('inspect-events', 'inspect-coverage')
 COVERAGE_CHECKS = ('scope-status', 'address-coverage', 'block-coverage')
-READ_ONLY = ('status', 'batch-status', 'inspect-source', *COVERAGE_CHECKS, *INSPECTIONS)
+READ_ONLY = ('status', 'batch-status', 'inspect-source', 'inspect-replay', *COVERAGE_CHECKS, *INSPECTIONS)
 MAX_ADDRESS_SCOPES = 32
 MAX_BATCH_RECEIPTS = 10
 MAX_GAPS = 32
@@ -647,6 +647,22 @@ def _preview_coverage(db, raw, scope, at, *, impact_cidr=None, faults=False, act
     return {**counts, 'coverage_preview': preview}
 
 
+def _activity_block(db, vrf, net, scope, at):
+    hosts = dict(db.execute('''SELECT ip,id FROM ipam.address
+        WHERE vrf=%s AND ip BETWEEN %s AND %s''', (vrf, net.network_address, net.broadcast_address)))
+    scopes = _block_scope_ids(db, vrf, net, list(hosts))
+    if scope not in scopes:
+        raise Refused('OUT_OF_SCOPE')
+    _, details = _coverage(db, scopes, vrf=vrf, as_of=at)
+    return hosts, details
+
+
+def _incomplete_ids(hosts, details):
+    # The caller requires a contained block, so every host has at least the selected mandatory scope.
+    failed = [IPv4Network(s['cidr']) for s in details if not s['covered']]
+    return {key for ip, key in hosts.items() if any(ip in network for network in failed)}
+
+
 def _preview_event_block(db, raw, scope, at, cidr):
     from connectors.preview import inspect_event_candidates, project_activity
 
@@ -659,16 +675,8 @@ def _preview_event_block(db, raw, scope, at, cidr):
     if counts['would_quarantine']:
         return {**counts, 'activity_preview': None}
 
-    vrf = counts['vrf']
-    hosts = dict(db.execute('''SELECT ip,id FROM ipam.address
-        WHERE vrf=%s AND ip BETWEEN %s AND %s''', (vrf, net.network_address, net.broadcast_address)))
-    scopes = _block_scope_ids(db, vrf, net, list(hosts))
-    if scope not in scopes:
-        raise Refused('OUT_OF_SCOPE')
-    _, details = _coverage(db, scopes, vrf=vrf, as_of=at)
-    failed = [IPv4Network(s['cidr']) for s in details if not s['covered']]
-    # Every host has at least the selected mandatory scope. Events cannot repair any gaps.
-    incomplete = {key for ip, key in hosts.items() if any(ip in network for network in failed)}
+    hosts, details = _activity_block(db, counts['vrf'], net, scope, at)
+    incomplete = _incomplete_ids(hosts, details)
     ids = set(hosts.values())
     activity, before, after = project_activity(db, accepted, at, block_ids=ids)
 
@@ -683,6 +691,60 @@ def _preview_event_block(db, raw, scope, at, cidr):
     return {**counts, 'activity_preview': activity}
 
 
+def _require_registration(db, scope):
+    # A legacy or manually inserted scope has no operator registration receipt.
+    if not db.execute('''SELECT 1 FROM ipam.observation_audit
+            WHERE operation='register' AND scope_id=%s''', (scope,)).fetchone():
+        raise Refused('UNKNOWN_SCOPE')
+
+
+def _inspect_replay(db, args):
+    from connectors.preview import inspect_replay_candidates, project_activity
+
+    scope = args.scope
+    at = _coverage_time(db, args.preview_at)
+    if at is None or not LABEL.fullmatch(scope) or args.events == args.coverage:
+        raise Refused('INVALID_INPUT')
+    net = _block_network(args.cidr)
+    _require_registration(db, scope)
+    events = _batch(args.events)
+    coverage = _batch(args.coverage)
+    (event_counts, accepted), (interval_counts, intervals) = inspect_replay_candidates(
+        db, events, coverage, scope_id=scope)
+    if not net.subnet_of(IPv4Network(event_counts['cidr'])):
+        raise Refused('OUT_OF_SCOPE')
+
+    def summary(kind, raw, counts):
+        return {'operation': 'inspect-' + kind, 'scope_id': scope, 'sha256': sha256(raw).hexdigest(), **counts}
+
+    result = {'operation': args.operation, 'events': summary('events', events, event_counts),
+              'coverage': summary('coverage', coverage, interval_counts), 'replay_preview': None}
+    if event_counts['would_quarantine'] or interval_counts['would_quarantine']:
+        return result  # Either writer can record an INVALID interval on rejection.
+
+    hosts, details = _activity_block(db, event_counts['vrf'], net, scope, at)
+    ids = set(hosts.values())
+    # Receipts cover both entire files. Only the selected block needs a history probe.
+    local = [row for row in accepted if row[0] in ids]
+    activity, before, seen = project_activity(db, local, at, block_ids=ids)
+    incomplete = _incomplete_ids(hosts, details)
+    final = incomplete
+    if intervals:
+        _, (updated,) = _coverage(db, [scope], as_of=at, proposal=(scope, intervals))
+        final = _incomplete_ids(hosts, [updated if s['scope_id'] == scope else s for s in details])
+
+    def stage(positives, missing):
+        totals = _activity_totals(len(ids), len(missing), len(positives), len(positives & missing))
+        return {**totals, 'incomplete_count': len(missing)}
+
+    # Applying coverage to the original positives would incorrectly turn a newly SEEN host into QUIET.
+    result['replay_preview'] = {
+        'as_of': activity['as_of'], 'window_start': activity['window_start'], 'cidr': str(net),
+        'address_count': len(ids), 'not_in_inventory_count': net.num_addresses - len(ids),
+        'before': stage(before, incomplete), 'after_events': stage(seen, incomplete), 'after_coverage': stage(seen, final)}
+    return result
+
+
 def _ingest(db, args):
     from connectors.ingest import ingest_batch
 
@@ -695,10 +757,7 @@ def _ingest(db, args):
     expected = None if args.operation in INSPECTIONS else args.expect_sha256
     if expected is not None and not re.fullmatch(r'[0-9a-f]{64}', expected):
         raise Refused('INVALID_INPUT')
-    # A legacy or manually inserted scope has no operator registration receipt.
-    if not db.execute('''SELECT 1 FROM ipam.observation_audit
-            WHERE operation='register' AND scope_id=%s''', (args.scope,)).fetchone():
-        raise Refused('UNKNOWN_SCOPE')
+    _require_registration(db, args.scope)
     raw = _batch(args.path)
     # Hash the bytes actually processed, never reopen a path to audit a different file.
     digest = sha256(raw).hexdigest()
@@ -771,6 +830,8 @@ def _execute(db, args):
         return {'operation': args.operation, **summary, **detail}
     if args.operation == 'inspect-source':
         return _inspect_source(db, args)
+    if args.operation == 'inspect-replay':
+        return _inspect_replay(db, args)
     if args.operation in INSPECTIONS:
         return {'operation': args.operation, **_ingest(db, args)}
     if not LABEL.fullmatch(args.ticket):
@@ -917,6 +978,13 @@ def main():
             inspect.add_argument('--activity', action='store_true',
                                  help='With --preview-at and --impact-cidr, separate QUIET/UNKNOWN changes from SEEN hosts')
         inspect.add_argument('path', type=Path)
+    replay = commands.add_parser('inspect-replay', allow_abbrev=False,
+                                 help='Preview events then coverage on one contained block without importing either file')
+    replay.add_argument('--scope', required=True, action='append', help='One registered mandatory scope for both files')
+    replay.add_argument('--cidr', required=True, action='append', help='One canonical IPv4 block (/24 to /32)')
+    replay.add_argument('--preview-at', required=True, action='append', metavar='TIME', help='One past ISO timestamp')
+    replay.add_argument('--events', required=True, action='append', type=Path, metavar='FILE', help='Event JSONL')
+    replay.add_argument('--coverage', required=True, action='append', type=Path, metavar='FILE', help='Interval JSONL')
     for command in (register, publish, schedule, events, coverage):
         command.add_argument('--ticket', required=True)
         if command in (publish, schedule):
@@ -931,6 +999,11 @@ def main():
     try:
         if os.getenv('IPAM_DISPOSABLE') == 'yes':
             raise Refused('PROFILE_REQUIRED')
+        if args.operation == 'inspect-replay':
+            if any(len(values) != 1 for values in (args.scope, args.cidr, args.preview_at, args.events, args.coverage)):
+                raise Refused('INVALID_INPUT')
+            args.scope, args.cidr = args.scope[0], args.cidr[0]
+            args.events, args.coverage = args.events[0], args.coverage[0]
         if args.operation == 'scope-status':
             if len(args.scope) != 1:
                 raise Refused('INVALID_INPUT')
@@ -978,6 +1051,8 @@ def main():
         return 0 if result['status'] == 'ONE_MATCH' and not result['receipts'][0]['quarantined'] else 2
     if args.operation in COVERAGE_CHECKS:
         return 0 if result['covered'] else 2
+    if args.operation == 'inspect-replay':
+        return 2 if result['replay_preview'] is None else 0
     return 2 if result.get('quarantined') or result.get('would_quarantine') or result.get('overlaps_mandatory') else 0
 
 

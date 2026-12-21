@@ -2186,6 +2186,277 @@ class Intake(unittest.TestCase):
                 path.write_bytes(raw)
                 self.assertEqual(check(), 'FILE_TOO_LARGE')
 
+    def test_inspect_replay_matches_each_checked_import_and_never_double_counts_a_repair(self):
+        import psycopg
+
+        scope, vrf, cidr = 'replay-wide', 'replay-map', '10.10.32.0/29'
+        at = datetime(2025, 11, 2, 6, 30, 0, 123456, tzinfo=UTC)
+        since, tick = at - timedelta(hours=720), timedelta(microseconds=1)
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as folder:
+            self.coverage_target(db, vrf)
+            db.execute('''INSERT INTO ipam.address(vrf,ip,pool_root)
+                SELECT %s,'10.10.32.0'::inet+n,'10.10.32.0/24' FROM unnest(ARRAY[0,1,3,5,6,7,8]) ips(n)''', (vrf,))
+            invoke(*registration(scope, vrf=vrf))
+            invoke(*registration('private-replay-peer', vrf=vrf, cidr='10.10.32.6/31'))
+            db.execute('''INSERT INTO ipam.last_observation SELECT id,'private-feed',%s FROM ipam.address
+                WHERE vrf=%s AND ip='10.10.32.0' ''', (since, vrf))
+            events, coverage = Path(folder, 'private-events'), Path(folder, 'private-intervals')
+            command = ('inspect-replay', '--scope', scope, '--cidr', cidr, '--preview-at',
+                       '2025-11-02T01:30:00.123456-05:00', '--events', str(events), '--coverage', str(coverage))
+
+            def actual():
+                rows = db.execute('''SELECT e.activity,e.covered FROM ipam.address a
+                    CROSS JOIN LATERAL ipam.evidence_at(a.id,%s) e WHERE a.vrf=%s AND a.ip <<= %s::cidr''',
+                                  (at, vrf, cidr)).fetchall()
+                totals = {'seen_count': sum(state == 'SEEN' for state, _ in rows),
+                          'quiet_count': rows.count(('QUIET', True)), 'unknown_count': rows.count(('UNKNOWN', False)),
+                          'seen_incomplete_count': rows.count(('SEEN', False))}
+                block = invoke('block-coverage', '--vrf', vrf, '--cidr', cidr, '--activity', '--as-of', at.isoformat(),
+                               status=2)  # The /31 never recovers.
+                self.assertEqual(block['activity'], totals)
+                return {**totals, 'incomplete_count': block['incomplete_count']}
+
+            def check(samples, row):
+                events.write_bytes(b'\r\n'.join(json.dumps(item).encode() for item in samples))
+                coverage.write_text((json.dumps(row) + '\n') * 2, encoding='utf-8')
+                files = [('events', events), ('coverage', coverage)]
+                plain = {kind: invoke('inspect-' + kind, '--scope', scope, str(path)) for kind, path in files}
+                before = actual()
+                report = invoke(*command)
+                for private in ('private-', '10.10.32.1', str(folder)):
+                    self.assertNotIn(private, json.dumps(report))
+                preview = report.pop('replay_preview')
+                self.assertEqual(report, {'operation': 'inspect-replay', **plain})
+                self.assertEqual(actual(), before)
+                stages = {'before': before}
+                for kind, path in files:
+                    receipt = invoke(kind, '--scope', scope, '--ticket', 'NOC-77', str(path),
+                                     '--expect-sha256', report[kind]['sha256'])
+                    self.assertEqual((receipt['accepted'], receipt['duplicate'], receipt['quarantined']),
+                                     (plain[kind]['would_accept'], plain[kind]['would_duplicate'], 0))
+                    stages['after_' + kind] = actual()
+                self.assertEqual(preview, {'as_of': at.isoformat(), 'window_start': since.isoformat(),
+                                           'cidr': cidr, 'address_count': 7, 'not_in_inventory_count': 1, **stages})
+                replay = invoke(*command)
+                self.assertEqual((replay['events']['would_accept'], replay['coverage']['would_accept']), (0, 0))
+                for key in stages:
+                    self.assertEqual(replay['replay_preview'][key], stages['after_coverage'])
+                return stages
+
+            def sample(host, stamp, key):
+                return dict(event(stamp, 'private-key-' + key, f'10.10.32.{host}'), vrf=vrf)
+
+            edge = sample(1, since, 'lower')
+            rows = [edge, edge, sample(1, at, 'again'), sample(0, at, 'known'), sample(6, at, 'peer'),
+                    sample(8, at, 'outside'), sample(3, since - tick, 'old'), sample(4, at + tick, 'future')]
+            complete = interval(at, scope)
+            stages = check(rows, complete)
+            # A separate interval preview would count .1 as becoming quiet. After events it stays SEEN.
+            self.assertEqual(stages['after_events'], {'seen_count': 3, 'quiet_count': 0, 'unknown_count': 4,
+                                                       'seen_incomplete_count': 3, 'incomplete_count': 7})
+            self.assertEqual(stages['after_coverage'], {'seen_count': 3, 'quiet_count': 3, 'unknown_count': 1,
+                                                         'seen_incomplete_count': 1, 'incomplete_count': 2})
+            outage = check([sample(4, at, 'late')], interval(at, scope, 'OUTAGE'))
+            self.assertEqual(outage['after_coverage']['seen_incomplete_count'], 4)
+            self.assertEqual(outage['after_coverage']['unknown_count'], 3)
+            partial = check([edge], dict(complete, start_at=(at - timedelta(hours=1)).isoformat(),
+                                         completed_at=(at + tick).isoformat()))
+            self.assertEqual(partial['before'], partial['after_coverage'])
+            restored = check([edge], dict(complete, completed_at=(at + tick * 2).isoformat()))
+            self.assertEqual(restored['after_coverage']['incomplete_count'], 2)
+
+    def test_inspect_replay_refuses_ambiguous_inputs_and_suppresses_both_projections(self):
+        import psycopg
+
+        from connectors.ingest import MAX_BYTES, MAX_LINES
+
+        scope, vrf, cidr = 'replay-args', 'replay-args', '10.10.32.4/31'
+        at = datetime(2025, 1, 31, tzinfo=UTC)
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as folder:
+            self.coverage_target(db, vrf)
+            invoke(*registration(scope, vrf=vrf, cidr=cidr))
+            events, coverage = Path(folder, 'events'), Path(folder, 'coverage')
+            first = dict(event(at, 'private-event'), vrf=vrf)
+            valid = json.dumps(first).encode()
+            conflict = json.dumps(dict(first, observed_at=(at - timedelta(hours=1)).isoformat())).encode()
+            complete = json.dumps(interval(at, scope)).encode()
+            events.write_bytes(valid)
+            coverage.write_bytes(complete)
+            flags = {'--scope': scope, '--cidr': cidr, '--preview-at': at.isoformat(),
+                     '--events': str(events), '--coverage': str(coverage)}
+
+            def command(options):
+                return ['inspect-replay', *(v for pair in options.items() for v in pair)]
+
+            args = command(flags)
+            for flag, value in flags.items():
+                self.assertEqual(invoke(*args, flag, value, status=1), 'INVALID_INPUT')
+                missing = command({k: v for k, v in flags.items() if k != flag})
+                proc = subprocess.run([sys.executable, '-B', '-m', 'ops.observations', *missing], env=operator_env(),
+                                      capture_output=True, timeout=20, check=False)
+                self.assertEqual((proc.returncode, proc.stdout), (2, b''))
+                self.assertIn(flag.encode(), proc.stderr)
+            for flag, value, error in [('--scope', 'missing-replay', 'UNKNOWN_SCOPE'),
+                                       ('--scope', 'bad name', 'INVALID_INPUT'), ('--cidr', '10.10.32.4/24', 'INVALID_INPUT'),
+                                       ('--cidr', '10.10.32.0/24', 'OUT_OF_SCOPE'), ('--cidr', '10.10.32.5/32', 'EMPTY_BLOCK'),
+                                       ('--preview-at', '9999-01-01T00:00:00Z', 'INVALID_INPUT'),
+                                       ('--coverage', str(events), 'INVALID_INPUT')]:
+                self.assertEqual(invoke(*command({**flags, flag: value}), status=1), error)
+            link = Path(folder, 'link')
+            link.symlink_to(events)
+            for flag, path, good in [('--events', events, valid), ('--coverage', coverage, complete)]:
+                self.assertEqual(invoke(*command({**flags, flag: str(link)}), status=1), 'FILE_FAILED')
+                for data, error in [(b'', 'EMPTY_BATCH'), (b'\n' * (MAX_LINES + 1), 'FILE_TOO_LARGE'),
+                                    (b'x' * (MAX_BYTES + 1), 'FILE_TOO_LARGE')]:
+                    path.write_bytes(data)
+                    self.assertEqual(invoke(*args, status=1), error)
+                path.write_bytes(good)
+            for bad_events, bad_coverage in [(True, False), (False, True), (True, True)]:
+                events.write_bytes(valid + (b'\n' + conflict if bad_events else b''))
+                coverage.write_bytes(complete + (b'\n{}' if bad_coverage else b''))
+                report = invoke(*args, status=2)
+                self.assertIsNone(report['replay_preview'])
+                for kind, path, bad in [('events', events, bad_events), ('coverage', coverage, bad_coverage)]:
+                    self.assertEqual(report[kind], invoke('inspect-' + kind, '--scope', scope, str(path),
+                                                          status=2 if bad else 0))
+            self.assertEqual(invoke(*command({**flags, '--cidr': '10.10.32.0/24'}), status=1), 'OUT_OF_SCOPE')
+            self.assertEqual(db.execute('SELECT operation FROM ipam.observation_audit WHERE scope_id=%s',
+                                        (scope,)).fetchall(), [('register',)])
+            self.assertEqual(db.execute('''SELECT (SELECT count(*) FROM ipam.observation_event WHERE scope_id=%s),
+                (SELECT count(*) FROM ipam.coverage_interval WHERE scope_id=%s),
+                (SELECT count(*) FROM ipam.observation_quarantine WHERE scope_id=%s)''', (scope,) * 3).fetchone(), (0, 0, 0))
+
+    def test_inspect_replay_reads_each_file_once_and_keeps_one_snapshot_during_both_imports(self):
+        from argparse import Namespace
+        from unittest.mock import call, patch
+
+        import psycopg
+
+        from ops import observations
+
+        vrf, scope = 'replay-race', 'replay-race'
+        at = datetime(2025, 1, 31, tzinfo=UTC)
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as folder:
+            self.coverage_target(db, vrf)
+            invoke(*registration(scope, vrf=vrf))
+            events, coverage = Path(folder, 'events'), Path(folder, 'coverage')
+            files = [(events, 'events', dict(event(at, 'race-event'), vrf=vrf)),
+                     (coverage, 'coverage', interval(at, scope))]
+            for path, _, row in files:
+                path.write_text(json.dumps(row), encoding='utf-8')
+            args = Namespace(operation='inspect-replay', scope=scope, preview_at=[at.isoformat()],
+                             cidr='10.10.32.4/32', events=events, coverage=coverage)
+
+            def inspect():
+                with db.transaction():
+                    result = observations._execute(db, args)
+                    self.assertEqual(db.execute('SHOW transaction_read_only').fetchone(), ('on',))
+                    self.assertEqual(db.execute('SHOW transaction_isolation').fetchone(), ('repeatable read',))
+                return result
+
+            baseline = inspect()
+            read = observations._batch
+
+            def replace(path):
+                raw = read(path)
+                kind = path.name
+                self.assertEqual(invoke(kind, '--ticket', 'NOC-78', '--scope', scope, str(path),
+                                        '--expect-sha256', baseline[kind]['sha256'])['accepted'], 1)
+                path.write_bytes(raw + b'\r\n')
+                return raw
+
+            with patch.object(observations, '_batch', side_effect=replace) as probe:
+                self.assertEqual(inspect(), baseline)
+            self.assertEqual(probe.call_args_list, [call(events), call(coverage)])
+            fresh = inspect()
+            for path, kind, _ in files:
+                self.assertNotEqual(baseline[kind]['sha256'], fresh[kind]['sha256'])
+                self.assertEqual(fresh[kind]['would_duplicate'], 1)
+                self.assertEqual(invoke(kind, '--ticket', 'NOC-78', '--scope', scope, str(path),
+                                        '--expect-sha256', baseline[kind]['sha256'], status=1), 'FILE_CHANGED')
+            self.assertEqual(fresh['replay_preview']['before'], baseline['replay_preview']['after_coverage'])
+            self.assertEqual(fresh['replay_preview']['before']['seen_count'], 1)
+            self.assertEqual(fresh['replay_preview']['before']['incomplete_count'], 0)
+
+    def test_inspect_replay_bounds_history_and_needs_only_combined_read_grants(self):
+        from argparse import Namespace
+
+        import psycopg
+
+        from connectors.ingest import MAX_LINES
+        from ops import observations
+
+        calls = []
+
+        class Traced(psycopg.Cursor):
+            def execute(self, query, params=None, **kwargs):
+                calls.append((query, params))
+                return super().execute(query, params, **kwargs)
+
+        vrf, scope, cidr = 'replay-limit', 'replay-limit', '10.10.32.0/24'
+        at = datetime(2025, 1, 31, tzinfo=UTC)
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as folder, \
+                psycopg.connect(autocommit=True, cursor_factory=Traced) as reader:
+            self.coverage_target(db, vrf)
+            invoke(*registration(scope, vrf=vrf))
+            events, coverage = Path(folder, 'events'), Path(folder, 'coverage')
+            args = Namespace(operation='inspect-replay', scope=scope, preview_at=[at.isoformat()], cidr=cidr,
+                             events=events, coverage=coverage)
+            db.execute('CREATE ROLE replay_reader')
+            db.execute('GRANT USAGE ON SCHEMA ipam TO replay_reader')
+            db.execute('GRANT SELECT(version,local_only) ON ipam.login_profile TO replay_reader')
+            db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO replay_reader')
+            db.execute('GRANT SELECT(operation,scope_id) ON ipam.observation_audit TO replay_reader')
+            db.execute('GRANT SELECT(id,vrf,ip) ON ipam.address TO replay_reader')
+            db.execute('''GRANT SELECT(scope_id,source,vrf,network,evidence_type,freshness_seconds,mandatory)
+                          ON ipam.observation_scope TO replay_reader''')
+            db.execute('''GRANT SELECT(source,event_id,address_id,observed_at,scope_id,evidence_type)
+                          ON ipam.observation_event TO replay_reader''')
+            db.execute('''GRANT SELECT(scope_id,start_at,end_at,completed_at,quality,reason)
+                          ON ipam.coverage_interval TO replay_reader''')
+
+            def read():
+                calls.clear()
+                with reader.transaction():
+                    reader.execute('SET LOCAL ROLE replay_reader')
+                    return observations._execute(reader, args)
+
+            def sample(i):
+                return json.dumps(dict(event(at, f'check-{i}', f'10.10.32.{i % 256}'), vrf=vrf))
+
+            row = json.dumps(interval(at, scope)) + '\n'
+            coverage.write_text(row, encoding='utf-8')
+            events.write_text(sample(4) + '\n{}', encoding='utf-8')
+            self.assertIsNone(read()['replay_preview'])
+            events.write_text(sample(4), encoding='utf-8')
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                read()
+            db.execute('GRANT SELECT(address_id,seen_at) ON ipam.last_observation,ipam.observation_legacy TO replay_reader')
+            self.assertEqual(read()['replay_preview']['after_coverage']['seen_count'], 1)
+            cost = len(calls)
+            db.execute('''INSERT INTO ipam.address(vrf,ip,pool_root)
+                SELECT %s,'10.10.32.0'::inet+n,%s FROM generate_series(0,255) n WHERE n<>4''', (vrf, cidr))
+            db.execute('''INSERT INTO ipam.observation_scope(scope_id,source,vrf,network)
+                SELECT 'pair-peer-'||n,'other',%s,('10.10.32.0'::inet+n)::cidr FROM generate_series(0,30) n''', (vrf,))
+            with self.assertRaisesRegex(observations.Refused, '^UNKNOWN_SCOPE$'):
+                read()
+            db.execute('''INSERT INTO ipam.observation_audit(ticket,operation,scope_id)
+                SELECT 'TEST','register',scope_id FROM ipam.observation_scope WHERE vrf=%s AND scope_id<>%s''', (vrf, scope))
+            coverage.write_text(row * MAX_LINES, encoding='utf-8')
+            events.write_text('\n'.join(sample(i) for i in range(MAX_LINES)), encoding='utf-8')
+            report = read()
+            self.assertEqual(len(calls), cost)
+            self.assertEqual(report['events']['would_accept'], MAX_LINES)
+            self.assertEqual(report['coverage']['would_duplicate'], MAX_LINES - 1)
+            self.assertLess(len(json.dumps(report)), 2048)
+            self.assertEqual(report['replay_preview']['after_events']['seen_incomplete_count'], 256)
+            self.assertEqual(report['replay_preview']['after_coverage']['seen_incomplete_count'], 31)
+            history, = [p for q, p in calls if 'ipam.observation_legacy' in str(q)]
+            self.assertEqual(len(history['ids']), 256)
+            invoke(*registration('replay-overflow', vrf=vrf))
+            with self.assertRaisesRegex(observations.Refused, '^TOO_MANY_SCOPES$'):
+                read()
+
     def test_event_activity_at_matches_checked_import_across_history_and_both_window_edges(self):
         import psycopg
 

@@ -48,8 +48,12 @@ def inspect_events(db, data: bytes, *, scope_id: str, activity_at=None):
 
 def inspect_event_candidates(db, data: bytes, *, scope_id: str):
     """Keep only first winners for internal projections, never a partial batch on quarantine."""
+    return _event_candidates(db, data, _scope(db, data, scope_id))
+
+
+def _event_candidates(db, data, scope):
     accepted = []
-    summary = _events(db, data, _scope(db, data, scope_id), accepted=accepted)
+    summary = _events(db, data, scope, accepted=accepted)
     return summary, [] if summary['would_quarantine'] else accepted
 
 
@@ -152,7 +156,18 @@ def inspect_coverage(db, data: bytes, *, scope_id: str):
 
 def inspect_coverage_candidates(db, data: bytes, *, scope_id: str, faults=False):
     """Keep receipt counts exact and project the facts needed for the requested view."""
-    summary, keys = _coverage_keys(db, data, _scope(db, data, scope_id))
+    return _interval_candidates(db, data, _scope(db, data, scope_id), faults)
+
+
+def inspect_replay_candidates(db, events: bytes, coverage: bytes, *, scope_id: str):
+    """Validate both files against the same registered scope and DB receipt clock."""
+    _checked_batch(coverage)
+    scope = _scope(db, events, scope_id)
+    return _event_candidates(db, events, scope), _interval_candidates(db, coverage, scope, False)
+
+
+def _interval_candidates(db, data, scope, faults):
+    summary, keys = _coverage_keys(db, data, scope)
     if summary['would_quarantine'] or not summary['would_accept']:
         return summary, set()
     # A later COMPLETE on an identical span repairs at least as much. A newer

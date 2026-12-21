@@ -379,6 +379,15 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             assert block['newly_seen_count'] == block['from_' + origin + '_count'] == 1
             assert block['from_unknown_count'] + block['from_quiet_count'] == 1
 
+        def check_replay_stage(preview, stage):
+            exact = block_evidence(preview['as_of'])
+            values = list(exact.values())
+            assert len(values) == preview['address_count'] == 256
+            assert preview[stage] == {
+                'seen_count': sum(state == 'SEEN' for state, _ in values), 'quiet_count': values.count(('QUIET', True)),
+                'unknown_count': values.count(('UNKNOWN', False)), 'seen_incomplete_count': values.count(('SEEN', False)),
+                'incomplete_count': sum(not covered for _, covered in values)}
+
         def recover_event_import(sample_digest):
             # The actual export differs from the preregistration sample. Only its own review applies.
             actual = event(clock() - timedelta(hours=2), 'fixture-32-4')
@@ -396,6 +405,14 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
 
             reviewed = invoke('inspect-events', '--scope', scope, '--activity-at', instant,
                               '--activity-cidr', '10.10.32.0/24', str(path))
+            completion = path.with_suffix('.coverage')
+            completion.write_text(json.dumps(baseline) + '\n', encoding='utf-8')
+            pair = invoke('inspect-replay', '--scope', scope, '--cidr', '10.10.32.0/24', '--preview-at', instant,
+                          '--events', str(path), '--coverage', str(completion))
+            assert pair['events']['sha256'] == reviewed['sha256'] and pair['coverage']['sha256'] == digests['coverage']
+            replay = pair['replay_preview']
+            assert replay['as_of'] == instant
+            check_replay_stage(replay, 'before')
             forecast = reviewed['activity_preview']
             check_activity_block(forecast, 'before', 'unknown')
             if forecast['as_of'] != instant or forecast['newly_seen_count'] != 1 or replay_activity() != 'UNKNOWN':
@@ -417,6 +434,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             if replay_activity() != 'SEEN':
                 raise AssertionError('Checked event import did not match the fixed-instant forecast')
             check_activity_block(forecast, 'after', 'unknown')
+            check_replay_stage(replay, 'after_events')
             before = point(seen)
             assert before['activity'] == 'SEEN' and not before['covered']
             assert datetime.fromisoformat(before['last_seen']) == datetime.fromisoformat(actual['observed_at'])
@@ -432,6 +450,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             after = point(seen)
             assert all(before[k] == after[k] for k in ('covered', 'coverage_reason', 'activity', 'last_seen'))
             print('PASS batch-status: stale sample refused, discarded output recovered from one committed event receipt')
+            return replay
 
         def reject_linked_completion(digest):
             # Even an exact digest does not authorize a symlink as a completion report.
@@ -522,10 +541,13 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         invoke(*registration(scope))
         assert point(ip)['coverage_reason'] == 'COVERAGE_GAP'
         assert check_scope('COVERAGE_GAP') is None
-        recover_event_import(digests['events'])
+        replay = recover_event_import(digests['events'])
         denied(point(seen), 'RECENT_EVIDENCE')
         assert not point(ip)['covered']
         apply('coverage', baseline, sample_digest=digests['coverage'])
+        check_replay_stage(replay, 'after_coverage')
+        assert replay['after_coverage']['quiet_count'] == 255 and replay['after_coverage']['seen_count'] == 1
+        print('PASS HTTPS inspect-replay: 256 unknown → 1 SEEN with gap → 1 SEEN and 255 QUIET after completion')
         assert check_scope(None) is None
         print('PASS inspect-source: HTTPS NO_SCOPE → registration → gap → digest-matched intake')
         manager.reload()
