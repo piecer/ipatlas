@@ -140,7 +140,8 @@ export function verificationModel(data, target, publishedTotal, prior) {
   if (publishedTotal !== undefined) check(published === publishedTotal);
   const baseline = {vrf, cidr, gaps, issues};
   const changes = prior && differenceChanges(prior.issues, issues, matches, excluded);
-  return {matched, differences, gaps, overlap: gaps - excluded.size, details, baseline, changes};
+  const triage = changes?.persistent.length ? persistentChecks(changes.persistent, details) : undefined;
+  return {matched, differences, gaps, overlap: gaps - excluded.size, details, baseline, changes, triage};
 }
 
 // Each input map is already in numeric IP order. Disappearance from a sparse
@@ -157,6 +158,23 @@ function differenceChanges(prior, current, matches, excluded) {
     else unconfirmed.push({ip, before, after: excluded.has(ip) ? 'HISTORY_INCOMPLETE' : 'ABSENT'});
   }
   return {added, persistent, resolved, excluded: unconfirmed};
+}
+
+// Check membership before fields. Group by today's evidence, even if the
+// previous reason was different. The original IP order survives each filter.
+function persistentChecks(persistent, details) {
+  const current = new Map(details.map(row => [row.ip, row]));
+  const rows = persistent.map(change => ({...change, item: current.get(change.ip)}));
+  const groups = new Map(), fields = new Map();
+  for (const reason of ['DUPLICATE', 'UNEXPECTED', 'MISSING', 'CHANGED']) {
+    const subset = rows.filter(row => row.after === reason);
+    if (subset.length) groups.set(reason, subset);
+  }
+  for (const key of Object.keys(comparisonFields)) {
+    const subset = rows.filter(row => row.item.changed_fields.includes(key));
+    if (subset.length) fields.set(key, subset);
+  }
+  return {rows, groups, fields, switched: rows.filter(row => row.before !== row.after).length};
 }
 
 // Ordered rows of a single live /24. Unknown restrictions cannot authorize a suggestion.

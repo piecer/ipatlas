@@ -349,6 +349,14 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         toggle = group.get_by_role('button', name=f'{label} {len(expected_ips)}개', exact=True)
         toggle.press('Enter')
         expect(toggle).to_have_attribute('aria-expanded', 'true')
+        if label == '지속':
+            triage = group.get_by_role('group', name='지속 차이 점검')
+            expect(triage.get_by_role('button', name='항목 차이 255개')).to_be_visible()
+            triage.get_by_role('button', name='활동 255개').press('Enter')
+            expect(triage.locator('[aria-pressed=true]')).to_have_text('활동 255개')
+            expect(group.locator('li button')).to_have_count(8)
+        else:
+            expect(group.locator('.verify-priority')).to_have_count(0)
         assert group.evaluate('e => e.scrollWidth <= e.clientWidth')
         assert panel.evaluate('e => e.scrollWidth <= e.clientWidth')
         if screenshots:
@@ -838,11 +846,30 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         width = inspector.viewport_size
         inspector.set_viewport_size({'width': 320, 'height': 720})
         check_changes(full, '지속', changed_ips)
+        priority_ip = compared['details'][0]['ip']
+        full.get_by_role('button', name=f'우선 점검 · 항목 차이 · {priority_ip}').press('Enter')
+        focus = full.get_by_role('button', name=priority_ip + ' · 지속 차이 원장 보기')
+        expect(focus).to_be_focused()
+        expect(full.locator('.verify-triage [aria-pressed=true]')).to_have_text('항목 차이 255개')
         assert inspector.evaluate('document.documentElement.scrollWidth <= innerWidth')
         assert full.evaluate('e => e.scrollWidth <= e.clientWidth')
         if screenshots:
             full.screenshot(path=str(Path(screenshots) / 'dashboard-verification-mobile.png'))
+        with inspector.expect_response('**/addresses?*as_of=*') as priority_read:
+            focus.press('Enter')
+        response = priority_read.value
+        assert response.ok and response.request.method == 'GET'
+        payload = response.json()
+        assert payload['vrf'] == vrf and [row['ip'] for row in payload['items']] == [priority_ip]
+        assert datetime.fromisoformat(payload['as_of']) == datetime.fromisoformat(first['as_of'])
+        expect(inspector.locator('#ip')).to_have_text(priority_ip)
+        expect(inspector.locator('#as-of')).to_contain_text('과거 조회')
+        print('PASS HTTPS persistent triage: 255 activity differences in CLI order, priority /32 at publication time')
         inspector.set_viewport_size(width)
+        inspector.go_back()
+        expect(full.locator('.verify-head')).to_be_visible()
+        expect(full.locator('.verify-delta')).to_have_count(0)
+        verify_panel(inspector, first, verify[-1], compared)
         with inspector.expect_response('**/addresses?*as_of=*') as drill:
             full.get_by_role('button', name=ip + ' · 발행 시점 원장 보기').press('Enter')
         historical = drill.value.json()
