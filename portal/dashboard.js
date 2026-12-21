@@ -242,6 +242,66 @@ function proposal(node, cells, runs, demand, unverified) {
 const issueLabels = {MISSING: '발행 누락', UNEXPECTED: '예상 외 발행', DUPLICATE: '중복 소속',
   CHANGED: '항목 차이', HISTORY_INCOMPLETE: '이력 부족으로 제외'};
 
+function verificationList(node, render, prefix = '') {
+  const list = node('ul'), pages = node('div', '', 'dash-pages');
+  const prev = node('button', '이전'), next = node('button', '다음'), counter = node('span');
+  if (prefix) {
+    prev.setAttribute('aria-label', `${prefix} 이전`);
+    next.setAttribute('aria-label', `${prefix} 다음`);
+  }
+  counter.setAttribute('role', 'status');
+  pages.append(prev, counter, next);
+  const size = 8;
+  let rows, page;
+  function draw(index) {
+    page = index;
+    list.replaceChildren(...rows.slice(index * size, (index + 1) * size).map(render));
+    list.hidden = !rows.length;
+    pages.hidden = rows.length <= size;
+    counter.textContent = rows.length ? `${page + 1} / ${Math.ceil(rows.length / size)}` : '';
+    prev.disabled = !page;
+    next.disabled = (page + 1) * size >= rows.length;
+  }
+  prev.onclick = () => { draw(page - 1); if (prev.disabled) next.focus(); };
+  next.onclick = () => { draw(page + 1); if (next.disabled) prev.focus(); };
+  return {list, pages, show(subset) { rows = subset; draw(0); }};
+}
+
+function changeReport(node, changes) {
+  const group = node('div', '', 'verify-delta'), buttons = node('div', '', 'verify-types');
+  const title = 'IP별 차이 변화';
+  group.setAttribute('role', 'group');
+  group.setAttribute('aria-label', title);
+  const labels = {...issueLabels, MATCH: '일치', ABSENT: '원장·발행 모두 없음'};
+  const {list, pages, show} = verificationList(node, ({ip, before, after}) => {
+    const item = node('li');
+    const change = before ? `${labels[before]} → ${labels[after]}` : `신규 · ${labels[after]}`;
+    item.append(node('b', ip, 'mono'), node('span', change));
+    return item;
+  }, '변화');
+  show([]);
+  list.id = 'verify-transitions';
+  for (const [key, label] of Object.entries({added: '신규', persistent: '지속', resolved: '해소', excluded: '확인 필요'})) {
+    const rows = changes[key];
+    const button = node('button', `${label} ${rows.length}개`);
+    button.dataset.change = key;
+    button.disabled = !rows.length;
+    button.setAttribute('aria-expanded', 'false');
+    button.setAttribute('aria-controls', list.id);
+    button.onclick = () => {
+      const expand = button.getAttribute('aria-expanded') !== 'true';
+      for (const child of buttons.children) child.setAttribute('aria-expanded', String(expand && child === button));
+      list.setAttribute('aria-label', label);
+      show(expand ? rows : []);
+    };
+    buttons.append(button);
+  }
+  group.append(node('b', title), buttons);
+  if (changes.excluded.length) group.append(node('p', '확인 필요: 이력이 부족하거나 대조 대상에서 빠져 일치를 확인할 수 없습니다.', 'dash-help'));
+  group.append(list, pages);
+  return group;
+}
+
 function comparisonReport({node, openMap, exactStamp}, {matched, differences, gaps, overlap, details}, instant) {
   const report = node('div', '', 'verify-report');
   if (!matched && !details.length) {
@@ -261,53 +321,37 @@ function comparisonReport({node, openMap, exactStamp}, {matched, differences, ga
     node('b', `이력 불완전 ${gaps}개` + (overlap ? ` (차이와 중복 ${overlap}개)` : '')));
   report.append(track, summary);
   if (!details.length) return report;
-  const filters = node('div', '', 'verify-filters'), list = node('ul'), pages = node('div', '', 'dash-pages');
+  const filters = node('div', '', 'verify-filters');
   filters.setAttribute('role', 'group');
   filters.setAttribute('aria-label', '확인할 IP 유형');
-  const prev = node('button', '이전'), next = node('button', '다음'), counter = node('span');
-  counter.setAttribute('role', 'status');
-  pages.append(prev, counter, next);
-  const size = 8;
-  let rows = details, page = 0;
-  function draw(index) {
-    page = index;
-    list.replaceChildren();
-    for (const row of rows.slice(index * size, (index + 1) * size)) {
-      const item = node('li'), link = row.ledger_status === 'COMPLETE';
-      item.dataset.issue = row.reason;
-      const ip = node(link ? 'button' : 'b', row.ip, 'mono');
-      if (link) {
-        ip.setAttribute('aria-label', `${row.ip} · 발행 시점 원장 보기 · ${exactStamp(instant)}`);
-        ip.onclick = () => { if (ip.isConnected) openMap(`${row.ip}/32`, '', '', row.ip, instant); };
-      }
-      const facts = [issueLabels[row.reason]];
-      if (row.reason === 'DUPLICATE') facts.push(`발행 그룹 ${row.published_memberships}개`);
-      if (row.ledger_status === 'ABSENT') facts.push('원장에 없음');
-      if (row.ledger_status === 'INCOMPLETE' && row.published_memberships) facts.push('이력 불완전');
-      facts.push(...row.changed_fields.map(key => comparisonFields[key]));
-      item.append(ip, node('span', facts.join(' · ')));
-      list.append(item);
+  const {list, pages, show} = verificationList(node, row => {
+    const item = node('li'), link = row.ledger_status === 'COMPLETE';
+    item.dataset.issue = row.reason;
+    const ip = node(link ? 'button' : 'b', row.ip, 'mono');
+    if (link) {
+      ip.setAttribute('aria-label', `${row.ip} · 발행 시점 원장 보기 · ${exactStamp(instant)}`);
+      ip.onclick = () => { if (ip.isConnected) openMap(`${row.ip}/32`, '', '', row.ip, instant); };
     }
-    pages.hidden = rows.length <= size;
-    counter.textContent = `${page + 1} / ${Math.ceil(rows.length / size)}`;
-    prev.disabled = !page;
-    next.disabled = (page + 1) * size >= rows.length;
-  }
-  prev.onclick = () => { draw(page - 1); if (prev.disabled) next.focus(); };
-  next.onclick = () => { draw(page + 1); if (next.disabled) prev.focus(); };
+    const facts = [issueLabels[row.reason]];
+    if (row.reason === 'DUPLICATE') facts.push(`발행 그룹 ${row.published_memberships}개`);
+    if (row.ledger_status === 'ABSENT') facts.push('원장에 없음');
+    if (row.ledger_status === 'INCOMPLETE' && row.published_memberships) facts.push('이력 불완전');
+    facts.push(...row.changed_fields.map(key => comparisonFields[key]));
+    item.append(ip, node('span', facts.join(' · ')));
+    return item;
+  });
   for (const [key, label] of Object.entries({all: '전체', ...issueLabels})) {
     const subset = key === 'all' ? details : details.filter(row => row.reason === key);
     if (!subset.length) continue;
     const button = node('button', `${label} ${subset.length}개`);
     button.setAttribute('aria-pressed', String(key === 'all'));
     button.onclick = () => {
-      rows = subset;
       for (const child of filters.children) child.setAttribute('aria-pressed', String(child === button));
-      draw(0);
+      show(subset);
     };
     filters.append(button);
   }
-  draw(0);
+  show(details);
   if (filters.childElementCount === 2) filters.replaceChildren(node('b', filters.lastElementChild.textContent));
   const hint = details.some(row => row.ledger_status === 'COMPLETE') ? '밑줄 친 IP로 발행 시점 원장을 다시 조회할 수 있습니다.' :
     '주소 등록과 부서 이력이 발행 시점을 포함하는지 확인하세요.';
@@ -348,12 +392,12 @@ function verification(context, {key: block, total}) {
   }
   reset();
   selector.onchange = () => { if (selector.isConnected) reset(); };
-  function refreshButton(cidr, differences, gaps) {
+  function refreshButton(cidr, baseline) {
     const again = node('button', '최신 집계로 같은 범위 재대조', 'verify-again');
     again.onclick = () => {
       if (!again.isConnected || selector.value !== cidr) return;
-      // Carry only the requested scope and counters across this one dashboard reload.
-      context.refreshComparison({vrf, range: snapshot.cidr, block, cidr, generation, as_of, differences, gaps});
+      // Keep only this check's differences and gap count, never a chain of reports.
+      context.refreshComparison({vrf, range: snapshot.cidr, block, cidr, generation, as_of, baseline});
     };
     return again;
   }
@@ -363,24 +407,29 @@ function verification(context, {key: block, total}) {
     run.setAttribute('aria-disabled', 'true');
     body.replaceChildren();
     status.textContent = `${basis} · 대조 중…`;
-    api('dash-verify', 'dashboard/verification', {vrf, cidr, generation}, data => {
-      const model = verificationModel(data, {vrf, cidr, generation, as_of}, cidr === block ? total : undefined);
+    const prior = previous?.baseline, params = {vrf, cidr, generation};
+    if (prior?.issues.size) params.include_matches = 'true';
+    api('dash-verify', 'dashboard/verification', params, data => {
+      const model = verificationModel(data, {vrf, cidr, generation, as_of}, cidr === block ? total : undefined, prior);
       const report = comparisonReport(context, model, as_of);
-      if (previous) {
-        const change = previous.generation === generation ? `같은 세대 ${generation}` : `세대 ${previous.generation} → ${generation}`;
-        const counts = previous.differences === undefined ? '' :
-          ` · 차이 ${previous.differences}개 → ${model.differences}개 · 이력 불완전 ${previous.gaps}개 → ${model.gaps}개`;
-        report.prepend(node('p', change + counts, 'verify-change'));
-      }
+      if (model.changes) report.prepend(changeReport(node, model.changes), node('b', '이번 대조 결과', 'verify-current'));
       context.appendVerificationHandoff(report, data);
       const close = node('button', '결과 닫기');
       close.onclick = () => { if (close.isConnected) { reset(); run.focus(); } };
       const actions = node('div', '', 'verify-actions');
-      actions.append(refreshButton(cidr, model.differences, model.gaps), close);
+      actions.append(refreshButton(cidr, model.baseline), close);
       report.append(actions);
       body.replaceChildren(report);
-      status.textContent = `${basis} · ${model.details.length ? `확인할 IP ${model.details.length}개` :
-        model.matched ? '모두 일치' : '대상 없음'}`;
+      const summary = model.details.length ? `확인할 IP ${model.details.length}개` : !model.matched ? '대상 없음' :
+        model.changes?.excluded.length ? '현재 차이 없음' : '모두 일치';
+      status.textContent = `${basis} · ${summary}`;
+      if (previous) {
+        const change = previous.generation === generation ? `같은 세대 ${generation}` : `세대 ${previous.generation} → ${generation}`;
+        const counts = prior ? ` · 차이 ${prior.issues.size}개 → ${model.differences}개 · 이력 불완전 ${prior.gaps}개 → ${model.gaps}개` : '';
+        const missing = model.changes?.excluded.length;
+        const warning = missing ? ` · 일치 확인 필요 ${missing}개` : '';
+        status.append(node('span', change + counts + warning, 'verify-change'));
+      }
       run.removeAttribute('aria-disabled');
     }, (error, code, httpStatus) => {
       run.removeAttribute('aria-disabled');
@@ -580,6 +629,7 @@ export function mountDashboard(context, recheck = null) {
     priorities(node, model, team);
     root.hidden = false;
     $('message').textContent = recheck && !view.recheck(recheck) ? missing : '';
+    recheck = null;
   }, error => {
     stopClock?.();
     root.replaceChildren();

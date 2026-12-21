@@ -31,7 +31,7 @@ _COMPARE = '''
     ORDER BY slot.n'''
 
 
-def compare_block(db, vrf, net, generation, at, *, details=False):
+def compare_block(db, vrf, net, generation, at, *, details=False, include_matches=False):
     """Use the publisher's history rule, retaining missing and stray members separately."""
     if net.version != 4 or net.prefixlen < 24:
         raise ValueError('expected one IPv4 /24 or smaller block')
@@ -47,7 +47,7 @@ def compare_block(db, vrf, net, generation, at, *, details=False):
     fields = dict.fromkeys(_FIELDS, 0)
     counts = {'ledger_count': 0, 'history_incomplete_count': 0, 'published_count': 0,
               'matched_count': 0, 'missing_count': 0, 'unexpected_count': 0, 'duplicate_count': 0, 'changed_count': 0}
-    issues = []
+    issues, matches = [], []
     for row in rows:
         complete, memberships = row['history_complete'], row['memberships']
         # NULL means no ledger host. False is a host excluded by the publisher.
@@ -71,6 +71,8 @@ def compare_block(db, vrf, net, generation, at, *, details=False):
             changed = [key for key in _FIELDS if row[key]]
             if not changed:
                 counts['matched_count'] += 1
+                if include_matches:
+                    matches.append(str(net.network_address + row['slot_index']))
                 continue
             reason = 'CHANGED'
             for key in changed:
@@ -86,4 +88,6 @@ def compare_block(db, vrf, net, generation, at, *, details=False):
     result = {**counts, 'field_differences': fields}
     if details:
         result['details'] = issues
+    if include_matches:
+        result['matched_ips'] = matches
     return result
