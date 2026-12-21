@@ -2265,6 +2265,60 @@ class Intake(unittest.TestCase):
             restored = check([edge], dict(complete, completed_at=(at + tick * 2).isoformat()))
             self.assertEqual(restored['after_coverage']['incomplete_count'], 2)
 
+    def test_inspect_replay_faults_match_checked_imports_without_exposing_peer_failures(self):
+        import psycopg
+
+        scope, vrf, peer = 'replay-selected', 'replay-faults', 'private-replay-fault'
+        at = datetime(2025, 1, 31, 0, 0, 0, 123456, tzinfo=UTC)
+        tick = timedelta(microseconds=1)
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as folder:
+            self.coverage_target(db, vrf)
+            db.execute("INSERT INTO ipam.address(vrf,ip,pool_root) VALUES (%s,'10.10.32.5','10.10.32.0/24')", (vrf,))
+            invoke(*registration(scope, vrf=vrf))
+            invoke(*registration(peer, vrf=vrf, cidr='10.10.32.5/32'))
+            events, coverage = Path(folder, 'events'), Path(folder, 'coverage')
+            events.write_text(json.dumps(dict(event(at, 'private-replay-key'), vrf=vrf)), encoding='utf-8')
+            coverage.write_text(json.dumps(interval(at, peer, 'DELAYED')), encoding='utf-8')
+            intake('coverage', peer, coverage)
+            command = ('inspect-replay', '--scope', scope, '--cidr', '10.10.32.4/31', '--preview-at', at.isoformat(),
+                       '--events', str(events), '--coverage', str(coverage))
+            check = ('scope-status', '--scope', scope, '--as-of', at.isoformat(), '--gaps', '--faults')
+
+            def apply(*rows, covered=False):
+                coverage.write_text('\n'.join(json.dumps(row) for row in rows), encoding='utf-8')
+                plain = invoke(*command)
+                report = invoke(*command, '--faults')
+                for private in ('private-', 'LINK_DOWN', 'DELAYED', 'HIDDEN'):
+                    self.assertNotIn(private, json.dumps(report))
+                preview = report['replay_preview'].pop('scope_coverage')
+                self.assertEqual(report, plain)
+                standalone = invoke('inspect-coverage', '--scope', scope, str(coverage),
+                                    '--preview-at', at.isoformat(), '--faults')
+                self.assertEqual(preview, standalone['coverage_preview'])
+                self.assertEqual(invoke(*check, status=2), {'operation': 'scope-status', **preview['before']})
+                for kind, path in [('events', events), ('coverage', coverage)]:
+                    invoke(kind, '--scope', scope, '--ticket', 'NOC-79', str(path), '--expect-sha256', report[kind]['sha256'])
+                    after = kind == 'coverage'
+                    self.assertEqual(invoke(*check, status=0 if after and covered else 2),
+                                     {'operation': 'scope-status', **preview['after' if after else 'before']})
+                return preview, report['replay_preview']['after_coverage']
+
+            old = interval(at, scope, 'OUTAGE')
+            new = dict(old, completed_at=(at + tick).isoformat())
+            point = dict(interval(at, scope), start_at=at.isoformat(), completed_at=new['completed_at'])
+            first, _ = apply(old, new, dict(new, reason='HIDDEN'), point)
+            self.assertEqual(first['before']['coverage_reason'], 'COVERAGE_GAP')
+            faults = first['after']['faults']
+            self.assertEqual([f['completed_at'] for f in faults], [new['completed_at'], old['completed_at']])
+            self.assertEqual([f['gaps'][0]['end_inclusive'] for f in faults], [True, False])
+            duplicate, _ = apply(old, point)
+            self.assertEqual(duplicate['before'], duplicate['after'])
+            repair, final = apply(dict(interval(at, scope), completed_at=(at + 2 * tick).isoformat()), covered=True)
+            self.assertTrue(repair['after']['covered'])
+            self.assertEqual(repair['after']['faults'], [])
+            self.assertEqual(final, {'seen_count': 1, 'quiet_count': 0, 'unknown_count': 1,
+                                     'seen_incomplete_count': 0, 'incomplete_count': 1})
+
     def test_inspect_replay_refuses_ambiguous_inputs_and_suppresses_both_projections(self):
         import psycopg
 
@@ -2316,6 +2370,9 @@ class Intake(unittest.TestCase):
                 coverage.write_bytes(complete + (b'\n{}' if bad_coverage else b''))
                 report = invoke(*args, status=2)
                 self.assertIsNone(report['replay_preview'])
+                self.assertEqual(invoke(*args, '--faults', status=2), report)
+                empty = command({**flags, '--cidr': '10.10.32.5/32'})
+                self.assertEqual(invoke(*empty, '--faults', status=2), report)
                 for kind, path, bad in [('events', events, bad_events), ('coverage', coverage, bad_coverage)]:
                     self.assertEqual(report[kind], invoke('inspect-' + kind, '--scope', scope, str(path),
                                                           status=2 if bad else 0))
@@ -2378,6 +2435,60 @@ class Intake(unittest.TestCase):
             self.assertEqual(fresh['replay_preview']['before']['seen_count'], 1)
             self.assertEqual(fresh['replay_preview']['before']['incomplete_count'], 0)
 
+    def test_inspect_replay_faults_keep_capped_gaps_in_one_snapshot_during_recovery(self):
+        from argparse import Namespace
+        from unittest.mock import patch
+
+        import psycopg
+
+        from ops import observations
+
+        vrf, scope = 'replay-snapshot', 'replay-cutoffs'
+        at = datetime(2025, 1, 31, tzinfo=UTC)
+        tick = timedelta(microseconds=1)
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as folder:
+            self.coverage_target(db, vrf)
+            invoke(*registration(scope, vrf=vrf))
+            events, coverage = Path(folder, 'events'), Path(folder, 'coverage')
+            events.write_text(json.dumps(dict(event(at, 'snapshot-event'), vrf=vrf)), encoding='utf-8')
+            faults = [dict(interval(at, scope, 'OUTAGE'), completed_at=(at + i * tick).isoformat())
+                      for i in range(33)]
+            points = [dict(interval(at, scope), start_at=t.isoformat(), end_at=t.isoformat(),
+                           completed_at=(at + 33 * tick).isoformat())
+                      for t in (at - timedelta(hours=i) for i in range(33))]
+            coverage.write_text('\n'.join(map(json.dumps, faults + points)), encoding='utf-8')
+            args = Namespace(operation='inspect-replay', scope=scope, preview_at=[at.isoformat()],
+                             cidr='10.10.32.4/32', events=events, coverage=coverage, faults=True)
+
+            def inspect():
+                with db.transaction():
+                    return observations._execute(db, args)['replay_preview']
+
+            baseline = inspect()
+            expanded = baseline['scope_coverage']['after']
+            self.assertTrue(expanded['faults_more'])
+            self.assertEqual([f['completed_at'] for f in expanded['faults']],
+                             [row['completed_at'] for row in faults[:0:-1]])
+            for fault in expanded['faults']:
+                self.assertEqual((len(fault['gaps']), fault['gaps_more']), (32, True))
+            explain = observations._scope_gaps
+            repair = Path(folder, 'repair')
+            repair.write_text(json.dumps(interval(at + 34 * tick, scope)), encoding='utf-8')
+
+            def recover(reader, rows, **kwargs):
+                if kwargs.get('proposal'):
+                    self.assertEqual(intake('coverage', scope, repair)['accepted'], 1)
+                return explain(reader, rows, **kwargs)
+
+            with patch.object(observations, '_scope_gaps', side_effect=recover) as probe:
+                self.assertEqual(inspect(), baseline)
+            self.assertEqual(probe.call_count, 2)
+            fresh = inspect()
+            self.assertEqual(fresh['after_coverage']['incomplete_count'], 0)
+            for side in fresh['scope_coverage'].values():
+                self.assertTrue(side['covered'])
+                self.assertEqual((side['faults'], side['faults_more'], side['gaps']), ([], False, []))
+
     def test_inspect_replay_bounds_history_and_needs_only_combined_read_grants(self):
         from argparse import Namespace
 
@@ -2415,7 +2526,8 @@ class Intake(unittest.TestCase):
             db.execute('''GRANT SELECT(scope_id,start_at,end_at,completed_at,quality,reason)
                           ON ipam.coverage_interval TO replay_reader''')
 
-            def read():
+            def read(*, faults=False, block=cidr):
+                args.faults, args.cidr = faults, block
                 calls.clear()
                 with reader.transaction():
                     reader.execute('SET LOCAL ROLE replay_reader')
@@ -2428,18 +2540,26 @@ class Intake(unittest.TestCase):
             coverage.write_text(row, encoding='utf-8')
             events.write_text(sample(4) + '\n{}', encoding='utf-8')
             self.assertIsNone(read()['replay_preview'])
+            self.assertIsNone(read(faults=True)['replay_preview'])
+            self.assertFalse(any('AS issue' in str(q) for q, _ in calls))
             events.write_text(sample(4), encoding='utf-8')
             with self.assertRaises(psycopg.errors.InsufficientPrivilege):
                 read()
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                read(faults=True)
             db.execute('GRANT SELECT(address_id,seen_at) ON ipam.last_observation,ipam.observation_legacy TO replay_reader')
             self.assertEqual(read()['replay_preview']['after_coverage']['seen_count'], 1)
             cost = len(calls)
+            self.assertTrue(read(faults=True)['replay_preview']['scope_coverage']['after']['covered'])
+            expanded_cost = len(calls)
             db.execute('''INSERT INTO ipam.address(vrf,ip,pool_root)
                 SELECT %s,'10.10.32.0'::inet+n,%s FROM generate_series(0,255) n WHERE n<>4''', (vrf, cidr))
             db.execute('''INSERT INTO ipam.observation_scope(scope_id,source,vrf,network)
                 SELECT 'pair-peer-'||n,'other',%s,('10.10.32.0'::inet+n)::cidr FROM generate_series(0,30) n''', (vrf,))
             with self.assertRaisesRegex(observations.Refused, '^UNKNOWN_SCOPE$'):
                 read()
+            with self.assertRaisesRegex(observations.Refused, '^UNKNOWN_SCOPE$'):
+                read(faults=True)
             db.execute('''INSERT INTO ipam.observation_audit(ticket,operation,scope_id)
                 SELECT 'TEST','register',scope_id FROM ipam.observation_scope WHERE vrf=%s AND scope_id<>%s''', (vrf, scope))
             coverage.write_text(row * MAX_LINES, encoding='utf-8')
@@ -2453,9 +2573,39 @@ class Intake(unittest.TestCase):
             self.assertEqual(report['replay_preview']['after_coverage']['seen_incomplete_count'], 31)
             history, = [p for q, p in calls if 'ipam.observation_legacy' in str(q)]
             self.assertEqual(len(history['ids']), 256)
+            expanded = read(faults=True)
+            self.assertEqual(len(calls), expanded_cost + 2)  # One peer query and its UTC setting.
+            checked = [p[-2] for q, p in calls if 'AS issue' in str(q)]
+            self.assertEqual([sorted(ids) for ids in checked],
+                             [[scope], sorted(f'pair-peer-{i}' for i in range(31)), [scope]])
+            self.assertTrue(expanded['replay_preview'].pop('scope_coverage')['after']['covered'])
+            self.assertEqual(expanded, report)
+
+            # Check the whole files, but never probe history outside the requested /31.
+            step = timedelta(hours=720) / MAX_LINES
+            parts = [json.dumps(dict(interval(at, scope), start_at=(at - (i + 1) * step).isoformat(),
+                                     end_at=(at - i * step).isoformat())) for i in range(MAX_LINES)]
+            expected = {key for key, in db.execute('''SELECT id FROM ipam.address
+                WHERE vrf=%s AND ip IN ('10.10.32.32','10.10.32.33')''', (vrf,))}
+            self.assertEqual(len(expected), 2)
+            for missing in (False, True):
+                if missing:
+                    parts.pop(MAX_LINES // 2)
+                coverage.write_text('\n'.join(parts), encoding='utf-8')
+                narrow = read(faults=True, block='10.10.32.32/31')
+                self.assertEqual(narrow['events']['would_accept'], MAX_LINES)
+                self.assertEqual(narrow['coverage']['would_accept'], len(parts))
+                history, = [p for q, p in calls if 'ipam.observation_legacy' in str(q)]
+                self.assertCountEqual(history['ids'], expected)
+                result = narrow['replay_preview']
+                self.assertEqual(result['after_coverage']['seen_incomplete_count'], 2 if missing else 0)
+                after = result['scope_coverage']['after']
+                self.assertEqual((after['covered'], len(after['gaps']), after['faults']), (not missing, int(missing), []))
             invoke(*registration('replay-overflow', vrf=vrf))
             with self.assertRaisesRegex(observations.Refused, '^TOO_MANY_SCOPES$'):
                 read()
+            with self.assertRaisesRegex(observations.Refused, '^TOO_MANY_SCOPES$'):
+                read(faults=True)
 
     def test_event_activity_at_matches_checked_import_across_history_and_both_window_edges(self):
         import psycopg

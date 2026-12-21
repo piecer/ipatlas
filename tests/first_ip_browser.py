@@ -468,7 +468,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             expect(manager.locator('#request')).to_be_disabled()
 
         def apply(kind, row, *, duplicate=False, target=scope, host=ip, sample_digest=None, preview_at=None,
-                  block_impact=False, faults=False):
+                  block_impact=False, faults=False, replay_digest=None):
             path.write_text(json.dumps(row) + '\n', encoding='utf-8')
             address = row.get('ip', host)
             before = point(address)
@@ -481,6 +481,8 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             if kind == 'events':
                 flags.extend(['--activity-at', clock().isoformat()])
             preview = invoke('inspect-' + kind, '--scope', target, str(path), *flags)
+            if replay_digest is not None:
+                assert preview['sha256'] == replay_digest
             if kind == 'events':
                 activity = preview['activity_preview']
                 if (activity['already_seen_count'], activity['newly_seen_count']) != (int(not duplicate), 0):
@@ -621,7 +623,21 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         # Delayed evidence retains its observation time. Neither replay clears the outage.
         late_at = clock() - timedelta(hours=1)
         late = event(late_at, 'fixture-32-4-late', seen)
-        apply('events', late)
+        cutoff = datetime.fromisoformat(fault['end_at']) - timedelta(hours=2)
+        prefix = {**interval(clock(), scope), 'start_at': fault['start_at'], 'end_at': cutoff.isoformat()}
+        recovery = path.with_suffix('.prefix')
+        recovery.write_text(json.dumps(prefix) + '\n', encoding='utf-8')
+        path.write_text(json.dumps(late) + '\n', encoding='utf-8')
+        pair = invoke('inspect-replay', '--scope', scope, '--cidr', '10.10.32.0/24', '--preview-at', fault['end_at'],
+                      '--events', str(path), '--coverage', str(recovery), '--faults')
+        projected = pair['replay_preview']
+        check = ('scope-status', '--scope', scope, '--gaps', '--faults', '--as-of', fault['end_at'])
+        selected = projected['scope_coverage']
+        assert invoke(*check, status=2) == {'operation': 'scope-status', **selected['before']}
+        check_replay_stage(projected, 'before')
+        apply('events', late, replay_digest=pair['events']['sha256'])
+        check_replay_stage(projected, 'after_events')
+        assert invoke(*check, status=2) == {'operation': 'scope-status', **selected['before']}
         apply('events', late, duplicate=True)
         apply('coverage', baseline, duplicate=True)
         replayed = point(seen)
@@ -631,15 +647,18 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         assert check_scope('OUTAGE') == fault
         denied(point(ip), 'COVERAGE_GAP')
         # Repair only the prefix of the selected outage, then check the precise remaining tail.
-        cutoff = datetime.fromisoformat(fault['end_at']) - timedelta(hours=2)
-        apply('coverage', {**interval(clock(), scope), 'start_at': fault['start_at'], 'end_at': cutoff.isoformat()},
-              preview_at=fault['end_at'])
+        apply('coverage', prefix, preview_at=fault['end_at'], replay_digest=pair['coverage']['sha256'])
+        check_replay_stage(projected, 'after_coverage')
+        assert invoke(*check, status=2) == {'operation': 'scope-status', **selected['after']}
         command = ('scope-status', '--scope', scope, '--gaps')
         partial = invoke(*command, status=2)
         assert partial['fault'] == fault and not partial['gaps_more']
         assert partial['gaps'] == [{'start_at': cutoff.isoformat(), 'end_at': fault['end_at'],
                                     'start_inclusive': False, 'end_inclusive': True}]
         assert partial['coverage_reason'] == point(ip)['coverage_reason'] == 'OUTAGE'
+        remaining_fault, = selected['after']['faults']
+        assert remaining_fault['gaps'] == partial['gaps'] != selected['before']['gaps']
+        print('PASS HTTPS inspect-replay --faults: delayed event preserves outage, prefix repair leaves exact tail')
         refresh_coverage(256, 1)
         select('10.10.32.3')
         expect(manager.locator('#history')).to_be_hidden()
