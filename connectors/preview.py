@@ -37,18 +37,32 @@ def _summary(scope, issues, new, duplicate):
 
 def inspect_events(db, data: bytes, *, scope_id: str, activity_at=None):
     """No speculative writes, even rolled-back ones. Return no record values or foreign scope IDs."""
-    return _events(db, data, _scope(db, data, scope_id), activity_at=activity_at)
+    if activity_at is None:
+        return _events(db, data, _scope(db, data, scope_id))
+    summary, accepted = inspect_event_candidates(db, data, scope_id=scope_id)
+    summary['activity_preview'] = None
+    if not summary['would_quarantine']:
+        summary['activity_preview'], _, _ = project_activity(db, accepted, activity_at)
+    return summary
 
 
-def _activity_preview(db, accepted, at):
-    """Only positive evidence can change SEEN; this does not assess coverage or eligibility."""
+def inspect_event_candidates(db, data: bytes, *, scope_id: str):
+    """Keep only first winners for internal projections, never a partial batch on quarantine."""
+    accepted = []
+    summary = _events(db, data, _scope(db, data, scope_id), accepted=accepted)
+    return summary, [] if summary['would_quarantine'] else accepted
+
+
+def project_activity(db, accepted, at, *, block_ids=frozenset()):
+    """Return file counts and the block's positive IDs before and after, not a coverage decision."""
     since = at - timedelta(hours=720)
     addresses = {address for address, observed in accepted if since <= observed <= at}
     earlier = sum(observed < since for _, observed in accepted)
     later = sum(observed > at for _, observed in accepted)
-    # As in evidence_at, a newer maximum can hide an earlier event or a displaced
-    # legacy observation. Probe all sources for each distinct address, stopping at one hit.
-    already, = db.execute('''SELECT count(*) FROM unnest(%(ids)s::bigint[]) AS target(id)
+    # A newer maximum can hide an earlier event or a displaced legacy observation.
+    # Probe the union once, stopping at one hit per ID. Only return IDs for the bounded block.
+    total, matches = db.execute('''SELECT count(*), array_agg(target.id) FILTER (WHERE target.id=ANY(%(block)s::bigint[]))
+        FROM unnest(%(ids)s::bigint[]) AS target(id)
         CROSS JOIN LATERAL (
             SELECT 1 FROM ipam.observation_event
             WHERE address_id=target.id AND observed_at BETWEEN %(since)s AND %(at)s
@@ -59,14 +73,17 @@ def _activity_preview(db, accepted, at):
             SELECT 1 FROM ipam.observation_legacy
             WHERE address_id=target.id AND seen_at BETWEEN %(since)s AND %(at)s
             LIMIT 1
-        ) AS recent''', {'ids': list(addresses), 'since': since, 'at': at}).fetchone()
-    return {'as_of': at.isoformat(), 'window_start': since.isoformat(),
-            'accepted_before_window': earlier, 'accepted_in_window': len(accepted) - earlier - later,
-            'accepted_after_as_of': later, 'in_window_address_count': len(addresses),
-            'already_seen_count': already, 'newly_seen_count': len(addresses) - already}
+        ) AS recent''', {'ids': list(addresses | block_ids), 'block': list(block_ids), 'since': since, 'at': at}).fetchone()
+    before = set(matches or ())
+    already = total - len(before - addresses)  # Block-only positives are not input addresses.
+    summary = {'as_of': at.isoformat(), 'window_start': since.isoformat(),
+               'accepted_before_window': earlier, 'accepted_in_window': len(accepted) - earlier - later,
+               'accepted_after_as_of': later, 'in_window_address_count': len(addresses),
+               'already_seen_count': already, 'newly_seen_count': len(addresses) - already}
+    return summary, before, before | (addresses & block_ids)
 
 
-def _events(db, data, scope, *, activity_at=None):
+def _events(db, data, scope, *, accepted=None):
     issues = {}
     # Keep only validated key material, bounded by the same byte and row limits as the writer.
     candidates = []
@@ -86,7 +103,6 @@ def _events(db, data, scope, *, activity_at=None):
         SELECT event_id,address_id,observed_at,scope_id,evidence_type FROM ipam.observation_event
         WHERE source=%s AND event_id=ANY(%s::text[])''', (scope.source, list({key for _, key, _, _ in candidates})))}
     new = duplicate = 0
-    accepted = []
     for number, key, ip, observed in candidates:
         address = addresses.get(ip)
         if address is None:
@@ -95,7 +111,7 @@ def _events(db, data, scope, *, activity_at=None):
             # Only a successful insertion binds an ID. Later rows see the first winner, even on conflict.
             owners[key] = [address, observed, scope.scope_id, scope.evidence_type]
             new += 1
-            if activity_at is not None:
+            if accepted is not None:
                 accepted.append((address, observed))
         else:
             try:
@@ -104,10 +120,7 @@ def _events(db, data, scope, *, activity_at=None):
                 _reject(issues, number, str(error))
             else:
                 duplicate += 1
-    summary = _summary(scope, issues, new, duplicate)
-    if activity_at is not None:
-        summary['activity_preview'] = None if issues else _activity_preview(db, accepted, activity_at)
-    return summary
+    return _summary(scope, issues, new, duplicate)
 
 
 def inspect_coverage(db, data: bytes, *, scope_id: str):

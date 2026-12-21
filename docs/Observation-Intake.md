@@ -78,6 +78,22 @@ python -m ops.observations inspect-events --scope branch-32 \
 
 현재 DB에 남은 원천별 최신 관측, 과거 이벤트와 이전 기록을 한 읽기 전용 스냅샷에서 대조한다. **수집 공백이 있어도 관측은 유효하다.** 이 검사는 미사용·할당 가능 여부를 판단하거나 수집 공백을 복구하지 않는다. 다른 작업자가 반입하면 결과가 달라질 수 있으므로 검토한 파일의 해시를 대조해 반입한 뒤 같은 기준 시각으로 확인한다.
 
+#### 대역별 관측 상태 변화 확인하기
+
+대역 전체 조회 승인을 받은 DB 운영자는 `--activity-at`에 `--activity-cidr`를 추가한다. 등록한 범위와 같은 VRF에서 그 범위 안에 완전히 포함되는 정규 IPv4 `/24`~`/32` 한 곳만 지정한다. **파일 전체를 읽기 전용으로 검사한다.** 대역 지정은 추가 집계에만 적용되며, 나중에 `events`로 반입할 행을 제한하지 않는다.
+
+```sh
+python -m ops.observations inspect-events --scope branch-32 \
+  --activity-at 2026-12-17T15:00:00.000001Z --activity-cidr 10.10.32.0/24 events.jsonl
+```
+
+`activity_preview`의 기존 수치는 파일 전체 기준이다. `activity_preview.block`은 파일에 없는 IP도 포함해 지정 대역의 원장 전체를 같은 시각·스냅샷에서 계산한다. 개별 IP 목록, 이벤트 ID, 다른 원천이나 범위의 이름은 출력하지 않는다.
+
+- `cidr`, `address_count`, `not_in_inventory_count`는 조회 대역, 원장 IP 수와 원장에 없는 주소 수다. `incomplete_count`는 필수 수집 범위 중 하나라도 요건을 충족하지 못한 원장 IP 수다. 이벤트 반입만으로 이 수는 바뀌지 않는다.
+- `before`와 `after`는 각각 반입 전과 예상 반입 후다. `seen_count`는 최근 720시간에 관측된 IP, `quiet_count`는 관측이 없고 수집 요건을 충족한 IP, `unknown_count`는 관측이 없고 수집이 불완전한 IP 수다. 세 수의 합이 `address_count`다. `seen_incomplete_count`는 `seen_count` 중 수집이 불완전한 IP 수이므로 더하지 않는다.
+- 대역의 `newly_seen_count`는 `from_quiet_count`와 `from_unknown_count`의 합이다. 예를 들어 새로 관측될 5개 중 2개가 `UNKNOWN`이었다면 `unknown_count`는 2만큼 줄고 `seen_incomplete_count`는 2만큼 늘어난다. 수집 장애가 해결되거나 IP 할당이 승인된 것은 아니다.
+- `--activity-at` 옵션 생략·대역 중복·대역 형식 또는 관리 범위 위반은 `INVALID_INPUT`, 등록 범위를 벗어난 대역은 `OUT_OF_SCOPE`다. 격리 예상 행이 있으면 대역 판정 없이 `activity_preview: null`로 종료 2다. 유효 파일이라도 원장이 비면 `EMPTY_BLOCK`, 해당 원장에 적용되는 필수 범위가 32개를 넘으면 `TOO_MANY_SCOPES`, 등록 이력이 없으면 `UNKNOWN_SCOPE`로 부분 집계 없이 종료 1이다.
+
 ### 검사한 이벤트 반입
 
 검사와 같은 DB·범위를 사용한다. 아래 `REVIEWED_SHA256`은 담당자가 검토한 결과의 `sha256`(소문자 16진수 64자리)으로 설정한다. 반입 직전에 다시 계산한 값으로 대체하지 않는다.
@@ -421,7 +437,7 @@ python -m ops.observations status
 - `batch-status`는 프로필 외에 `observation_audit(id,at,actor,ticket,operation,scope_id,sha256,accepted,duplicates,quarantined)` 조회가 필요하다. 명령은 `actor=session_user`로 제한한다. 역할 전환(`SET ROLE`)은 로그인 역할을 바꾸지 않는다. 이 조건은 직접 SQL에 대한 접근 제어가 아니다. 감사 열 조회가 승인된 담당자만 사용하며 공용 로그인 계정을 사용하지 않는다.
 - **등록 전** `inspect-source`는 프로필 외에 `pool_leaf(vrf,cidr,state)`, `observation_scope(scope_id,vrf,network,mandatory)` 및 파일 종류에 따른 아래 대조용 조회 권한을 사용한다. 감사 테이블 설치 여부는 확인하지만 감사 행은 읽지 않는다.
 - `scope-status`는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality` 열 조회만 추가한다. `address-coverage`와 `block-coverage`는 여기에 `address`의 `vrf`, `ip` 열 조회를 추가한다. 세 명령 모두 관측 이벤트·격리 내역·티켓을 읽지 않는다.
-- 이벤트 검사는 `address(id,vrf,ip)`와 `observation_event(source,event_id,address_id,observed_at,scope_id,evidence_type)` 조회 권한을 추가한다. `--activity-at`에는 `last_observation`과 `observation_legacy`의 `address_id`, `seen_at` 열 조회도 필요하다. 수집 구간·격리 테이블은 읽지 않는다.
+- 이벤트 검사는 `address(id,vrf,ip)`와 `observation_event(source,event_id,address_id,observed_at,scope_id,evidence_type)` 조회 권한을 추가한다. `--activity-at`에는 `last_observation`과 `observation_legacy`의 `address_id`, `seen_at` 열 조회도 필요하다. 이벤트 검사 중 `--activity-cidr`에만 `observation_scope(mandatory,freshness_seconds)`와 `coverage_interval(scope_id,start_at,end_at,completed_at,quality)` 조회 권한이 추가로 필요하다. 격리 테이블과 구간 사유는 읽지 않는다.
 - 구간 검사(`--preview-at` 포함)는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality`, `reason` 조회 권한을 추가한다. 구간 검사에서 `--impact-cidr`로 대역 영향을 조회할 때만 `address`의 `vrf`, `ip` 열 조회 권한도 필요하다. 직접 SQL을 실행할 수 있는 계정의 변경까지 차단하는 장치는 아니므로 DB 권한과 감사 기록 보존을 별도로 통제한다.
 
 ## 범위와 인수 기준
@@ -449,6 +465,7 @@ python -m ops.observations status
 1. 720시간 양 끝과 경계 밖 1µs, 중복과 충돌, 다른 원천, 최신값에 가려진 과거 이벤트와 이전 기록을 구분한다. 같은 시각의 `ipam.evidence_at` 반입 전후 차이와 신규 `SEEN` 수를 대조한다.
 2. 1행과 10,000행의 SQL 실행 횟수와 출력 크기를 확인한다. 기본 검사 권한, 추가 이력 조회 권한, 격리 예상 시 예측 생략, 동시 반입과 파일 교체를 각각 검증한다.
 3. 격리 HTTPS에서 미관측과 수집 불완전 상태의 주소가 실제 반입 후에만 `SEEN`으로 바뀌고 지연 이벤트 재생으로 관측 주소가 중복 집계되지 않는지 확인한다.
+4. `--activity-cidr`의 대역 전후 집계를 같은 시각의 `ipam.evidence_at` 및 HTTPS 응답과 대조한다. 다른 VRF의 동일 IP, 원장 공백, 파일과 대역의 차집합, 동시 복구·관측 및 256개 원장 IP·32개 필수 범위·10,000행의 조회 상한을 검증한다.
 
 ### B03 · 구간 파일 반입 효과 검증 계획
 

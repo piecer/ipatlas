@@ -463,14 +463,7 @@ def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assu
         raise Refused('INVALID_INPUT')
     hosts = [ip for ip, in db.execute('''SELECT ip FROM ipam.address
         WHERE vrf=%s AND ip BETWEEN %s AND %s ORDER BY ip''', (vrf, net.network_address, net.broadcast_address))]
-    if not hosts:
-        raise Refused('EMPTY_BLOCK')
-    # A scope over an inventory hole must not count against the limit or affect the verdict.
-    matches = db.execute('''SELECT CASE WHEN octet_length(scope_id)<=64 AND octet_length(source)<=64
-                                        THEN scope_id END
-        FROM ipam.observation_scope WHERE vrf=%s AND mandatory AND network::inet && %s::inet
-          AND network::inet >>= ANY(%s::inet[]) LIMIT %s''', (vrf, net, hosts, MAX_ADDRESS_SCOPES + 1)).fetchall()
-    ids = _scope_ids(matches)
+    ids = _block_scope_ids(db, vrf, net, hosts)
     if checked_scope is None:
         basis, details = _coverage(db, ids, vrf=vrf, gaps=gaps, as_of=as_of)
     else:
@@ -520,6 +513,17 @@ def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assu
         if repair_target is not None:
             report['recovery_target'] = _recovery_target(choices, repair_target, len(hosts) - incomplete)
     return report
+
+
+def _block_scope_ids(db, vrf, net, hosts):
+    if not hosts:
+        raise Refused('EMPTY_BLOCK')
+    # A scope over an inventory hole must not count against the limit or affect the verdict.
+    matches = db.execute('''SELECT CASE WHEN octet_length(scope_id)<=64 AND octet_length(source)<=64
+                                        THEN scope_id END
+        FROM ipam.observation_scope WHERE vrf=%s AND mandatory AND network::inet && %s::inet
+          AND network::inet >>= ANY(%s::inet[]) LIMIT %s''', (vrf, net, hosts, MAX_ADDRESS_SCOPES + 1)).fetchall()
+    return _scope_ids(matches)
 
 
 def _batch(path):
@@ -610,6 +614,43 @@ def _preview_coverage(db, raw, scope, at, *, impact_cidr=None, faults=False):
     return {**counts, 'coverage_preview': preview}
 
 
+def _preview_event_block(db, raw, scope, at, cidr):
+    from connectors.preview import inspect_event_candidates, project_activity
+
+    if at is None:
+        raise Refused('INVALID_INPUT')
+    net = _block_network(cidr)
+    counts, accepted = inspect_event_candidates(db, raw, scope_id=scope)
+    if not net.subnet_of(IPv4Network(counts['cidr'])):
+        raise Refused('OUT_OF_SCOPE')
+    if counts['would_quarantine']:
+        return {**counts, 'activity_preview': None}
+
+    vrf = counts['vrf']
+    hosts = dict(db.execute('''SELECT ip,id FROM ipam.address
+        WHERE vrf=%s AND ip BETWEEN %s AND %s''', (vrf, net.network_address, net.broadcast_address)))
+    scopes = _block_scope_ids(db, vrf, net, list(hosts))
+    if scope not in scopes:
+        raise Refused('OUT_OF_SCOPE')
+    _, details = _coverage(db, scopes, vrf=vrf, as_of=at)
+    failed = [IPv4Network(s['cidr']) for s in details if not s['covered']]
+    # Every host has at least the selected mandatory scope. Events cannot repair any gaps.
+    incomplete = {key for ip, key in hosts.items() if any(ip in network for network in failed)}
+    ids = set(hosts.values())
+    activity, before, after = project_activity(db, accepted, at, block_ids=ids)
+
+    def states(seen):
+        return {'seen_count': len(seen), 'quiet_count': len(ids - incomplete - seen),
+                'unknown_count': len(incomplete - seen), 'seen_incomplete_count': len(seen & incomplete)}
+
+    gained = after - before
+    activity['block'] = {'cidr': cidr, 'address_count': len(ids), 'not_in_inventory_count': net.num_addresses - len(ids),
+                         'incomplete_count': len(incomplete), 'before': states(before), 'after': states(after),
+                         'newly_seen_count': len(gained), 'from_quiet_count': len(gained - incomplete),
+                         'from_unknown_count': len(gained & incomplete)}
+    return {**counts, 'activity_preview': activity}
+
+
 def _ingest(db, args):
     from connectors.ingest import ingest_batch
 
@@ -635,7 +676,11 @@ def _ingest(db, args):
 
         if args.operation == 'inspect-events':
             at = _coverage_time(db, getattr(args, 'activity_at', None))
-            counts = inspect_events(db, raw, scope_id=args.scope, activity_at=at)
+            cidr = getattr(args, 'activity_cidr', None)
+            if cidr is None:
+                counts = inspect_events(db, raw, scope_id=args.scope, activity_at=at)
+            else:
+                counts = _preview_event_block(db, raw, args.scope, at, cidr)
         else:
             counts = inspect_coverage(db, raw, scope_id=args.scope)
     else:
@@ -820,6 +865,8 @@ def main():
         if operation == 'inspect-events':
             inspect.add_argument('--activity-at', action='append', metavar='TIME',
                                  help='Count addresses that would become SEEN at one past instant without listing IPs')
+            inspect.add_argument('--activity-cidr', action='append', metavar='CIDR',
+                                 help='With --activity-at, compare SEEN, QUIET and UNKNOWN totals in a scoped /24 to /32')
         if operation == 'inspect-coverage':
             inspect.add_argument('--preview-at', action='append', metavar='TIME',
                                  help='Compare scope coverage and gaps before and after this file at one past instant')
@@ -849,6 +896,10 @@ def main():
         if args.operation == 'inspect-events':
             if args.activity_at is not None and len(args.scope) != 1:
                 raise Refused('INVALID_INPUT')
+            if args.activity_cidr is not None:
+                if args.activity_at is None or len(args.activity_cidr) != 1:
+                    raise Refused('INVALID_INPUT')
+                args.activity_cidr = args.activity_cidr[0]
             args.scope = args.scope[-1]
         if args.operation == 'inspect-coverage':
             if args.faults and args.preview_at is None:

@@ -12,6 +12,8 @@ IPAtlas는 관리 부서·사용 부서·할당 이력과 관측 근거를 구�
 
 등록 후 `inspect-events --scope 범위ID --activity-at 기준시각 events.jsonl`로 [이벤트 반입 시 새로 관측됨으로 바뀔 IP 수](docs/Observation-Intake.md#이벤트-반입으로-새로-관측될-ip-수-확인하기)를 확인한다. 같은 IP의 여러 이벤트나 이미 관측된 주소를 신규 IP로 중복 집계하지 않는다.
 
+대역 조회 승인을 받았다면 `--activity-cidr 대역`을 추가해 [대역별 관측 상태 변화](docs/Observation-Intake.md#대역별-관측-상태-변화-확인하기)를 비교한다. 새로 관측될 IP 중 수집이 불완전했던 주소와 수집이 정상이었던 주소를 구분한다. 이벤트를 반입해도 수집 공백은 그대로다.
+
 등록한 범위에 구간 파일을 반입하기 전에는 `inspect-coverage --scope 범위ID --preview-at 기준시각 coverage.jsonl`로 [반입 전후의 수집 상태와 남을 공백](docs/Observation-Intake.md#구간-파일로-복구될지-미리-확인하기)을 비교한다. 격리 예상 행이 있으면 예측하지 않는다.
 
 - `--faults` · [겹친 장애별로 반입 후에도 남을 공백](docs/Observation-Intake.md#반입-후에도-남을-장애별-공백-확인하기) 확인
