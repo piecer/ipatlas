@@ -440,6 +440,16 @@ def _recovery_target(choices, target: int, current: int):
             'minimum_scope_count': cost, 'scope_ids': list(ids), 'projected_covered_count': projected}
 
 
+def _block_network(cidr):
+    try:
+        net = IPv4Network(cidr)
+    except ValueError as exc:
+        raise Refused('INVALID_INPUT') from exc
+    if str(net) != cidr or net.prefixlen < 24 or not net.subnet_of(IPv4Network(INVENTORY)):
+        raise Refused('INVALID_INPUT')
+    return net
+
+
 def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assume_recovered=None,
                     repair_budget=None, repair_target=None):
     """Classify each required scope once, then group adjacent hosts with the same requirements."""
@@ -448,12 +458,8 @@ def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assu
             or any(not LABEL.fullmatch(key) for key in assume_recovered)
             or len(set(assume_recovered)) != len(assume_recovered)):
         raise Refused('INVALID_INPUT')
-    try:
-        net = IPv4Network(cidr)
-    except ValueError as exc:
-        raise Refused('INVALID_INPUT') from exc
-    if (not IDENTIFIER.fullmatch(vrf) or str(net) != cidr or net.prefixlen < 24
-            or not net.subnet_of(IPv4Network(INVENTORY))):
+    net = _block_network(cidr)
+    if not IDENTIFIER.fullmatch(vrf):
         raise Refused('INVALID_INPUT')
     hosts = [ip for ip, in db.execute('''SELECT ip FROM ipam.address
         WHERE vrf=%s AND ip BETWEEN %s AND %s ORDER BY ip''', (vrf, net.network_address, net.broadcast_address))]
@@ -538,10 +544,34 @@ def _inspect_source(db, args):
             'overlaps_mandatory': overlap, 'freshness_seconds': args.freshness_seconds, **counts}
 
 
-def _preview_coverage(db, raw, scope, at):
+def _file_impact(block, before, after):
+    """Only ranges where every other mandatory scope passes can change verdict."""
+    scope = before['scope_id']
+    other_faults = {s['scope_id'] for s in block['scopes'] if not s['covered']} - {scope}
+    changed = []
+    count = 0
+    if before['covered'] != after['covered']:
+        for span in block['ranges']:
+            keys = span['scope_ids']
+            if scope in keys and other_faults.isdisjoint(keys):
+                first, last = span['first_ip'], span['last_ip']
+                count += int(IPv4Address(last)) - int(IPv4Address(first)) + 1
+                changed.append({'first_ip': first, 'last_ip': last})
+    gained, lost = (count, 0) if after['covered'] else (0, count)
+    incomplete = block['incomplete_count']
+    return {'cidr': block['cidr'], 'address_count': block['address_count'],
+            'not_in_inventory_count': block['not_in_inventory_count'], 'no_scope_count': block['no_scope_count'],
+            'before_incomplete_count': incomplete, 'after_incomplete_count': incomplete - gained + lost,
+            'newly_covered_count': gained, 'newly_incomplete_count': lost,
+            'newly_covered_ranges': changed if gained else [], 'newly_incomplete_ranges': changed if lost else []}
+
+
+def _preview_coverage(db, raw, scope, at, *, impact_cidr=None):
     from connectors.preview import inspect_coverage_candidates
 
     counts, candidates = inspect_coverage_candidates(db, raw, scope_id=scope)
+    if impact_cidr is not None and not _block_network(impact_cidr).overlaps(IPv4Network(counts['cidr'])):
+        raise Refused('OUT_OF_SCOPE')
     if counts['would_quarantine']:
         # A new rejection can create an INVALID interval at the writer's receipt time.
         return {**counts, 'coverage_preview': None}
@@ -550,9 +580,20 @@ def _preview_coverage(db, raw, scope, at):
         summary, (detail,) = _coverage(db, [scope], gaps=True, as_of=at, proposal=proposal)
         return {**summary, **detail}
 
-    before = status()
+    if impact_cidr is None:
+        before = status()
+    else:
+        # Classify all committed scopes once, then overlay the file on its own scope only.
+        block = _block_coverage(db, counts['vrf'], impact_cidr, gaps=True, as_of=at)
+        detail = next((s for s in block['scopes'] if s['scope_id'] == scope), None)
+        if detail is None:
+            raise Refused('OUT_OF_SCOPE')
+        before = {'vrf': block['vrf'], 'as_of': block['as_of'], 'window_start': block['window_start'], **detail}
     after = status((scope, candidates)) if counts['would_accept'] else before
-    return {**counts, 'coverage_preview': {'before': before, 'after': after}}
+    preview = {'before': before, 'after': after}
+    if impact_cidr is not None:
+        preview['block'] = _file_impact(block, before, after)
+    return {**counts, 'coverage_preview': preview}
 
 
 def _ingest(db, args):
@@ -573,7 +614,8 @@ def _ingest(db, args):
     if expected is not None and digest != expected:
         raise Refused('FILE_CHANGED')
     if args.operation == 'inspect-coverage' and getattr(args, 'preview_at', None) is not None:
-        counts = _preview_coverage(db, raw, args.scope, _coverage_time(db, args.preview_at))
+        counts = _preview_coverage(db, raw, args.scope, _coverage_time(db, args.preview_at),
+                                   impact_cidr=getattr(args, 'impact_cidr', None))
     elif args.operation in INSPECTIONS:
         from connectors.preview import inspect_coverage, inspect_events
 
@@ -761,6 +803,8 @@ def main():
         if operation == 'inspect-coverage':
             inspect.add_argument('--preview-at', action='append', metavar='TIME',
                                  help='Compare scope coverage and gaps before and after this file at one past instant')
+            inspect.add_argument('--impact-cidr', action='append', metavar='CIDR',
+                                 help='With --preview-at, show inventory IPs gaining or losing coverage in one /24 to /32')
         inspect.add_argument('path', type=Path)
     for command in (register, publish, schedule, events, coverage):
         command.add_argument('--ticket', required=True)
@@ -783,6 +827,10 @@ def main():
         if args.operation == 'inspect-coverage':
             if args.preview_at is not None and len(args.scope) != 1:
                 raise Refused('INVALID_INPUT')
+            if args.impact_cidr is not None:
+                if args.preview_at is None or len(args.impact_cidr) != 1:
+                    raise Refused('INVALID_INPUT')
+                args.impact_cidr = args.impact_cidr[0]
             args.scope = args.scope[-1]  # Preserve unflagged inspection behavior.
         if args.operation == 'block-coverage':
             # Never silently switch or widen the requested block by accepting the last value.

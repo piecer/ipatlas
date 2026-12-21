@@ -10,7 +10,7 @@ IPAtlas는 관리 부서·사용 부서·할당 이력과 관측 근거를 구�
 
 부서 배정 후에는 [관측 근거 반입과 첫 IP 할당](docs/Observation-Intake.md)을 따른다. `python -m ops.observations inspect-source`로 필수 범위를 등록하기 전에 비식별 JSONL 표본과 기존 범위 중첩을 읽기 전용으로 검사한다.
 
-등록한 범위에 구간 파일을 반입하기 전에는 `inspect-coverage --scope 범위ID --preview-at 기준시각 coverage.jsonl`로 [반입 전후의 수집 상태와 남을 공백](docs/Observation-Intake.md#구간-파일로-복구될지-미리-확인하기)을 비교한다. 격리 예상 행이 있으면 예측하지 않는다.
+등록한 범위에 구간 파일을 반입하기 전에는 `inspect-coverage --scope 범위ID --preview-at 기준시각 coverage.jsonl`로 [반입 전후의 수집 상태와 남을 공백](docs/Observation-Intake.md#구간-파일로-복구될지-미리-확인하기)을 비교한다. 대역 조회 승인을 받았다면 `--impact-cidr 대역`으로 [수집 보류가 풀리거나 새로 생길 IP](docs/Observation-Intake.md#파일-반입으로-판정이-바뀌는-ip-확인하기)도 확인한다. 격리 예상 행이 있으면 예측하지 않는다.
 
 반입 후 계정 포털의 주소 지도에서 **수집 불완전 → 다음 IP**로 점검할 주소를 찾는다. 관측 기록이 있어도 수집 공백이 남을 수 있다. 운영자는 `address-coverage --vrf VRF명 --ip IPv4주소`로 해당 주소의 필수 수집 범위를 확인한다. `scope-status --scope 범위ID --gaps`는 한 범위의 최근 30일 판정과 현재 보류 원인에서 복구되지 않은 시간 구간을 보여 준다. 같은 범위에서 장애가 겹치면 `--faults`를 추가해 [미복구 장애별로 남은 구간](docs/Observation-Intake.md#같은-범위에서-장애가-겹쳤다면)을 확인한다.
 
