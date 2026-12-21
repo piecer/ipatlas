@@ -1270,6 +1270,118 @@ class AccountView(unittest.TestCase):
         expect(panel.locator('.verify-report')).to_have_count(0)
         expect(again).to_have_count(0)
 
+    def test_dashboard_persistent_checks_filter_the_latest_evidence_and_open_only_complete_history(self):
+        from tests.portal_browser import SUBNET, address
+
+        current, calls = {}, []
+        p, _ = self.open_coverage_dashboard(requester=False, publication=current)
+        panel = p.locator('#dash-verify')
+        changes = panel.get_by_role('group', name='IP별 차이 변화')
+        run = panel.get_by_role('button', name='발행 시점 대조')
+        again = panel.get_by_role('button', name='최신 집계로 같은 범위 재대조')
+        priority = changes.get_by_role('button', name='우선 점검 · 중복 소속 · 10.10.10.128')
+        triage = changes.get_by_role('group', name='지속 차이 점검')
+        rows = changes.locator('li')
+
+        def missing(n):
+            return {'ip': f'10.10.10.{n}', 'reason': 'MISSING', 'ledger_status': 'COMPLETE',
+                    'published_memberships': 0, 'changed_fields': []}
+
+        prior = [missing(n) for n in (*range(1, 11), 112, 128, 129)]
+        after = [*prior[:10],
+                 dict(missing(112), reason='CHANGED', published_memberships=1, changed_fields=['allocation', 'activity']),
+                 dict(missing(128), reason='DUPLICATE', published_memberships=2, ledger_status='ABSENT'),
+                 dict(missing(129), reason='UNEXPECTED', published_memberships=1, ledger_status='INCOMPLETE'),
+                 dict(missing(130), reason='UNEXPECTED', published_memberships=1, ledger_status='ABSENT')]
+
+        def verify(r):
+            query = parse_qs(urlsplit(r.request.url).query)
+            calls.append(query)
+            initial = current['generation'] == 7
+            r.fulfill(json={'vrf': 'core', 'cidr': SUBNET, 'as_of': current['as_of'], 'generation': current['generation'],
+                            'matched_count': 5 if initial else 0, 'history_incomplete_count': 0 if initial else 1,
+                            'difference_count': 13 if initial else 14, 'details': prior if initial else after,
+                            **({'matched_ips': []} if 'include_matches' in query else {})})
+
+        p.route('**/api/v2/dashboard/verification?*', verify)
+        run.click()
+        expect(again).to_be_visible()
+        expect(changes).to_have_count(0)
+        instant = '2026-12-17T15:59:01.000003Z'
+        current.update(generation=8, as_of=instant)
+        again.press('Enter')
+        expect(priority).to_be_visible(timeout=1500)
+        expect(p.locator('#dash-grid [data-host]')).to_have_count(5)
+        expect(changes).to_contain_text('유형 변경 3개')
+        expect(triage).to_be_hidden()
+        expect(rows).to_have_count(0)
+        reads = []
+        p.on('request', lambda r: reads.append((r.method, parse_qs(urlsplit(r.url).query)))
+             if '/addresses?' in r.url else None)
+        priority.press('Enter')
+        expect(triage).to_be_visible()
+        expect(rows).to_be_focused()
+        expect(rows).to_contain_text('발행 누락 → 중복 소속')
+        expect(rows).to_contain_text('발행 그룹 2개')
+        expect(rows).to_contain_text('원장에 없음')
+        expect(rows.locator('button')).to_have_count(0)
+        expect(triage.get_by_role('button', name='중복 소속 1개', exact=True)).to_have_attribute('aria-pressed', 'true')
+        self.assertEqual(triage.locator('[aria-pressed]:not(button)').count(), 0)
+        triage.get_by_role('button', name='예상 외 발행 1개', exact=True).click()
+        expect(rows).to_contain_text('10.10.10.129')
+        expect(rows).to_contain_text('이력 불완전')
+        expect(rows.locator('button')).to_have_count(0)
+        triage.get_by_role('button', name='발행 누락 10개').press('Enter')
+        expect(rows).to_have_count(8)
+        changes.get_by_role('button', name='변화 다음').press('Enter')
+        expect(rows.locator('.mono')).to_have_text(['10.10.10.9', '10.10.10.10'])
+        panel.get_by_role('group', name='확인할 IP 유형').get_by_role('button', name='예상 외 발행 2개').click()
+        expect(panel.locator('[data-issue]')).to_have_count(2)
+        expect(rows).to_have_count(2)
+        changes.get_by_role('button', name='신규 1개').press('Enter')
+        expect(triage).to_be_hidden()
+        expect(rows).to_contain_text('10.10.10.130')
+        expect(rows.locator('button')).to_have_count(0)
+        changes.get_by_role('button', name='지속 13개').press('Enter')
+        expect(triage.get_by_role('button', name='전체 13개')).to_have_attribute('aria-pressed', 'true')
+        expect(rows.first).to_contain_text('10.10.10.1')
+        for width in (1280, 320):
+            p.set_viewport_size({'width': width, 'height': 720})
+            self.assertTrue(p.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+            self.assertTrue(panel.evaluate('e => e.scrollWidth <= e.clientWidth'))
+        for name in ('항목 차이 1개', '할당 1개', '활동 1개'):
+            triage.get_by_role('button', name=name, exact=True).press('Enter')
+            expect(triage.locator('[aria-pressed=true]')).to_have_count(1)
+            expect(rows).to_contain_text('발행 누락 → 항목 차이')
+            expect(rows).to_contain_text('할당 · 활동')
+        expect(panel.locator('[data-issue]')).to_have_count(2)
+        self.assertEqual(reads, [])
+        self.assertEqual(len(calls), 2)
+        panel.get_by_role('button', name='결과 닫기').press('Enter')
+        expect(run).to_be_focused()
+        expect(changes).to_have_count(0)
+        run.press('Enter')
+        expect(again).to_be_visible()
+        expect(changes).to_have_count(0)
+        self.assertEqual(calls[-1], {'vrf': ['core'], 'cidr': [SUBNET], 'generation': ['8']})
+        instant = '2026-12-17T15:59:01.000004Z'
+        current.update(generation=9, as_of=instant)
+        again.press('Enter')
+        changes.get_by_role('button', name='지속 14개').press('Enter')
+        expect(p.locator('#dash-grid [data-host]')).to_have_count(5)
+        expect(changes).to_contain_text('유형 변경 0개')
+        triage.get_by_role('button', name='활동 1개', exact=True).press('Enter')
+        link = rows.get_by_role('button', name='10.10.10.112 · 지속 차이 원장 보기 · 2026-12-18 00:59:01.000004 KST')
+        p.route('**/addresses?*as_of=*', lambda r: r.fulfill(json={
+            'as_of': instant, 'vrf': 'core', 'items': [address('core', 112)], 'next_cursor': None}))
+        with p.expect_request('**/addresses?*as_of=*') as drill:
+            link.press('Enter')
+        historical = {'vrf': ['core'], 'cidr': ['10.10.10.112/32'], 'as_of': [instant], 'limit': ['500']}
+        self.assertEqual(parse_qs(urlsplit(drill.value.url).query), historical)
+        expect(p.locator('#ip')).to_have_text('10.10.10.112')
+        expect(changes).to_have_count(0)
+        self.assertEqual(reads, [('GET', {'vrf': ['core'], 'cidr': [SUBNET], 'limit': ['500']}), ('GET', historical)])
+
     def test_dashboard_recheck_uses_the_same_slice_and_stops_on_another_publication(self):
         current, calls = {}, []
         p, _ = self.open_coverage_dashboard(publication=current, requester=False)

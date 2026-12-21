@@ -267,20 +267,95 @@ function verificationList(node, render, prefix = '') {
   return {list, pages, show(subset) { rows = subset; draw(0); }};
 }
 
-function changeReport(node, changes) {
+function issueAddress({node, openMap, exactStamp}, row, instant, action) {
+  if (row.ledger_status !== 'COMPLETE') return node('b', row.ip, 'mono');
+  const link = node('button', row.ip, 'mono');
+  link.setAttribute('aria-label', `${row.ip} · ${action} · ${exactStamp(instant)}`);
+  link.onclick = () => { if (link.isConnected) openMap(`${row.ip}/32`, '', '', row.ip, instant); };
+  return link;
+}
+
+function issueFacts(row, label) {
+  const facts = [label];
+  if (row.reason === 'DUPLICATE') facts.push(`발행 그룹 ${row.published_memberships}개`);
+  if (row.ledger_status === 'ABSENT') facts.push('원장에 없음');
+  if (row.ledger_status === 'INCOMPLETE' && row.published_memberships) facts.push('이력 불완전');
+  facts.push(...row.changed_fields.map(key => comparisonFields[key]));
+  return facts.join(' · ');
+}
+
+function persistentFilters(node, {rows, groups, fields}, list, show) {
+  const panel = node('div', '', 'verify-triage'), filters = node('div', '', 'verify-filters');
+  const hint = node('p', '', 'dash-help');
+  hint.setAttribute('role', 'status');
+  panel.setAttribute('role', 'group');
+  panel.setAttribute('aria-label', '지속 차이 점검');
+  panel.hidden = true;
+  const advice = {
+    DUPLICATE: '같은 IP가 여러 발행 그룹에 포함된 경위를 확인하세요.',
+    UNEXPECTED: '발행 시점에 주소 등록과 부서 이력이 있었는지 확인하세요.',
+    MISSING: '발행에서 빠진 주소의 등록 시각과 소급 정정 여부를 확인하세요.',
+    CHANGED: '이번 발행 시각의 원장에서 표시된 항목을 확인하세요.',
+  };
+  function filter(label, subset, help) {
+    const button = node('button', `${label} ${subset.length}개`);
+    button.setAttribute('aria-controls', list.id);
+    button.setAttribute('aria-pressed', 'false');
+    function activate() {
+      for (const child of filters.querySelectorAll('button')) child.setAttribute('aria-pressed', String(child === button));
+      list.setAttribute('aria-label', `지속 차이 · ${label}`);
+      hint.textContent = help;
+      show(subset);
+    }
+    button.onclick = activate;
+    filters.append(button);
+    return activate;
+  }
+  const all = filter('전체', rows, '발행 그룹 구성을 먼저 점검합니다. 밑줄 친 IP는 이번 발행 시점의 원장으로 연결됩니다.');
+  let priority;
+  for (const [key, subset] of groups) {
+    const activate = filter(issueLabels[key], subset, advice[key]);
+    priority ??= {activate, first: subset[0]};
+  }
+  if (fields.size) {
+    filters.append(node('span', '다른 항목 · IP 중복 가능'));
+    for (const [key, subset] of fields) filter(comparisonFields[key], subset, advice.CHANGED);
+  }
+  panel.append(node('b', '지속 차이 · 이번 유형'), filters, hint);
+  return {panel, all, priority};
+}
+
+function changeReport(context, {changes, triage}, instant) {
+  const {node} = context;
   const group = node('div', '', 'verify-delta'), buttons = node('div', '', 'verify-types');
   const title = 'IP별 차이 변화';
   group.setAttribute('role', 'group');
   group.setAttribute('aria-label', title);
   const labels = {...issueLabels, MATCH: '일치', ABSENT: '원장·발행 모두 없음'};
-  const {list, pages, show} = verificationList(node, ({ip, before, after}) => {
-    const item = node('li');
+  const {list, pages, show} = verificationList(node, ({ip, before, after, item}) => {
+    const line = node('li');
     const change = before ? `${labels[before]} → ${labels[after]}` : `신규 · ${labels[after]}`;
-    item.append(node('b', ip, 'mono'), node('span', change));
-    return item;
+    if (item) {
+      line.tabIndex = -1;
+      line.append(issueAddress(context, item, instant, '지속 차이 원장 보기'), node('span', issueFacts(item, change)));
+    } else line.append(node('b', ip, 'mono'), node('span', change));
+    return line;
   }, '변화');
   show([]);
   list.id = 'verify-transitions';
+  const checks = triage && persistentFilters(node, triage, list, show);
+  function select(key, label, priority = false) {
+    for (const child of buttons.children) child.setAttribute('aria-expanded', String(child.dataset.change === key));
+    if (checks) checks.panel.hidden = key !== 'persistent';
+    if (key === 'persistent') {
+      if (priority) checks.priority.activate();
+      else checks.all();
+      if (priority) (list.querySelector('li:first-child button') || list.firstElementChild).focus();
+    } else {
+      list.setAttribute('aria-label', label);
+      show(key ? changes[key] : []);
+    }
+  }
   for (const [key, label] of Object.entries({added: '신규', persistent: '지속', resolved: '해소', excluded: '확인 필요'})) {
     const rows = changes[key];
     const button = node('button', `${label} ${rows.length}개`);
@@ -289,20 +364,26 @@ function changeReport(node, changes) {
     button.setAttribute('aria-expanded', 'false');
     button.setAttribute('aria-controls', list.id);
     button.onclick = () => {
-      const expand = button.getAttribute('aria-expanded') !== 'true';
-      for (const child of buttons.children) child.setAttribute('aria-expanded', String(expand && child === button));
-      list.setAttribute('aria-label', label);
-      show(expand ? rows : []);
+      if (button.getAttribute('aria-expanded') === 'true') select('', '');
+      else select(key, label);
     };
     buttons.append(button);
   }
   group.append(node('b', title), buttons);
   if (changes.excluded.length) group.append(node('p', '확인 필요: 이력이 부족하거나 대조 대상에서 빠져 일치를 확인할 수 없습니다.', 'dash-help'));
+  if (triage) {
+    const {first} = checks.priority;
+    const jump = node('button', `우선 점검 · ${labels[first.after]} · ${first.ip}`, 'verify-priority');
+    jump.setAttribute('aria-controls', list.id);
+    jump.onclick = () => { if (jump.isConnected) select('persistent', '지속', true); };
+    group.append(node('p', `지속 ${triage.rows.length}개 중 유형 변경 ${triage.switched}개`, 'dash-help'), jump, checks.panel);
+  }
   group.append(list, pages);
   return group;
 }
 
-function comparisonReport({node, openMap, exactStamp}, {matched, differences, gaps, overlap, details}, instant) {
+function comparisonReport(context, {matched, differences, gaps, overlap, details}, instant) {
+  const {node} = context;
   const report = node('div', '', 'verify-report');
   if (!matched && !details.length) {
     report.append(node('p', '이 범위에는 원장 주소와 발행 주소가 모두 없습니다.'));
@@ -325,19 +406,9 @@ function comparisonReport({node, openMap, exactStamp}, {matched, differences, ga
   filters.setAttribute('role', 'group');
   filters.setAttribute('aria-label', '확인할 IP 유형');
   const {list, pages, show} = verificationList(node, row => {
-    const item = node('li'), link = row.ledger_status === 'COMPLETE';
+    const item = node('li');
     item.dataset.issue = row.reason;
-    const ip = node(link ? 'button' : 'b', row.ip, 'mono');
-    if (link) {
-      ip.setAttribute('aria-label', `${row.ip} · 발행 시점 원장 보기 · ${exactStamp(instant)}`);
-      ip.onclick = () => { if (ip.isConnected) openMap(`${row.ip}/32`, '', '', row.ip, instant); };
-    }
-    const facts = [issueLabels[row.reason]];
-    if (row.reason === 'DUPLICATE') facts.push(`발행 그룹 ${row.published_memberships}개`);
-    if (row.ledger_status === 'ABSENT') facts.push('원장에 없음');
-    if (row.ledger_status === 'INCOMPLETE' && row.published_memberships) facts.push('이력 불완전');
-    facts.push(...row.changed_fields.map(key => comparisonFields[key]));
-    item.append(ip, node('span', facts.join(' · ')));
+    item.append(issueAddress(context, row, instant, '발행 시점 원장 보기'), node('span', issueFacts(row, issueLabels[row.reason])));
     return item;
   });
   for (const [key, label] of Object.entries({all: '전체', ...issueLabels})) {
@@ -412,7 +483,7 @@ function verification(context, {key: block, total}) {
     api('dash-verify', 'dashboard/verification', params, data => {
       const model = verificationModel(data, {vrf, cidr, generation, as_of}, cidr === block ? total : undefined, prior);
       const report = comparisonReport(context, model, as_of);
-      if (model.changes) report.prepend(changeReport(node, model.changes), node('b', '이번 대조 결과', 'verify-current'));
+      if (model.changes) report.prepend(changeReport(context, model, as_of), node('b', '이번 대조 결과', 'verify-current'));
       context.appendVerificationHandoff(report, data);
       const close = node('button', '결과 닫기');
       close.onclick = () => { if (close.isConnected) { reset(); run.focus(); } };

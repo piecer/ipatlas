@@ -83,6 +83,35 @@ test('recheck rejects missing, overlapping, out-of-scope or malformed match evid
   }
 });
 
+test('persistent checks use the latest reason once per IP and count overlapping fields separately', () => {
+  const target = {vrf: 'core', cidr: block, generation: 7, as_of: sample.as_of};
+  const issue = (n, reason = 'MISSING', ledger_status = 'COMPLETE', published_memberships = 0, changed_fields = []) =>
+    ({ip: `10.10.10.${n}`, reason, ledger_status, published_memberships, changed_fields});
+  const first = verificationModel({...target, matched_count: 0, difference_count: 8, history_incomplete_count: 0,
+    details: [2, 3, 5, 7, 9, 10, 11, 255].map(n => issue(n))}, target);
+  assert.equal(first.triage, undefined);
+  const data = {...target, matched_ips: ['10.10.10.11'], matched_count: 1, difference_count: 8,
+    history_incomplete_count: 3, details: [issue(0, 'DUPLICATE', 'COMPLETE', 2), issue(2),
+      issue(3, 'CHANGED', 'COMPLETE', 1, ['allocation', 'activity']), issue(5, 'UNEXPECTED', 'INCOMPLETE', 1),
+      issue(7, 'HISTORY_INCOMPLETE', 'INCOMPLETE'), issue(9, 'DUPLICATE', 'ABSENT', 3),
+      issue(10, 'DUPLICATE', 'INCOMPLETE', 2), issue(12, 'CHANGED', 'COMPLETE', 1, ['department_code']),
+      issue(255, 'CHANGED', 'COMPLETE', 1, ['activity'])]};
+  const model = verificationModel(data, target, 12, first.baseline);
+  const {groups, fields, switched, rows} = model.triage;
+  const hosts = items => items.map(row => Number(row.ip.split('.').at(-1)));
+  assert.deepEqual(hosts(rows), [2, 3, 5, 9, 10, 255]);
+  assert.deepEqual([...groups].map(([key, items]) => [key, hosts(items)]), [
+    ['DUPLICATE', [9, 10]], ['UNEXPECTED', [5]], ['MISSING', [2]], ['CHANGED', [3, 255]],
+  ]);
+  assert.deepEqual([...fields].map(([key, items]) => [key, hosts(items)]), [['allocation', [3]], ['activity', [3, 255]]]);
+  assert.equal(switched, 5);
+  assert.equal(verificationModel(data, target, 12, model.baseline).triage.switched, 0);
+  const empty = {...target, matched_count: 0, difference_count: 0, history_incomplete_count: 0, details: []};
+  assert.equal(verificationModel({...empty, matched_ips: []}, target, 0, first.baseline).triage, undefined);
+  assert.equal(verificationModel({...empty, difference_count: 1, details: [issue(1)], matched_ips: []},
+    target, 0, first.baseline).triage, undefined);
+});
+
 test('supply is not the longest contiguous interval; unknown is not releasable', () => {
   const {blocks, departments, totals} = read();
   assert.equal(blocks[0].longest, 2);
