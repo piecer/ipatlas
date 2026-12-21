@@ -10,6 +10,8 @@ IPAtlas는 관리 부서·사용 부서·할당 이력과 관측 근거를 구�
 
 부서 배정 후에는 [관측 근거 반입과 첫 IP 할당](docs/Observation-Intake.md)을 따른다. `python -m ops.observations inspect-source`로 필수 범위를 등록하기 전에 비식별 JSONL 표본과 기존 범위 중첩을 읽기 전용으로 검사한다.
 
+장애 복구 시 지연 이벤트와 구간 파일이 모두 준비됐다면 `inspect-replay`로 [두 파일을 순서대로 반입할 때의 변화](docs/Observation-Intake.md#이벤트와-구간을-순서대로-미리-보기)를 확인한다. 반입 전, 이벤트 반입 후, 구간 반입 후의 대역 집계를 한 번에 비교한다. 실제 반입은 별도다.
+
 등록 후 `inspect-events --scope 범위ID --activity-at 기준시각 events.jsonl`로 [이벤트 반입 시 새로 관측됨으로 바뀔 IP 수](docs/Observation-Intake.md#이벤트-반입으로-새로-관측될-ip-수-확인하기)를 확인한다. 같은 IP의 여러 이벤트나 이미 관측된 주소를 신규 IP로 중복 집계하지 않는다.
 
 대역 조회 승인을 받았다면 `--activity-cidr 대역`을 추가해 [대역별 관측 상태 변화](docs/Observation-Intake.md#대역별-관측-상태-변화-확인하기)를 비교한다. 새로 관측될 IP 중 수집이 불완전했던 주소와 수집이 정상이었던 주소를 구분한다. 이벤트를 반입해도 수집 공백은 그대로다.
