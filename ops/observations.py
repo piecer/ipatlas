@@ -27,7 +27,7 @@ LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}')
 SCHEDULER_LOCK = (0x4950414D, 17)  # PostgreSQL two-int advisory key: IPAM, audited rollups
 INSPECTIONS = ('inspect-events', 'inspect-coverage')
 COVERAGE_CHECKS = ('scope-status', 'address-coverage', 'block-coverage')
-READ_ONLY = ('status', 'batch-status', 'inspect-source', 'inspect-replay', *COVERAGE_CHECKS, *INSPECTIONS)
+READ_ONLY = ('status', 'verify-rollup', 'batch-status', 'inspect-source', 'inspect-replay', *COVERAGE_CHECKS, *INSPECTIONS)
 MAX_ADDRESS_SCOPES = 32
 MAX_BATCH_RECEIPTS = 10
 MAX_GAPS = 32
@@ -103,6 +103,43 @@ def _status(db):
         LEFT JOIN ipam.rollup_head ON true''', SCHEDULER_LOCK).fetchone()
     return {'generation': generation, 'as_of': at.isoformat() if at else None, 'lag_seconds': lag,
             'pending': min(pending, 1024), 'pending_more': pending > 1024, 'scheduler_locked': locked}
+
+
+def _verify_rollup(db, args):
+    from projections.verification import compare_block
+
+    if not IDENTIFIER.fullmatch(args.vrf):
+        raise Refused('INVALID_INPUT')
+    net = _block_network(args.cidr)
+    expected = args.expect_generation
+    if expected is not None and (len(expected) != 1 or not re.fullmatch(r'[1-9][0-9]{0,18}', expected[0])
+                                 or int(expected[0]) > 9223372036854775807):
+        raise Refused('INVALID_INPUT')
+    db.execute("SET LOCAL TIME ZONE 'UTC'")
+    # Re-evaluate the published instant, not the current clock. A later commit
+    # can correct historical evidence without adding an outbox entry.
+    with db.cursor(row_factory=tuple_row) as cur:
+        head = cur.execute('''SELECT generation, CASE WHEN as_of BETWEEN
+            timestamptz '0001-01-01 00:00:00+00' + interval '720 hours' AND statement_timestamp()
+            THEN as_of END FROM ipam.rollup_head''').fetchone()
+    if expected is not None and (not head or head[0] != int(expected[0])):
+        raise Refused('GENERATION_MISMATCH')
+    result = {'operation': args.operation, 'vrf': args.vrf, 'cidr': args.cidr}
+    if not head:
+        return {**result, 'status': 'UNPUBLISHED', 'generation': None, 'as_of': None, 'comparison': None}
+    generation, at = head
+    if at is None:
+        raise Refused('INVALID_ROLLUP_TIME')
+    comparison = compare_block(db, args.vrf, net, generation, at)
+    if comparison['difference_count']:
+        status = 'DIFFERENT'
+    elif comparison['history_incomplete_count']:
+        status = 'HISTORY_INCOMPLETE'
+    elif not comparison['ledger_count']:
+        status = 'EMPTY'
+    else:
+        status = 'MATCH'
+    return {**result, 'generation': generation, 'as_of': at.isoformat(), 'status': status, 'comparison': comparison}
 
 
 def _batch_status(db, args):
@@ -866,6 +903,8 @@ def _execute(db, args):
         return {'installed': True}
     if args.operation == 'status':
         return _status(db)
+    if args.operation == 'verify-rollup':
+        return _verify_rollup(db, args)
     if args.operation == 'batch-status':
         return _batch_status(db, args)
     if args.operation in COVERAGE_CHECKS:
@@ -965,6 +1004,12 @@ def main():
     commands = parser.add_subparsers(dest='operation', required=True)
     commands.add_parser('install', help='Install the operator receipt ledger once after account bootstrap')
     commands.add_parser('status', help='Read the rollup head, scheduler lock and pending outbox count (up to 1024)')
+    verify = commands.add_parser('verify-rollup', allow_abbrev=False,
+                                 help='Compare published IP membership to the ledger at the generation instant (read only)')
+    verify.add_argument('--vrf', required=True, action='append')
+    verify.add_argument('--cidr', required=True, action='append', help='One canonical IPv4 CIDR (/24 to /32)')
+    verify.add_argument('--expect-generation', action='append', metavar='N',
+                        help='Refuse a missing or different generation instead of checking another publication')
     batch = commands.add_parser('batch-status', allow_abbrev=False,
                                 help='Find matching file imports for this DB login without replaying the file')
     batch.add_argument('--ticket', required=True)
@@ -1086,11 +1131,12 @@ def main():
                     raise Refused('INVALID_INPUT')
                 args.impact_cidr = args.impact_cidr[0]
             args.scope = args.scope[-1]  # Preserve unflagged inspection behavior.
-        if args.operation == 'block-coverage':
+        if args.operation in ('block-coverage', 'verify-rollup'):
             # Never silently switch or widen the requested block by accepting the last value.
             if len(args.vrf) != 1 or len(args.cidr) != 1:
                 raise Refused('INVALID_INPUT')
             args.vrf, args.cidr = args.vrf[0], args.cidr[0]
+        if args.operation == 'block-coverage':
             args.repair_budget = _planning_count(args.repair_budget, MAX_ADDRESS_SCOPES)
             args.repair_target = _planning_count(args.repair_target, 256)
         if args.operation == 'schedule':
@@ -1105,6 +1151,8 @@ def main():
         print('OPERATION_FAILED', file=sys.stderr)
         return 1
     print(json.dumps(result, sort_keys=True))
+    if args.operation == 'verify-rollup':
+        return 0 if result['status'] == 'MATCH' else 2
     if args.operation == 'batch-status':
         return 0 if result['status'] == 'ONE_MATCH' and not result['receipts'][0]['quarantined'] else 2
     if args.operation in COVERAGE_CHECKS:
