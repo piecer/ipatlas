@@ -110,6 +110,42 @@ class Dashboard(SeededHTTP):
 
 @unittest.skipUnless(DOCKER, 'requires private PostgreSQL')
 class VerificationSnapshot(Client):
+    def test_match_evidence_is_opt_in_and_bound_to_the_authorized_slice(self):
+        import psycopg
+
+        from ops.http_test import serve
+        from projections.worker import refresh
+        from tests.test_pools import sandbox
+
+        self.enterContext(sandbox())
+        db = self.enterContext(psycopg.connect(autocommit=True))
+        db.execute("""INSERT INTO ipam.access_grant(group_id,vrf,cidr,actions) VALUES
+            ('security-team','core','10.10.20.128/25',ARRAY['read','history'])""")
+        db.execute("""WITH added AS (INSERT INTO ipam.address(vrf,ip)
+            SELECT 'core','10.10.20.0'::inet+n FROM unnest(ARRAY[127,128,255]) n RETURNING id)
+            INSERT INTO ipam.address_lifecycle(address_id,valid_from) SELECT id,now()-interval '1 day' FROM added""")
+        (now,), = db.execute('SELECT clock_timestamp()').fetchall()
+        generation = refresh(db, now, bulk=True)
+        db.execute("INSERT INTO ipam.address(vrf,ip) VALUES ('core','10.10.20.130')")
+        self.url = self.enterContext(serve())
+        path = 'dashboard/verification'
+        query = {'vrf': 'core', 'cidr': '10.10.20.128/25', 'generation': generation}
+        plain = self.call(path, query, role='security')
+        self.assertNotIn('matched_ips', plain)
+        self.assertEqual(plain['matched_count'], 2)
+        self.assertEqual([(i['ip'], i['reason']) for i in plain['details']], [('10.10.20.130', 'HISTORY_INCOMPLETE')])
+        rich = {**query, 'include_matches': 'true'}
+        self.assertEqual(self.call(path, rich, role='security'),
+                         {**plain, 'matched_ips': ['10.10.20.128', '10.10.20.255']})
+        for host, expected in [(128, ['10.10.20.128']), (129, []), (130, []), (255, ['10.10.20.255'])]:
+            self.assertEqual(self.call(path, {**rich, 'cidr': f'10.10.20.{host}/32'}, role='security')['matched_ips'],
+                             expected)
+        self.call(path, {**rich, 'cidr': '10.10.20.0/24'}, role='security', status=404)
+        self.call(path, {**rich, 'generation': generation + 1}, role='security', status=409)
+        for value in ('false', 'True', '1', ''):
+            self.call(path, {**query, 'include_matches': value}, status=422)
+        self.call(path, [*rich.items(), ('include_matches', 'true')], status=422)
+
     def test_partial_rights_and_concurrent_replacement_do_not_widen_a_comparison(self):
         import psycopg
 
@@ -148,8 +184,9 @@ class VerificationSnapshot(Client):
             return compare_block(reader, *args, **kwargs)
 
         with patch('api.dashboard.compare_block', side_effect=replace) as compare:
-            result = self.call(path, query)
+            result = self.call(path, {**query, 'include_matches': 'true'})
             compare.assert_called_once()
+        self.assertEqual(result['matched_ips'], [])
         self.assertEqual((result['generation'], result['as_of']), (head['generation'], head['as_of']))
         self.assertEqual((result['difference_count'], len(result['details'])), (256, 256))
         self.assertTrue(all(len(item['changed_fields']) == 5 for item in result['details']))
@@ -158,5 +195,7 @@ class VerificationSnapshot(Client):
         self.assertEqual(self.call(path, query, status=409)['code'], 'GENERATION_MISMATCH')
         query['generation'] = self.call('dashboard', AREA)['generation']
         self.assertEqual(self.call(path, query)['details'], [])
+        self.assertEqual(self.call(path, {**query, 'include_matches': 'true'})['matched_ips'],
+                         [f'10.10.10.{i}' for i in range(256)])
         db.execute("UPDATE ipam.rollup_head SET as_of=now()+interval '1 day'")
         self.assertEqual(self.call(path, query, status=503)['code'], 'ROLLUP_NOT_READY')

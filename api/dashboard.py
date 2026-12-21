@@ -45,7 +45,10 @@ def report(db, actor, params):
 
 def verification(db, actor, params):
     """Check only the displayed generation, inside the caller's policy snapshot."""
-    check_keys(params, ('vrf', 'cidr', 'generation'))
+    check_keys(params, ('vrf', 'cidr', 'generation'), ('include_matches',))
+    include_matches = 'include_matches' in params
+    if include_matches and params['include_matches'] != 'true':
+        raise Problem()
     vrf, net, pin = params['vrf'], network(params['cidr']), params['generation']
     if net.prefixlen < 24 or not re.fullmatch('[1-9][0-9]{0,15}', pin) or int(pin) > 2**53 - 1:
         raise Problem()
@@ -63,9 +66,14 @@ def verification(db, actor, params):
     if instant is None:
         raise Problem(503, 'ROLLUP_NOT_READY')
     try:
-        counts = compare_block(db, vrf, net, generation, instant, details=True)
+        counts = compare_block(db, vrf, net, generation, instant, details=True, include_matches=include_matches)
     except ValueError as exc:
         raise Problem(503, 'ROLLUP_NOT_READY') from exc
-    return {'vrf': vrf, 'cidr': str(net), 'generation': generation, 'as_of': utc(instant),
-            'matched_count': counts['matched_count'], 'difference_count': counts['difference_count'],
-            'history_incomplete_count': counts['history_incomplete_count'], 'details': counts['details']}
+    fields = ('ip', 'reason', 'ledger_status', 'published_memberships', 'changed_fields')
+    result = {'vrf': vrf, 'cidr': str(net), 'generation': generation, 'as_of': utc(instant),
+              'matched_count': counts['matched_count'], 'difference_count': counts['difference_count'],
+              'history_incomplete_count': counts['history_incomplete_count'],
+              'details': [{key: item[key] for key in fields} for item in counts['details']]}
+    if include_matches:
+        result['matched_ips'] = counts['matched_ips']
+    return result

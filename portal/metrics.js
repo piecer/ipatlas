@@ -91,37 +91,72 @@ export const comparisonFields = {managing_department_code: '관리 부서', usin
 
 // A gap may itself be published incorrectly. Count the IP once in the list,
 // but reconcile both counters before exposing any address or drill-down.
-export function verificationModel(data, target, publishedTotal) {
+export function verificationModel(data, target, publishedTotal, prior) {
   const {vrf, cidr, generation, as_of} = target;
+  if (prior) check(prior.vrf === vrf && prior.cidr === cidr);
+  const needMatches = Boolean(prior?.issues.size);
   const [base, bits] = cidr.split('/'), size = 2 ** (32 - Number(bits));
   const prefix = base.slice(0, base.lastIndexOf('.') + 1), start = Number(base.split('.').at(-1));
   const {matched_count: matched, difference_count: differences, history_incomplete_count: gaps, details} = data;
   check(block(prefix + '0/24') && /^(2[4-9]|3[0-2])$/.test(bits) && start < 256 && start % size === 0 &&
     cidr === `${prefix}${start}/${bits}` && text(vrf) && integer(generation) && generation > 0 && utc(as_of) &&
-    Object.keys(data).length === 8 && data.vrf === vrf && data.cidr === cidr && data.generation === generation &&
+    Object.keys(data).length === (needMatches ? 9 : 8) && data.vrf === vrf && data.cidr === cidr && data.generation === generation &&
     data.as_of === as_of && [matched, differences, gaps].every(integer) && Array.isArray(details) &&
     matched + details.length <= size);
-  let previous = start - 1, incomplete = 0, excluded = 0, published = matched;
+  function position(ip, previous) {
+    check(typeof ip === 'string');
+    const last = Number(ip.split('.').at(-1));
+    check(ip === prefix + last && integer(last) && last > previous && last < start + size);
+    return last;
+  }
+  const matches = new Set(), issues = new Map(), excluded = new Set();
+  if (needMatches) {
+    check(Array.isArray(data.matched_ips) && data.matched_ips.length === matched);
+    let previous = start - 1;
+    for (const ip of data.matched_ips) {
+      previous = position(ip, previous);
+      matches.add(ip);
+    }
+  }
+  let previous = start - 1, incomplete = 0, published = matched;
   for (const row of details) {
     const {ip, ledger_status: ledger, published_memberships: groups, changed_fields: fields} = row;
-    const last = Number(ip.split('.').at(-1));
-    check(Object.keys(row).length === 5 && ip === prefix + last && integer(last) && last > previous && last < start + size &&
+    previous = position(ip, previous);
+    check(Object.keys(row).length === 5 && !matches.has(ip) &&
       ['COMPLETE', 'INCOMPLETE', 'ABSENT'].includes(ledger) && integer(groups) && groups <= 256 &&
       Array.isArray(fields) && fields.length <= 5 && new Set(fields).size === fields.length &&
       fields.every(key => typeof key === 'string' && Object.hasOwn(comparisonFields, key)));
-    previous = last;
     published += groups;
     const complete = ledger === 'COMPLETE';
     const reason = groups > 1 ? 'DUPLICATE' : groups === 1 ? (complete ? 'CHANGED' : 'UNEXPECTED') :
       complete ? 'MISSING' : 'HISTORY_INCOMPLETE';
     check(row.reason === reason && (groups > 0 || ledger !== 'ABSENT') && Boolean(fields.length) === (reason === 'CHANGED'));
     if (ledger === 'INCOMPLETE') incomplete++;
-    if (reason === 'HISTORY_INCOMPLETE') excluded++;
+    if (reason === 'HISTORY_INCOMPLETE') excluded.add(ip);
+    else issues.set(ip, reason);
   }
-  check(incomplete === gaps && differences + excluded === details.length);
+  check(incomplete === gaps && differences === issues.size);
   // The tile counts memberships, not distinct IPs. A narrower grant has a different denominator.
   if (publishedTotal !== undefined) check(published === publishedTotal);
-  return {matched, differences, gaps, overlap: gaps - excluded, details};
+  const baseline = {vrf, cidr, gaps, issues};
+  const changes = prior && differenceChanges(prior.issues, issues, matches, excluded);
+  return {matched, differences, gaps, overlap: gaps - excluded.size, details, baseline, changes};
+}
+
+// Each input map is already in numeric IP order. Disappearance from a sparse
+// issue list alone is not a match: a host can also leave both populations.
+function differenceChanges(prior, current, matches, excluded) {
+  const added = [], persistent = [], resolved = [], unconfirmed = [];
+  for (const [ip, after] of current) {
+    if (prior.has(ip)) persistent.push({ip, before: prior.get(ip), after});
+    else added.push({ip, after});
+  }
+  for (const [ip, before] of prior) {
+    if (current.has(ip)) continue;
+    if (matches.has(ip)) resolved.push({ip, before, after: 'MATCH'});
+    else unconfirmed.push({ip, before, after: excluded.has(ip) ? 'HISTORY_INCOMPLETE' : 'ABSENT'});
+  }
+  return {added, persistent, resolved, excluded: unconfirmed};
 }
 
 // Ordered rows of a single live /24. Unknown restrictions cannot authorize a suggestion.

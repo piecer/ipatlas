@@ -37,6 +37,52 @@ test('publication comparison binds the exact generation, address range and histo
   }
 });
 
+test('recheck compares IPs, not totals, and only an explicit match resolves an old difference', () => {
+  const target = {vrf: 'core', cidr: block, generation: 7, as_of: sample.as_of};
+  const ip = n => `10.10.10.${n}`;
+  const missing = n => ({ip: ip(n), reason: 'MISSING', ledger_status: 'COMPLETE', published_memberships: 0, changed_fields: []});
+  const gap = n => ({...missing(n), reason: 'HISTORY_INCOMPLETE', ledger_status: 'INCOMPLETE'});
+  const first = verificationModel({...target, matched_count: 1, difference_count: 4, history_incomplete_count: 1,
+    details: [missing(0), gap(2), missing(3), missing(10), missing(255)]}, target);
+  assert.equal(first.changes, undefined);
+  assert.deepEqual([...first.baseline.issues], [0, 3, 10, 255].map(n => [ip(n), 'MISSING']));
+  const second = {...target, matched_count: 1, difference_count: 4, history_incomplete_count: 2,
+    details: [{...gap(2), reason: 'UNEXPECTED', published_memberships: 1}, gap(3), missing(9),
+      {...missing(10), reason: 'DUPLICATE', published_memberships: 2}, missing(100)], matched_ips: [ip(0)]};
+  const current = verificationModel(second, target, 4, first.baseline);
+  assert.deepEqual(current.changes, {
+    added: [2, 9, 100].map(n => ({ip: ip(n), after: n === 2 ? 'UNEXPECTED' : 'MISSING'})),
+    persistent: [{ip: ip(10), before: 'MISSING', after: 'DUPLICATE'}],
+    resolved: [{ip: ip(0), before: 'MISSING', after: 'MATCH'}],
+    excluded: [{ip: ip(3), before: 'MISSING', after: 'HISTORY_INCOMPLETE'},
+      {ip: ip(255), before: 'MISSING', after: 'ABSENT'}],
+  });
+  const again = verificationModel(second, target, 4, current.baseline);
+  assert.deepEqual(again.changes.persistent.map(row => row.ip), [2, 9, 10, 100].map(ip));
+  assert.deepEqual(again.changes.excluded, []);
+  assert.throws(() => verificationModel(second, target, 4, {...first.baseline, vrf: 'lab'}));
+  assert.throws(() => verificationModel(second, target, 4, {...first.baseline, cidr: ip(0) + '/32'}));
+});
+
+test('recheck rejects missing, overlapping, out-of-scope or malformed match evidence before rendering', () => {
+  const target = {vrf: 'core', cidr: '10.10.10.128/25', generation: 7, as_of: sample.as_of};
+  const ip = n => `10.10.10.${n}`;
+  const item = {ip: ip(129), reason: 'MISSING', ledger_status: 'COMPLETE', published_memberships: 0, changed_fields: []};
+  const raw = {...target, matched_count: 2, difference_count: 1, history_incomplete_count: 0, details: [item]};
+  const clear = verificationModel({...raw, difference_count: 0, details: []}, target);
+  const changed = verificationModel(raw, target, 2, clear.baseline);
+  assert.equal(changed.changes.added.length, 1);
+  const read = extra => verificationModel({...raw, ...extra}, target, 2, changed.baseline);
+  const valid = {matched_ips: [ip(128), ip(255)]};
+  assert.equal(read(valid).changes.persistent.length, 1);
+  assert.throws(() => verificationModel({...raw, ...valid}, target));
+  assert.throws(() => read({}));
+  for (const matches of [null, {}, [], [ip(128)], [ip(129), ip(255)], [ip(128), ip(128)], [ip(255), ip(128)],
+    [ip(127), ip(255)], [ip(128), ip(256)], [ip('0128'), ip(255)], [ip(128), '10.10.11.255'], [ip(128), 255]]) {
+    assert.throws(() => read({matched_ips: matches}));
+  }
+});
+
 test('supply is not the longest contiguous interval; unknown is not releasable', () => {
   const {blocks, departments, totals} = read();
   assert.equal(blocks[0].longest, 2);

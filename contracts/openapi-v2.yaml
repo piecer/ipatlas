@@ -632,9 +632,13 @@ paths:
           in: query
           required: true
           schema: {type: integer, minimum: 1, maximum: 9007199254740991}
+        - name: include_matches
+          in: query
+          description: true일 때만 같은 대조에서 일치한 IP를 matched_ips로 반환한다.
+          schema: {type: boolean, const: true}
       responses:
         '200':
-          description: 차이 또는 불완전 이력이 있는 주소만 IP 순으로 한 번씩 반환한다. 이력 불완전 건수는 중복·예상 외 발행 건수와 겹칠 수 있다.
+          description: details에는 차이 또는 불완전 이력이 있는 주소만 IP 순으로 한 번씩 반환한다. 이력 불완전 건수는 중복·예상 외 발행 건수와 겹칠 수 있다.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/DashboardVerification'}
@@ -1236,6 +1240,12 @@ components:
         generation: {type: integer, minimum: 1, maximum: 9007199254740991}
         as_of: {$ref: '#/components/schemas/UTC'}
         matched_count: {type: integer, minimum: 0, maximum: 256}
+        matched_ips:
+          description: 요청 범위 안에서 일치한 주소를 숫자순으로 matched_count개 반환한다. details와 겹치지 않는다.
+          type: array
+          uniqueItems: true
+          maxItems: 256
+          items: {type: string, format: ipv4}
         difference_count: {type: integer, minimum: 0, maximum: 256}
         history_incomplete_count: {type: integer, minimum: 0, maximum: 256}
         details:

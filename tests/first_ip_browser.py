@@ -3,9 +3,10 @@ import json
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta, timezone
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import parse_qs, urlsplit
 
 from tests.test_observation_ops import (
     event,
@@ -319,7 +320,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
             for host in sorted(changed_ips, key=IPv4Address)]
         return counts
 
-    def verify_panel(page, published, cidr, expected, *, again=False):
+    def verify_panel(page, published, cidr, expected, *, again=False, matches=False):
         panel = page.locator('#dash-verify')
         expect(panel).to_contain_text(cidr)
         with page.expect_response('**/api/v2/dashboard/verification?*') as reply:
@@ -327,12 +328,44 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         assert reply.value.ok and reply.value.request.method == 'GET'
         assert reply.value.headers['cache-control'] == 'no-store' and len(reply.value.body()) < 65536
         data = reply.value.json()
+        query = {'vrf': [vrf], 'cidr': [cidr], 'generation': [str(published['generation'])]}
+        if matches:
+            query['include_matches'] = ['true']
+            # This fixture has a complete ledger for every address in the block.
+            issues = {row['ip'] for row in expected['details']}
+            assert data['matched_ips'] == [str(i) for i in IPv4Network(cidr) if str(i) not in issues]
+        else:
+            assert 'matched_ips' not in data
+        assert parse_qs(urlsplit(reply.value.url).query) == query
         assert datetime.fromisoformat(data['as_of']) == datetime.fromisoformat(published['as_of'])
         assert (data['generation'], data['vrf'], data['cidr']) == (published['generation'], vrf, cidr)
         for field in ('matched_count', 'difference_count', 'history_incomplete_count', 'details'):
             assert data[field] == expected[field], field
         expect(panel).to_contain_text(f"차이 {expected['difference_count']}개")
         return panel
+
+    def check_changes(panel, label, expected_ips):
+        group = panel.get_by_role('group', name='IP별 차이 변화')
+        toggle = group.get_by_role('button', name=f'{label} {len(expected_ips)}개', exact=True)
+        toggle.press('Enter')
+        expect(toggle).to_have_attribute('aria-expanded', 'true')
+        assert group.evaluate('e => e.scrollWidth <= e.clientWidth')
+        assert panel.evaluate('e => e.scrollWidth <= e.clientWidth')
+        if screenshots:
+            panel.screenshot(path=str(Path(screenshots) / f'dashboard-delta-{label}.png'))
+        next_page = group.get_by_role('button', name='변화 다음')
+        previous = group.get_by_role('button', name='변화 이전')
+        expected = sorted(expected_ips, key=IPv4Address)
+        for offset in range(0, len(expected), 8):
+            if offset:
+                next_page.press('Enter')
+            assert group.locator('li .mono').all_text_contents() == expected[offset:offset + 8]
+        expect(next_page).to_be_disabled()
+        expect(previous).to_be_focused()
+        previous.press('Enter')
+        assert group.locator('li .mono').all_text_contents() == expected[offset - 8:offset]
+        toggle.press('Enter')
+        expect(group.locator('li')).to_have_count(0)
 
     def verification_args(panel, published, cidr, expected):
         disclosure = panel.locator('#verify-handoff')
@@ -612,6 +645,9 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         assert invoke(*verify, status=2)['status'] == 'UNPUBLISHED'
         first = invoke('publish', '--ticket', 'NOC-34')
         check_dashboard(first, 0, 253)
+        inspector.locator('#show-dashboard').click()
+        full = verify_panel(inspector, first, verify[-1], check_generation(first))
+        expect(full.locator('.verify-delta')).to_have_count(0)
         manager.locator('[data-host="4"]').click()
         expect(manager.locator('#ip')).to_have_text(seen)
         expect(manager.locator('#request')).to_be_disabled()
@@ -781,20 +817,27 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         args = {'vrf': vrf, 'cidr': verify[-1], 'generation': first['generation']}
         assert manager.request.get(api + 'dashboard/verification', params=args).status == 404
         assert approver.request.get(api + 'dashboard/verification', params=args).status == 403
+        rich = {**args, 'include_matches': 'true'}
+        assert manager.request.get(api + 'dashboard/verification', params=rich).status == 404
+        assert approver.request.get(api + 'dashboard/verification', params=rich).status == 403
         one = invoke(*verify[:-1], seen + '/32', '--details', '--expect-generation', str(first['generation']))
         single_panel = verify_panel(manager, first, seen + '/32', one['comparison'])
         expect(single_panel).to_contain_text('일치 1개')
         expect(single_panel.locator('[data-issue]')).to_have_count(0)
         single_args = verification_args(single_panel, first, seen + '/32', one['comparison'])
-        inspector.locator('#show-dashboard').click()
-        full = verify_panel(inspector, first, verify[-1], compared)
+        verify_panel(inspector, first, verify[-1], compared, again=True)
         expect(full.locator('[data-issue]')).to_have_count(8)
         expect(full).to_contain_text('항목 차이 255개')
+        expect(full).to_contain_text('차이 0개 → 255개')
+        check_changes(full, '신규', changed_ips)
+        verify_panel(inspector, first, verify[-1], compared, again=True, matches=True)
+        expect(full).to_contain_text('차이 255개 → 255개')
         original_args = verification_args(full, first, verify[-1], compared)
         if screenshots:
             full.screenshot(path=str(Path(screenshots) / 'dashboard-verification.png'))
         width = inspector.viewport_size
         inspector.set_viewport_size({'width': 320, 'height': 720})
+        check_changes(full, '지속', changed_ips)
         assert inspector.evaluate('document.documentElement.scrollWidth <= innerWidth')
         assert full.evaluate('e => e.scrollWidth <= e.clientWidth')
         if screenshots:
@@ -808,6 +851,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         expect(inspector.locator('#as-of')).to_contain_text('과거 조회')
         inspector.go_back()
         expect(full.locator('.verify-head')).to_be_visible()
+        expect(full.locator('.verify-delta')).to_have_count(0)
         expect(full.locator('[data-issue]')).to_have_count(0)
         expect(full.locator('#verify-handoff')).to_have_count(0)
         verify_panel(inspector, first, verify[-1], compared)
@@ -1021,8 +1065,10 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         for previous_args in (original_args, single_args):
             assert invoke('verify-rollup', *previous_args, status=1) == 'GENERATION_MISMATCH'
         matched = check_generation(final)
-        verify_panel(inspector, final, verify[-1], matched, again=True)
+        verify_panel(inspector, final, verify[-1], matched, again=True, matches=True)
         expect(full).to_contain_text('차이 255개 → 0개')
+        check_changes(full, '해소', changed_ips)
+        print('PASS HTTPS dashboard delta: all 255 new, persistent and resolved IPs in CLI order, including mobile')
         expect(full).to_contain_text('일치 256개')
         expect(full.locator('[data-issue]')).to_have_count(0)
         new_args = verification_args(full, final, verify[-1], matched)
@@ -1036,6 +1082,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         expect(old_panel.locator('#verify-handoff')).to_have_count(0)
         verify_panel(stale_tab, final, verify[-1], matched, again=True)
         expect(old_panel).to_contain_text('일치 256개')
+        expect(old_panel.locator('.verify-delta')).to_have_count(0)
         stale_tab.close()
         print('PASS HTTPS verify-rollup handoff: /32 and /24 pinned CLI, old pins refused, 255 → 0, 409 recovery')
         inspector.locator('#refresh').click()

@@ -1187,6 +1187,89 @@ class AccountView(unittest.TestCase):
         self.assertEqual(calls, ['GET'])
         self.assertEqual(p.evaluate('copies'), [f'--vrf core --cidr {SUBNET} --expect-generation 7'] * 2)
 
+    def test_dashboard_recheck_distinguishes_changed_identities_and_retires_the_baseline(self):
+        from tests.portal_browser import SUBNET
+
+        p, _ = self.open_coverage_dashboard(requester=False)
+        panel = p.locator('#dash-verify')
+        changes = panel.get_by_role('group', name='IP별 차이 변화')
+        rows = changes.locator('li')
+        run = panel.get_by_role('button', name='발행 시점 대조')
+        again = panel.get_by_role('button', name='최신 집계로 같은 범위 재대조')
+        calls = []
+
+        def missing(n):
+            return {'ip': f'10.10.10.{n}', 'reason': 'MISSING', 'ledger_status': 'COMPLETE',
+                    'published_memberships': 0, 'changed_fields': []}
+
+        def gap(n):
+            return dict(missing(n), reason='HISTORY_INCOMPLETE', ledger_status='INCOMPLETE')
+
+        report = {'vrf': 'core', 'cidr': SUBNET, 'generation': 7, 'as_of': '2026-12-17T15:59:00Z',
+                  'matched_count': 5, 'difference_count': 4, 'history_incomplete_count': 1,
+                  'details': [missing(1), missing(2), missing(3), missing(4), gap(9)]}
+
+        def respond(route):
+            calls.append(parse_qs(urlsplit(route.request.url).query))
+            route.fulfill(json=report)
+
+        p.route('**/api/v2/dashboard/verification?*', respond)
+        run.click()
+        expect(again).to_be_visible()
+        expect(changes).to_have_count(0)
+        report.update(matched_count=2, matched_ips=['10.10.10.2', '10.10.10.99'], history_incomplete_count=2,
+                      details=[dict(missing(1), reason='DUPLICATE', published_memberships=2), gap(3),
+                               dict(gap(9), reason='UNEXPECTED', published_memberships=1), missing(10), missing(112)])
+        again.press('Enter')
+        expect(changes).to_be_visible(timeout=1500)
+        expect(panel.locator('> [role=status]')).to_contain_text('차이 4개 → 4개')
+        expect(rows).to_have_count(0)
+        added = changes.get_by_role('button', name='신규 3개')
+        added.press('Enter')
+        expect(added).to_have_attribute('aria-expanded', 'true')
+        expect(rows.locator('.mono')).to_have_text(['10.10.10.9', '10.10.10.10', '10.10.10.112'])
+        expect(rows.first).to_contain_text('신규 · 예상 외 발행')
+        expect(panel).to_contain_text('이번 대조 결과')
+        panel.get_by_role('button', name='중복 소속 1개').click()
+        expect(panel.locator('[data-issue]')).to_have_count(1)
+        expect(rows).to_have_count(3)
+        changes.get_by_role('button', name='지속 1개').click()
+        expect(added).to_have_attribute('aria-expanded', 'false')
+        expect(rows).to_contain_text('발행 누락 → 중복 소속')
+        changes.get_by_role('button', name='해소 1개').click()
+        expect(rows).to_contain_text('10.10.10.2')
+        expect(rows).to_contain_text('발행 누락 → 일치')
+        excluded = changes.get_by_role('button', name='확인 필요 2개')
+        excluded.press('Enter')
+        expect(rows.locator('.mono')).to_have_text(['10.10.10.3', '10.10.10.4'])
+        expect(rows.first).to_contain_text('이력 부족으로 제외')
+        expect(rows.last).to_contain_text('원장·발행 모두 없음')
+        expect(rows.locator('button')).to_have_count(0)
+        excluded.press('Enter')
+        expect(rows).to_have_count(0)
+        expect(excluded).to_be_focused()
+        query = {'vrf': ['core'], 'cidr': [SUBNET], 'generation': ['7']}
+        self.assertEqual(calls, [query, {**query, 'include_matches': ['true']}])
+        expect(panel.locator('#verify-handoff textarea')).to_have_value(f'--vrf core --cidr {SUBNET} --expect-generation 7')
+        again.click()
+        expect(changes.get_by_role('button', name='지속 4개')).to_be_visible()
+        expect(changes.get_by_role('button', name='해소 0개')).to_be_disabled()
+        report.update(matched_count=5, difference_count=0, history_incomplete_count=0, details=[],
+                      matched_ips=[f'10.10.10.{n}' for n in range(20, 25)])
+        again.click()
+        expect(changes).to_contain_text('확인 필요 4개')
+        expect(panel.locator('> [role=status]')).to_contain_text('일치 확인 필요 4개')
+        expect(panel).not_to_contain_text('모두 일치')
+        del report['matched_ips']
+        report.update(difference_count=1, details=[missing(9)])
+        run.click()
+        expect(panel.locator('[data-issue]')).to_have_count(1)
+        expect(changes).to_have_count(0)
+        again.click()  # Missing match list must fail the entire recheck.
+        expect(panel).to_contain_text('대조하지 못했습니다')
+        expect(panel.locator('.verify-report')).to_have_count(0)
+        expect(again).to_have_count(0)
+
     def test_dashboard_recheck_uses_the_same_slice_and_stops_on_another_publication(self):
         current, calls = {}, []
         p, _ = self.open_coverage_dashboard(publication=current, requester=False)
@@ -1211,6 +1294,7 @@ class AccountView(unittest.TestCase):
                 return
             different = current['generation'] == 7 and len(calls) == 1
             r.fulfill(json={'vrf': 'core', 'cidr': right, 'as_of': current['as_of'], 'generation': current['generation'],
+                            **({'matched_ips': ['10.10.10.112']} if len(calls) == 2 else {}),
                             'matched_count': int(not different), 'difference_count': int(different),
                             'history_incomplete_count': 0, 'details': [] if not different else [
                                 {'ip': '10.10.10.112', 'reason': 'CHANGED', 'ledger_status': 'COMPLETE',
@@ -1227,11 +1311,13 @@ class AccountView(unittest.TestCase):
         expect(panel).to_contain_text('같은 세대 7')
         expect(panel).to_contain_text('차이 1개 → 0개')
         expect(panel).to_contain_text('모두 일치')
+        expect(panel.get_by_role('button', name='해소 1개')).to_be_visible()
         expect(select).to_have_value(right)
         expect(run).to_be_focused()
         current.update(generation=8, as_of='2026-12-17T15:59:01.000001Z')
         again.click()
         expect(panel).to_contain_text('발행 세대가 바뀌었습니다')
+        expect(panel.get_by_role('group', name='IP별 차이 변화')).to_have_count(0)
         expect(panel.locator('#verify-handoff')).to_have_count(0)
         expect(panel.locator('[data-issue]')).to_have_count(0)
         current.update(generation=9, as_of='2026-12-17T15:59:01.000002Z')
@@ -1242,7 +1328,10 @@ class AccountView(unittest.TestCase):
         expect(p.locator('#dash-demand')).to_have_value('3')
         expect(p.locator('#as-of')).to_contain_text('세대 9')
         expect(panel.locator('#verify-handoff textarea')).to_have_value(f'--vrf core --cidr {right} --expect-generation 9')
-        self.assertEqual(calls, [('GET', {'vrf': ['core'], 'cidr': [right], 'generation': [str(n)]}) for n in (7, 7, 8, 9)])
+        expect(panel.get_by_role('group', name='IP별 차이 변화')).to_have_count(0)
+        self.assertEqual(calls, [('GET', {'vrf': ['core'], 'cidr': [right], 'generation': [str(n)],
+                                         **({'include_matches': ['true']} if i == 1 else {})})
+                                 for i, n in enumerate((7, 7, 8, 9))])
         self.assertNotIn('112', p.url)
         # No replay when the selected block has vanished. A different tile is not a substitute.
         current.update(generation=10, as_of=NOW)
@@ -1272,15 +1361,21 @@ class AccountView(unittest.TestCase):
         requests = []
 
         def respond(r):
-            cidr = parse_qs(urlsplit(r.request.url).query)['cidr'][0]
-            requests.append(cidr)
+            params = parse_qs(urlsplit(r.request.url).query)
+            cidr = params['cidr'][0]
+            requests.append((cidr, params.get('include_matches')))
+            if 'include_matches' in params:
+                r.fulfill(json={'vrf': 'core', 'cidr': cidr, 'as_of': '2026-12-17T15:59:00Z', 'generation': 7,
+                                'matched_count': 1, 'matched_ips': ['10.10.10.112'], 'difference_count': 0,
+                                'history_incomplete_count': 0, 'details': []})
+                return
             r.fulfill(json={'vrf': 'core', 'cidr': cidr, 'as_of': '2026-12-17T15:59:00Z', 'generation': 7,
                             'matched_count': 0, 'difference_count': 1, 'history_incomplete_count': 0,
                             'details': [{'ip': cidr.split('/')[0], 'reason': 'MISSING', 'ledger_status': 'COMPLETE',
                                          'published_memberships': 0, 'changed_fields': []}]})
 
         p.route('**/api/v2/dashboard/verification?*', respond)
-        for revoke in (False, True):
+        for action in ('select', 'recheck', 'revoke'):
             p.evaluate('''() => {
                 const original = Response.prototype.json;
                 Response.prototype.json = async function() {
@@ -1290,27 +1385,33 @@ class AccountView(unittest.TestCase):
                     return new Promise(resolve => { window.releaseCheck = () => resolve(data); });
                 };
             }''')
-            run.press('Enter')
+            if action == 'select':
+                run.press('Enter')
+            else:
+                panel.get_by_role('button', name='최신 집계로 같은 범위 재대조').press('Enter')
             p.wait_for_function('() => Boolean(window.releaseCheck)')
             expect(run).to_be_disabled()
-            if revoke:
+            if action == 'revoke':
                 session.update(actions=['read'], grants=[read])
                 with p.expect_response('**/api/v2/dashboard?*'):
                     p.locator('#refresh').click()
                 expect(p.locator('#dash-grid [data-host]')).to_have_count(5)
             else:
+                if action == 'recheck':
+                    select.select_option(left)
                 select.select_option(right)
                 expect(run).to_be_enabled()
                 run.press('Enter')
                 expect(panel.locator('[data-issue]')).to_contain_text('10.10.10.112')
             p.evaluate('() => { window.releaseCheck(); delete window.releaseCheck; }')
-            if revoke:
+            if action == 'revoke':
                 expect(p.locator('#dash-verify')).to_be_empty()
                 expect(panel).to_be_hidden()
             else:
+                expect(panel.locator('.verify-delta')).to_have_count(0)
                 expect(panel.locator('[data-issue]')).to_contain_text('10.10.10.112')
                 expect(panel).not_to_contain_text('대조하지 못했습니다')
-        self.assertEqual(requests, [left, right, right])
+        self.assertEqual(requests, [(left, None), (right, None), (right, ['true']), (right, None), (right, ['true'])])
 
     def test_dashboard_coverage_handoff_copies_only_the_complete_live_block(self):
         from tests.portal_browser import SUBNET, address
