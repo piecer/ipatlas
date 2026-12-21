@@ -617,6 +617,34 @@ paths:
         '422': {$ref: '#/components/responses/InvalidInput'}
         '429': {$ref: '#/components/responses/RateLimited'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v2/dashboard/verification:
+    get:
+      operationId: verifyDashboardBlock
+      summary: 선택한 발행 세대의 IP 소속과 같은 시각으로 재계산한 원장 대조
+      description: 한 규칙에서 부서 제한 없이 조회·이력이 모두 허용된 /24에서 /32 사이 대역 한 곳만 검사한다. 세대가 없거나 교체되면 409 GENERATION_MISMATCH. 시범 및 전환 전용 환경에서는 제공하지 않는다.
+      parameters:
+        - {$ref: '#/components/parameters/vrf'}
+        - name: cidr
+          in: query
+          required: true
+          schema: {type: string, format: ipv4-cidr, pattern: '/(2[4-9]|3[0-2])$'}
+        - name: generation
+          in: query
+          required: true
+          schema: {type: integer, minimum: 1, maximum: 9007199254740991}
+      responses:
+        '200':
+          description: 차이 또는 불완전 이력이 있는 주소만 IP 순으로 한 번씩 반환한다. 이력 불완전 건수는 중복·예상 외 발행 건수와 겹칠 수 있다.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DashboardVerification'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /api/v2/followup:
     get:
       operationId: getCutoverFollowup
@@ -1198,6 +1226,35 @@ components:
       if: {properties: {item: {type: 'null'}}}
       then: {properties: {code: {const: HISTORY_INCOMPLETE}}}
       else: {properties: {code: {type: 'null'}}}
+    DashboardVerification:
+      type: object
+      additionalProperties: false
+      required: [vrf, cidr, generation, as_of, matched_count, difference_count, history_incomplete_count, details]
+      properties:
+        vrf: {type: string, minLength: 1, maxLength: 128}
+        cidr: {type: string, format: ipv4-cidr, pattern: '/(2[4-9]|3[0-2])$'}
+        generation: {type: integer, minimum: 1, maximum: 9007199254740991}
+        as_of: {$ref: '#/components/schemas/UTC'}
+        matched_count: {type: integer, minimum: 0, maximum: 256}
+        difference_count: {type: integer, minimum: 0, maximum: 256}
+        history_incomplete_count: {type: integer, minimum: 0, maximum: 256}
+        details:
+          type: array
+          maxItems: 256
+          items:
+            type: object
+            additionalProperties: false
+            required: [ip, reason, ledger_status, published_memberships, changed_fields]
+            properties:
+              ip: {type: string, format: ipv4}
+              reason: {enum: [DUPLICATE, UNEXPECTED, MISSING, CHANGED, HISTORY_INCOMPLETE]}
+              ledger_status: {enum: [COMPLETE, INCOMPLETE, ABSENT]}
+              published_memberships: {type: integer, minimum: 0, maximum: 256}
+              changed_fields:
+                type: array
+                uniqueItems: true
+                maxItems: 5
+                items: {enum: [managing_department_code, using_department_code, department_code, allocation, activity]}
     AllocationDashboard:
       type: object
       additionalProperties: false

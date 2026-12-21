@@ -809,11 +809,12 @@ function load(registration = null) {
   }
   if (state.view === 'dashboard') {
     clearBlocks();
-    const openMap = (cidr, allocation = '', activity = '', ip = '') => {
-      navigate({...initial, vrf: state.vrf, cidr, allocation, activity, ip});
+    const openMap = (cidr, allocation = '', activity = '', ip = '', as_of = '') => {
+      navigate({...initial, vrf: state.vrf, cidr, allocation, activity, ip, as_of});
       $('query').focus();
     };
     unmountDashboard = mountDashboard({state, session, api, cancel, navigate, save, stamp, node, inside, validateRow,
+      network, intersects, numericIP, exactStamp, rehearsal,
       appendCoverageHandoff, openMap, inspect: ip => openMap(`${ip}/32`, '', '', ip)});
     return;
   }

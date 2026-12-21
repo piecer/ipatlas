@@ -3,7 +3,8 @@ import unittest
 from itertools import groupby
 from unittest.mock import patch
 
-from tests.test_live_read import CORE, LIVE, SeededHTTP
+from tests.test_accounts import DOCKER
+from tests.test_live_read import CORE, LIVE, Client, SeededHTTP
 
 AREA = {'vrf': 'core', 'cidr': '10.10.0.0/16'}
 
@@ -52,6 +53,25 @@ class Dashboard(SeededHTTP):
             self.call('dashboard', query, status=422)
         self.call('dashboard', {**AREA, 'vrf': 'other'}, status=404)
 
+    def test_verification_pins_visible_generation_and_rejects_department_only_history(self):
+        head = self.call('dashboard', AREA)
+        query = {**CORE, 'generation': head['generation']}
+        path = 'dashboard/verification'
+        self.assertEqual(self.call(path, query), {**query, 'as_of': head['as_of'], 'matched_count': 256,
+                                                  'difference_count': 0, 'history_incomplete_count': 0, 'details': []})
+        self.assertEqual(self.call(path, {**query, 'cidr': '10.10.10.255/32'}, role='soc')['matched_count'], 1)
+        for role, code in [(None, 401), ('viewer', 403), ('access', 403), ('auditor', 403), ('security', 404)]:
+            self.call(path, query, role=role, status=code)
+        self.call(path, {**query, 'vrf': 'lab'}, role='soc', status=404)
+        self.call(path, {**query, 'cidr': '10.10.10.2/32'}, role='security', status=404)
+        self.call(path, {**query, 'generation': head['generation'] + 1}, role='security', status=404)
+        self.assertEqual(self.call(path, {**query, 'generation': head['generation'] + 1}, status=409)['code'],
+                         'GENERATION_MISMATCH')
+        for bad in [CORE, {**query, 'as_of': head['as_of']}, {**query, 'cidr': AREA['cidr']},
+                    {**query, 'cidr': '10.10.10.1/24'}, [*query.items(), ('generation', '2')],
+                    *({**query, 'generation': n} for n in ('0', '01', '１', '+1', 2**53))]:
+            self.call(path, bad, status=422)
+
     def test_incomplete_spatial_view_does_not_mean_zero_capacity(self):
         with patch('api.dashboard.spans', return_value=[]):
             self.call('dashboard', AREA, status=503)
@@ -86,3 +106,57 @@ class Dashboard(SeededHTTP):
 
         with patch('api.dashboard.rollups', side_effect=swap):
             self.call('dashboard', AREA, status=503)
+
+
+@unittest.skipUnless(DOCKER, 'requires private PostgreSQL')
+class VerificationSnapshot(Client):
+    def test_partial_rights_and_concurrent_replacement_do_not_widen_a_comparison(self):
+        import psycopg
+
+        from ops.http_test import serve
+        from projections.verification import compare_block
+        from projections.worker import refresh
+        from tests.test_pools import sandbox
+
+        self.enterContext(sandbox())
+        db = self.enterContext(psycopg.connect(autocommit=True))
+        self.url = self.enterContext(serve())
+        head = self.call('dashboard', AREA)
+        path = 'dashboard/verification'
+        query = {**CORE, 'generation': head['generation']}
+        db.execute("""INSERT INTO ipam.access_grant(group_id,vrf,cidr,actions) VALUES
+            ('security-team','core','10.10.10.128/25',ARRAY['read','history']),
+            ('security-team','core','10.10.10.0/24',ARRAY['read'])""")
+        db.execute("""UPDATE ipam.rollup SET activity=CASE WHEN activity='SEEN' THEN 'QUIET' ELSE 'SEEN' END,
+                   allocation=CASE WHEN allocation='FREE' THEN 'RESERVED' ELSE 'FREE' END,
+                   managing_department_code='private-owner',using_department_code='private-user',
+                   department_code='private-'||ctid::text WHERE vrf='core'""")
+        with patch('api.dashboard.compare_block', wraps=compare_block) as compare:
+            self.call(path, query, role='security', status=404)
+            self.call(path, {**query, 'cidr': '10.10.10.2/32'}, role='security', status=404)
+            compare.assert_not_called()
+            half = self.call(path, {**query, 'cidr': '10.10.10.128/25'}, role='security')
+            compare.assert_called_once()
+        self.assertEqual([i['ip'] for i in half['details']], [f'10.10.10.{i}' for i in range(128, 256)])
+        self.assertEqual((half['difference_count'], half['matched_count']), (128, 0))
+        self.assertNotIn('private-', str(half))
+
+        def replace(reader, *args, **kwargs):
+            self.assertEqual(reader.execute('SHOW transaction_isolation').fetchone(), ('repeatable read',))
+            (now,), = db.execute('SELECT clock_timestamp()').fetchall()
+            self.assertGreater(refresh(db, now, bulk=True), head['generation'])
+            return compare_block(reader, *args, **kwargs)
+
+        with patch('api.dashboard.compare_block', side_effect=replace) as compare:
+            result = self.call(path, query)
+            compare.assert_called_once()
+        self.assertEqual((result['generation'], result['as_of']), (head['generation'], head['as_of']))
+        self.assertEqual((result['difference_count'], len(result['details'])), (256, 256))
+        self.assertTrue(all(len(item['changed_fields']) == 5 for item in result['details']))
+        self.assertNotIn('private-', str(result))
+        self.assertEqual(result['details'][128:], half['details'])
+        self.assertEqual(self.call(path, query, status=409)['code'], 'GENERATION_MISMATCH')
+        query['generation'] = self.call('dashboard', AREA)['generation']
+        self.assertEqual(self.call(path, query)['details'], [])
+        db.execute("UPDATE ipam.rollup_head SET as_of=now()+interval '1 day'")
+        self.assertEqual(self.call(path, query, status=503)['code'], 'ROLLUP_NOT_READY')

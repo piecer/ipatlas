@@ -3,7 +3,7 @@ import {readFile} from 'node:fs/promises';
 import {test} from 'node:test';
 
 const source = await readFile(new URL('../portal/metrics.js', import.meta.url));
-const {dashboardModel, candidateRuns} = await import(`data:text/javascript;base64,${source.toString('base64')}`);
+const {dashboardModel, candidateRuns, verificationModel} = await import(`data:text/javascript;base64,${source.toString('base64')}`);
 const cidr = '10.10.0.0/16', block = '10.10.10.0/24';
 const bucket = (key, allocation = 'FREE', activity = 'QUIET', count = 3) => ({key, allocation, activity, count});
 const sample = {
@@ -13,6 +13,29 @@ const sample = {
   department_names: [{code: 'DEV', name: '개발팀'}], spans: [{block, longest: 2}],
 };
 const read = extra => dashboardModel({...sample, ...extra}, 'core', cidr);
+
+test('publication comparison binds the exact generation, address range and history, without adding overlaps', () => {
+  const target = {vrf: 'core', cidr: '10.10.10.128/25', generation: 7, as_of: '2026-10-10T08:00:00.000001Z'};
+  const issue = {ip: '10.10.10.128', reason: 'CHANGED', ledger_status: 'COMPLETE',
+    published_memberships: 1, changed_fields: ['allocation', 'activity']};
+  const gap = {ip: '10.10.10.255', reason: 'DUPLICATE', ledger_status: 'INCOMPLETE',
+    published_memberships: 2, changed_fields: []};
+  const inspect = extra => verificationModel({...target, matched_count: 126, difference_count: 2,
+    history_incomplete_count: 1, details: [issue, gap], ...extra}, target);
+  assert.equal(inspect({}).overlap, 1);
+  assert.throws(() => verificationModel({...target, matched_count: 0, difference_count: 0,
+    history_incomplete_count: 0, details: []}, target, 1));
+  for (const extra of [{generation: 8}, {vrf: 'lab'}, {cidr: block}, {as_of: '2026-10-10T08:00:00.000002Z'},
+    {matched_count: 127}, {difference_count: 1}, {history_incomplete_count: 0}, {extra: 'hidden'},
+    {details: [gap, issue]}, {details: [issue, issue]}, {details: new Array(257).fill(issue)}]) {
+    assert.throws(() => inspect(extra));
+  }
+  for (const extra of [{ip: '10.10.10.127'}, {ip: '10.10.11.128'}, {ip: '10.10.10.0128'}, {reason: 'other'},
+    {ledger_status: 'ABSENT'}, {published_memberships: 2}, {changed_fields: []}, {changed_fields: ['unknown']},
+    {changed_fields: ['activity', 'activity']}, {department_code: 'private'}]) {
+    assert.throws(() => inspect({details: [{...issue, ...extra}, gap]}));
+  }
+});
 
 test('supply is not the longest contiguous interval; unknown is not releasable', () => {
   const {blocks, departments, totals} = read();

@@ -44,9 +44,16 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
         expect(admin.locator('#acl-parent')).to_have_value('')
         save()
         expect(admin.locator('#setup-group')).to_have_value(group)
-        admin.locator('#setup-' + role).click()
+        if role == 'history':
+            admin.locator('#acl-groups').click()
+            admin.locator(f'[data-group="{group}"]').click()
+            admin.locator('#acl-add-grant').click()
+            admin.locator('#acl-cidr').fill('10.10.32.0/24')
+            admin.locator('#acl-actions [value=history]').check()
+        else:
+            admin.locator('#setup-' + role).click()
+            expect(admin.locator('#acl-cidr')).to_have_value('10.10.0.0/16')
         expect(admin.locator('#acl-grant-vrf')).to_have_value('west-hq')
-        expect(admin.locator('#acl-cidr')).to_have_value('10.10.0.0/16')
         expect(admin.locator('#acl-department')).to_have_value('')
         assert admin.locator('#acl-actions input:checked').evaluate_all('els=>els.map(e=>e.value)') == ['read', role]
         save()
@@ -77,6 +84,8 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
     admin.locator('#acl-actions [value=history]').check()
     save()
     expect(admin.locator('#setup-readiness')).to_contain_text('신청 0명 · 승인 0명 · 비밀번호 발급 또는 변경 필요 2명')
+    # A separate inspector, without expanding either original user's history rights.
+    inspection = provision('history', 'inspectors', 'iris')
     for invalid in ['10.10.21.0/20', '10.10.32.0/25', '10.11.0.0/16']:
         admin.locator('#setup-cidr').fill(invalid)
         expect(admin.locator('#setup-handoff')).to_have_value('')
@@ -167,7 +176,13 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
         expect(admin.locator('#setup-group')).to_have_value('other-team')
 
     from tests.first_ip_browser import exercise as first_ip
-    first_ip(manager, approver, base, screenshots, unrelated_edit)
+    inspector = browser.new_page(ignore_https_errors=True)
+    inspector.set_default_timeout(8000)
+    inspector.on('pageerror', lambda exc: errors.append(type(exc).__name__))
+    inspector.goto(base)
+    first_login(inspector, 'iris', inspection)
+    expect(inspector.locator('#show-dashboard')).to_be_visible()
+    first_ip(manager, approver, base, screenshots, unrelated_edit, inspector)
     for page, bad in [(approver, link), (manager, link.replace('west-hq', 'wrong-vrf')),
                       (manager, link.replace('10.10.32.0', '10.10.33.0')),
                       (manager, link.replace('10.10.32.0', '10.11.32.0')),

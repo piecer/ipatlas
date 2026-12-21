@@ -986,6 +986,121 @@ class AccountView(unittest.TestCase):
         expect(p.locator('#dash-grid [data-host]')).to_have_count(len(items))
         return p, items
 
+    def test_dashboard_verification_pages_and_retires_old_differences(self):
+        from tests.portal_browser import SUBNET
+
+        p, _ = self.open_coverage_dashboard(requester=False)
+        calls = []
+        rows = [{'ip': f'10.10.10.{n}', 'reason': 'MISSING', 'ledger_status': 'COMPLETE',
+                 'published_memberships': 0, 'changed_fields': []} for n in range(12, 32)]
+        rows.extend([
+            {'ip': '10.10.10.32', 'reason': 'DUPLICATE', 'ledger_status': 'INCOMPLETE',
+             'published_memberships': 2, 'changed_fields': []},
+            {'ip': '10.10.10.33', 'reason': 'UNEXPECTED', 'ledger_status': 'ABSENT',
+             'published_memberships': 1, 'changed_fields': []},
+            {'ip': '10.10.10.34', 'reason': 'HISTORY_INCOMPLETE', 'ledger_status': 'INCOMPLETE',
+             'published_memberships': 0, 'changed_fields': []},
+            {'ip': '10.10.10.112', 'reason': 'CHANGED', 'ledger_status': 'COMPLETE', 'published_memberships': 1,
+             'changed_fields': ['managing_department_code', 'using_department_code', 'department_code',
+                                'allocation', 'activity']}])
+        report = {'vrf': 'core', 'cidr': SUBNET, 'as_of': '2026-12-17T15:59:00Z', 'generation': 7,
+                  'matched_count': 1, 'difference_count': 23, 'history_incomplete_count': 2, 'details': rows}
+        route = '**/api/v2/dashboard/verification?*'
+
+        def respond(r):
+            calls.append((r.request.method, parse_qs(urlsplit(r.request.url).query)))
+            r.fulfill(json=report)
+
+        p.route(route, respond)
+        panel = p.locator('#dash-verify')
+        run = panel.get_by_role('button', name='발행 시점 대조', exact=True)
+        expect(run).to_be_visible(timeout=1500)
+        self.assertFalse(calls)
+        run.press('Enter')
+        expect(panel).to_contain_text('차이 23개')
+        expect(panel).to_contain_text('이력 불완전 2개')
+        expect(panel).to_contain_text('차이와 중복 1개')
+        expect(panel.locator('[data-issue]')).to_have_count(8)
+        for width in (1280, 320):
+            p.set_viewport_size({'width': width, 'height': 720})
+            self.assertTrue(p.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+            self.assertTrue(panel.evaluate('e=>e.scrollWidth <= e.clientWidth'))
+        next_page = panel.get_by_role('button', name='다음', exact=True)
+        next_page.press('Enter')
+        next_page.press('Enter')
+        expect(panel).to_contain_text('10.10.10.112')
+        expect(panel).to_contain_text('관리 부서 · 사용 부서 · 담당 부서 · 할당 · 활동')
+        panel.get_by_role('button', name='중복 소속 1개').press('Enter')
+        expect(panel.locator('[data-issue]')).to_have_count(1)
+        expect(panel.locator('[data-issue]')).to_contain_text('발행 그룹 2개')
+        self.assertEqual(calls, [('GET', {'vrf': ['core'], 'cidr': [SUBNET], 'generation': ['7']})])
+        report['generation'] = 8
+        run.click()
+        expect(panel).to_contain_text('대조하지 못했습니다')
+        expect(panel.locator('[data-issue]')).to_have_count(0)
+        p.route(route, lambda r: r.fulfill(status=409, json={'code': 'GENERATION_MISMATCH'}), times=1)
+        run.click()
+        expect(panel).to_contain_text('상단 새로고침')
+        expect(p.locator('#dash-grid [data-host]')).to_have_count(5)
+
+    def test_dashboard_verification_retires_a_pending_slice_on_selection_and_revocation(self):
+        p, _ = self.open_coverage_dashboard(requester=False)
+        left, right = '10.10.10.4/31', '10.10.10.112/32'
+        grant = {'vrf': 'core', 'cidr': '10.10.0.0/16', 'department_code': None,
+                 'actions': ['read', 'history'], 'group_name': '운영팀', 'group_id': 'ops'}
+        read = dict(grant, actions=['read'])
+        session = {'as_of': NOW, 'subject': 'operator', 'name': '담당자', 'actions': grant['actions'],
+                   'vrfs': ['core'], 'write_enabled': False, 'groups': [], 'grants': [read, dict(grant, cidr=right),
+                       dict(grant, cidr='10.10.10.5/32'), dict(grant, cidr=left), dict(grant, department_code='SEC')]}
+        p.route('**/api/v2/session', lambda r: r.fulfill(json=session))
+        p.locator('#refresh').click()
+        panel = p.get_by_role('region', name='발행 시점 원장 대조')
+        select = panel.get_by_role('combobox', name='대조 가능 범위')
+        expect(select.locator('option')).to_have_text([left, right])
+        run = panel.get_by_role('button', name='발행 시점 대조')
+        requests = []
+
+        def respond(r):
+            cidr = parse_qs(urlsplit(r.request.url).query)['cidr'][0]
+            requests.append(cidr)
+            r.fulfill(json={'vrf': 'core', 'cidr': cidr, 'as_of': '2026-12-17T15:59:00Z', 'generation': 7,
+                            'matched_count': 0, 'difference_count': 1, 'history_incomplete_count': 0,
+                            'details': [{'ip': cidr.split('/')[0], 'reason': 'MISSING', 'ledger_status': 'COMPLETE',
+                                         'published_memberships': 0, 'changed_fields': []}]})
+
+        p.route('**/api/v2/dashboard/verification?*', respond)
+        for revoke in (False, True):
+            p.evaluate('''() => {
+                const original = Response.prototype.json;
+                Response.prototype.json = async function() {
+                    const data = await original.call(this);
+                    if (!this.url.includes('/dashboard/verification?')) return data;
+                    Response.prototype.json = original;
+                    return new Promise(resolve => { window.releaseCheck = () => resolve(data); });
+                };
+            }''')
+            run.press('Enter')
+            p.wait_for_function('() => Boolean(window.releaseCheck)')
+            expect(run).to_be_disabled()
+            if revoke:
+                session.update(actions=['read'], grants=[read])
+                with p.expect_response('**/api/v2/dashboard?*'):
+                    p.locator('#refresh').click()
+                expect(p.locator('#dash-grid [data-host]')).to_have_count(5)
+            else:
+                select.select_option(right)
+                expect(run).to_be_enabled()
+                run.press('Enter')
+                expect(panel.locator('[data-issue]')).to_contain_text('10.10.10.112')
+            p.evaluate('() => { window.releaseCheck(); delete window.releaseCheck; }')
+            if revoke:
+                expect(p.locator('#dash-verify')).to_be_empty()
+                expect(panel).to_be_hidden()
+            else:
+                expect(panel.locator('[data-issue]')).to_contain_text('10.10.10.112')
+                expect(panel).not_to_contain_text('대조하지 못했습니다')
+        self.assertEqual(requests, [left, right, right])
+
     def test_dashboard_coverage_handoff_copies_only_the_complete_live_block(self):
         from tests.portal_browser import SUBNET, address
 

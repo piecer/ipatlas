@@ -1,5 +1,5 @@
 // Published counts and one current /24. No client-side enumeration of a /16.
-import {candidateRuns, dashboardModel} from './metrics.js';
+import {candidateRuns, comparisonFields, dashboardModel, verificationModel} from './metrics.js';
 import {openInspection, reviewBlock, showPublication} from './inspection.js';
 
 const $ = id => document.getElementById(id);
@@ -239,6 +239,139 @@ function proposal(node, cells, runs, demand, unverified) {
     node('p', '보호·예정 주소 제외 · 배정 전 사용 여부와 정책을 다시 확인하세요.'));
 }
 
+const issueLabels = {MISSING: '발행 누락', UNEXPECTED: '예상 외 발행', DUPLICATE: '중복 소속',
+  CHANGED: '항목 차이', HISTORY_INCOMPLETE: '이력 부족으로 제외'};
+
+function comparisonReport({node, openMap, exactStamp}, {matched, differences, gaps, overlap, details}, instant) {
+  const report = node('div', '', 'verify-report');
+  if (!matched && !details.length) {
+    report.append(node('p', '이 범위에는 원장 주소와 발행 주소가 모두 없습니다.'));
+    return report;
+  }
+  const track = node('div', '', 'dash-track');
+  track.setAttribute('aria-hidden', 'true');
+  // Disjoint segments: history-only exclusions are not differences.
+  for (const count of [matched, differences, gaps - overlap]) {
+    const segment = node('i');
+    segment.style.flexGrow = count;
+    track.append(segment);
+  }
+  const summary = node('div', '', 'verify-summary');
+  summary.append(node('b', `일치 ${matched}개`), node('b', `차이 ${differences}개`),
+    node('b', `이력 불완전 ${gaps}개` + (overlap ? ` (차이와 중복 ${overlap}개)` : '')));
+  report.append(track, summary);
+  if (!details.length) return report;
+  const filters = node('div', '', 'verify-filters'), list = node('ul'), pages = node('div', '', 'dash-pages');
+  filters.setAttribute('role', 'group');
+  filters.setAttribute('aria-label', '확인할 IP 유형');
+  const prev = node('button', '이전'), next = node('button', '다음'), counter = node('span');
+  counter.setAttribute('role', 'status');
+  pages.append(prev, counter, next);
+  const size = 8;
+  let rows = details, page = 0;
+  function draw(index) {
+    page = index;
+    list.replaceChildren();
+    for (const row of rows.slice(index * size, (index + 1) * size)) {
+      const item = node('li'), link = row.ledger_status === 'COMPLETE';
+      item.dataset.issue = row.reason;
+      const ip = node(link ? 'button' : 'b', row.ip, 'mono');
+      if (link) {
+        ip.setAttribute('aria-label', `${row.ip} · 발행 시점 원장 보기 · ${exactStamp(instant)}`);
+        ip.onclick = () => { if (ip.isConnected) openMap(`${row.ip}/32`, '', '', row.ip, instant); };
+      }
+      const facts = [issueLabels[row.reason]];
+      if (row.reason === 'DUPLICATE') facts.push(`발행 그룹 ${row.published_memberships}개`);
+      if (row.ledger_status === 'ABSENT') facts.push('원장에 없음');
+      if (row.ledger_status === 'INCOMPLETE' && row.published_memberships) facts.push('이력 불완전');
+      facts.push(...row.changed_fields.map(key => comparisonFields[key]));
+      item.append(ip, node('span', facts.join(' · ')));
+      list.append(item);
+    }
+    pages.hidden = rows.length <= size;
+    counter.textContent = `${page + 1} / ${Math.ceil(rows.length / size)}`;
+    prev.disabled = !page;
+    next.disabled = (page + 1) * size >= rows.length;
+  }
+  prev.onclick = () => { draw(page - 1); if (prev.disabled) next.focus(); };
+  next.onclick = () => { draw(page + 1); if (next.disabled) prev.focus(); };
+  for (const [key, label] of Object.entries({all: '전체', ...issueLabels})) {
+    const subset = key === 'all' ? details : details.filter(row => row.reason === key);
+    if (!subset.length) continue;
+    const button = node('button', `${label} ${subset.length}개`);
+    button.setAttribute('aria-pressed', String(key === 'all'));
+    button.onclick = () => {
+      rows = subset;
+      for (const child of filters.children) child.setAttribute('aria-pressed', String(child === button));
+      draw(0);
+    };
+    filters.append(button);
+  }
+  draw(0);
+  if (filters.childElementCount === 2) filters.replaceChildren(node('b', filters.lastElementChild.textContent));
+  const hint = details.some(row => row.ledger_status === 'COMPLETE') ? '밑줄 친 IP로 발행 시점 원장을 다시 조회할 수 있습니다.' :
+    '주소 등록과 부서 이력이 발행 시점을 포함하는지 확인하세요.';
+  report.append(filters, list, pages, node('p', hint, 'dash-help'));
+  return report;
+}
+
+function verification(context, {key: block, total}) {
+  const {api, cancel, session, node, network, numericIP, intersects, snapshot, exactStamp} = context;
+  const {vrf, as_of, generation} = snapshot;
+  const root = $('dash-verify');
+  cancel('dash-verify');
+  root.replaceChildren();
+  root.hidden = true;
+  if (context.rehearsal) return;
+  // Show maximal single-grant slices only. Never round a partial grant up to the tile.
+  const grants = session.grants.filter(g => g.vrf === vrf && g.department_code === null &&
+    g.actions.includes('read') && g.actions.includes('history') && intersects(block, g.cidr));
+  const choices = [...new Set(grants.map(g => network(g.cidr).bits <= 24 ? block : g.cidr))]
+    .sort((a, b) => network(a).bits - network(b).bits)
+    .filter((net, i, all) => !all.slice(0, i).some(other => intersects(net, other)))
+    .sort((a, b) => numericIP(network(a).ip) - numericIP(network(b).ip));
+  if (!choices.length) return;
+  const header = node('div', '', 'verify-head'), run = node('button', '발행 시점 대조');
+  const selector = node('select'), status = node('p'), body = node('div');
+  selector.setAttribute('aria-label', '대조 가능 범위');
+  selector.append(...choices.map(cidr => new Option(cidr, cidr)));
+  status.setAttribute('role', 'status');
+  header.append(choices.length > 1 ? selector : node('b', choices[0], 'mono'), run);
+  root.append(header, status, body);
+  root.hidden = false;
+  const basis = `세대 ${generation} · ${exactStamp(as_of)}`;
+  function reset() {
+    cancel('dash-verify');
+    body.replaceChildren();
+    run.removeAttribute('aria-disabled');
+    status.textContent = selector.value === block ? '발행 당시와 같은 시각으로 원장을 다시 계산합니다.' : '일부 범위만 대조 가능합니다.';
+  }
+  reset();
+  selector.onchange = () => { if (selector.isConnected) reset(); };
+  run.onclick = () => {
+    const cidr = selector.value;
+    if (!run.isConnected || run.hasAttribute('aria-disabled') || !choices.includes(cidr)) return;
+    run.setAttribute('aria-disabled', 'true');
+    body.replaceChildren();
+    status.textContent = `${basis} · 대조 중…`;
+    api('dash-verify', 'dashboard/verification', {vrf, cidr, generation}, data => {
+      const model = verificationModel(data, {vrf, cidr, generation, as_of}, cidr === block ? total : undefined);
+      const report = comparisonReport(context, model, as_of);
+      const close = node('button', '결과 닫기');
+      close.onclick = () => { if (close.isConnected) { reset(); run.focus(); } };
+      report.append(close);
+      body.replaceChildren(report);
+      status.textContent = `${basis} · ${model.details.length ? `확인할 IP ${model.details.length}개` :
+        model.matched ? '모두 일치' : '대상 없음'}`;
+      run.removeAttribute('aria-disabled');
+    }, (error, code) => {
+      run.removeAttribute('aria-disabled');
+      status.textContent = code === 'GENERATION_MISMATCH' ? '발행 세대가 바뀌었습니다. 상단 새로고침 후 다시 대조하세요.' :
+        `대조하지 못했습니다. ${error}`;
+    });
+  };
+}
+
 function detail(context, vrf) {
   const {node, api, stamp, session, openMap} = context;
   const live = $('dash-live'), reload = $('dash-reload');
@@ -259,6 +392,7 @@ function detail(context, vrf) {
     reload.onclick = () => {
       if (reload.isConnected && reload.getAttribute('aria-disabled') !== 'true') readCurrent(g, demand);
     };
+    verification(context, g);
     readCurrent(g, demand);
   }
   function clearCurrent() {
@@ -402,7 +536,7 @@ export function mountDashboard(context) {
     drafts.set(session, draft);
     const team = teams({...context, root}, departments, data, draft);
     close = team.close;
-    regions(context, blocks, vrf, draft);
+    regions({...context, snapshot: data}, blocks, vrf, draft);
     priorities(node, model, team);
     $('message').textContent = '';
     root.hidden = false;
@@ -413,6 +547,7 @@ export function mountDashboard(context) {
   });
   return () => {
     cancel('dashboard');
+    cancel('dash-verify');
     cancel('dash-live');
     stopClock?.();
     close?.();

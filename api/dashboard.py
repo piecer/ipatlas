@@ -1,8 +1,12 @@
 """One authorized /16, two rollup axes and spatial evidence in one snapshot."""
+import re
 from collections import Counter
+from ipaddress import IPv4Network
+
+from projections.verification import compare_block
 
 from .inputs import Problem, check_keys, network
-from .inventory import rollups, scope
+from .inventory import rollups, scope, utc
 from .spacing import spans
 
 
@@ -37,3 +41,31 @@ def report(db, actor, params):
         raise Problem(503, 'ROLLUP_NOT_READY')
     return {**meta, 'cidr': cidr, 'blocks': blocks['groups'], 'departments': departments['groups'],
             'department_names': departments['department_names'], 'spans': runs}
+
+
+def verification(db, actor, params):
+    """Check only the displayed generation, inside the caller's policy snapshot."""
+    check_keys(params, ('vrf', 'cidr', 'generation'))
+    vrf, net, pin = params['vrf'], network(params['cidr']), params['generation']
+    if net.prefixlen < 24 or not re.fullmatch('[1-9][0-9]{0,15}', pin) or int(pin) > 2**53 - 1:
+        raise Problem()
+    # A missing host has no department to authorize. Never infer permission
+    # from visible rows or combine a wider read grant with narrower history.
+    if not any(g.department_code is None and 'read' in g.actions and net.subnet_of(IPv4Network(g.cidr))
+               for g in actor.matching(vrf, 'history')):
+        raise Problem(404, 'NOT_FOUND')
+    head = db.execute('''SELECT generation, CASE WHEN as_of BETWEEN
+        timestamptz '0001-01-01 00:00:00+00' + interval '720 hours' AND statement_timestamp()
+        THEN as_of END FROM ipam.rollup_head''').fetchone()
+    if not head or head[0] != int(pin):
+        raise Problem(409, 'GENERATION_MISMATCH')
+    generation, instant = head
+    if instant is None:
+        raise Problem(503, 'ROLLUP_NOT_READY')
+    try:
+        counts = compare_block(db, vrf, net, generation, instant, details=True)
+    except ValueError as exc:
+        raise Problem(503, 'ROLLUP_NOT_READY') from exc
+    return {'vrf': vrf, 'cidr': str(net), 'generation': generation, 'as_of': utc(instant),
+            'matched_count': counts['matched_count'], 'difference_count': counts['difference_count'],
+            'history_incomplete_count': counts['history_incomplete_count'], 'details': counts['details']}

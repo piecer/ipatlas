@@ -86,6 +86,44 @@ export function dashboardModel(data, vrf, cidr) {
   return {blocks, departments, totals: axis.totals};
 }
 
+export const comparisonFields = {managing_department_code: '관리 부서', using_department_code: '사용 부서',
+  department_code: '담당 부서', allocation: '할당', activity: '활동'};
+
+// A gap may itself be published incorrectly. Count the IP once in the list,
+// but reconcile both counters before exposing any address or drill-down.
+export function verificationModel(data, target, publishedTotal) {
+  const {vrf, cidr, generation, as_of} = target;
+  const [base, bits] = cidr.split('/'), size = 2 ** (32 - Number(bits));
+  const prefix = base.slice(0, base.lastIndexOf('.') + 1), start = Number(base.split('.').at(-1));
+  const {matched_count: matched, difference_count: differences, history_incomplete_count: gaps, details} = data;
+  check(block(prefix + '0/24') && /^(2[4-9]|3[0-2])$/.test(bits) && start < 256 && start % size === 0 &&
+    cidr === `${prefix}${start}/${bits}` && text(vrf) && integer(generation) && generation > 0 && utc(as_of) &&
+    Object.keys(data).length === 8 && data.vrf === vrf && data.cidr === cidr && data.generation === generation &&
+    data.as_of === as_of && [matched, differences, gaps].every(integer) && Array.isArray(details) &&
+    matched + details.length <= size);
+  let previous = start - 1, incomplete = 0, excluded = 0, published = matched;
+  for (const row of details) {
+    const {ip, ledger_status: ledger, published_memberships: groups, changed_fields: fields} = row;
+    const last = Number(ip.split('.').at(-1));
+    check(Object.keys(row).length === 5 && ip === prefix + last && integer(last) && last > previous && last < start + size &&
+      ['COMPLETE', 'INCOMPLETE', 'ABSENT'].includes(ledger) && integer(groups) && groups <= 256 &&
+      Array.isArray(fields) && fields.length <= 5 && new Set(fields).size === fields.length &&
+      fields.every(key => typeof key === 'string' && Object.hasOwn(comparisonFields, key)));
+    previous = last;
+    published += groups;
+    const complete = ledger === 'COMPLETE';
+    const reason = groups > 1 ? 'DUPLICATE' : groups === 1 ? (complete ? 'CHANGED' : 'UNEXPECTED') :
+      complete ? 'MISSING' : 'HISTORY_INCOMPLETE';
+    check(row.reason === reason && (groups > 0 || ledger !== 'ABSENT') && Boolean(fields.length) === (reason === 'CHANGED'));
+    if (ledger === 'INCOMPLETE') incomplete++;
+    if (reason === 'HISTORY_INCOMPLETE') excluded++;
+  }
+  check(incomplete === gaps && differences + excluded === details.length);
+  // The tile counts memberships, not distinct IPs. A narrower grant has a different denominator.
+  if (publishedTotal !== undefined) check(published === publishedTotal);
+  return {matched, differences, gaps, overlap: gaps - excluded, details};
+}
+
 // Ordered rows of a single live /24. Unknown restrictions cannot authorize a suggestion.
 export function candidateRuns(items, flags) {
   const runs = [];

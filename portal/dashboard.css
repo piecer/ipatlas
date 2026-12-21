@@ -90,6 +90,34 @@
 #dash-links button { flex: auto; font-size: 12px; padding: 5px 6px; background: var(--pale); border-color: var(--line); }
 #dash-links b { color: var(--blue); }
 #dash-links button:hover { border-color: var(--blue); }
+#dash-verify {
+  margin-bottom: 12px; padding: 10px 12px; background: #f3f7fd; border: 1px solid #d4e2f2;
+  border-radius: 10px; font-size: 13px; container-type: inline-size;
+}
+.verify-head, .verify-summary, .verify-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.verify-head { justify-content: space-between; color: #26486c; }
+#dash-verify .verify-head button { color: #174e8f; border-color: #abc5df; padding: 5px 10px; min-height: 32px; }
+#dash-verify .verify-head button[aria-disabled=true] { cursor: wait; color: var(--dim); }
+#dash-verify > p { color: #455f7d; margin-top: 4px; font-size: 12px; }
+.verify-report { margin-top: 10px; }
+.verify-report .dash-track i:first-child { --tone: #178974; }
+.verify-report .dash-track i:nth-child(2) { --tone: #d7643b; }
+.verify-report .dash-track i:last-child { --tone: #8a74bb; }
+.verify-summary { margin: 8px 0; color: #006452; }
+.verify-summary b:nth-child(2) { color: #a33d18; }
+.verify-summary b:last-child { color: #60438d; }
+.verify-filters { gap: 5px; }
+#dash-verify .verify-filters button { font-size: 12px; padding: 5px 8px; min-height: 32px; border-radius: 16px; }
+#dash-verify .verify-filters button[aria-pressed=true] { color: white; background: #214e80; border-color: #214e80; }
+.verify-report ul { list-style: none; padding: 0 10px; margin: 8px 0; border-radius: 8px; background: white; }
+.verify-report li { display: grid; grid-template-columns: 120px minmax(0,1fr); align-items: center; gap: 2px 8px; padding: 5px 0; }
+.verify-report li + li { border-top: 1px solid var(--line); }
+.verify-report li .mono { justify-self: start; padding: 4px 0; }
+#dash-verify li button { border: 0; color: var(--blue); min-height: 32px; text-decoration: underline; text-underline-offset: 3px; }
+.verify-report .dash-help { margin: 8px 0; }
+@container (max-width: 315px) {
+  .verify-report li { grid-template-columns: minmax(0,1fr); }
+}
 .dash-current { display: flex; align-items: center; gap: 5px 10px; flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 10px; }
 #dash-live { flex: 1 1 200px; }
 #dashboard #dash-reload { color: var(--blue); font-size: 12px; padding: 4px 8px; min-height: 32px; }
