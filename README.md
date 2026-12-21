@@ -18,6 +18,7 @@ IPAtlas는 관리 부서·사용 부서·할당 이력과 관측 근거를 구�
 
 - `--faults` · [겹친 장애별로 반입 후에도 남을 공백](docs/Observation-Intake.md#반입-후에도-남을-장애별-공백-확인하기) 확인
 - `--impact-cidr 대역` · 대역 조회 승인을 받은 경우 [수집 보류가 풀리거나 새로 생길 IP](docs/Observation-Intake.md#파일-반입으로-판정이-바뀌는-ip-확인하기) 확인
+- `--impact-cidr 대역 --activity` · [수집 판정이 바뀌는 IP 중 관측 상태도 바뀌는 수](docs/Observation-Intake.md#수집-판정과-관측-상태-변화-구분하기) 확인. 이미 관측된 IP는 수집 장애가 생겨도 `SEEN`을 유지한다.
 
 반입 후 계정 포털의 주소 지도에서 **수집 불완전 → 다음 IP**로 점검할 주소를 찾는다. 관측 기록이 있어도 수집 공백이 남을 수 있다. 운영자는 `address-coverage --vrf VRF명 --ip IPv4주소`로 해당 주소의 필수 수집 범위를 확인한다. `scope-status --scope 범위ID --gaps`는 한 범위의 최근 30일 판정과 현재 보류 원인에서 복구되지 않은 시간 구간을 보여 준다. 같은 범위에서 장애가 겹치면 `--faults`를 추가해 [미복구 장애별로 남은 구간](docs/Observation-Intake.md#같은-범위에서-장애가-겹쳤다면)을 확인한다.
 

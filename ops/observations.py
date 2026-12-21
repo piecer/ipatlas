@@ -582,7 +582,23 @@ def _file_impact(block, before, after):
             'newly_covered_ranges': changed if gained else [], 'newly_incomplete_ranges': changed if lost else []}
 
 
-def _preview_coverage(db, raw, scope, at, *, impact_cidr=None, faults=False):
+def _file_activity(db, vrf, impact, at):
+    from connectors.preview import count_seen
+
+    # Only one mandatory scope can flip. The changed ranges are disjoint, all in
+    # one direction, and contain at most 256 inventory hosts without holes.
+    gained, lost = impact['newly_covered_count'], impact['newly_incomplete_count']
+    spans = impact['newly_covered_ranges'] or impact['newly_incomplete_ranges']
+    ips = [IPv4Address(n) for span in spans
+           for n in range(int(IPv4Address(span['first_ip'])), int(IPv4Address(span['last_ip'])) + 1)]
+    seen = count_seen(db, vrf, ips, at)
+    return {'unknown_to_quiet_count': gained - seen if gained else 0,
+            'quiet_to_unknown_count': lost - seen if lost else 0,
+            'seen_newly_covered_count': seen if gained else 0,
+            'seen_newly_incomplete_count': seen if lost else 0}
+
+
+def _preview_coverage(db, raw, scope, at, *, impact_cidr=None, faults=False, activity=False):
     from connectors.preview import inspect_coverage_candidates
 
     counts, candidates = inspect_coverage_candidates(db, raw, scope_id=scope, faults=faults)
@@ -611,6 +627,8 @@ def _preview_coverage(db, raw, scope, at, *, impact_cidr=None, faults=False):
     preview = {'before': before, 'after': after}
     if impact_cidr is not None:
         preview['block'] = _file_impact(block, before, after)
+        if activity:
+            preview['block']['activity'] = _file_activity(db, counts['vrf'], preview['block'], at)
     return {**counts, 'coverage_preview': preview}
 
 
@@ -656,6 +674,10 @@ def _ingest(db, args):
 
     if not LABEL.fullmatch(args.scope):
         raise Refused('INVALID_INPUT')
+    activity = getattr(args, 'activity', False)
+    if activity and (args.operation != 'inspect-coverage' or getattr(args, 'preview_at', None) is None
+                     or getattr(args, 'impact_cidr', None) is None):
+        raise Refused('INVALID_INPUT')
     expected = None if args.operation in INSPECTIONS else args.expect_sha256
     if expected is not None and not re.fullmatch(r'[0-9a-f]{64}', expected):
         raise Refused('INVALID_INPUT')
@@ -670,7 +692,8 @@ def _ingest(db, args):
         raise Refused('FILE_CHANGED')
     if args.operation == 'inspect-coverage' and getattr(args, 'preview_at', None) is not None:
         counts = _preview_coverage(db, raw, args.scope, _coverage_time(db, args.preview_at),
-                                   impact_cidr=getattr(args, 'impact_cidr', None), faults=getattr(args, 'faults', False))
+                                   impact_cidr=getattr(args, 'impact_cidr', None), faults=getattr(args, 'faults', False),
+                                   activity=activity)
     elif args.operation in INSPECTIONS:
         from connectors.preview import inspect_coverage, inspect_events
 
@@ -874,6 +897,8 @@ def main():
                                  help='With --preview-at, list up to 32 unresolved faults and their gaps on each side')
             inspect.add_argument('--impact-cidr', action='append', metavar='CIDR',
                                  help='With --preview-at, show inventory IPs gaining or losing coverage in one /24 to /32')
+            inspect.add_argument('--activity', action='store_true',
+                                 help='With --preview-at and --impact-cidr, separate QUIET/UNKNOWN changes from SEEN hosts')
         inspect.add_argument('path', type=Path)
     for command in (register, publish, schedule, events, coverage):
         command.add_argument('--ticket', required=True)
@@ -902,6 +927,8 @@ def main():
                 args.activity_cidr = args.activity_cidr[0]
             args.scope = args.scope[-1]
         if args.operation == 'inspect-coverage':
+            if args.activity and args.impact_cidr is None:
+                raise Refused('INVALID_INPUT')
             if args.faults and args.preview_at is None:
                 raise Refused('INVALID_INPUT')
             if args.preview_at is not None and len(args.scope) != 1:
