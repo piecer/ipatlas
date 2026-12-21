@@ -103,6 +103,20 @@ python -m ops.observations inspect-coverage --scope branch-32 \
 - 격리 예상 행이 하나라도 있으면 실제 반입 시 `INVALID` 구간이 추가될 수 있어 `coverage_preview`는 `null`이고 종료 2다. 유효한 파일이면 복구 여부와 무관하게 종료 0이다. `--preview-at` 없이 실행하면 기존 파일 검사 결과만 나온다.
 - `--preview-at`은 `inspect-coverage` 전용이다. `--scope`와 시각을 각각 한 번만 지정한다. 시각은 `--as-of`와 같은 형식·범위(초와 시간대 필수, 소수 초 최대 6자리, DB 트랜잭션 시작 이후 및 720시간 창을 만들 수 없는 과거 제외)다. 중복 지정·잘못된 시각은 `INVALID_INPUT`으로 종료 1, 값 누락 등 구문 오류는 JSON 없이 종료 2다.
 
+#### 반입 후에도 남을 장애별 공백 확인하기
+
+서로 겹친 장애 중 일부만 복구될 수 있다. 예를 들어 긴 장애의 중간에 지연 보고가 겹쳤다면, 그 부분을 복구해 지연 보고가 사라져도 원래 장애의 앞뒤 두 구간은 남는다. 파일 반입 전에 두 보고를 모두 확인하려면 `--preview-at`에 `--faults`를 추가한다.
+
+```sh
+python -m ops.observations inspect-coverage --scope branch-32 \
+  --preview-at 2026-12-17T15:00:00.000001Z --faults coverage.jsonl
+```
+
+- `coverage_preview.before`와 `after` 각각에 [장애 목록](#같은-범위에서-장애가-겹쳤다면) `faults`와 `faults_more`가 추가된다. 양쪽 모두 장애 최대 32건, 장애마다 `gaps` 최대 32개와 `gaps_more`를 표시한다. 전후 목록을 따로 계산하므로 표시 한도 밖의 장애가 복구 뒤 처음 보일 수도 있다. 목록의 순번으로 보고를 짝짓지 않는다.
+- 같은 구간·품질이라도 `completed_at`이 다르면 별도 장애다. 정상 보고가 장애보다 늦게 완료돼야 그 장애의 공백에서 차감한다. 품질과 시작·종료·완료 시각이 같은 보고는 한 번만 표시하며 사유는 노출하지 않는다. 실제 중복 건수와 `quality_counts`는 기존 파일 검사 기준을 유지한다.
+- `--impact-cidr`와 함께 써도 장애 목록은 검사 대상 범위만 보여 준다. 다른 필수 범위의 장애는 대역의 수집 판정에 반영된다. `--faults`만 추가하면 주소 원장 조회 권한은 필요 없다. 파일 검사에서 `--preview-at` 없이 `--faults`를 쓰면 `INVALID_INPUT`으로 종료 1이다.
+- 격리 예상 시에는 여전히 `coverage_preview`가 `null`이다. 빈 장애 목록이나 검사 종료 0은 복구 확인이 아니다. 반입 후 같은 시각의 `scope-status --scope branch-32 --as-of 2026-12-17T15:00:00.000001Z --faults --gaps`와 `after`를 대조한다.
+
 #### 파일 반입으로 판정이 바뀌는 IP 확인하기
 
 대역 전체의 조회 승인을 받았다면 `--preview-at`과 함께 `--impact-cidr`를 한 번 지정한다. `block-coverage --assume-recovered`처럼 완전 복구를 가정하지 않고 **검사한 구간 파일 한 개**가 실제로 바꿀 수집 판정만 예측한다. VRF는 파일의 대상 범위에 등록된 값을 사용한다.
@@ -204,7 +218,7 @@ python -m ops.observations scope-status --scope branch-32 --gaps
 python -m ops.observations scope-status --scope branch-32 --faults --gaps
 ```
 
-`--faults`는 `scope-status` 전용이다. `--as-of`와 함께 쓰면 지정 시각의 720시간 창을 기준으로 현재 DB의 근거를 대조한다. 기본 `fault`, `coverage_reason`, `covered`와 종료 코드는 변하지 않는다. `--faults`를 생략하면 다음 두 필드를 추가하지 않는다.
+`scope-status --faults`는 이미 반입된 장애를 보여 준다. `--as-of`와 함께 쓰면 지정 시각의 720시간 창을 기준으로 현재 DB의 근거를 대조한다. [파일 반입 전후 비교](#반입-후에도-남을-장애별-공백-확인하기)에서는 `inspect-coverage --preview-at`과 함께 쓴다. 기본 `fault`, `coverage_reason`, `covered`와 종료 코드는 변하지 않는다. `--faults`를 생략하면 다음 두 필드를 추가하지 않는다.
 
 - `faults`: 검사 기간에 일부라도 미복구 구간이 남은 장애를 `completed_at`이 늦은 순으로 최대 32개까지 표시한다. 동률이면 `quality`, `start_at`, `end_at` 오름차순이다. 이 네 값이 같으면 한 번만 표시하며 원문 사유는 읽지 않는다. 첫 항목이 기존 대표 장애다. 시각은 보고 원본의 UTC 값이다.
 - `faults_more`: 미표시 장애가 더 있으면 `true`다. 복구 후 같은 기준 시각으로 다시 확인한다. `faults=[]`여도 정상 구간 누락이나 지연 한도 초과로 보류될 수 있으므로 `covered`를 확인한다.
@@ -417,6 +431,7 @@ python -m ops.observations status
 2. 읽기 전용 스냅샷에서 장애·중복·시각 동률·부분 복구·동시 반입·파일 교체를 확인한다. 1행과 10,000행의 공백 진단 쿼리 수와 결과 상한을 대조한다. 서로 다른 장애 5,000건보다 나중에 완료된 복구 구간 5,000건이 겹칠 때 장애마다 파일 전체를 다시 읽지 않는지 PostgreSQL 실행계획으로 확인한다. 완료 시각이 섞인 부분 복구는 장애별로 다시 계산할 수 있다.
 3. 격리 HTTPS에서 확인한 기준 시각으로 예상 판정을 구하고, 해시를 대조해 실제 반입한 뒤 같은 시각의 범위 조회 결과와 대조한다. 지도와 승인 상태는 실제 반입을 기준으로 확인한다.
 4. `--impact-cidr`의 양방향 변화 구간을 희소 원장의 `ipam.evidence_at` 반입 전후 결과 및 격리 HTTPS 지도의 IP별 표시 변화와 대조한다. 원장 256개·필수 범위 32개에서 주소별 SQL 반복이 없는지, 동시 복구와 조회 권한 누락 때 부분 결과가 나오지 않는지 확인한다.
+5. `--faults`로 동일 구간의 완료 시각이 다른 장애, 동시각 정상 보고, 사유만 다른 중복을 구분한다. 장애와 공백 각각 32·33건 경계, 상한 밖의 장애가 다시 보이는 경우, 대역 영향과 조합했을 때의 권한·범위 수를 검증한다. 격리 HTTPS에서 구간을 부분·전체 복구하며 반입 전후 판정을 같은 시각의 실제 장애 목록과 대조한다.
 
 ### B03 · 재생 구간 진단 계획
 

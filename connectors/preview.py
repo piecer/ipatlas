@@ -82,18 +82,23 @@ def inspect_coverage(db, data: bytes, *, scope_id: str):
     return _coverage(db, data, _scope(db, data, scope_id))
 
 
-def inspect_coverage_candidates(db, data: bytes, *, scope_id: str):
-    """Keep receipt counts exact, but project only facts needed for the primary verdict."""
+def inspect_coverage_candidates(db, data: bytes, *, scope_id: str, faults=False):
+    """Keep receipt counts exact and project the facts needed for the requested view."""
     summary, keys = _coverage_keys(db, data, _scope(db, data, scope_id))
     if summary['would_quarantine'] or not summary['would_accept']:
         return summary, set()
-    # On the identical span a later COMPLETE repairs at least as much. For any
-    # other quality, clearing the newest fault also clears every older one.
+    # A later COMPLETE on an identical span repairs at least as much. A newer
+    # fault dominates only for the primary verdict, not for a list of reports.
+    facts = set()
     latest = {}
     for start, end, done, quality, _ in keys:
+        if faults and quality != 'COMPLETE':
+            facts.add((start, end, done, quality))
+            continue
         key = start, end, quality
         latest[key] = max(done, latest.get(key, done))
-    return summary, {(start, end, done, quality) for (start, end, quality), done in latest.items()}
+    facts.update((start, end, done, quality) for (start, end, quality), done in latest.items())
+    return summary, facts
 
 
 def inspect_sample(db, data: bytes, *, scope: Scope, kind: str):

@@ -451,7 +451,7 @@ def _block_network(cidr):
 
 
 def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assume_recovered=None,
-                    repair_budget=None, repair_target=None):
+                    repair_budget=None, repair_target=None, checked_scope=None):
     """Classify each required scope once, then group adjacent hosts with the same requirements."""
     if assume_recovered is not None and (
             not 1 <= len(assume_recovered) <= MAX_ADDRESS_SCOPES
@@ -470,7 +470,19 @@ def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assu
                                         THEN scope_id END
         FROM ipam.observation_scope WHERE vrf=%s AND mandatory AND network::inet && %s::inet
           AND network::inet >>= ANY(%s::inet[]) LIMIT %s''', (vrf, net, hosts, MAX_ADDRESS_SCOPES + 1)).fetchall()
-    basis, details = _coverage(db, _scope_ids(matches), vrf=vrf, gaps=gaps, as_of=as_of)
+    ids = _scope_ids(matches)
+    if checked_scope is None:
+        basis, details = _coverage(db, ids, vrf=vrf, gaps=gaps, as_of=as_of)
+    else:
+        # An expanded file preview already classified this scope in the same snapshot.
+        # Check the full membership and limit before excluding it from the peer query.
+        if checked_scope['scope_id'] not in ids:
+            raise Refused('OUT_OF_SCOPE')
+        ids.remove(checked_scope['scope_id'])
+        basis, details = checked_scope, [checked_scope]
+        if ids:
+            _, peers = _coverage(db, ids, vrf=vrf, gaps=gaps, as_of=as_of)
+            details = sorted([checked_scope, *peers], key=lambda s: s['scope_id'])
     networks = [(IPv4Network(s['cidr']), s) for s in details]
     ranges = []
     blockers: Counter[tuple[str, ...]] = Counter()
@@ -566,10 +578,10 @@ def _file_impact(block, before, after):
             'newly_covered_ranges': changed if gained else [], 'newly_incomplete_ranges': changed if lost else []}
 
 
-def _preview_coverage(db, raw, scope, at, *, impact_cidr=None):
+def _preview_coverage(db, raw, scope, at, *, impact_cidr=None, faults=False):
     from connectors.preview import inspect_coverage_candidates
 
-    counts, candidates = inspect_coverage_candidates(db, raw, scope_id=scope)
+    counts, candidates = inspect_coverage_candidates(db, raw, scope_id=scope, faults=faults)
     if impact_cidr is not None and not _block_network(impact_cidr).overlaps(IPv4Network(counts['cidr'])):
         raise Refused('OUT_OF_SCOPE')
     if counts['would_quarantine']:
@@ -577,11 +589,13 @@ def _preview_coverage(db, raw, scope, at, *, impact_cidr=None):
         return {**counts, 'coverage_preview': None}
 
     def status(proposal=None):
-        summary, (detail,) = _coverage(db, [scope], gaps=True, as_of=at, proposal=proposal)
+        summary, (detail,) = _coverage(db, [scope], gaps=True, as_of=at, faults=faults, proposal=proposal)
         return {**summary, **detail}
 
-    if impact_cidr is None:
+    if impact_cidr is None or faults:
         before = status()
+        if impact_cidr is not None:
+            block = _block_coverage(db, counts['vrf'], impact_cidr, as_of=at, checked_scope=before)
     else:
         # Classify all committed scopes once, then overlay the file on its own scope only.
         block = _block_coverage(db, counts['vrf'], impact_cidr, gaps=True, as_of=at)
@@ -615,7 +629,7 @@ def _ingest(db, args):
         raise Refused('FILE_CHANGED')
     if args.operation == 'inspect-coverage' and getattr(args, 'preview_at', None) is not None:
         counts = _preview_coverage(db, raw, args.scope, _coverage_time(db, args.preview_at),
-                                   impact_cidr=getattr(args, 'impact_cidr', None))
+                                   impact_cidr=getattr(args, 'impact_cidr', None), faults=getattr(args, 'faults', False))
     elif args.operation in INSPECTIONS:
         from connectors.preview import inspect_coverage, inspect_events
 
@@ -803,6 +817,8 @@ def main():
         if operation == 'inspect-coverage':
             inspect.add_argument('--preview-at', action='append', metavar='TIME',
                                  help='Compare scope coverage and gaps before and after this file at one past instant')
+            inspect.add_argument('--faults', action='store_true',
+                                 help='With --preview-at, list up to 32 unresolved faults and their gaps on each side')
             inspect.add_argument('--impact-cidr', action='append', metavar='CIDR',
                                  help='With --preview-at, show inventory IPs gaining or losing coverage in one /24 to /32')
         inspect.add_argument('path', type=Path)
@@ -825,6 +841,8 @@ def main():
                 raise Refused('INVALID_INPUT')
             args.scope = args.scope[0]
         if args.operation == 'inspect-coverage':
+            if args.faults and args.preview_at is None:
+                raise Refused('INVALID_INPUT')
             if args.preview_at is not None and len(args.scope) != 1:
                 raise Refused('INVALID_INPUT')
             if args.impact_cidr is not None:
