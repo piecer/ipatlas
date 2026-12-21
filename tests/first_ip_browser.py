@@ -346,10 +346,9 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             assert status['coverage_reason'] == current['coverage_reason'] == reason
             return status['fault']
 
-        def check_activity_block(forecast, side, origin):
+        def block_evidence(instant):
             # The account reads the live /24, but has historical access only to .4.
             # Independently compare all live rows to the operator's exact-instant DB result.
-            block = forecast['block']
             response = manager.request.get(api + 'addresses', params={'vrf': vrf, 'cidr': '10.10.32.0/24'})
             assert response.ok
             data = response.json()
@@ -358,8 +357,14 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             exact = {host: (state, covered) for host, state, covered in db.execute('''
                 SELECT host(a.ip),e.activity,e.covered FROM ipam.address a
                 CROSS JOIN LATERAL ipam.evidence_at(a.id,%s) e
-                WHERE a.vrf=%s AND a.ip <<= '10.10.32.0/24' ''', (datetime.fromisoformat(forecast['as_of']), vrf))}
-            assert live == exact and len(live) == block['address_count'] == 256
+                WHERE a.vrf=%s AND a.ip <<= '10.10.32.0/24' ''', (datetime.fromisoformat(instant), vrf))}
+            assert live == exact and len(live) == 256
+            return exact
+
+        def check_activity_block(forecast, side, origin):
+            block = forecast['block']
+            exact = block_evidence(forecast['as_of'])
+            assert len(exact) == block['address_count']
             states = [state for state, _ in exact.values()]
             assert block[side] == {'seen_count': states.count('SEEN'), 'quiet_count': states.count('QUIET'),
                                    'unknown_count': states.count('UNKNOWN'),
@@ -444,7 +449,8 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             before = point(address)
             flags = [] if preview_at is None else ['--preview-at', preview_at]
             if block_impact:
-                flags.extend(['--impact-cidr', '10.10.32.0/24'])
+                flags.extend(['--impact-cidr', '10.10.32.0/24', '--activity'])
+                initial_block = block_evidence(preview_at)
             if faults:
                 flags.append('--faults')
             if kind == 'events':
@@ -482,6 +488,15 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
                 if actual.pop('operation') != 'scope-status' or actual != predicted or receipt['sha256'] != preview['sha256']:
                     raise AssertionError('Checked import differs from the predicted scope or gaps')
                 if block_impact:
+                    final_block = block_evidence(preview_at)
+                    changes = [(old, final_block[key]) for key, old in initial_block.items() if old != final_block[key]]
+                    activity = projection['block']['activity']
+                    assert activity == {
+                        'unknown_to_quiet_count': changes.count((('UNKNOWN', False), ('QUIET', True))),
+                        'quiet_to_unknown_count': changes.count((('QUIET', True), ('UNKNOWN', False))),
+                        'seen_newly_covered_count': changes.count((('SEEN', False), ('SEEN', True))),
+                        'seen_newly_incomplete_count': changes.count((('SEEN', True), ('SEEN', False)))}
+                    assert sum(activity.values()) == len(changes)
                     return projection['block']
 
         invoke('install')
@@ -1103,6 +1118,8 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             'single_scope_count': 1, 'multi_scope_count': 0, 'shared_groups': [],
             'by_scope': [{'scope_id': extra, 'sole_count': 1, 'affected_count': 1}]})
         marked_before = check_file_impact(wide_file, marked_before)
+        assert outage_file['activity']['quiet_to_unknown_count'] == wide_file['activity']['unknown_to_quiet_count'] == 253
+        assert outage_file['activity']['seen_newly_incomplete_count'] == wide_file['activity']['seen_newly_covered_count'] == 2
         print('PASS HTTPS block-coverage --impact: 255 sole + 1 shared → only the /32 remains')
         expect(manager.locator('#ip')).to_have_text(neighbour)
         expect(manager.locator('#evidence')).to_contain_text('OUTAGE')
@@ -1131,6 +1148,8 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         expect(manager.locator('#ip')).to_have_text(neighbour)
         expect(manager.locator('#request')).to_be_enabled()
         check_file_impact(host_file, marked_before)
+        assert host_file['activity']['unknown_to_quiet_count'] == 1 and not any(partial_file['activity'].values())
+        print('PASS HTTPS inspect-coverage --activity: 253 QUIET ↔ UNKNOWN, 2 stay SEEN, 1 separate recovery')
         print('PASS HTTPS inspect-coverage --faults: second fault, two residual gaps, then none after checked imports')
         print('PASS HTTPS inspect-coverage --impact-cidr: no change, 255 newly blocked, then 255 + 1 recovered')
         print('PASS HTTPS inspect-coverage --preview-at: outage, partial replay and recovery match checked imports')

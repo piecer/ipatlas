@@ -53,16 +53,10 @@ def inspect_event_candidates(db, data: bytes, *, scope_id: str):
     return summary, [] if summary['would_quarantine'] else accepted
 
 
-def project_activity(db, accepted, at, *, block_ids=frozenset()):
-    """Return file counts and the block's positive IDs before and after, not a coverage decision."""
-    since = at - timedelta(hours=720)
-    addresses = {address for address, observed in accepted if since <= observed <= at}
-    earlier = sum(observed < since for _, observed in accepted)
-    later = sum(observed > at for _, observed in accepted)
-    # A newer maximum can hide an earlier event or a displaced legacy observation.
-    # Probe the union once, stopping at one hit per ID. Only return IDs for the bounded block.
-    total, matches = db.execute('''SELECT count(*), array_agg(target.id) FILTER (WHERE target.id=ANY(%(block)s::bigint[]))
-        FROM unnest(%(ids)s::bigint[]) AS target(id)
+# A newer maximum can hide an earlier event or a displaced legacy observation.
+# Both file previews need at most one positive per target, from any source.
+_ACTIVITY_WINDOW = timedelta(hours=720)
+_RECENT = '''
         CROSS JOIN LATERAL (
             SELECT 1 FROM ipam.observation_event
             WHERE address_id=target.id AND observed_at BETWEEN %(since)s AND %(at)s
@@ -73,7 +67,28 @@ def project_activity(db, accepted, at, *, block_ids=frozenset()):
             SELECT 1 FROM ipam.observation_legacy
             WHERE address_id=target.id AND seen_at BETWEEN %(since)s AND %(at)s
             LIMIT 1
-        ) AS recent''', {'ids': list(addresses | block_ids), 'block': list(block_ids), 'since': since, 'at': at}).fetchone()
+        ) AS recent'''
+
+
+def count_seen(db, vrf, ips, at):
+    """Count positives only among inventory hosts whose coverage would change."""
+    query = 'SELECT count(*) FROM ipam.address AS target' + _RECENT + '''
+        WHERE target.vrf=%(vrf)s AND target.ip=ANY(%(ips)s::inet[])'''
+    (seen,) = db.execute(query, {'vrf': vrf, 'ips': ips, 'since': at - _ACTIVITY_WINDOW, 'at': at}).fetchone()
+    return seen
+
+
+def project_activity(db, accepted, at, *, block_ids=frozenset()):
+    """Return file counts and the block's positive IDs before and after, not a coverage decision."""
+    since = at - _ACTIVITY_WINDOW
+    addresses = {address for address, observed in accepted if since <= observed <= at}
+    earlier = sum(observed < since for _, observed in accepted)
+    later = sum(observed > at for _, observed in accepted)
+    # Probe the union once. Only return IDs for the bounded block.
+    query = '''SELECT count(*), array_agg(target.id) FILTER (WHERE target.id=ANY(%(block)s::bigint[]))
+        FROM unnest(%(ids)s::bigint[]) AS target(id)''' + _RECENT
+    total, matches = db.execute(query, {'ids': list(addresses | block_ids), 'block': list(block_ids),
+                                        'since': since, 'at': at}).fetchone()
     before = set(matches or ())
     already = total - len(before - addresses)  # Block-only positives are not input addresses.
     summary = {'as_of': at.isoformat(), 'window_start': since.isoformat(),

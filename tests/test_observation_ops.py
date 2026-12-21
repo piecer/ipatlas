@@ -2578,6 +2578,221 @@ class Intake(unittest.TestCase):
             check({**later, 'end_at': (at - timedelta(hours=1)).isoformat()}, 0, 0)
             check(later, 5, 0)
 
+    def test_file_impact_activity_matches_changed_hosts_across_checked_imports(self):
+        import psycopg
+
+        vrf, scope, peer = 'transition-map', 'transition-wide', 'transition-private-peer'
+        at = datetime(2025, 11, 2, 6, 30, 0, 123456, tzinfo=UTC)
+        since, tick = at - timedelta(hours=720), timedelta(microseconds=1)
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as folder:
+            self.coverage_target(db, vrf)  # .4
+            self.coverage_target(db, 'transition-twin')
+            db.execute('''INSERT INTO ipam.address(vrf,ip,pool_root)
+                SELECT %s,'10.10.32.0'::inet+n,'10.10.32.0/24' FROM unnest(ARRAY[0,1,3,5,6,7,8]) ips(n)''', (vrf,))
+            invoke(*registration(scope, vrf=vrf, cidr='10.10.32.0/29'))
+            invoke(*registration(peer, vrf=vrf, cidr='10.10.32.7/32'))
+            # .7 stays blocked and .8 has no scope. Neither positive may enter the breakdown.
+            db.execute('''INSERT INTO ipam.last_observation SELECT id,'private-source',%s FROM ipam.address
+                WHERE (vrf=%s AND ip IN ('10.10.32.3','10.10.32.7','10.10.32.8'))
+                   OR (vrf='transition-twin' AND ip='10.10.32.4')''', (at, vrf))
+            db.execute('''INSERT INTO ipam.last_observation SELECT id,'branch-flow',%s FROM ipam.address
+                WHERE vrf=%s AND ip='10.10.32.1' ''', (since, vrf))
+            # .0 has an event and .1 a displaced legacy value at the lower bound, behind newer maxima.
+            rows = [dict(event(when, f'private-probe-{i}', f'10.10.32.{n}'), vrf=vrf) for i, (n, when) in
+                    enumerate([(0, since), (0, at + tick), (1, at + tick), (5, since - tick), (6, at + tick)])]
+            path = Path(folder, 'batch.jsonl')
+            path.write_text('\n'.join(map(json.dumps, rows)), encoding='utf-8')
+            self.assertEqual(intake('events', scope, path)['accepted'], len(rows))
+            command = ('inspect-coverage', '--scope', scope, str(path), '--preview-at', '2025-11-02T01:30:00.123456-05:00',
+                       '--impact-cidr', '10.10.32.0/24')
+
+            def evidence():
+                return {ip: (state, ok) for ip, state, ok in db.execute('''
+                    SELECT host(a.ip),e.activity,e.covered FROM ipam.address a
+                    CROSS JOIN LATERAL ipam.evidence_at(a.id,%s) e WHERE a.vrf=%s''', (at, vrf))}
+
+            def check(row, gained, lost, *options):
+                path.write_text(json.dumps(row) + '\n', encoding='utf-8')
+                before = evidence()
+                plain = invoke(*command, *options)
+                result = invoke(*command, *options, '--activity')
+                block = result['coverage_preview']['block']
+                transitions = block.pop('activity')
+                self.assertEqual(result, plain)
+                self.assertEqual((block['newly_covered_count'], block['newly_incomplete_count']), (gained, lost))
+                for private in [peer, 'private-source', 'private-probe-']:
+                    self.assertNotIn(private, json.dumps(plain))
+                self.assertEqual(evidence(), before)
+                receipt = invoke('coverage', '--scope', scope, '--ticket', 'NOC-63',
+                                 '--expect-sha256', result['sha256'], str(path))
+                self.assertEqual(receipt['accepted'], result['would_accept'])
+                after = evidence()
+                changes = [(before[ip], after[ip]) for ip in before if before[ip] != after[ip]]
+                self.assertEqual(len(changes), gained + lost)
+                self.assertEqual(transitions, {
+                    'unknown_to_quiet_count': changes.count((('UNKNOWN', False), ('QUIET', True))),
+                    'quiet_to_unknown_count': changes.count((('QUIET', True), ('UNKNOWN', False))),
+                    'seen_newly_covered_count': changes.count((('SEEN', False), ('SEEN', True))),
+                    'seen_newly_incomplete_count': changes.count((('SEEN', True), ('SEEN', False)))})
+                self.assertEqual(transitions['seen_newly_covered_count'] + transitions['unknown_to_quiet_count'], gained)
+                self.assertEqual(transitions['seen_newly_incomplete_count'] + transitions['quiet_to_unknown_count'], lost)
+                self.assertEqual(transitions['seen_newly_covered_count'], 3 if gained else 0)
+                self.assertEqual(transitions['seen_newly_incomplete_count'], 3 if lost else 0)
+
+            whole = interval(at, scope)
+            check(whole, 6, 0)
+            check(whole, 0, 0, '--faults')  # Exact duplicate.
+            check(interval(at, scope, 'OUTAGE'), 0, 6, '--faults')
+            check(dict(whole, start_at=(at - timedelta(hours=1)).isoformat(), completed_at=(at + tick).isoformat()), 0, 0)
+            check(dict(whole, completed_at=(at + tick * 2).isoformat()), 6, 0, '--faults')
+
+    def test_file_impact_activity_requires_timed_impact_and_suppresses_quarantine(self):
+        from argparse import Namespace
+
+        import psycopg
+
+        from ops import observations
+
+        scope, vrf, cidr = 'transition-args', 'transition-args', '10.10.32.4/32'
+        at = datetime(2025, 1, 31, tzinfo=UTC)
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as folder:
+            self.coverage_target(db, vrf)
+            invoke(*registration(scope, vrf=vrf))
+            path = Path(folder, 'input.jsonl')
+            row = json.dumps(interval(at, scope))
+            path.write_text(row, encoding='utf-8')
+            command = ('inspect-coverage', '--scope', scope, str(path), '--activity')
+            timed = ('--preview-at', at.isoformat())
+            impact = ('--impact-cidr', cidr)
+            for flags in [(), timed, impact, (*timed, *impact, *impact), (*timed, *impact, *timed),
+                          (*timed, *impact, '--scope', scope), (*timed, '--impact-cidr', '10.10.32.4/24')]:
+                self.assertEqual(invoke(*command, *flags, status=1), 'INVALID_INPUT')
+            for key in ('preview_at', 'impact_cidr'):
+                args = Namespace(operation='inspect-coverage', scope=scope, path=path, activity=True,
+                                 preview_at=[at.isoformat()], impact_cidr=cidr)
+                setattr(args, key, None)
+                with db.transaction(), self.assertRaisesRegex(observations.Refused, '^INVALID_INPUT$'):
+                    observations._execute(db, args)
+            one = invoke(*command, *timed, *impact)['coverage_preview']['block']
+            self.assertEqual((one['newly_covered_count'], one['activity']['unknown_to_quiet_count']), (1, 1))
+            for target, error in [('10.10.32.5/32', 'EMPTY_BLOCK'), ('10.10.33.0/24', 'OUT_OF_SCOPE')]:
+                self.assertEqual(invoke(*command, *timed, '--impact-cidr', target, status=1), error)
+            path.write_text(row + '\n{}', encoding='utf-8')
+            bad = invoke(*command, *timed, *impact, '--faults', status=2)
+            self.assertIsNone(bad['coverage_preview'])
+            self.assertEqual(bad, invoke(*command[:-1], *timed, *impact, '--faults', status=2))
+            self.assertEqual(db.execute('SELECT operation FROM ipam.observation_audit WHERE scope_id=%s',
+                                        (scope,)).fetchall(), [('register',)])
+            for invalid in [('inspect-events', '--scope', scope, str(path), '--activity'),
+                            (*command[:-1], *timed, *impact, '--activ')]:
+                proc = subprocess.run([sys.executable, '-B', '-m', 'ops.observations', *invalid],
+                                      env=operator_env(), capture_output=True, timeout=20, check=False)
+                self.assertEqual((proc.returncode, proc.stdout), (2, b''))
+                self.assertIn(invalid[-1].encode(), proc.stderr)
+
+    def test_file_impact_activity_uses_one_bounded_history_query_in_the_coverage_snapshot(self):
+        from argparse import Namespace
+        from unittest.mock import patch
+
+        import psycopg
+
+        from connectors.ingest import MAX_LINES
+        from ops import observations
+
+        calls = []
+
+        class CountingCursor(psycopg.Cursor):
+            def execute(self, query, params=None, **kwargs):
+                calls.append((query, params))
+                return super().execute(query, params, **kwargs)
+
+        scope, vrf, cidr = 'transition-bound', 'transition-bound', '10.10.32.0/24'
+        at = datetime(2025, 1, 31, tzinfo=UTC)
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as folder, \
+                psycopg.connect(autocommit=True, cursor_factory=CountingCursor) as reader:
+            self.coverage_target(db, vrf)
+            invoke(*registration(scope, vrf=vrf))
+            path = Path(folder, 'intervals.jsonl')
+            row = json.dumps(interval(at, scope)) + '\n'
+            args = Namespace(operation='inspect-coverage', scope=scope, path=path, preview_at=[at.isoformat()],
+                             impact_cidr=cidr, activity=True)
+            db.execute('CREATE ROLE transition_reader')
+            db.execute('GRANT USAGE ON SCHEMA ipam TO transition_reader')
+            db.execute('GRANT SELECT(version,local_only) ON ipam.login_profile TO transition_reader')
+            db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO transition_reader')
+            db.execute('GRANT SELECT(operation,scope_id) ON ipam.observation_audit TO transition_reader')
+            db.execute('''GRANT SELECT(scope_id,source,vrf,network,evidence_type,freshness_seconds,mandatory)
+                          ON ipam.observation_scope TO transition_reader''')
+            db.execute('''GRANT SELECT(scope_id,start_at,end_at,completed_at,quality,reason)
+                          ON ipam.coverage_interval TO transition_reader''')
+
+            def inspect():
+                calls.clear()
+                with reader.transaction():
+                    reader.execute('SET LOCAL ROLE transition_reader')
+                    result = observations._execute(reader, args)
+                    self.assertEqual(reader.execute('SHOW transaction_read_only').fetchone(), ('on',))
+                    self.assertEqual(reader.execute('SHOW transaction_isolation').fetchone(), ('repeatable read',))
+                return result['coverage_preview']
+
+            path.write_text(row + '{}', encoding='utf-8')
+            self.assertIsNone(inspect())  # No inventory or history grants on a rejected file.
+            path.write_text(row, encoding='utf-8')
+            db.execute('GRANT SELECT(vrf,ip) ON ipam.address TO transition_reader')
+            args.activity = False
+            ordinary = inspect()
+            base_cost = len(calls)
+            args.activity = True
+            for grant in ['GRANT SELECT(id) ON ipam.address TO transition_reader',
+                          'GRANT SELECT(address_id,observed_at) ON ipam.observation_event TO transition_reader',
+                          'GRANT SELECT(address_id,seen_at) ON ipam.last_observation TO transition_reader',
+                          'GRANT SELECT(address_id,seen_at) ON ipam.observation_legacy TO transition_reader']:
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                    inspect()
+                db.execute(grant)
+            one = inspect()
+            self.assertEqual(len(calls), base_cost + 1)
+            self.assertEqual(one['block'].pop('activity')['unknown_to_quiet_count'], 1)
+            self.assertEqual(one, ordinary)
+            db.execute('''INSERT INTO ipam.address(vrf,ip,pool_root)
+                SELECT %s,'10.10.32.0'::inet+n,%s FROM generate_series(0,255) n WHERE n<>4''', (vrf, cidr))
+            db.execute('''INSERT INTO ipam.observation_scope(scope_id,source,vrf,network)
+                SELECT 'transition-peer-'||n,'other',%s,('10.10.32.0'::inet+n)::cidr FROM generate_series(0,30) n''',
+                       (vrf,))
+            with self.assertRaisesRegex(observations.Refused, '^UNKNOWN_SCOPE$'):
+                inspect()
+            db.execute('''INSERT INTO ipam.observation_audit(ticket,operation,scope_id)
+                SELECT 'TEST','register',scope_id FROM ipam.observation_scope WHERE vrf=%s AND scope_id<>%s''', (vrf, scope))
+            path.write_text(row * MAX_LINES, encoding='utf-8')
+            baseline = inspect()
+            self.assertEqual(len(calls), base_cost + 1)
+            self.assertEqual(baseline['block']['activity']['unknown_to_quiet_count'], 225)
+            self.assertLess(len(json.dumps(baseline['block']['activity'])), 180)
+            history, = [p for q, p in calls if 'ipam.observation_event' in str(q)]
+            self.assertEqual({str(ip) for ip in history['ips']}, {f'10.10.32.{n}' for n in range(31, 256)})
+            classify = observations._file_impact
+
+            def concurrent(*args, **kwargs):
+                with db.transaction():
+                    db.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                        VALUES ('transition-peer-0',%s,%s,%s,'COMPLETE','OK')''', (at - timedelta(days=31), at, at))
+                    db.execute("""INSERT INTO ipam.last_observation SELECT id,'other',%s FROM ipam.address
+                                  WHERE vrf=%s AND ip IN ('10.10.32.0','10.10.32.31')""", (at, vrf))
+                return classify(*args, **kwargs)
+
+            with patch.object(observations, '_file_impact', side_effect=concurrent) as probe:
+                self.assertEqual(inspect(), baseline)
+            probe.assert_called_once()
+            fresh = inspect()['block']
+            self.assertEqual(fresh['newly_covered_count'], 226)
+            self.assertEqual(fresh['activity'], {'unknown_to_quiet_count': 224, 'quiet_to_unknown_count': 0,
+                                                 'seen_newly_covered_count': 2, 'seen_newly_incomplete_count': 0})
+            args.faults = True
+            self.assertEqual(inspect()['block'], fresh)
+            invoke(*registration('transition-overflow', vrf=vrf))
+            with self.assertRaisesRegex(observations.Refused, '^TOO_MANY_SCOPES$'):
+                inspect()
+
     def test_file_impact_requires_one_relevant_block_and_an_explicit_instant(self):
         import psycopg
 

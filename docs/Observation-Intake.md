@@ -168,6 +168,26 @@ python -m ops.observations inspect-coverage --scope branch-32 \
 - `--preview-at` 누락, 대역 중복, 정규 IPv4 `/24`~`/32` 형식 또는 관리 대역 위반은 `INVALID_INPUT`이다. 등록 범위와 겹치지 않으면 `OUT_OF_SCOPE`다. 격리 예상 행이 있으면 원장을 조회하지 않고 기존과 똑같이 `coverage_preview: null`로 종료 2다.
 - 정상 파일의 경우 빈 원장은 `EMPTY_BLOCK`, 대역에 원장이 있어도 검사 범위가 적용되는 IP가 없으면 `OUT_OF_SCOPE`다. 원장에 적용되는 필수 범위가 32개를 넘으면 `TOO_MANY_SCOPES`, 등록 이력이 빠지면 `UNKNOWN_SCOPE`다. 오류 시 부분 예측 없이 종료 1이다. 실제 반입 뒤에는 같은 시각의 `block-coverage --vrf west-hq --cidr 10.10.32.0/24 --as-of 2026-12-17T15:00:00.000001Z`로 대조한다.
 
+#### 수집 판정과 관측 상태 변화 구분하기
+
+수집이 복구되는 IP가 255개여도 255개 모두 미관측으로 바뀌는 것은 아니다. 대역과 관측 이력 조회 승인을 받았다면 구간 파일 검사에 `--activity`를 추가한다. 예를 들어 255개 중 2개가 이미 관측됐다면 253개만 `UNKNOWN`에서 `QUIET`로 바뀌고 2개는 `SEEN`을 유지한다.
+
+```sh
+python -m ops.observations inspect-coverage --scope branch-32 \
+  --preview-at 2026-12-17T15:00:00.000001Z --impact-cidr 10.10.32.0/24 --activity coverage.jsonl
+```
+
+`coverage_preview.block.activity`는 기존 변화 구간에 속한 IP만 센다. 같은 VRF의 모든 원천에서 기준 시각과 그 720시간 전을 양 끝으로 포함해 관측 이력을 대조한다. 구간 파일은 관측을 추가하거나 지우지 않는다.
+
+| 수집 판정 변화 | 관측이 없어 상태도 바뀜 | 관측이 있어 `SEEN` 유지 | 두 수의 합 |
+|---|---|---|---|
+| 수집 복구 | `unknown_to_quiet_count` | `seen_newly_covered_count` | `newly_covered_count` |
+| 수집 불완전 발생 | `quiet_to_unknown_count` | `seen_newly_incomplete_count` | `newly_incomplete_count` |
+
+다른 필수 범위의 장애가 남는 IP, 필수 범위가 없는 IP, 원장에 없는 주소는 네 수에 포함하지 않는다. 수집 판정이 그대로면 모두 0이다. 기존 IP 구간에 관측 여부를 표시하거나 이벤트 ID·다른 원천 이름을 추가하지 않는다. 단, `/32`처럼 대상이 하나이면 집계만으로도 해당 IP의 관측 여부를 알 수 있다.
+
+`--preview-at`과 `--impact-cidr` 중 하나라도 생략하면 `INVALID_INPUT`으로 종료 1이다. `--faults`와 함께 쓸 수 있다. 격리 예상 시에는 이력 조회 없이 `coverage_preview: null`인 JSON과 종료 2를 반환한다. 옵션 값 누락 등 구문 오류는 JSON 없이 표준 오류로만 안내하고 종료 2다. `QUIET`는 미사용이나 할당 승인을 의미하지 않는다.
+
 #### 검토한 구간 파일 반입하기
 
 원천과 구간을 확인한 뒤 `REVIEWED_COVERAGE_SHA256`에 **구간 검사 결과**의 `sha256`을 설정한다. 이벤트 파일의 해시를 재사용하지 않는다.
@@ -438,7 +458,7 @@ python -m ops.observations status
 - **등록 전** `inspect-source`는 프로필 외에 `pool_leaf(vrf,cidr,state)`, `observation_scope(scope_id,vrf,network,mandatory)` 및 파일 종류에 따른 아래 대조용 조회 권한을 사용한다. 감사 테이블 설치 여부는 확인하지만 감사 행은 읽지 않는다.
 - `scope-status`는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality` 열 조회만 추가한다. `address-coverage`와 `block-coverage`는 여기에 `address`의 `vrf`, `ip` 열 조회를 추가한다. 세 명령 모두 관측 이벤트·격리 내역·티켓을 읽지 않는다.
 - 이벤트 검사는 `address(id,vrf,ip)`와 `observation_event(source,event_id,address_id,observed_at,scope_id,evidence_type)` 조회 권한을 추가한다. `--activity-at`에는 `last_observation`과 `observation_legacy`의 `address_id`, `seen_at` 열 조회도 필요하다. 이벤트 검사 중 `--activity-cidr`에만 `observation_scope(mandatory,freshness_seconds)`와 `coverage_interval(scope_id,start_at,end_at,completed_at,quality)` 조회 권한이 추가로 필요하다. 격리 테이블과 구간 사유는 읽지 않는다.
-- 구간 검사(`--preview-at` 포함)는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality`, `reason` 조회 권한을 추가한다. 구간 검사에서 `--impact-cidr`로 대역 영향을 조회할 때만 `address`의 `vrf`, `ip` 열 조회 권한도 필요하다. 직접 SQL을 실행할 수 있는 계정의 변경까지 차단하는 장치는 아니므로 DB 권한과 감사 기록 보존을 별도로 통제한다.
+- 구간 검사(`--preview-at` 포함)는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality`, `reason` 조회 권한을 추가한다. `--impact-cidr`에는 `address(vrf,ip)` 조회도 필요하다. 구간 검사 중 `--activity`에만 `address(id)`, `observation_event(address_id,observed_at)`, `last_observation(address_id,seen_at)`, `observation_legacy(address_id,seen_at)` 조회를 추가한다. 이벤트 ID와 격리 내역은 읽지 않는다. 직접 SQL에 대한 접근 제어와 감사 기록 보존은 별도로 관리한다.
 
 ## 범위와 인수 기준
 
@@ -474,6 +494,7 @@ python -m ops.observations status
 3. 격리 HTTPS에서 확인한 기준 시각으로 예상 판정을 구하고, 해시를 대조해 실제 반입한 뒤 같은 시각의 범위 조회 결과와 대조한다. 지도와 승인 상태는 실제 반입을 기준으로 확인한다.
 4. `--impact-cidr`의 양방향 변화 구간을 희소 원장의 `ipam.evidence_at` 반입 전후 결과 및 격리 HTTPS 지도의 IP별 표시 변화와 대조한다. 원장 256개·필수 범위 32개에서 주소별 SQL 반복이 없는지, 동시 복구와 조회 권한 누락 때 부분 결과가 나오지 않는지 확인한다.
 5. `--faults`로 동일 구간의 완료 시각이 다른 장애, 동시각 정상 보고, 사유만 다른 중복을 구분한다. 장애와 공백 각각 32·33건 경계, 상한 밖의 장애가 다시 보이는 경우, 대역 영향과 조합했을 때의 권한·범위 수를 검증한다. 격리 HTTPS에서 구간을 부분·전체 복구하며 반입 전후 판정을 같은 시각의 실제 장애 목록과 대조한다.
+6. `--activity`의 네 수를 같은 시각의 `ipam.evidence_at` 및 격리 HTTPS의 실제 반입 전후와 대조한다. 다른 VRF, 양 끝 시각, 최신값에 가려진 관측, 중복·부분 복구·동시 관측을 구분한다. 원장 256개·필수 범위 32개·10,000행에서도 관측 이력 조회는 추가 SQL 한 번으로 제한하며 기본 조회 권한은 유지한다.
 
 ### B03 · 재생 구간 진단 계획
 
