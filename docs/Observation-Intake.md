@@ -60,6 +60,24 @@ python -m ops.observations inspect-events --scope branch-32 events.jsonl
 - 결과의 `source`, `vrf`, `cidr`, `evidence_type`, `scope_id`를 원천과 대조한다. `rows`는 `would_accept`(신규), `would_duplicate`(중복), `would_quarantine`(격리 예상)의 합이다. 파일 내에서는 같은 원천 키로 먼저 들어갈 수 있는 유효 행을 기준으로 이후 행을 판단한다. `issues`에는 사유별 건수(`count`)와 첫 행 번호(`first_line`, 1부터)만 남기며 원문이나 이벤트 ID는 출력하지 않는다.
 - 종료 코드 0은 격리 예상 없음, 1은 검사 실패, 2와 JSON 결과는 격리 예상이다. 이상이 있으면 원천을 확인하고 영향을 받는 구간의 장애 보고를 별도로 처리한다. 잘못된 행을 지우고 완료 보고로 덮지 않는다.
 
+#### 이벤트 반입으로 새로 관측될 IP 수 확인하기
+
+`inspect-events --activity-at`은 이 파일로 기준 시각의 `SEEN` 주소가 몇 개 늘어날지 보여 준다. 예를 들어 같은 주소에 신규 이벤트가 3건 있어도 새로 관측되는 주소는 최대 1개다. 다른 원천에서 이미 관측한 주소라면 0개다.
+
+```sh
+python -m ops.observations inspect-events --scope branch-32 \
+  --activity-at 2026-12-17T15:00:00.000001Z events.jsonl
+```
+
+기본 검사 결과에 `activity_preview`만 추가한다. 원문, 개별 IP·이벤트 ID·관측 시각, 다른 원천의 이름은 출력하지 않는다. 격리 예상 행이 하나라도 있으면 일부 행만으로 예측하지 않고 `activity_preview`는 `null`이며 종료 2다.
+
+- `as_of`와 `window_start`는 UTC 기준 시각과 그 720시간 전이다. 두 경계 모두 포함한다. 수신 시각이 아니라 **관측 시각**으로 분류한다.
+- `accepted_before_window`, `accepted_in_window`, `accepted_after_as_of`는 각각 기간 이전·기간 안·기준 시각 이후의 **신규 반입 예상 행 수**다. 합계는 `would_accept`다. DB에 이미 있거나 파일 안에서 반복된 동일 이벤트는 제외한다. 과거 기준 시각 이후라도 DB 수신 시각까지의 정상 이벤트는 반입할 수 있다.
+- `in_window_address_count`는 기간 안 신규 행에 등장하는 서로 다른 원장 IP 수다. 이 중 같은 VRF에서 어느 원천으로든 이미 `SEEN`인 수가 `already_seen_count`, 이번 반입으로 `UNKNOWN` 또는 `QUIET`에서 `SEEN`으로 바뀔 수가 `newly_seen_count`다. 두 수의 합은 `in_window_address_count`다. 중복만 있는 파일이면 모두 0이다.
+- `--activity-at`은 등록 후 `inspect-events` 전용이며 `--scope`와 시각을 각각 한 번 지정한다. 시각은 초와 시간대(`Z` 또는 `±HH:MM`)가 필요하고 소수 초는 최대 6자리다. 형식 오류, 중복 지정, DB 트랜잭션 시작 이후 또는 UTC 720시간 창을 만들 수 없는 시각은 `INVALID_INPUT`으로 종료 1이다. 값 누락 등 구문 오류는 JSON 없이 종료 2다.
+
+현재 DB에 남은 원천별 최신 관측, 과거 이벤트와 이전 기록을 한 읽기 전용 스냅샷에서 대조한다. **수집 공백이 있어도 관측은 유효하다.** 이 검사는 미사용·할당 가능 여부를 판단하거나 수집 공백을 복구하지 않는다. 다른 작업자가 반입하면 결과가 달라질 수 있으므로 검토한 파일의 해시를 대조해 반입한 뒤 같은 기준 시각으로 확인한다.
+
 ### 검사한 이벤트 반입
 
 검사와 같은 DB·범위를 사용한다. 아래 `REVIEWED_SHA256`은 담당자가 검토한 결과의 `sha256`(소문자 16진수 64자리)으로 설정한다. 반입 직전에 다시 계산한 값으로 대체하지 않는다.
@@ -403,7 +421,8 @@ python -m ops.observations status
 - `batch-status`는 프로필 외에 `observation_audit(id,at,actor,ticket,operation,scope_id,sha256,accepted,duplicates,quarantined)` 조회가 필요하다. 명령은 `actor=session_user`로 제한한다. 역할 전환(`SET ROLE`)은 로그인 역할을 바꾸지 않는다. 이 조건은 직접 SQL에 대한 접근 제어가 아니다. 감사 열 조회가 승인된 담당자만 사용하며 공용 로그인 계정을 사용하지 않는다.
 - **등록 전** `inspect-source`는 프로필 외에 `pool_leaf(vrf,cidr,state)`, `observation_scope(scope_id,vrf,network,mandatory)` 및 파일 종류에 따른 아래 대조용 조회 권한을 사용한다. 감사 테이블 설치 여부는 확인하지만 감사 행은 읽지 않는다.
 - `scope-status`는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality` 열 조회만 추가한다. `address-coverage`와 `block-coverage`는 여기에 `address`의 `vrf`, `ip` 열 조회를 추가한다. 세 명령 모두 관측 이벤트·격리 내역·티켓을 읽지 않는다.
-- 이벤트 검사는 `address`와 `observation_event`, 구간 검사(`--preview-at` 포함)는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality`, `reason` 조회 권한을 추가한다. 구간 검사에서 `--impact-cidr`로 대역 영향을 조회할 때만 `address`의 `vrf`, `ip` 열 조회 권한도 필요하다. 직접 SQL을 실행할 수 있는 계정의 변경까지 차단하는 장치는 아니므로 DB 권한과 감사 기록 보존을 별도로 통제한다.
+- 이벤트 검사는 `address(id,vrf,ip)`와 `observation_event(source,event_id,address_id,observed_at,scope_id,evidence_type)` 조회 권한을 추가한다. `--activity-at`에는 `last_observation`과 `observation_legacy`의 `address_id`, `seen_at` 열 조회도 필요하다. 수집 구간·격리 테이블은 읽지 않는다.
+- 구간 검사(`--preview-at` 포함)는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality`, `reason` 조회 권한을 추가한다. 구간 검사에서 `--impact-cidr`로 대역 영향을 조회할 때만 `address`의 `vrf`, `ip` 열 조회 권한도 필요하다. 직접 SQL을 실행할 수 있는 계정의 변경까지 차단하는 장치는 아니므로 DB 권한과 감사 기록 보존을 별도로 통제한다.
 
 ## 범위와 인수 기준
 
@@ -424,6 +443,12 @@ python -m ops.observations status
 1. 등록 전 표본 검사, 등록 후 검사, 실제 반입과 합성 반입이 동일한 파일 읽기 규칙을 사용한다. 최종 파일명의 심볼릭 링크와 일반 파일이 아닌 입력을 거절하고, 열기 직전에 FIFO로 교체돼도 작성자를 기다리지 않는다.
 2. 경로 검사와 열기 사이의 파일 교체, 읽기 중 크기·변경 시각 등의 차이를 감지하면 파일 전체를 거절한다. 기존 크기·행 수 상한, 줄바꿈을 포함한 해시와 정상 파일의 행별 격리 규칙은 유지한다.
 3. 격리 DB에서 거절 시 관측·구간·격리·감사 기록이 그대로인지 대조한다. HTTPS에서 거절된 완료 파일은 할당 보류를 해제하지 못하고, 검토한 일반 파일로 다시 반입한 뒤에만 상태가 바뀌는지 확인한다.
+
+### B03 · 이벤트 파일 반입 효과 검증 계획
+
+1. 720시간 양 끝과 경계 밖 1µs, 중복과 충돌, 다른 원천, 최신값에 가려진 과거 이벤트와 이전 기록을 구분한다. 같은 시각의 `ipam.evidence_at` 반입 전후 차이와 신규 `SEEN` 수를 대조한다.
+2. 1행과 10,000행의 SQL 실행 횟수와 출력 크기를 확인한다. 기본 검사 권한, 추가 이력 조회 권한, 격리 예상 시 예측 생략, 동시 반입과 파일 교체를 각각 검증한다.
+3. 격리 HTTPS에서 미관측과 수집 불완전 상태의 주소가 실제 반입 후에만 `SEEN`으로 바뀌고 지연 이벤트 재생으로 관측 주소가 중복 집계되지 않는지 확인한다.
 
 ### B03 · 구간 파일 반입 효과 검증 계획
 

@@ -633,8 +633,11 @@ def _ingest(db, args):
     elif args.operation in INSPECTIONS:
         from connectors.preview import inspect_coverage, inspect_events
 
-        inspect = inspect_events if args.operation == 'inspect-events' else inspect_coverage
-        counts = inspect(db, raw, scope_id=args.scope)
+        if args.operation == 'inspect-events':
+            at = _coverage_time(db, getattr(args, 'activity_at', None))
+            counts = inspect_events(db, raw, scope_id=args.scope, activity_at=at)
+        else:
+            counts = inspect_coverage(db, raw, scope_id=args.scope)
     else:
         counts = ingest_batch(db, raw, scope_id=args.scope, kind=args.operation, bound_coverage=True)
     return {'scope_id': args.scope, 'sha256': digest, **counts}
@@ -813,7 +816,10 @@ def main():
     coverage = commands.add_parser('coverage', allow_abbrev=False, help='Import scoped collection intervals (JSONL)')
     for operation in INSPECTIONS:
         inspect = commands.add_parser(operation, allow_abbrev=False, help='Check a scoped JSONL file without writing')
-        inspect.add_argument('--scope', required=True, action='append' if operation == 'inspect-coverage' else 'store')
+        inspect.add_argument('--scope', required=True, action='append')
+        if operation == 'inspect-events':
+            inspect.add_argument('--activity-at', action='append', metavar='TIME',
+                                 help='Count addresses that would become SEEN at one past instant without listing IPs')
         if operation == 'inspect-coverage':
             inspect.add_argument('--preview-at', action='append', metavar='TIME',
                                  help='Compare scope coverage and gaps before and after this file at one past instant')
@@ -840,6 +846,10 @@ def main():
             if len(args.scope) != 1:
                 raise Refused('INVALID_INPUT')
             args.scope = args.scope[0]
+        if args.operation == 'inspect-events':
+            if args.activity_at is not None and len(args.scope) != 1:
+                raise Refused('INVALID_INPUT')
+            args.scope = args.scope[-1]
         if args.operation == 'inspect-coverage':
             if args.faults and args.preview_at is None:
                 raise Refused('INVALID_INPUT')
