@@ -346,6 +346,28 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             assert status['coverage_reason'] == current['coverage_reason'] == reason
             return status['fault']
 
+        def check_activity_block(forecast, side, origin):
+            # The account reads the live /24, but has historical access only to .4.
+            # Independently compare all live rows to the operator's exact-instant DB result.
+            block = forecast['block']
+            response = manager.request.get(api + 'addresses', params={'vrf': vrf, 'cidr': '10.10.32.0/24'})
+            assert response.ok
+            data = response.json()
+            assert len(data['items']) == 256 and data['next_cursor'] is None
+            live = {r['ip']: (r['activity'], r['covered']) for r in data['items']}
+            exact = {host: (state, covered) for host, state, covered in db.execute('''
+                SELECT host(a.ip),e.activity,e.covered FROM ipam.address a
+                CROSS JOIN LATERAL ipam.evidence_at(a.id,%s) e
+                WHERE a.vrf=%s AND a.ip <<= '10.10.32.0/24' ''', (datetime.fromisoformat(forecast['as_of']), vrf))}
+            assert live == exact and len(live) == block['address_count'] == 256
+            states = [state for state, _ in exact.values()]
+            assert block[side] == {'seen_count': states.count('SEEN'), 'quiet_count': states.count('QUIET'),
+                                   'unknown_count': states.count('UNKNOWN'),
+                                   'seen_incomplete_count': list(exact.values()).count(('SEEN', False))}
+            assert block['incomplete_count'] == sum(not covered for _, covered in exact.values())
+            assert block['newly_seen_count'] == block['from_' + origin + '_count'] == 1
+            assert block['from_unknown_count'] + block['from_quiet_count'] == 1
+
         def recover_event_import(sample_digest):
             # The actual export differs from the preregistration sample. Only its own review applies.
             actual = event(clock() - timedelta(hours=2), 'fixture-32-4')
@@ -361,8 +383,10 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
                     raise AssertionError('Event import must not close the coverage gap')
                 return item['activity']
 
-            reviewed = invoke('inspect-events', '--scope', scope, '--activity-at', instant, str(path))
+            reviewed = invoke('inspect-events', '--scope', scope, '--activity-at', instant,
+                              '--activity-cidr', '10.10.32.0/24', str(path))
             forecast = reviewed['activity_preview']
+            check_activity_block(forecast, 'before', 'unknown')
             if forecast['as_of'] != instant or forecast['newly_seen_count'] != 1 or replay_activity() != 'UNKNOWN':
                 raise AssertionError('Expected one new positive observation without changing the HTTPS result')
             assert reviewed['would_accept'] == 1 and reviewed['sha256'] != sample_digest
@@ -381,6 +405,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             path.rename(path.with_suffix('.processed'))
             if replay_activity() != 'SEEN':
                 raise AssertionError('Checked event import did not match the fixed-instant forecast')
+            check_activity_block(forecast, 'after', 'unknown')
             before = point(seen)
             assert before['activity'] == 'SEEN' and not before['covered']
             assert datetime.fromisoformat(before['last_seen']) == datetime.fromisoformat(actual['observed_at'])
@@ -883,7 +908,9 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             for ident in (release, restore):
                 assert db.execute(pending, (ident,)).fetchall() == [('dana', 'mina', True)]
             path.write_text(json.dumps(event(clock(), 'fixture-32-8', ip)) + '\n', encoding='utf-8')
-            preview = invoke('inspect-events', '--scope', scope, '--activity-at', clock().isoformat(), str(path))
+            preview = invoke('inspect-events', '--scope', scope, '--activity-at', clock().isoformat(),
+                             '--activity-cidr', '10.10.32.0/24', str(path))
+            check_activity_block(preview['activity_preview'], 'before', 'quiet')
             if preview['activity_preview']['newly_seen_count'] != 1:
                 raise AssertionError('Expected the quiet address to become seen')
             assert preview['would_accept'] == 1 and not preview['issues'] and point(ip)['activity'] == 'QUIET'
@@ -891,6 +918,8 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
                              '--expect-sha256', preview['sha256'], str(path))
             assert receipt['accepted'] == 1 and receipt['sha256'] == preview['sha256'] and not receipt['quarantined']
             assert point(ip)['activity'] == 'SEEN'
+            check_activity_block(preview['activity_preview'], 'after', 'quiet')
+            print('PASS HTTPS inspect-events --activity-cidr: full /24 matches both transitions at the DB preview instant')
             print('PASS HTTPS inspect-events --activity-at: UNKNOWN and QUIET become SEEN, late replay adds no IP')
             committed = clock()
             assert not db.execute('SELECT FROM ipam.outbox WHERE published_at IS NULL').fetchall()
