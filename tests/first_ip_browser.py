@@ -397,19 +397,24 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             expect(manager.locator('#request')).to_be_disabled()
 
         def apply(kind, row, *, duplicate=False, target=scope, host=ip, sample_digest=None, preview_at=None,
-                  block_impact=False):
+                  block_impact=False, faults=False):
             path.write_text(json.dumps(row) + '\n', encoding='utf-8')
             address = row.get('ip', host)
             before = point(address)
             flags = [] if preview_at is None else ['--preview-at', preview_at]
             if block_impact:
                 flags.extend(['--impact-cidr', '10.10.32.0/24'])
+            if faults:
+                flags.append('--faults')
             preview = invoke('inspect-' + kind, '--scope', target, str(path), *flags)
             if preview_at is not None:
                 check = ('scope-status', '--scope', target, '--as-of', preview_at, '--gaps')
+                if faults:
+                    check += ('--faults',)
                 projection = preview['coverage_preview']
                 current = projection['before']
-                if invoke(*check, status=0 if current['covered'] else 2) != {'operation': 'scope-status', **current}:
+                actual = invoke(*check, status=0 if current['covered'] else 2)
+                if actual.pop('operation') != 'scope-status' or actual != current:
                     raise AssertionError('File preview must start from the committed scope at the selected instant')
             assert not preview['issues'] and preview['rows'] == 1
             if sample_digest is not None:
@@ -427,7 +432,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
             if preview_at is not None:
                 predicted = projection['after']
                 actual = invoke(*check, status=0 if predicted['covered'] else 2)
-                if actual != {'operation': 'scope-status', **predicted} or receipt['sha256'] != preview['sha256']:
+                if actual.pop('operation') != 'scope-status' or actual != predicted or receipt['sha256'] != preview['sha256']:
                     raise AssertionError('Checked import differs from the predicted scope or gaps')
                 if block_impact:
                     return projection['block']
@@ -945,7 +950,8 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         middle = {'start_at': (outage_end - timedelta(hours=3)).isoformat(),
                   'end_at': (outage_end - timedelta(hours=2)).isoformat()}
         delay_at = clock().astimezone(UTC)
-        apply('coverage', {**interval(delay_at, extra, 'DELAYED'), **middle}, target=extra, host=neighbour)
+        apply('coverage', {**interval(delay_at, extra, 'DELAYED'), **middle}, target=extra, host=neighbour,
+              preview_at=live_at, faults=True)
         basis = refresh_coverage(1, 0)
         expect(manager.locator('#ip')).to_have_text(neighbour)
         expect(manager.locator('#evidence')).to_contain_text('DELAYED')
@@ -981,7 +987,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
 
         marked_before = marked_ips()
         partial_file = apply('coverage', {**interval(clock(), extra), **middle}, target=extra, host=neighbour,
-                             preview_at=basis, block_impact=True)
+                             preview_at=basis, block_impact=True, faults=True)
         outstanding = invoke(*lookup, status=2)
         left = dict(outage['gaps'][0], end_at=middle['start_at'], end_inclusive=False)
         right = dict(outage['gaps'][0], start_at=middle['end_at'], start_inclusive=False)
@@ -1049,7 +1055,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         expect(manager.locator('#request')).to_be_disabled()
         denied(point(neighbour), 'COVERAGE_GAP')
         host_file = apply('coverage', interval(clock(), extra), target=extra, host=neighbour,
-                          preview_at=outage_basis, block_impact=True)
+                          preview_at=outage_basis, block_impact=True, faults=True)
         repaired = invoke(*block_lookup)
         assert repaired['incomplete_count'] == two_scopes['remaining_incomplete_count']
         assert invoke(*block_lookup, '--repair-budget', '2')['recovery_plan']['scope_ids'] == []
@@ -1071,6 +1077,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         expect(manager.locator('#ip')).to_have_text(neighbour)
         expect(manager.locator('#request')).to_be_enabled()
         check_file_impact(host_file, marked_before)
+        print('PASS HTTPS inspect-coverage --faults: second fault, two residual gaps, then none after checked imports')
         print('PASS HTTPS inspect-coverage --impact-cidr: no change, 255 newly blocked, then 255 + 1 recovered')
         print('PASS HTTPS inspect-coverage --preview-at: outage, partial replay and recovery match checked imports')
         full_target = invoke(*block_lookup, '--repair-target', '256')['recovery_target']

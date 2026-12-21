@@ -2272,7 +2272,13 @@ class Intake(unittest.TestCase):
                 return result['coverage_preview']
 
             plain = inspect()
+            args.faults = True
+            for view in inspect().values():
+                self.assertEqual((view['faults'], view['faults_more']), ([], False))
             args.impact_cidr = cidr
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                inspect()
+            args.faults = False
             with self.assertRaises(psycopg.errors.InsufficientPrivilege):
                 inspect()
             db.execute('GRANT SELECT(vrf,ip) ON ipam.address TO file_reader')
@@ -2281,6 +2287,10 @@ class Intake(unittest.TestCase):
             self.assertGreater(queries, 0)
             self.assertEqual(first.pop('block')['newly_covered_count'], 1)
             self.assertEqual(first, plain)
+            args.faults = True
+            self.assertEqual(inspect()['block']['newly_covered_count'], 1)
+            single_scope_queries = len(calls)
+            args.faults = False
             db.execute('''INSERT INTO ipam.address(vrf,ip,pool_root)
                 SELECT %s,'10.10.32.0'::inet+n,%s FROM generate_series(0,255) n WHERE n<>4''', (vrf, cidr))
             db.execute('''INSERT INTO ipam.observation_scope(scope_id,source,vrf,network)
@@ -2294,6 +2304,11 @@ class Intake(unittest.TestCase):
             self.assertEqual(baseline['block']['newly_covered_ranges'],
                              [{'first_ip': '10.10.32.31', 'last_ip': '10.10.32.255'}])
             self.assertEqual(baseline['block']['newly_covered_count'], 225)
+            args.faults = True
+            self.assertEqual(inspect()['block'], baseline['block'])
+            self.assertGreater(len(calls), single_scope_queries)  # Classify peers only if present.
+            self.assertLessEqual(len(calls), single_scope_queries + 2)  # Time zone and one set query.
+            args.faults = False
             classify = observations._coverage
 
             def recover(reader, scopes, **kwargs):
@@ -2308,6 +2323,168 @@ class Intake(unittest.TestCase):
             invoke(*registration('file-overflow', vrf=vrf))
             with self.assertRaisesRegex(observations.Refused, '^TOO_MANY_SCOPES$'):
                 inspect()
+            args.faults = True
+            with self.assertRaisesRegex(observations.Refused, '^TOO_MANY_SCOPES$'):
+                inspect()
+
+    def test_preview_faults_preserve_individual_cutoffs_and_match_checked_imports(self):
+        scope = 'file-cutoffs'
+        invoke(*registration(scope))
+        at = datetime(2025, 1, 31, 0, 0, 0, 123456, tzinfo=UTC)
+        tick = timedelta(microseconds=1)
+        with TemporaryDirectory() as folder:
+            path = Path(folder, 'intervals.jsonl')
+            command = ('inspect-coverage', '--scope', scope, '--preview-at', at.isoformat(), str(path))
+            check = ('scope-status', '--scope', scope, '--as-of', at.isoformat(), '--gaps', '--faults')
+
+            def apply(*rows, covered=False):
+                path.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+                plain = invoke(*command)
+                report = invoke(*command, '--faults')
+                preview = report['coverage_preview']
+                self.assertNotIn('LINK_DOWN', json.dumps(report))
+                self.assertNotIn('HIDDEN', json.dumps(report))
+                current = invoke(*check, status=2)
+                self.assertEqual(current.pop('operation'), 'scope-status')
+                self.assertEqual(preview['before'], current)
+                receipt = invoke('coverage', '--scope', scope, '--ticket', 'NOC-57',
+                                 '--expect-sha256', report['sha256'], str(path))
+                self.assertEqual((receipt['accepted'], receipt['duplicate']),
+                                 (report['would_accept'], report['would_duplicate']))
+                actual = invoke(*check, status=0 if covered else 2)
+                self.assertEqual(actual.pop('operation'), 'scope-status')
+                self.assertEqual(preview['after'], actual)
+                for view in preview.values():
+                    self.assertFalse(view.pop('faults_more'))
+                    view.pop('faults')
+                self.assertEqual(report, plain)
+                return actual['faults']
+
+            # Identical spans and qualities, with two distinct deadlines and a private reason alias.
+            old = interval(at, scope, 'OUTAGE')
+            new = dict(old, completed_at=(at + tick).isoformat())
+            equal = dict(interval(at, scope), start_at=at.isoformat(), completed_at=new['completed_at'])
+            faults = apply(old, new, dict(new, reason='HIDDEN'), new, equal)
+            self.assertEqual([f['completed_at'] for f in faults], [new['completed_at'], old['completed_at']])
+            self.assertEqual([f['gaps'][0]['end_inclusive'] for f in faults], [True, False])
+            self.assertEqual(apply(old, equal), faults)  # Exact replay of committed keys.
+            self.assertEqual(apply(dict(interval(at, scope), completed_at=new['completed_at'])), faults[:1])
+            self.assertEqual(apply(dict(interval(at, scope), completed_at=(at + 2 * tick).isoformat()),
+                                   covered=True), [])
+
+    def test_preview_faults_require_preview_at_and_never_project_quarantined_input(self):
+        scope = 'file-invalid-faults'
+        invoke(*registration(scope))
+        at = datetime(2025, 1, 31, tzinfo=UTC)
+        with TemporaryDirectory() as folder:
+            path = Path(folder, 'batch.jsonl')
+            path.write_text(json.dumps(interval(at, scope, 'OUTAGE')) + '\n{}', encoding='utf-8')
+            command = ('inspect-coverage', '--scope', scope, str(path))
+            self.assertEqual(invoke(*command, '--faults', status=1), 'INVALID_INPUT')
+            timed = (*command, '--preview-at', at.isoformat())
+            self.assertEqual(invoke(*timed, '--faults', '--scope', scope, status=1), 'INVALID_INPUT')
+            self.assertEqual(invoke(*timed, '--faults', '--preview-at', at.isoformat(), status=1), 'INVALID_INPUT')
+            plain = invoke(*timed, status=2)
+            self.assertIsNone(plain['coverage_preview'])
+            self.assertEqual(invoke(*timed, '--faults', status=2), plain)
+            self.assertEqual(invoke(*timed, '--faults', '--impact-cidr', '10.10.32.0/24', status=2), plain)
+            proc = subprocess.run([sys.executable, '-B', '-m', 'ops.observations', 'inspect-events', '--scope',
+                                   scope, str(path), '--faults'], env=operator_env(), capture_output=True,
+                                  timeout=20, check=False)
+            self.assertEqual((proc.returncode, proc.stdout), (2, b''))
+            self.assertIn(b'unrecognized arguments: --faults', proc.stderr)
+
+    def test_preview_faults_show_only_the_selected_scope_alongside_block_impact(self):
+        import psycopg
+
+        scope, vrf, peer = 'file-selected', 'file-reports', 'file-neighbour'
+        at = datetime(2025, 1, 31, tzinfo=UTC)
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as folder:
+            self.coverage_target(db, vrf)
+            db.execute("INSERT INTO ipam.address(vrf,ip,pool_root) VALUES (%s,'10.10.32.5','10.10.32.0/24')", (vrf,))
+            invoke(*registration(scope, vrf=vrf))
+            invoke(*registration(peer, vrf=vrf, cidr='10.10.32.5/32'))
+            path = Path(folder, 'input.jsonl')
+            for target, quality in [(scope, 'OUTAGE'), (peer, 'DELAYED')]:
+                path.write_text(json.dumps(interval(at, target, quality)), encoding='utf-8')
+                intake('coverage', target, path)
+            path.write_text(json.dumps(interval(at + timedelta(seconds=1), scope)), encoding='utf-8')
+            command = ('inspect-coverage', '--scope', scope, str(path), '--preview-at', at.isoformat())
+            impact = ('--impact-cidr', '10.10.32.0/24')
+            base = invoke(*command, *impact)['coverage_preview']['block']
+            combined = invoke(*command, '--faults', *impact)
+            self.assertEqual(combined['coverage_preview'].pop('block'), base)
+            self.assertEqual(combined, invoke(*command, '--faults'))
+            self.assertEqual(base['newly_covered_ranges'], [{'first_ip': '10.10.32.4', 'last_ip': '10.10.32.4'}])
+            self.assertNotIn(peer, json.dumps(combined))
+            self.assertNotIn('DELAYED', json.dumps(combined))
+            self.assertEqual([f['quality'] for f in combined['coverage_preview']['before']['faults']], ['OUTAGE'])
+            self.assertEqual(combined['coverage_preview']['after']['faults'], [])
+
+    def test_preview_faults_bound_each_side_and_promote_previously_hidden_reports(self):
+        from argparse import Namespace
+
+        import psycopg
+
+        from ops import observations
+
+        calls = []
+
+        class CountingCursor(psycopg.Cursor):
+            def execute(self, query, *args, **kwargs):
+                calls.append(query)
+                return super().execute(query, *args, **kwargs)
+
+        scope = 'file-many-faults'
+        invoke(*registration(scope))
+        at = datetime(2025, 6, 1, tzinfo=UTC)
+        tick = timedelta(microseconds=1)
+        with TemporaryDirectory() as folder, psycopg.connect(autocommit=True, cursor_factory=CountingCursor) as db:
+            path = Path(folder, 'input.jsonl')
+            args = Namespace(operation='inspect-coverage', scope=scope, path=path, preview_at=[at.isoformat()], faults=True)
+
+            def project(rows):
+                path.write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
+                calls.clear()
+                with db.transaction():
+                    return observations._execute(db, args)
+
+            # The oldest report extends outside all newer reports and survives their repair.
+            older = interval(at, scope, 'SAMPLED')
+            start = at - timedelta(hours=34)
+            outages = [dict(interval(at, scope, 'OUTAGE'), start_at=start.isoformat(),
+                            completed_at=(at + i * tick).isoformat()) for i in range(1, 34)]
+            points = [dict(interval(at, scope), start_at=t.isoformat(), end_at=t.isoformat(),
+                           completed_at=(at + 34 * tick).isoformat())
+                      for t in (at - timedelta(hours=i) for i in range(33))]
+            project(outages[:1] + points)
+            single = len(calls)
+            self.assertGreater(single, 0)
+            for n, m in [(32, 32), (32, 33), (33, 32), (33, 33)]:
+                result = project(outages[:n] + points[:m])
+                self.assertEqual(len(calls), single)
+                view = result['coverage_preview']['after']
+                self.assertEqual(view['faults_more'], n > 32)
+                self.assertEqual([f['completed_at'] for f in view['faults']],
+                                 [o['completed_at'] for o in outages[:n][::-1][:32]])
+                self.assertEqual(view['gaps'], view['faults'][0]['gaps'])
+                for fault in view['faults']:
+                    self.assertEqual((len(fault['gaps']), fault['gaps_more']), (32, m > 32))
+            batch = project([older, *outages, *points])
+            invoke('coverage', '--scope', scope, '--ticket', 'NOC-58', '--expect-sha256', batch['sha256'], str(path))
+            repair = dict(interval(at, scope), start_at=start.isoformat(), completed_at=(at + 35 * tick).isoformat())
+            report = project([repair])
+            preview = report['coverage_preview']
+            self.assertEqual(preview['before'], batch['coverage_preview']['after'])
+            self.assertTrue(preview['before']['faults_more'])
+            self.assertFalse(preview['after']['faults_more'])
+            self.assertEqual([f['quality'] for f in preview['after']['faults']], ['SAMPLED'])
+            self.assertEqual(preview['after']['gaps'], [{'start_at': preview['after']['window_start'],
+                'end_at': start.isoformat(), 'start_inclusive': True, 'end_inclusive': False}])
+            invoke('coverage', '--scope', scope, '--ticket', 'NOC-59', '--expect-sha256', report['sha256'], str(path))
+            actual = invoke('scope-status', '--scope', scope, '--as-of', at.isoformat(), '--faults', '--gaps', status=2)
+            actual.pop('operation')
+            self.assertEqual(preview['after'], actual)
 
     def test_coverage_preview_at_matches_each_checked_import_at_the_same_instant(self):
         import psycopg
@@ -2455,6 +2632,11 @@ class Intake(unittest.TestCase):
             self.assertEqual(after['coverage_reason'], 'OUTAGE')
             self.assertEqual(after['fault']['completed_at'], rows[0]['completed_at'])
             self.assertEqual(after['last_complete_end'], at.isoformat())
+            expanded = invoke('inspect-coverage', '--scope', scope, '--preview-at', at.isoformat(), '--faults', str(path))
+            self.assertEqual(expanded['would_accept'], MAX_LINES)
+            projected = expanded['coverage_preview']['after']
+            self.assertEqual([f['completed_at'] for f in projected['faults']], [rows[0]['completed_at']])
+            self.assertFalse(projected['faults_more'])
 
     def test_coverage_preview_at_does_not_rescan_a_wholly_later_replay_per_fault(self):
         import psycopg
