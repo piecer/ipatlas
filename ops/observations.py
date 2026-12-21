@@ -15,7 +15,7 @@ from time import monotonic, sleep
 
 import psycopg
 from psycopg import sql
-from psycopg.rows import dict_row
+from psycopg.rows import dict_row, tuple_row
 
 from auth import IDENTIFIER, INVENTORY
 from observation import _time
@@ -177,7 +177,8 @@ def _scope_gaps(db, rows, *, proposal=None):
             WHERE c.scope_id=w.scope_id AND quality='COMPLETE' AND start_at<=w.hi AND end_at>=w.lo
               AND (w.fault_at IS NULL OR completed_at>w.fault_at)
         ) missing''').format(extra=extra, intervals=intervals)
-    found = db.execute(query, (*params, *columns, MAX_GAPS + 1)).fetchall()
+    with db.cursor(row_factory=tuple_row) as cur:
+        found = cur.execute(query, (*params, *columns, MAX_GAPS + 1)).fetchall()
     by_row = dict(found)
     if any(not by_row.get(i) for i, *_ in windows):
         raise Refused('GAP_CHECK_FAILED')
@@ -211,12 +212,45 @@ def _fault_times(row):
     return {key: row[key].isoformat() for key in ('start_at', 'end_at', 'completed_at')}
 
 
+def _mixed_faults(intervals, mode, limit, sweep):
+    if sweep:
+        # Only facts for this scope/window cross the function boundary. The
+        # helper keeps raw report coordinates for the separately capped gaps.
+        return sql.SQL('''
+            SELECT f.* FROM ipam.replay_faults(ARRAY(
+                SELECT (r.quality, r.start_at, r.end_at, r.completed_at)::ipam.replay_fact
+                FROM {intervals} r
+                WHERE r.scope_id=s.scope_id AND r.start_at<=s.at AND r.end_at>=s.since
+            ), s.since, s.at, {limit}) f WHERE replay.mixed''').format(intervals=intervals, limit=sql.Literal(limit))
+    # Existing operator databases can still run diagnostics before migration 020.
+    return sql.SQL('''
+            SELECT {mode} bad.quality, bad.start_at, bad.end_at, bad.completed_at
+            FROM {intervals} bad
+            WHERE replay.mixed AND bad.scope_id=s.scope_id AND bad.quality<>'COMPLETE'
+              AND bad.start_at<=s.at AND bad.end_at>=s.since
+              -- Only mixed completion cutoffs without a full replay need another range union.
+              AND NOT coalesce(CASE
+                  WHEN good.last_done IS NULL OR good.last_done<=bad.completed_at THEN NULL
+                  WHEN good.first_done>bad.completed_at OR good.last_full>bad.completed_at THEN good.spans
+                  ELSE (
+                      SELECT range_agg(tstzrange(r.start_at, r.end_at, '[]'))
+                      FROM {intervals} r
+                      WHERE r.scope_id=bad.scope_id AND r.quality='COMPLETE' AND r.completed_at>bad.completed_at
+                        AND r.start_at<=bad.end_at AND r.end_at>=bad.start_at
+                  ) END @> (tstzrange(bad.start_at, bad.end_at, '[]') * tstzrange(s.since, s.at, '[]')), false)
+        ''').format(intervals=intervals, mode=mode)
+
+
 def _coverage(db, scopes, *, vrf=None, gaps=False, as_of=None, faults=False, proposal=None):
     """Use current evidence at one effective instant, matching ipam.evidence_at."""
     if faults and len(scopes) != 1:
         raise Refused('INVALID_INPUT')
-    db.execute("SET LOCAL TIME ZONE 'UTC'")
+    with db.cursor(row_factory=tuple_row) as cur:
+        (_, sweep), = cur.execute("""SELECT set_config('TimeZone','UTC',true),
+            to_regproc('ipam.replay_faults') IS NOT NULL""").fetchall()
     extra, intervals, params = _intervals(proposal)
+    mode = sql.SQL('DISTINCT') if faults else sql.SQL('ALL')
+    limit = MAX_FAULTS + 1 if faults else 1
     # Equal projected faults cannot change the first result. Only the list needs
     # deduplication before LIMIT; otherwise PostgreSQL can keep just the best row.
     query = sql.SQL('''
@@ -239,36 +273,49 @@ def _coverage(db, scopes, *, vrf=None, gaps=False, as_of=None, faults=False, pro
                END AS issue
         FROM target s
         CROSS JOIN LATERAL (
-            SELECT range_agg(tstzrange(c.start_at, c.end_at, '[]')) AS spans, max(c.end_at) AS through_at,
-                   min(c.completed_at) AS first_done, max(c.completed_at) AS last_done,
-                   max(c.completed_at) FILTER (WHERE c.start_at<=s.since AND c.end_at>=s.at) AS last_full
+            SELECT range_agg(tstzrange(c.start_at, c.end_at, '[]')) FILTER (WHERE c.quality='COMPLETE') AS spans,
+                   max(c.end_at) FILTER (WHERE c.quality='COMPLETE') AS through_at,
+                   min(c.completed_at) FILTER (WHERE c.quality='COMPLETE') AS first_done,
+                   max(c.completed_at) FILTER (WHERE c.quality='COMPLETE') AS last_done,
+                   max(c.completed_at) FILTER (WHERE c.quality='COMPLETE' AND c.start_at<=s.since
+                                               AND c.end_at>=s.at) AS last_full,
+                   min(c.completed_at) FILTER (WHERE c.quality<>'COMPLETE') AS first_bad,
+                   max(c.completed_at) FILTER (WHERE c.quality<>'COMPLETE') AS last_bad
             FROM {intervals} c
-            WHERE c.scope_id=s.scope_id AND c.quality='COMPLETE' AND c.start_at<=s.at AND c.end_at>=s.since
+            WHERE c.scope_id=s.scope_id AND c.start_at<=s.at AND c.end_at>=s.since
         ) good
+        -- An expanded list needs older faults even if the latest cannot be repaired.
+        CROSS JOIN LATERAL (
+            SELECT coalesce(good.last_bad >= greatest(good.first_done, good.last_full)
+                        AND good.last_done > greatest(good.first_done, good.last_full), false) AS needs_cutoff
+        ) cutoff
+        CROSS JOIN LATERAL (
+            SELECT cutoff.needs_cutoff AND good.first_bad<>good.last_bad AS mixed,
+                   CASE WHEN cutoff.needs_cutoff AND good.first_bad=good.last_bad THEN (
+                       SELECT range_agg(tstzrange(r.start_at, r.end_at, '[]'))
+                       FROM {intervals} r
+                       WHERE r.scope_id=s.scope_id AND r.quality='COMPLETE' AND r.completed_at>good.last_bad
+                         AND r.start_at<=s.at AND r.end_at>=s.since
+                   ) ELSE good.spans END AS spans OFFSET 0
+        ) replay
         LEFT JOIN LATERAL (
             SELECT {mode} bad.quality, bad.start_at, bad.end_at, bad.completed_at
             FROM {intervals} bad
-            WHERE bad.scope_id=s.scope_id AND bad.quality<>'COMPLETE'
+            WHERE good.last_bad IS NOT NULL AND NOT replay.mixed
+              AND bad.scope_id=s.scope_id AND bad.quality<>'COMPLETE'
               AND bad.start_at<=s.at AND bad.end_at>=s.since
-              -- Only mixed completion cutoffs without a full replay need another range union.
-              AND NOT coalesce(CASE
-                  WHEN good.last_done IS NULL OR good.last_done<=bad.completed_at THEN NULL
-                  WHEN good.first_done>bad.completed_at OR good.last_full>bad.completed_at THEN good.spans
-                  ELSE (
-                      SELECT range_agg(tstzrange(r.start_at, r.end_at, '[]'))
-                      FROM {intervals} r
-                      WHERE r.scope_id=bad.scope_id AND r.quality='COMPLETE' AND r.completed_at>bad.completed_at
-                        AND r.start_at<=bad.end_at AND r.end_at>=bad.start_at
-                  ) END @> (tstzrange(bad.start_at, bad.end_at, '[]') * tstzrange(s.since, s.at, '[]')), false)
-            ORDER BY bad.completed_at DESC, bad.quality, bad.start_at, bad.end_at LIMIT %s
+              AND (good.last_done IS NULL OR bad.completed_at>=good.last_done
+                   OR NOT (replay.spans @> (tstzrange(bad.start_at, bad.end_at, '[]') * tstzrange(s.since, s.at, '[]'))))
+            UNION ALL {mixed}
+            ORDER BY completed_at DESC, quality, start_at, end_at LIMIT %s
         ) fault ON true
         )
         SELECT b.at, b.since, min(c.issue) OVER () AS reason, c.*
         FROM basis b LEFT JOIN checks c ON true
         ORDER BY c.scope_id COLLATE "C", c.completed_at DESC, c.issue, c.start_at, c.end_at'''
-    ).format(extra=extra, intervals=intervals, mode=sql.SQL('DISTINCT') if faults else sql.SQL('ALL'))
+    ).format(extra=extra, intervals=intervals, mode=mode, mixed=_mixed_faults(intervals, mode, limit, sweep))
     with db.cursor(row_factory=dict_row) as cur:
-        rows = cur.execute(query, (*params, as_of, scopes, MAX_FAULTS + 1 if faults else 1)).fetchall()
+        rows = cur.execute(query, (*params, as_of, scopes, limit)).fetchall()
     first = rows[0]
     primary = rows[:1] if faults else rows
     # The left join preserves the basis even when the address has no required scope.

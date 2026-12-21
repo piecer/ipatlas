@@ -8,12 +8,12 @@ PostgreSQL 16+의 **폐기 가능한 전용 DB**와 psycopg 3을 사용한다. �
 
 ## 재현
 
-저장소 루트에서 `PGHOST`, `PGUSER`, `PGDATABASE`를 지정한다. 001·002·004가 이미 적용됐다면 첫 `psql` 명령을 생략한다. 018은 004의 주소별 판정 함수를 교체한다. 이미 적용한 SQL과 예제 초기화는 다시 실행하지 않는다.
+저장소 루트에서 `PGHOST`, `PGUSER`, `PGDATABASE`를 지정한다. 001·002·004가 이미 적용됐다면 첫 `psql` 명령을 생략한다. 단독 반입 예제에서는 018과 020으로 주소 판정만 갱신한다. 이미 적용한 SQL과 예제 초기화는 다시 실행하지 않는다.
 
 ```sh
 export IPAM_DISPOSABLE=yes
 psql -X -v ON_ERROR_STOP=1 -f db/001_init.sql -f commands/002_assign.sql -f db/004_observation.sql
-psql -X -v ON_ERROR_STOP=1 -f db/018_evidence_replay.sql
+psql -X -v ON_ERROR_STOP=1 -f db/018_evidence_replay.sql -f db/020_mixed_replay.sql
 psql -X -v ON_ERROR_STOP=1 -f connectors/seed.sql
 python -m connectors.ingest --scope example-v4 connectors/events.jsonl
 python -m connectors.ingest --scope example-v4 --kind coverage connectors/coverage.jsonl
@@ -63,4 +63,6 @@ UTF-8 JSONL, 최대 8 MiB·10,000행, 줄바꿈 제외 행당 최대 4096바이�
 
 장애·격리 보고와 완료 보고가 겹치면 해당 관측 창의 장애 구간 전체를 더 늦은 `completed_at`의 `COMPLETE` 보고로 덮어야 신뢰도가 복원된다. 여러 구간을 이어서 복구할 수 있다. 동시각이나 과거 완료 보고의 재전송은 복구가 아니다. 장애 중에도 양성 근거는 `SEEN`으로 남으며 `covered=false`다. `QUIET`만으로 자동 회수하지 않는다.
 
-018은 같은 필수 범위에서 720시간 창과 겹치는 완료 보고를 한 번 합친다. 장애보다 늦은 완료 보고가 없으면 장애를 유지한다. 모든 완료 보고가 장애보다 늦거나, 더 늦은 보고 하나가 창 전체를 덮으면 이미 합친 구간으로 판정한다. 그 외에는 장애별로 더 늦은 완료 구간만 다시 합친다. 따라서 완료 시각이 섞인 부분 복구까지 일정한 조회 비용을 보장하지는 않는다.
+020은 한 필수 범위의 완료 보고가 모두 장애보다 늦거나 더 늦은 보고 하나가 720시간 창 전체를 덮을 때 018처럼 완료 구간의 합집합을 재사용한다. 장애보다 늦은 완료 보고가 없으면 장애를 유지한다. 장애의 완료 시각이 모두 같으면 그 시각보다 늦은 완료 구간만 한 번 합쳐 검사할 수 있다.
+
+완료 시각이 섞여 합집합을 그대로 쓸 수 없으면 조회 창과 겹치는 보고를 완료 시각 역순으로 처리한다. 동률에서는 장애를 먼저 검사한다. 양 끝점과 그 사이의 열린 구간을 따로 표시하므로 두 조각이 한 점에서 만나면 연결되지만, 1µs라도 떨어져 있으면 공백이 남는다. 이미 확인한 부분은 건너뛴다. 범위별 보고 수에 따라 정렬 비용과 메모리 사용량은 늘어난다.

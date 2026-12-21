@@ -67,7 +67,8 @@ class MixedDatabase(unittest.TestCase):
         from api.inventory import ADDRESS_SQL
 
         def scans(node):
-            if node.get('Relation Name') == 'address' and node.get('Alias') == 'a':
+            # Count every address scan; inlining can rename the ledger alias.
+            if node.get('Relation Name') == 'address':
                 yield node['Actual Rows'] * node['Actual Loops']
             for child in node.get('Plans', []):
                 yield from scans(child)

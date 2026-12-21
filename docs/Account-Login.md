@@ -13,7 +13,8 @@ psql -X -v ON_ERROR_STOP=1 -f db/001_init.sql -f commands/002_assign.sql \
   -f db/006_projections.sql -f db/007_changes.sql -f db/008_access.sql \
   -f db/009_feed.sql -f db/010_lifecycle.sql -f db/011_exports.sql \
   -f db/012_bounded_reads.sql -f db/013_bulk.sql -f db/014_regions.sql -f db/015_pools.sql \
-  -f db/018_evidence_replay.sql -f db/019_bulk_replay.sql
+  -f db/018_evidence_replay.sql -f db/019_bulk_replay.sql \
+  -f db/020_mixed_replay.sql -f db/021_bulk_mixed_replay.sql -f db/022_inventory_replay.sql
 ```
 
 3. 접속 대상과 백업을 확인하고 `python -m ops.accounts install`로 016 계정 스키마를 한 번 설치한다. 이어서 관리 터미널에서 `python -m ops.accounts bootstrap`을 실행하고 처음 사용할 관리자 비밀번호를 두 번 입력한다. 계정 ID는 기존 권한 원장의 보호된 `access`다. 관리자 비밀번호는 실행 인수나 환경 변수로 전달할 수 없다. 설치·최초 설정 재실행은 거부된다.
@@ -30,13 +31,16 @@ python -m ops.accounts serve --origin https://atlas.example.internal:8443 \
 
 ### 기존 원장 갱신
 
-015까지 설치한 원장에서 장애와 복구 보고가 많이 겹치면 아래 두 SQL만 순서대로 적용한다. 018은 주소 판정 함수(`ipam.evidence_at`), 019는 대량 집계 함수(`ipam.refresh_rollup_bulk`)를 교체한다. **계정(016)·관측 감사(017) 설치와 독립적**이다. 신규 설치 명령에 이미 포함된 경우에는 다시 실행하지 않는다.
+015까지 설치한 원장은 아래 두 명령을 순서대로 실행한다. **019까지 적용했다면 두 번째 명령만** 실행한다. 018·019는 주소 판정과 대량 집계에서 완료 구간을 재사용한다. 020은 부분 복구 판정과 `ipam.evidence_at`, 021은 `ipam.refresh_rollup_bulk`, 022는 `ipam.inventory_at`을 갱신한다. **계정(016)·관측 감사(017) 설치와 독립적**이다. 신규 설치 명령에 이미 포함된 경우에는 다시 실행하지 않는다.
 
-대상 DB와 백업을 확인하고 반입·발행을 중지한 뒤 변경 시간에 기존 함수 소유자 권한으로 실행한다. 각 파일은 별도 트랜잭션이다. 019가 실패하면 018은 적용된 상태이므로 원인을 확인하고 019부터 재개한다. 기존 초기 설치 SQL이나 계정·감사 설치 명령을 다시 실행하지 않는다.
+대상 DB와 백업을 확인하고 반입·발행을 중지한 뒤 변경 시간에 기존 함수 소유자 권한으로 실행한다. 각 파일을 실행하는 역할에는 기존 함수를 교체할 때도 `ipam` 스키마의 `CREATE` 권한이 필요하다. 각 파일은 별도 트랜잭션이다. 실패 시 원인을 해결하고 실패한 파일부터 재개한다. 예를 들어 021에서 실패했다면 020의 자료형과 함수는 이미 생성됐으므로 021·022만 실행한다. 기존 초기 설치 SQL이나 계정·감사 설치 명령을 다시 실행하지 않는다.
 
 ```sh
 psql -X -v ON_ERROR_STOP=1 -f db/018_evidence_replay.sql -f db/019_bulk_replay.sql
+psql -X -v ON_ERROR_STOP=1 -f db/020_mixed_replay.sql -f db/021_bulk_mixed_replay.sql -f db/022_inventory_replay.sql
 ```
+
+기존 함수의 소유자와 실행 권한은 유지된다. 새 보조 함수는 호출자 권한으로 실행되며 테이블 권한을 부여하지 않는다. 기본 실행 권한을 제한한 DB에서는 해당 역할의 `EXECUTE`를 확인한다. 수집 판정 CLI는 `ipam.replay_faults`, 대량 발행은 여기에 `ipam.scope_issue`, 주소 판정은 두 함수와 `ipam.address_activity`, 지도와 기본 발행은 세 함수와 `ipam.require_evidence_reader`가 필요하다. 지도에서는 기존 `ipam.evidence_at` 실행 권한도 계속 확인한다. 보조 함수의 인수는 내부 계산용이며 직접 호출 결과를 승인 근거로 사용하지 않는다.
 
 관측 이력과 기존 집계 세대는 다시 쓰지 않는다. 갱신 전후에 같은 기준 시각과 같은 권한으로 주소별 `covered`, `activity`, `coverage_reason` 및 발행 세대를 대조한다. 운영 DB에는 검증용 합성 데이터를 넣지 않는다.
 
