@@ -302,8 +302,10 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
 
     verify = ('verify-rollup', '--vrf', vrf, '--cidr', '10.10.32.0/24')
 
-    def check_generation(published, changed=0):
-        result = invoke(*verify, '--expect-generation', str(published['generation']), status=2 if changed else 0)
+    def check_generation(published, changed_ips=()):
+        changed = len(changed_ips)
+        result = invoke(*verify, '--expect-generation', str(published['generation']), '--details',
+                        status=2 if changed else 0)
         assert result['generation'] == published['generation']
         assert datetime.fromisoformat(result['as_of']) == datetime.fromisoformat(published['as_of'])
         assert result['status'] == ('DIFFERENT' if changed else 'MATCH')
@@ -311,6 +313,10 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         assert counts['ledger_count'] == counts['published_count'] == 256
         assert counts['matched_count'] == 256 - changed
         assert counts['difference_count'] == counts['changed_count'] == counts['field_differences']['activity'] == changed
+        assert counts['details'] == [
+            {'ip': host, 'reason': 'CHANGED', 'ledger_status': 'COMPLETE',
+             'published_memberships': 1, 'changed_fields': ['activity']}
+            for host in sorted(changed_ips, key=IPv4Address)]
 
     def check_dashboard(published, assigned, quiet):
         with manager.expect_response('**/api/v2/dashboard?*') as reply:
@@ -738,8 +744,9 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         assert [row['ip'] for row in live if row['activity'] == 'SEEN'] == [seen]
         # The late outage corrects the generation instant. Coverage itself is
         # not published, so the observed host still agrees with its group.
-        assert sum(row['activity'] == 'UNKNOWN' for row in live) == 255
-        check_generation(first, changed=255)
+        changed_ips = [row['ip'] for row in live if row['activity'] == 'UNKNOWN']
+        assert len(changed_ips) == 255
+        check_generation(first, changed_ips)
         generation = f"세대 {first['generation']}"
         expect(manager.locator('#as-of')).to_contain_text(generation)
         expect(manager.locator('[data-open=UNKNOWN]')).to_be_disabled()
@@ -1021,6 +1028,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit):
         assert refreshed.value.ok and data['generation'] == latest['generation'] and data['total'] == 256
         check_generation(data)
         assert invoke(*verify, '--expect-generation', str(final['generation']), status=1) == 'GENERATION_MISMATCH'
+        print('PASS HTTPS verify-rollup --details: 255 activity differences match the map, none after publication')
         print('PASS HTTPS verify-rollup: manual generation → late outage changes 255 → scheduled generation matches')
         assert [(r['activity'], r['count']) for r in data['blocks'] if r['allocation'] == 'ASSIGNED'] == [('SEEN', 1)]
         expect(manager.locator('#as-of')).to_contain_text(f"세대 {latest['generation']}")
