@@ -441,6 +441,41 @@ class IngestTests(unittest.TestCase):
                 (self.scope,),
             )
 
+    def test_dense_replay_avoids_rescanning_every_completion_per_fault(self):
+        self.register()
+        at = self.now - timedelta(days=1)
+        start = at - HORIZON
+        self.db.execute("SET LOCAL statement_timeout = '30s'")
+        self.db.execute("SET LOCAL jit = off")
+        self.db.execute("""INSERT INTO ipam.coverage_interval
+                (scope_id,start_at,end_at,completed_at,quality,reason)
+            SELECT %s, %s::timestamptz - i * interval '1 microsecond', %s,
+                   %s::timestamptz + i * interval '1 microsecond',
+                   CASE WHEN i < 5000 THEN 'OUTAGE' ELSE 'COMPLETE' END,
+                   CASE WHEN i < 5000 THEN 'FAULT' ELSE 'OK' END
+            FROM generate_series(0,9999) i""", (self.scope, start, at, at))
+
+        def bounded():
+            plan = self.one("""EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON)
+                SELECT * FROM ipam.evidence_at(%s,%s)""", self.address, at)[0]['Plan']
+            self.assertEqual(plan['Actual Rows'], 1)
+            scans = []
+            nodes = [plan]
+            while nodes:
+                node = nodes.pop()
+                if node.get('Relation Name') == 'coverage_interval':
+                    scans.append(node['Actual Loops'] * (node['Actual Rows'] + node.get('Rows Removed by Filter', 0)))
+                nodes.extend(node.get('Plans', []))
+            # Require visible table work, not an opaque Function Scan or a wall-clock target.
+            self.assertGreaterEqual(sum(scans), 10000)
+            self.assertLess(sum(scans), 100000, scans)
+            self.assertEqual(self.evidence(at), (None, None, True, 'QUIET', None))
+
+        bounded()
+        # Even with mixed completion times, a later full-window report suffices.
+        self.ingest(self.interval(start, at), kind='coverage')
+        bounded()
+
     def test_recovery_requires_newer_full_replay_including_negative_quality(self):
         self.register(freshness=300)
         day = timedelta(days=1)

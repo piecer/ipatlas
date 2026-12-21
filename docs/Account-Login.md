@@ -5,14 +5,15 @@
 IPAtlas 자체 계정이다. C2Hunter의 계정·임시 암호·세션 종료 절차와 TraceDNS의 로그인 전 CSRF 확인·세션 만료 복귀 방식을 참고했다. 두 서비스와 계정, 암호, 쿠키를 공유하지 않는다. 사내 SSO, MFA, 비밀번호 찾기 메일이나 공개 가입 기능은 포함하지 않는다.
 
 1. Python 3.12 가상환경에 `python -m pip install -r requirements.txt`를 실행한다. PostgreSQL 17 **전용 DB**와 libpq 연결 설정을 준비한다. DB 암호는 운영 비밀 관리 수단을 사용한다. 명령행·로그에 쓰지 않는다. 체험 DB를 복제하거나 `IPAM_DISPOSABLE=yes`로 실행하지 않는다.
-2. 이미 원장 마이그레이션 015까지 적용한 경우 다음 초기 설치 명령은 건너뛴다. **비어 있는 전용 DB에서만** `btree_gist` 설치 권한으로 다음 명령을 실행한다. `smoke.sql`, `ops.seed`, `ops.mixed`는 사용하지 않는다.
+2. 이미 원장 마이그레이션 015까지 적용한 경우 아래 초기 설치 명령은 건너뛰고 [기존 원장 갱신](#기존-원장-갱신)을 확인한다. **비어 있는 전용 DB에서만** `btree_gist` 설치 권한으로 다음 명령을 실행한다. `smoke.sql`, `ops.seed`, `ops.mixed`는 사용하지 않는다.
 
 ```sh
 psql -X -v ON_ERROR_STOP=1 -f db/001_init.sql -f commands/002_assign.sql \
   -f db/003_history.sql -f db/004_observation.sql -f db/005_read.sql \
   -f db/006_projections.sql -f db/007_changes.sql -f db/008_access.sql \
   -f db/009_feed.sql -f db/010_lifecycle.sql -f db/011_exports.sql \
-  -f db/012_bounded_reads.sql -f db/013_bulk.sql -f db/014_regions.sql -f db/015_pools.sql
+  -f db/012_bounded_reads.sql -f db/013_bulk.sql -f db/014_regions.sql -f db/015_pools.sql \
+  -f db/018_evidence_replay.sql -f db/019_bulk_replay.sql
 ```
 
 3. 접속 대상과 백업을 확인하고 `python -m ops.accounts install`로 016 계정 스키마를 한 번 설치한다. 이어서 관리 터미널에서 `python -m ops.accounts bootstrap`을 실행하고 처음 사용할 관리자 비밀번호를 두 번 입력한다. 계정 ID는 기존 권한 원장의 보호된 `access`다. 관리자 비밀번호는 실행 인수나 환경 변수로 전달할 수 없다. 설치·최초 설정 재실행은 거부된다.
@@ -26,6 +27,18 @@ python -m ops.accounts serve --origin https://atlas.example.internal:8443 \
 `--enable-writes` 생략 시 원장·권한 편집과 다른 사용자 비밀번호 초기화·세션 일괄 종료는 막지만 본인 비밀번호 변경, 세션 관리 및 인증 감사 기록은 계속 동작한다. 실행 DB 역할에 필요한 테이블·시퀀스 권한을 별도 부여한다. 인증 테이블과 백업은 공개하거나 일반 조회 사용자와 공유하지 않는다. 운영 데이터·조직·VRF·정책의 최초 등록, 관측 수집 및 집계 발행은 계정 설치와 별개다. 빈 DB에는 체험 부서나 대역 권한이 자동 생성되지 않는다.
 
 최초 로그인 후 **접근 권한 관리 → 운영 초기 설정**에서 [VRF·부서 등록부터 첫 대역 배정까지](Initial-Setup.md) 진행한다. 빈 DB에서는 별도 시연 데이터 적재가 필요 없다.
+
+### 기존 원장 갱신
+
+015까지 설치한 원장에서 장애와 복구 보고가 많이 겹치면 아래 두 SQL만 순서대로 적용한다. 018은 주소 판정 함수(`ipam.evidence_at`), 019는 대량 집계 함수(`ipam.refresh_rollup_bulk`)를 교체한다. **계정(016)·관측 감사(017) 설치와 독립적**이다. 신규 설치 명령에 이미 포함된 경우에는 다시 실행하지 않는다.
+
+대상 DB와 백업을 확인하고 반입·발행을 중지한 뒤 변경 시간에 기존 함수 소유자 권한으로 실행한다. 각 파일은 별도 트랜잭션이다. 019가 실패하면 018은 적용된 상태이므로 원인을 확인하고 019부터 재개한다. 기존 초기 설치 SQL이나 계정·감사 설치 명령을 다시 실행하지 않는다.
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -f db/018_evidence_replay.sql -f db/019_bulk_replay.sql
+```
+
+관측 이력과 기존 집계 세대는 다시 쓰지 않는다. 갱신 전후에 같은 기준 시각과 같은 권한으로 주소별 `covered`, `activity`, `coverage_reason` 및 발행 세대를 대조한다. 운영 DB에는 검증용 합성 데이터를 넣지 않는다.
 
 ## 사용자·세션 관리
 

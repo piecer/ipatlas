@@ -22,3 +22,5 @@ IPAM_DISPOSABLE=yes python -m unittest -v tests.test_projections
 v2 서버는 `ops/local.py`의 `MIGRATIONS` 전체가 필요하다. 012는 주소별 유효 구간을 찾는 SQL을 교체한다. 013 적용 후 `python -m projections.worker --bulk` 또는 `refresh(db, as_of, bulk=True)`로 대량 집계를 선택한다. 기본 경로와 동일한 헤드 잠금과 outbox 규칙으로, 주소별 관측 존재 여부를 먼저 합치고 `/24` 안의 위임·필수 관측 범위는 256비트 마스크로 계산한다. 기본 경로와 대량 경로의 전체 그룹·마스크 비교는 `tests/test_bulk.py`에 있다.
 
 014는 기존 세대를 `/16` 단위로도 집계한다. 이후 두 발행기 모두 `/24`를 한 문장으로 넣을 때 같은 트랜잭션에서 `/16` 집계도 생성한다. 세대 교체 외에 집계 행을 직접 편집하지 않는다. 권한이 완전한 `/16`들로만 구성되고 블록별 조회가 아닌 경우 이 요약을 사용한다. 나머지는 `/24` 비트맵을 사용한다. 두 방식 모두 매번 전체를 재계산하며 운영 규모의 주기·용량은 [S4](../docs/S4-Validation.md) 별도 검증 대상이다.
+
+기본 발행기는 018의 주소별 판정을 사용하고, 019는 013의 대량 발행기에도 [같은 장애 복구 규칙](../connectors/README.md#입력-검증과-격리)을 적용한다. [기존 DB 갱신](../docs/Account-Login.md#기존-원장-갱신)은 집계 발행이나 outbox 처리를 수행하지 않는다. `tests/test_bulk.py`의 대량 복구 회귀 시험은 PostgreSQL의 트랜잭션별 읽기 통계(`track_counts=on`)를 사용한다.

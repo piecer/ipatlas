@@ -134,6 +134,66 @@ class BulkProjectionTest(test_projections.ProjectionTest):
         self.compare(self.at)
         self.compare(self.at + timedelta(minutes=2))  # Future queries cannot use trailing tolerance.
 
+    def test_dense_fault_replay_reads_the_scope_not_the_cross_product(self):
+        self.db.execute("SET LOCAL statement_timeout = '30s'")
+        self.db.execute("SET LOCAL jit = off")
+        self.db.execute('DELETE FROM ipam.rollup_head')
+        at = self.at - timedelta(days=1)
+        self.address('10.1.2.3')
+        scope = self.scope('dense', '10.1.2.0/24')
+        # All completions are later, but no single one covers the window.
+        pivot = at - timedelta(days=2)
+        self.db.execute("""INSERT INTO ipam.coverage_interval
+                (scope_id,start_at,end_at,completed_at,quality,reason)
+            SELECT %s, CASE WHEN i = 9999 THEN %s ELSE %s::timestamptz - i * interval '1 microsecond' END,
+                   CASE WHEN i BETWEEN 5000 AND 9998 THEN %s ELSE %s END,
+                   %s::timestamptz + i * interval '1 microsecond',
+                   CASE WHEN i < 5000 THEN 'OUTAGE' ELSE 'COMPLETE' END,
+                   CASE WHEN i < 5000 THEN 'FAULT' ELSE 'OK' END
+            FROM generate_series(0,9999) i""", (scope, pivot, self.start, pivot, at, at))
+
+        def reads():
+            # Fresh uncommitted rows require heap visibility checks. Measure the actual
+            # publisher's nested query without counting reads by concurrent sessions.
+            (count,), = self.db.execute("""SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_xact_user_tables
+                WHERE relid = 'ipam.coverage_interval'::regclass""").fetchall()
+            return count
+
+        before = reads()
+        bulk(self.db, at)
+        visits = reads() - before
+        self.assertGreaterEqual(visits, 10000)
+        self.assertLess(visits, 100000)
+        self.assertEqual(self.groups(self.vrf), [('10.1.2.0/24', None, None, None, 'FREE', 'QUIET', 1)])
+        self.compare(at)
+
+    def test_mixed_replay_cannot_use_an_older_full_window_to_fill_a_one_tick_hole(self):
+        self.db.execute('DELETE FROM ipam.rollup_head')
+        at = self.at - timedelta(days=1)
+        tick = timedelta(microseconds=1)
+        start = at - timedelta(hours=720)
+        pivot = at - timedelta(hours=1)
+        address = self.address('10.1.2.3')
+        scope = self.scope('mixed', '10.1.2.0/24')
+        self.coverage(scope, start, at, at)
+        self.coverage(scope, self.start, at, at, 'OUTAGE')
+        self.coverage(scope, start, pivot, at + tick)
+        self.coverage(scope, pivot + tick, at, at + tick)
+
+        def check(activity, issue):
+            self.assertEqual(self.db.execute('SELECT covered,activity,coverage_reason FROM ipam.evidence_at(%s,%s)',
+                                             (address, at)).fetchall(), [(issue is None, activity, issue)])
+            self.compare(at)
+            self.assertEqual(self.groups(self.vrf), [('10.1.2.0/24', None, None, None, 'FREE', activity, 1)])
+
+        check('UNKNOWN', 'OUTAGE')
+        self.coverage(scope, pivot, pivot + tick, at + 2 * tick)
+        check('QUIET', None)  # The portion before the window needs no replay.
+        self.coverage(scope, at, at, at + 2 * tick, 'DELAYED')
+        check('UNKNOWN', 'DELAYED')
+        self.coverage(scope, at, at, at + 3 * tick)
+        check('QUIET', None)
+
     def test_as_of_events_legacy_and_fault_replay(self):
         # Discard only this transaction's copy of the head for a historical rebuild.
         self.db.execute('DELETE FROM ipam.rollup_head')
