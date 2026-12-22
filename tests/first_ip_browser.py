@@ -436,7 +436,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         else:
             assert not events
             expect(pair.locator('summary')).to_have_count(0)
-            expect(pair.locator('.timeline-filters,.timeline-tools')).to_have_count(0)
+            expect(pair.locator('.timeline-filters,.timeline-tools,.timeline-trend')).to_have_count(0)
         print('PASS HTTPS ledger timeline: history and assignment boundary match, changes:', len(events))
         assert pair.evaluate('e => e.scrollWidth <= e.clientWidth')
         if screenshots:
@@ -1196,6 +1196,9 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         end_field.press('Enter')
         expect(pair).to_contain_text('조건에 맞는 변경이 없습니다')
         expect(link).to_have_count(0)
+        trend = pair.get_by_role('group', name='변경 추이')
+        expect(trend).to_be_hidden()
+        expect(pair.locator('.timeline-trend button')).to_have_count(0)
         pair.get_by_label('시작 (KST)').fill(when)
         end_field.fill(when)
         pair.get_by_role('button', name='기간 적용').click()
@@ -1203,11 +1206,17 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         expect(pair.locator('.timeline-count')).to_contain_text('할당 · 기간 내 1건 / 전체 1건')
         pair.get_by_role('button', name='변경으로 이동').press('Enter')
         expect(link).to_be_focused()
+        expect(trend.get_by_role('button')).to_have_count(1)
+        expect(trend.locator('[data-peak=true] b')).to_have_text('1')
+        trend.get_by_role('button').click()
+        expect(link).to_be_focused()
+        expect(link.locator('time')).to_have_attribute('datetime', at)
         expect(pair.locator('.ledger-field strong')).to_have_text(['사용 부서', '할당'])
         stale_tab.remove_listener('request', record_read)
         assert not filter_reads, filter_reads
         print('PASS HTTPS timeline filters: one approval, two changed fields, no extra read')
         print('PASS HTTPS timeline window: excluded one tick before approval, included and focused at exact start')
+        print('PASS HTTPS timeline trend: one instant, one peak, original approval focused without a read')
         prior = stale_tab.request.get(api + 'addresses', params={'vrf': vrf, 'ip': ip, 'as_of': before.isoformat()})
         assert prior.ok and datetime.fromisoformat(prior.json()['as_of']) == before
         previous, = prior.json()['items']
