@@ -1558,6 +1558,19 @@ class AccountView(unittest.TestCase):
                 return false;
             })'''))
         expect(result.locator('[data-changed=true]')).to_have_count(6)
+        expect(result.get_by_role('status')).to_contain_text('활동 변경 · 판정 불가 → 관측', timeout=1200)
+        self.assertTrue(result.locator('.edge-activity').evaluate('''el => {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            return el.textContent === '판정 불가 → 관측' && range.getClientRects().length === 1;
+        }'''))
+        explanation = result.locator('.edge-reasons')
+        expect(explanation.locator('strong')).to_have_text(['신규 관측', '수집 사유 변경', '할당 변경'])
+        expect(explanation).to_contain_text('필수 범위 미등록 → 수집 장애')
+        expect(explanation).to_contain_text('미할당 → 할당')
+        expect(explanation).to_contain_text('장애 구간이 모두 복구됐는지 확인하세요.')
+        expect(explanation).not_to_contain_text('late-arp')
+        self.assertTrue(explanation.evaluate('e => e.scrollWidth <= e.clientWidth && e.clientWidth > 0'))
         expect(result).to_contain_text('수집 불완전')
         expect(result).not_to_contain_text('미관측')
         expect(result).not_to_contain_text('SEC')
@@ -1575,6 +1588,10 @@ class AccountView(unittest.TestCase):
         history['items'] = [{**before, 'to': after['to']}]
         toggle.click()
         expect(result).to_contain_text('비교 항목 변화 없음')
+        expect(result.get_by_role('status')).to_contain_text('활동 유지 · 판정 불가')
+        expect(explanation).to_contain_text('수집 불완전 유지')
+        expect(explanation).not_to_contain_text('신규 관측')
+        expect(explanation).not_to_contain_text('수집 장애')
         expect(result.locator('td')).to_have_count(12)
         expect(result.locator('[data-changed=true]')).to_have_count(0)
         expect(p.locator('.ledger-field bdi').last).to_have_text('관측')
@@ -1599,6 +1616,10 @@ class AccountView(unittest.TestCase):
         p.locator('.edge-toggle').press('Enter')
         result = p.locator('.edge-comparison')
         expect(result).to_contain_text('비교 항목 1개 변경')
+        expect(result.get_by_role('status')).to_contain_text('활동 변경 · 관측 → 미관측', timeout=1200)
+        expect(result.locator('.edge-reasons strong')).to_have_text(['관측 유효기간 만료'])
+        expect(result.locator('.edge-reasons')).to_contain_text('720시간')
+        expect(result.locator('.edge-reasons')).not_to_contain_text('신규 관측')
         expect(result.locator('[data-changed=true] td')).to_have_text(['관측', '미관측'])
         expect(result.locator('td').filter(has_text=source)).to_have_count(2)
         expect(result.locator('img')).to_have_count(0)
@@ -1606,6 +1627,70 @@ class AccountView(unittest.TestCase):
             .every(n => n.scrollWidth <= n.clientWidth) && document.documentElement.scrollWidth <= innerWidth'''))
         p.locator('.verify-triage button').first.click()
         expect(result).to_have_count(0)
+
+    def test_dashboard_evidence_edges_distinguish_coverage_loss_recovery_and_simultaneous_expiry(self):
+        p, _ = self.open_timestamp()
+        data = self.edge_history()
+        a, b = data['items']
+        quiet = dict(a['item'], covered=True, coverage_reason=None, activity='QUIET', reason=None)
+        seen = dict(quiet, activity='SEEN', last_seen='2026-11-17T15:59:59.999999Z', source='arp')
+        p.route('**/history?*', lambda r: r.fulfill(json=data))
+        toggle, panel = p.locator('.edge-toggle'), p.locator('.edge-comparison')
+        reason = panel.locator('.edge-reasons')
+        for code, title in [('NO_SCOPE', '필수 범위 미등록'), ('COVERAGE_GAP', '수집 공백'), ('STALE', '수집 기한 초과'),
+                            ('DELAYED', '수집 지연'), ('SAMPLED', '표본 수집'), ('INVALID', '수집 오류'), ('OUTAGE', '수집 장애')]:
+            gap = dict(quiet, covered=False, coverage_reason=code, activity='UNKNOWN', reason='COVERAGE_GAP')
+            a['item'], b['item'] = quiet, gap
+            toggle.press('Enter')
+            expect(panel.get_by_role('status')).to_contain_text('활동 변경 · 미관측 → 판정 불가', timeout=1200)
+            expect(reason.locator('strong')).to_have_text(['수집 불완전'])
+            expect(reason).to_contain_text(title)
+            if code != 'OUTAGE':
+                expect(reason).not_to_contain_text('수집 장애')
+            toggle.press('Enter')
+        a['item'], b['item'] = gap, quiet
+        toggle.press('Enter')
+        expect(panel.get_by_role('status')).to_contain_text('활동 변경 · 판정 불가 → 미관측')
+        expect(panel.get_by_role('status')).to_contain_text('직전 수집 불완전', timeout=1000)
+        expect(reason.locator('strong')).to_have_text(['수집 범위 회복'])
+        expect(reason).not_to_contain_text('신규 관측')
+        toggle.press('Enter')
+        a['item'], b['item'] = seen, dict(gap, last_seen=seen['last_seen'], source='arp')
+        toggle.press('Enter')
+        expect(panel.get_by_role('status')).to_contain_text('활동 변경 · 관측 → 판정 불가')
+        expect(panel.get_by_role('status')).to_contain_text('적용 시각 수집 불완전')
+        expect(reason.locator('strong')).to_have_text(['관측 유효기간 만료', '수집 불완전'])
+        expect(reason).to_contain_text('수집 장애')
+
+    def test_dashboard_evidence_edges_never_attribute_an_old_observation_to_a_new_assignment(self):
+        p, _ = self.open_timestamp()
+        data = self.edge_history()
+        a, b = data['items']
+        prior = dict(b['item'], covered=True, coverage_reason=None, last_seen=a['from'], valid_from=a['from'], valid_to=NOW)
+        a['item'] = prior
+        b['item'] = dict(prior, valid_from=NOW, valid_to=None, seen_during_assignment=False, reason='PREVIOUS_ALLOCATION')
+        p.route('**/history?*', lambda r: r.fulfill(json=data))
+        toggle, panel = p.locator('.edge-toggle'), p.locator('.edge-comparison')
+        toggle.press('Enter')
+        expect(panel.get_by_role('status')).to_contain_text('활동 유지 · 관측', timeout=1200)
+        reason = panel.locator('.edge-reasons')
+        expect(reason.locator('strong')).to_have_text(['할당 구간 교체'])
+        expect(reason).to_contain_text('이번 할당 전')
+        expect(reason).not_to_contain_text('신규 관측')
+        expect(panel.locator('[data-changed=true] td')).to_have_text(['있음', '없음'])
+        toggle.press('Enter')
+        b['item'].update(last_seen=NOW, seen_during_assignment=True, reason=None)
+        toggle.press('Enter')
+        expect(panel.get_by_role('status')).to_contain_text('활동 유지 · 관측')
+        expect(reason.locator('strong')).to_have_text(['신규 관측', '할당 구간 교체'])
+        expect(reason).not_to_contain_text('이번 할당 전')
+        toggle.press('Enter')
+        # A department-only correction is not evidence of any activity event.
+        a['item'] = dict(prior, valid_to=None)
+        data['items'] = [dict(a, to=b['to'])]
+        toggle.press('Enter')
+        expect(panel).to_contain_text('비교 항목 변화 없음')
+        expect(reason).to_contain_text('관측·수집·할당 변화 없음')
 
     def test_dashboard_evidence_edges_reject_gaps_mixed_snapshots_and_denials_without_partial_results(self):
         p, _ = self.open_timestamp()
@@ -1629,7 +1714,7 @@ class AccountView(unittest.TestCase):
         for bad in [{'vrf': 'lab'}, {'ip': '10.10.10.3'}, {'valid_to': NOW}, {'source': None},
                     {'source': 'x' * 129}, {'last_seen': b['to']}, {'activity': 'UNKNOWN'},
                     {'allocation': ['ASSIGNED']}, {'covered': True}, {'seen_during_assignment': False},
-                    {'coverage_reason': 'FAKE'}]:
+                    {'coverage_reason': 'FAKE'}, {'valid_from': a['from']}]:
             cases.append(({'items': [a, dict(b, item=dict(row, **bad))]}, 200, invalid))
         for delta, status, message in cases:
             with self.subTest(delta=delta):
@@ -1638,7 +1723,8 @@ class AccountView(unittest.TestCase):
                         r.fulfill(status=status, json=body), times=1)
                 toggle.click()
                 expect(result).to_contain_text(message, timeout=1000)
-                expect(result.locator('table')).to_have_count(0)
+                expect(result.locator('table,.edge-reasons')).to_have_count(0)
+                expect(result).not_to_contain_text('활동 변경')
                 expect(result).not_to_contain_text('late-arp')
                 expect(result).not_to_contain_text('NO_SCOPE')
                 expect(result).not_to_contain_text('FAKE')
@@ -1698,6 +1784,8 @@ class AccountView(unittest.TestCase):
             expect(result).to_contain_text(expected)
             p.evaluate('finishEdge()')
             expect(result).to_contain_text(expected)
+            expect(result.get_by_role('status')).to_contain_text('활동 유지 · 관측')
+            expect(result.locator('.edge-reasons')).not_to_contain_text('신규 관측')
             expect(toggle).to_be_focused()
             toggle.press('Enter')
         self.assertEqual(len(reads), 5)

@@ -94,6 +94,54 @@ export const comparisonFields = {managing_department_code: '관리 부서', usin
 export const timeKey = iso => iso.slice(0, 19) + iso.slice(20, -1).padEnd(6, '0');
 export const micros = iso => BigInt(Date.parse(iso.slice(0, 19) + 'Z')) * 1000n + BigInt(iso.slice(20, -1).padEnd(6, '0'));
 
+// The last tick at exactly 720 hours is still positive evidence, even during an outage.
+export function validateEvidence(row, start, last = start) {
+  function instant(value) {
+    if (value === null) return null;
+    check(utc(value));
+    return micros(value);
+  }
+  const from = instant(row.valid_from), to = instant(row.valid_to), seen = instant(row.last_seen);
+  check(row.allocation === 'FREE' ? from === null && to === null :
+    from !== null && from <= start && (to === null || last < to));
+  check(seen === null ? row.source === null : typeof row.source === 'string' && row.source.length > 0 && seen <= start);
+  const through = seen === null ? null : seen + 720n * 3600n * 1000000n;
+  if (through !== null && start <= through) check(row.activity === 'SEEN' && last <= through);
+  else check(row.activity === (row.covered ? 'QUIET' : 'UNKNOWN'));
+  return {from, to, seen};
+}
+
+// Classify the two adjacent ticks of one authorized history read, not the older timeline.
+export function evidenceChanges(before, after, at) {
+  check(utc(at));
+  const tick = micros(at);
+  function point(row, time) {
+    const value = validateEvidence(row, time);
+    const assigned = row.allocation === 'ASSIGNED';
+    check(row.seen_during_assignment === (assigned && value.seen !== null && value.seen >= value.from));
+    return value;
+  }
+  const left = point(before, tick - 1n), right = point(after, tick);
+  const result = {observation: null, coverage: null, allocation: null,
+    priorObservation: after.allocation === 'ASSIGNED' && right.seen !== null && right.seen < right.from};
+  if (left.seen !== right.seen) {
+    check(right.seen === tick);
+    result.observation = 'NEW';
+  } else {
+    check(before.source === after.source);
+    if (before.activity === 'SEEN' && after.activity !== 'SEEN') result.observation = 'EXPIRED';
+  }
+  if (before.covered !== after.covered) result.coverage = after.covered ? 'RESTORED' : 'LOST';
+  else if (before.coverage_reason !== after.coverage_reason) result.coverage = 'REASON';
+
+  // A new interval can replace a previous one without changing its allocation label.
+  if (left.from !== right.from) {
+    check((left.from === null || left.to === tick) && (right.from === null || right.from === tick));
+    result.allocation = before.allocation === after.allocation ? 'REPLACED' : 'CHANGED';
+  } else check(before.allocation === after.allocation && left.to === right.to);
+  return result;
+}
+
 // History excludes `to`. Keep subsecond ticks out of Date's millisecond rounding.
 export function evidenceWindow(at) {
   check(utc(at));

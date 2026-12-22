@@ -1,5 +1,5 @@
 // Published counts and one current /24. No client-side enumeration of a /16.
-import {candidateRuns, comparisonFields, dashboardModel, evidenceWindow, ledgerTimelineModel, validLabel,
+import {candidateRuns, comparisonFields, dashboardModel, evidenceChanges, evidenceWindow, ledgerTimelineModel, validLabel,
   verificationModel} from './metrics.js';
 import {activity, allocation, coverageCheck, openInspection, reviewBlock, showPublication} from './inspection.js';
 
@@ -358,13 +358,45 @@ function ledgerTable(node, rows) {
   return table;
 }
 
+function edgeReasons(node, before, after, at) {
+  const changes = evidenceChanges(before, after, at);
+  const reasons = node('div', '', 'edge-reasons');
+  function note(label, description, tone) {
+    const line = node('p');
+    line.dataset.kind = tone;
+    line.append(node('strong', label), ' · ' + description);
+    reasons.append(line);
+  }
+  if (changes.observation === 'NEW') {
+    note('신규 관측', '이 시각에 관측된 기록이 있습니다.', 'seen');
+  } else if (changes.observation === 'EXPIRED') {
+    note('관측 유효기간 만료', '새 관측 없이 720시간을 넘겼습니다. 사용 중단을 뜻하지 않습니다.', 'expiry');
+  }
+  if (changes.coverage === 'RESTORED') {
+    note('수집 범위 회복', `${coverageCheck(before.coverage_reason).label} → 충족`, 'covered');
+  } else if (!after.covered) {
+    const {label, advice} = coverageCheck(after.coverage_reason);
+    if (changes.coverage === 'REASON') {
+      note('수집 사유 변경', `${coverageCheck(before.coverage_reason).label} → ${label}`, 'gap');
+    } else note(changes.coverage === 'LOST' ? '수집 불완전' : '수집 불완전 유지', label, 'gap');
+    reasons.append(node('p', advice, 'edge-advice'));
+  }
+  if (changes.allocation === 'CHANGED') {
+    note('할당 변경', `${allocation[before.allocation]} → ${allocation[after.allocation]}`, 'allocation');
+  } else if (changes.allocation === 'REPLACED') {
+    note('할당 구간 교체', `${allocation[after.allocation]} 상태는 같지만 새 구간이 시작됐습니다.`, 'allocation');
+  }
+  if (!reasons.childElementCount) reasons.append(node('p', '관측·수집·할당 변화 없음'));
+  if (changes.priorObservation) {
+    reasons.append(node('p', '마지막 관측은 이번 할당 전입니다. 새 할당의 사용 근거로 볼 수 없습니다.', 'edge-advice'));
+  }
+  return reasons;
+}
+
 function edgeTable({node, exactStamp, timeKey}, before, after, from, at) {
   const sides = [before, after];
   for (const row of sides) {
-    const assignedSeen = row.allocation === 'ASSIGNED' && row.last_seen !== null &&
-      timeKey(row.last_seen) >= timeKey(row.valid_from);
-    if (row.seen_during_assignment !== assignedSeen ||
-        (row.covered ? row.coverage_reason !== null : !coverageCheck(row.coverage_reason).code) ||
+    if ((row.covered ? row.coverage_reason !== null : !coverageCheck(row.coverage_reason).code) ||
         (row.source !== null && !validLabel(row.source))) {
       throw new Error('Invalid observation evidence');
     }
@@ -409,9 +441,14 @@ function edgeTable({node, exactStamp, timeKey}, before, after, from, at) {
   field('출처', row => row.source);
   field('수집 범위', row => row.covered ? '충족' : `불완전 · ${row.coverage_reason}`);
   field('해당 할당 중 관측', row => row.allocation !== 'ASSIGNED' ? '해당 없음' : row.seen_during_assignment ? '있음' : '없음');
+  const same = before.activity === after.activity;
+  const headline = node('span', same ? '활동 유지 · ' : '활동 변경 · ');
+  headline.append(node('span', same ? activity[after.activity] : `${activity[before.activity]} → ${activity[after.activity]}`,
+    'edge-activity'));
   const summary = changed ? `비교 항목 ${changed}개 변경` : '비교 항목 변화 없음';
-  const gap = sides.some(row => !row.covered);
-  return {table, summary: summary + (gap ? ' · 수집 불완전' : '')};
+  const gap = before.covered ? (after.covered ? '' : '적용 시각') : (after.covered ? '직전' : '두 시점 모두');
+  return {table, headline, reasons: edgeReasons(node, before, after, at),
+    summary: summary + (gap ? ` · ${gap} 수집 불완전` : '')};
 }
 
 function edgeComparison(context, details, ip) {
@@ -462,8 +499,9 @@ function edgeComparison(context, details, ip) {
           return;
         }
         const result = edgeTable(context, before, after, query.from, at);
-        panel.append(result.table, node('p', `재조회 · ${exactStamp(data.as_of)}. 늦게 들어온 기록이나 정정으로 타임라인과 다를 수 있습니다.`));
-        status.textContent = result.summary;
+        panel.append(result.reasons, result.table,
+          node('p', `재조회 · ${exactStamp(data.as_of)}. 늦게 들어온 기록이나 정정으로 타임라인과 다를 수 있습니다.`));
+        status.replaceChildren(result.headline, ' ' + result.summary);
       }, (_, code, httpStatus) => {
         if (!details.open || !panel.isConnected) return;
         status.textContent = httpStatus === 403 || httpStatus === 404 ? '조회 권한과 범위를 확인하세요.' :

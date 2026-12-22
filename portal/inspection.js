@@ -5,18 +5,18 @@ const fields = {department: 'department_code', managing: 'managing_department_co
 export const allocation = {ASSIGNED: '할당', RESERVED: '예약', BLOCKED: '할당 제외', FREE: '미할당'};
 export const activity = {SEEN: '관측', QUIET: '미관측', UNKNOWN: '판정 불가'};
 const coverageChecks = new Map([
-  ['NO_SCOPE', '필수 관측 범위 등록 여부를 확인하세요.'],
-  ['COVERAGE_GAP', '최근 30일의 수집 보고에서 누락 구간을 확인하세요.'],
-  ['STALE', '마지막 정상 구간의 종료 시각과 허용 지연을 확인하세요.'],
-  ['OUTAGE', '장애 구간이 모두 복구됐는지 확인하세요.'],
-  ['DELAYED', '지연된 자료가 모두 도착했는지 확인하세요.'],
-  ['SAMPLED', '표본 수집 구간에 전체 기록이 있는지 확인하세요.'],
-  ['INVALID', '수집 오류와 격리 내역을 확인하세요.'],
+  ['NO_SCOPE', ['필수 범위 미등록', '필수 관측 범위 등록 여부를 확인하세요.']],
+  ['COVERAGE_GAP', ['수집 공백', '최근 30일의 수집 보고에서 누락 구간을 확인하세요.']],
+  ['STALE', ['수집 기한 초과', '마지막 정상 구간의 종료 시각과 허용 지연을 확인하세요.']],
+  ['OUTAGE', ['수집 장애', '장애 구간이 모두 복구됐는지 확인하세요.']],
+  ['DELAYED', ['수집 지연', '지연된 자료가 모두 도착했는지 확인하세요.']],
+  ['SAMPLED', ['표본 수집', '표본 수집 구간에 전체 기록이 있는지 확인하세요.']],
+  ['INVALID', ['수집 오류', '수집 오류와 격리 내역을 확인하세요.']],
 ]);
 
 export function coverageCheck(code) {
-  const advice = coverageChecks.get(code);
-  return advice ? {code, advice} : {code: null, advice: '운영자에게 VRF와 IP, 조회 기준 시각을 알려 주세요.'};
+  const [label, advice] = coverageChecks.get(code) ?? [];
+  return advice ? {code, label, advice} : {code: null, advice: '운영자에게 VRF와 IP, 조회 기준 시각을 알려 주세요.'};
 }
 
 const reasons = {
