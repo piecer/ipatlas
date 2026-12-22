@@ -1,6 +1,7 @@
 const integer = n => Number.isSafeInteger(n) && n >= 0;
 // Match api.inputs.check_keys: printable, trimmed, up to 128 Unicode code points.
 const text = s => typeof s === 'string' && /^[\p{L}\p{M}\p{N}\p{P}\p{S} ]{1,128}$/u.test(s) && s.trim() === s;
+export {text as validLabel};
 const block = s => typeof s === 'string' && /^(?:(?:0|[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])\.){3}0\/24$/.test(s);
 
 export function utc(s) {
@@ -92,6 +93,20 @@ export const comparisonFields = {managing_department_code: '관리 부서', usin
 // UTC wire timestamps can differ by a single microsecond.
 export const timeKey = iso => iso.slice(0, 19) + iso.slice(20, -1).padEnd(6, '0');
 export const micros = iso => BigInt(Date.parse(iso.slice(0, 19) + 'Z')) * 1000n + BigInt(iso.slice(20, -1).padEnd(6, '0'));
+
+// History excludes `to`. Keep subsecond ticks out of Date's millisecond rounding.
+export function evidenceWindow(at) {
+  check(utc(at));
+  const point = micros(at);
+  function stamp(tick) {
+    const fraction = ((tick % 1000000n) + 1000000n) % 1000000n;
+    const second = new Date(Number((tick - fraction) / 1000n)).toISOString().split('.')[0];
+    const iso = `${second}.${String(fraction).padStart(6, '0')}Z`;
+    check(utc(iso));
+    return iso;
+  }
+  return {from: stamp(point - 1n), to: stamp(point + 1n)};
+}
 
 const ledgerKeys = Object.keys(comparisonFields);
 function checkLedger(row) {

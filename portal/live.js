@@ -447,7 +447,8 @@ function validateRow(row, vrf) {
   if (row.release_hold !== undefined) requireData(row.allocation === 'BLOCKED' &&
     uuid.test(row.release_hold.release_id) && validTime(row.release_hold.eligible_at));
   requireData(row.vrf === vrf && validIP(row.ip) && integer(row.address_version) && integer(row.policy_version) &&
-    Object.hasOwn(allocation, row.allocation) && Object.hasOwn(activity, row.activity) &&
+    typeof row.allocation === 'string' && Object.hasOwn(allocation, row.allocation) &&
+    typeof row.activity === 'string' && Object.hasOwn(activity, row.activity) &&
     [row.covered, row.seen_during_assignment, row.future_reserved].every(v => typeof v === 'boolean') &&
     [row.valid_from, row.valid_to, row.last_seen].every(v => v === null || validTime(v)) &&
     (row.reason === null || Object.hasOwn(reasons, row.reason)));
@@ -837,7 +838,7 @@ function load({registration = null, recheck = null, timelinePoint = false} = {})
       $('query').focus();
     };
     unmountDashboard = mountDashboard({state, session, api, cancel, navigate, save, stamp, node, inside, validateRow,
-      network, intersects, numericIP, exactStamp, timeKey, rehearsal, appendVerificationHandoff,
+      network, intersects, numericIP, exactStamp, timeKey, validateHistory, rehearsal, appendVerificationHandoff,
       appendCoverageHandoff, openMap, inspect: ip => openMap(`${ip}/32`, '', '', ip),
       openTimelinePoint: (ip, as_of) => navigate({...initial, vrf: state.vrf, ip, cidr: `${ip}/32`, as_of},
         {timelinePoint: true}),
@@ -1202,22 +1203,17 @@ function historyReview(items, list) {
   return panel;
 }
 
-function showHistory(data, query) {
+function validateHistory(data, query, limit = 500) {
   requireData(data.ip === query.ip && data.vrf === query.vrf && utc(data.as_of) &&
-    timeKey(query.to) <= timeKey(data.as_of) && Array.isArray(data.items) && data.items.length > 0 && data.items.length <= 500);
-  const content = document.createDocumentFragment();
-  content.append(node('p', `${stamp(data.as_of)} 기준 · ${data.items.length}개 구간`));
-  const list = node('div');
+    timeKey(query.to) <= timeKey(data.as_of) && Array.isArray(data.items) && data.items.length > 0 && data.items.length <= limit);
   // A ledger gap must be explicit. Never summarize a partial or overlapping partition.
   let expected = timeKey(query.from);
   let previousKnown = null;
   for (const {from, to, item, code} of data.items) {
     requireData(utc(from) && utc(to) && timeKey(from) === expected && expected < timeKey(to));
     expected = timeKey(to);
-    const heading = `${exactStamp(from)} ~ ${exactStamp(to)}`;
     if (item === null) {
       requireData(code === 'HISTORY_INCOMPLETE');
-      list.append(node('p', `${heading} · ${labels[code]}`, 'notice'));
       continue;
     }
     validateRow(item, query.vrf);
@@ -1231,6 +1227,21 @@ function showHistory(data, query) {
         seen !== null && seen >= previousKnown.end);
     }
     previousKnown = {seen, source, end: expected};
+  }
+  requireData(expected === timeKey(query.to));
+}
+
+function showHistory(data, query) {
+  validateHistory(data, query);
+  const content = document.createDocumentFragment();
+  content.append(node('p', `${stamp(data.as_of)} 기준 · ${data.items.length}개 구간`));
+  const list = node('div');
+  for (const {from, to, item, code} of data.items) {
+    const heading = `${exactStamp(from)} ~ ${exactStamp(to)}`;
+    if (item === null) {
+      list.append(node('p', `${heading} · ${labels[code]}`, 'notice'));
+      continue;
+    }
     const entry = node('div'), section = node('details'), body = node('div');
     if (item.covered) entry.dataset.covered = 'true';
     const toggle = node('summary', `${heading} · ${item.department ?? '미지정'} · ${allocation[item.allocation]} · ${activity[item.activity]}`);
@@ -1243,7 +1254,6 @@ function showHistory(data, query) {
     entry.append(section, link);
     list.append(entry);
   }
-  requireData(expected === timeKey(query.to));
   if (accountMode) content.append(historyReview(data.items, list));
   content.append(list);
   $('timeline').replaceChildren(content);

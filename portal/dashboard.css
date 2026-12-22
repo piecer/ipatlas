@@ -161,6 +161,7 @@
 .ledger-pair .ledger-warning { background: #fff4e3; color: #7a390a; }
 .ledger-timeline summary { color: #174e8f; line-height: 2; font-size: 13px; }
 .ledger-timeline summary + p { margin-top: 7px; }
+.ledger-timeline :is(summary,button) { scroll-margin-block: 10px; }
 .ledger-timeline ul { margin: 8px 0 0; padding: 0 8px; }
 .ledger-timeline li { grid-template-columns: minmax(0,1fr); padding: 9px 0 9px 10px; gap: 5px; position: relative; }
 .ledger-timeline li::before {
@@ -180,6 +181,21 @@
 .ledger-field bdi { white-space: pre-wrap; }
 .ledger-field bdi:last-child { color: #006452; font-weight: 600; }
 .ledger-field span { color: #52637a; }
+#dash-verify .edge-toggle {
+  justify-self: start; margin-top: 4px; padding: 5px 9px; color: #006452; background: #edf9f6;
+  text-decoration: none; border: 1px solid #acd9d0;
+}
+#dash-verify .edge-toggle::before { content: '+'; margin-right: 6px; }
+#dash-verify .edge-toggle[aria-expanded=true] { background: #006452; color: white; }
+#dash-verify .edge-toggle[aria-expanded=true]::before { content: '−'; }
+.edge-comparison { min-width: 0; margin-top: 5px; font-variant-numeric: tabular-nums; }
+.edge-comparison thead th { background: #e4f5f1; color: #005748; vertical-align: top; }
+.edge-comparison thead th span { font-weight: 500; }
+.edge-comparison tbody th { background: #f2f6fa; padding-block: 3px; border: 0; }
+.edge-comparison tbody[data-changed] th { background: #ffecd1; }
+.edge-comparison tbody th span { display: inline; margin-left: 6px; }
+.edge-comparison :is(td,th) + :is(td,th) { border-left: 1px solid var(--line); padding-left: 6px; }
+.edge-comparison td { vertical-align: top; }
 .verify-report .dash-help { margin: 8px 0; }
 @container (max-width: 315px) {
   .verify-report li { grid-template-columns: minmax(0,1fr); }

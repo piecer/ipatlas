@@ -220,8 +220,24 @@ class VerificationSnapshot(Client):
                                           'department_code': 'DEV', 'managing_department_code': 'SEC'}},
                 {'at': utc(c), 'values': {**prior, 'activity': 'UNKNOWN'}},
                 {'at': utc(end), 'values': prior}]})
+            # Every two-tick read must agree with both independent point reads,
+            # including expiry at 720 hours + 1µs and the next tick's observation.
+            target = {'vrf': 'core', 'ip': ip}
+            tick = timedelta(microseconds=1)
+            for at in (a, c, end):
+                window = {'from': utc(at - tick), 'to': utc(at + tick)}
+                intervals = self.call('history', {**target, **window})['items']
+                left, right = intervals
+                self.assertEqual((left['from'], left['to'], right['from'], right['to']),
+                                 (window['from'], utc(at), utc(at), window['to']))
+                for interval in intervals:
+                    point, = self.call('addresses', {**target, 'as_of': interval['from']})['items']
+                    self.assertEqual(interval['item'], point)
+            self.assertEqual([entry['item']['source'] for entry in intervals], ['old', 'new'])
             db.execute('UPDATE ipam.address_lifecycle SET valid_to=%s WHERE address_id=%s', (b, aid))
             db.execute('INSERT INTO ipam.address_lifecycle(address_id,valid_from) VALUES (%s,%s)', (aid, c))
+            gap, recovered = self.call('history', {**target, 'from': utc(b), 'to': utc(end)})['items']
+            self.assertEqual((gap['code'], gap['item'], recovered['from']), ('HISTORY_INCOMPLETE', None, utc(c)))
             self.assertEqual(self.call(path, args), {**pair, 'timeline': {'status': 'HISTORY_INCOMPLETE'}})
             db.execute('UPDATE ipam.address_lifecycle SET valid_to=%s WHERE address_id=%s AND valid_from=%s',
                        (end, aid, c))
