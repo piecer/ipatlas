@@ -3,7 +3,7 @@ import {readFile} from 'node:fs/promises';
 import {test} from 'node:test';
 
 const source = await readFile(new URL('../portal/metrics.js', import.meta.url));
-const {dashboardModel, candidateRuns, verificationModel, ledgerPairModel, ledgerTimelineModel, evidenceWindow} =
+const {dashboardModel, candidateRuns, verificationModel, ledgerPairModel, ledgerTimelineModel, evidenceWindow, evidenceChanges} =
   await import(`data:text/javascript;base64,${source.toString('base64')}`);
 const cidr = '10.10.0.0/16', block = '10.10.10.0/24';
 const bucket = (key, allocation = 'FREE', activity = 'QUIET', count = 3) => ({key, allocation, activity, count});
@@ -186,6 +186,53 @@ test('evidence window includes precisely the previous tick and change, even acro
   ]) assert.deepEqual(evidenceWindow(at), {from, to});
   for (const at of ['0001-01-01T00:00:00Z', '9999-12-31T23:59:59.999999Z', '2026-02-29T00:00:00Z',
     '2026-12-14T00:00:00.1111111Z', null]) assert.throws(() => evidenceWindow(at));
+});
+
+const changeAt = '2027-01-01T00:00:00Z';
+const previousTick = '2026-12-31T23:59:59.999999Z';
+const free = {allocation: 'FREE', valid_from: null, valid_to: null, last_seen: null, source: null,
+  covered: true, coverage_reason: null, activity: 'QUIET', seen_during_assignment: false};
+const lost = {...free, covered: false, coverage_reason: 'OUTAGE', activity: 'UNKNOWN'};
+const assigned = {...free, allocation: 'ASSIGNED', valid_from: changeAt};
+const observed = (row, at) => ({...row, last_seen: at, source: 'arp', activity: 'SEEN'});
+const same = {observation: null, coverage: null, allocation: null, priorObservation: false};
+const changes = (a, b) => evidenceChanges(a, b, changeAt);
+
+test('evidence changes separate new observations, expiry and coverage even on the same tick', () => {
+  const edge = observed(free, '2026-12-01T23:59:59.999999Z');
+  const expired = {...edge, activity: 'QUIET'};
+  const inclusive = observed(free, '2026-12-02T00:00:00Z');
+  assert.deepEqual(changes(inclusive, inclusive), same);
+  assert.deepEqual(changes(edge, expired), {...same, observation: 'EXPIRED'});
+  assert.deepEqual(changes(edge, {...expired, ...lost, last_seen: edge.last_seen, source: edge.source}),
+    {...same, observation: 'EXPIRED', coverage: 'LOST'});
+  for (const before of [lost, free, inclusive, edge]) {
+    assert.deepEqual(changes(before, observed(free, changeAt)),
+      {...same, observation: 'NEW', coverage: before.covered ? null : 'RESTORED'});
+  }
+  assert.deepEqual(changes(free, lost), {...same, coverage: 'LOST'});
+  assert.deepEqual(changes(lost, free), {...same, coverage: 'RESTORED'});
+  assert.deepEqual(changes(lost, {...lost, coverage_reason: 'SAMPLED'}), {...same, coverage: 'REASON'});
+  assert.deepEqual(changes(lost, lost), same);
+  assert.deepEqual(changes(inclusive, observed(lost, inclusive.last_seen)), {...same, coverage: 'LOST'});
+  const fresh = {...observed(lost, changeAt), allocation: 'ASSIGNED', valid_from: changeAt, seen_during_assignment: true};
+  assert.deepEqual(changes(free, fresh), {...same, observation: 'NEW', coverage: 'LOST', allocation: 'CHANGED'});
+});
+
+test('allocation intervals do not transfer earlier observations or explain activity by themselves', () => {
+  const earlier = observed(free, previousTick), next = observed(assigned, previousTick);
+  assert.deepEqual(changes(free, assigned), {...same, allocation: 'CHANGED'});
+  assert.deepEqual(changes(earlier, next), {...same, allocation: 'CHANGED', priorObservation: true});
+  const old = {...next, valid_from: previousTick, valid_to: '2027-01-01T00:00:00.000000Z', seen_during_assignment: true};
+  assert.deepEqual(changes(old, next), {...same, allocation: 'REPLACED', priorObservation: true});
+  assert.deepEqual(changes(old, earlier), {...same, allocation: 'CHANGED'});
+  assert.deepEqual(changes({...old, valid_to: null}, {...old, valid_to: null}), same);
+  for (const [a, b] of [[earlier, free], [earlier, {...earlier, source: 'other'}], [free, earlier],
+    [free, {...assigned, valid_from: previousTick}], [{...old, valid_to: null}, next],
+    [{...old, valid_to: null}, earlier], [{...old, valid_to: null}, {...old, valid_to: '2027-01-02T00:00:00Z'}],
+    [earlier, {...next, seen_during_assignment: true}], [earlier, {...earlier, activity: 'QUIET'}]]) {
+    assert.throws(() => changes(a, b));
+  }
 });
 
 test('supply is not the longest contiguous interval; unknown is not releasable', () => {

@@ -189,6 +189,14 @@
 #dash-verify .edge-toggle[aria-expanded=true] { background: #006452; color: white; }
 #dash-verify .edge-toggle[aria-expanded=true]::before { content: '−'; }
 .edge-comparison { min-width: 0; margin-top: 5px; font-variant-numeric: tabular-nums; }
+.edge-comparison [role=status] > span { display: block; color: #12395e; font-size: 14px; margin-bottom: 2px; }
+.edge-activity { display: inline-block; max-width: 100%; }
+.edge-reasons { margin-top: 7px; display: grid; gap: 5px; }
+.edge-reasons p { text-wrap: pretty; }
+.edge-reasons [data-kind] { padding: 5px 7px; background: #edf4fb; border-radius: 5px; color: #1e4875; }
+.edge-reasons :is([data-kind=seen],[data-kind=covered]) { background: #e4f5f1; color: #005748; }
+.edge-reasons :is([data-kind=gap],[data-kind=expiry]) { background: #fff4e3; color: #7a390a; }
+.edge-reasons .edge-advice { padding-left: 7px; border-left: 2px solid #ce7917; }
 .edge-comparison thead th { background: #e4f5f1; color: #005748; vertical-align: top; }
 .edge-comparison thead th span { font-weight: 500; }
 .edge-comparison tbody th { background: #f2f6fa; padding-block: 3px; border: 0; }

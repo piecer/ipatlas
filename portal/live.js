@@ -5,7 +5,7 @@ import {mountPlanning} from './planning.js';
 import {mountDashboard} from './dashboard.js';
 import {activity, allocation, coverageCheck, reviewBlock, showPublication} from './inspection.js';
 import {renderFollowup} from './followup.js';
-import {aggregate, micros, timeKey, utc} from './metrics.js';
+import {aggregate, micros, timeKey, utc, validateEvidence} from './metrics.js';
 
 const $ = id => document.getElementById(id);
 const reasons = {
@@ -378,7 +378,8 @@ async function api(channel, path, params, done, onError, payload, key) {
     if (path === 'addresses' && params?.as_of) {
       requireData(utc(params.as_of) && utc(body.as_of) && timeKey(params.as_of) === timeKey(body.as_of));
       requireData(Array.isArray(body.items));
-      for (const item of body.items) validateEvidence(item, body.as_of);
+      const tick = micros(body.as_of);
+      for (const item of body.items) validateEvidence(item, tick);
     }
     if (path === 'rollups' || path === 'dashboard') done(body, receivedAt);
     else if (timing) done(body, {...timing, remaining: response.headers.get('X-Approval-Remaining-Ms')});
@@ -421,26 +422,6 @@ function clearOperations() {
   unmountOperations?.();
   unmountOperations = null;
   for (const channel of ['ops-export', 'ops-audit', 'ops-export-audit']) cancel(channel);
-}
-
-function validateEvidence(row, from, to = null) {
-  // A point includes its own tick; a history interval excludes its end.
-  const start = micros(from), last = to === null ? start : micros(to) - 1n;
-  requireData(row.allocation === 'FREE' ? row.valid_from === null && row.valid_to === null :
-    utc(row.valid_from) && micros(row.valid_from) <= start &&
-    (row.valid_to === null || (utc(row.valid_to) && last < micros(row.valid_to))));
-  requireData(row.last_seen === null ? row.source === null : typeof row.source === 'string' && row.source.length > 0);
-  if (row.last_seen !== null) {
-    requireData(utc(row.last_seen));
-    const seen = micros(row.last_seen);
-    requireData(seen <= start);
-    const seenThrough = seen + BigInt(30 * day) * 1000n;
-    if (start <= seenThrough) {
-      requireData(row.activity === 'SEEN' && last <= seenThrough);
-      return;
-    }
-  }
-  requireData(row.activity === (row.covered ? 'QUIET' : 'UNKNOWN'));
 }
 
 function validateRow(row, vrf) {
@@ -1218,7 +1199,7 @@ function validateHistory(data, query, limit = 500) {
     }
     validateRow(item, query.vrf);
     requireData(item.ip === query.ip && code === null);
-    validateEvidence(item, from, to);
+    validateEvidence(item, micros(from), micros(to) - 1n);
     const seen = item.last_seen === null ? null : timeKey(item.last_seen);
     const source = item.source;
     // A ledger gap can contain new evidence, but cannot erase the last observation.

@@ -1197,6 +1197,10 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         expect(result.locator('td')).to_have_text(['미할당', '할당', '미관측', '미관측', '기록 없음', '기록 없음',
                                                    '기록 없음', '기록 없음', '충족', '충족', '해당 없음', '없음'])
         expect(result.locator('[data-changed=true]')).to_have_count(2)
+        expect(result.get_by_role('status')).to_contain_text('활동 유지 · 미관측')
+        expect(result.locator('.edge-reasons strong')).to_have_text(['할당 변경'])
+        expect(result.locator('.edge-reasons')).to_contain_text('미할당 → 할당')
+        expect(result.locator('.edge-reasons')).not_to_contain_text('신규 관측')
         expect(compare).to_be_focused()
         assert result.evaluate('e => e.scrollWidth <= e.clientWidth && document.documentElement.scrollWidth <= innerWidth')
         if screenshots:
@@ -1215,6 +1219,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         assert item == right['item']
         expect(stale_tab.locator('.edge-comparison')).to_have_count(0)
         print('PASS HTTPS ledger edges: both ticks match point reads; narrower history refused')
+        print('PASS HTTPS evidence explanation: assignment changes while activity stays QUIET')
         for name in ('ip', 'allocation', 'managing_department_code', 'using_department_code', 'valid_from',
                      'activity', 'covered', 'last_seen', 'source'):
             assert item[name] == row[name], name

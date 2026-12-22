@@ -44,7 +44,7 @@ HTTPS 계정 화면에서는 [대조 조건 복사](docs/Allocation-Dashboard.md
 
 이력이 완전한 지속 IP에서 [두 시점 원장 비교](docs/Allocation-Dashboard.md#두-시점-원장-비교)를 누르면 발행 시각의 원장과 현재 원장의 부서·할당·활동을 나란히 확인할 수 있다. [변경 타임라인](docs/Allocation-Dashboard.md#변경-타임라인)은 두 값이 같아도 중간에 변경됐다가 돌아온 내역을 보여 준다. 원장 변화가 없어도 발행 집계와의 차이는 남아 있을 수 있다.
 
-타임라인에서 [전후 관측 근거 비교](docs/Allocation-Dashboard.md#전후-관측-근거-비교)를 누르면 변경 직전과 적용 시각의 할당·활동, 마지막 관측과 출처, 수집 범위를 나란히 볼 수 있다. [변경 시점 상세](docs/Allocation-Dashboard.md#변경-시점-상세)는 해당 IP의 원장을 주소 탐색에서 연다.
+타임라인에서 [전후 관측 근거 비교](docs/Allocation-Dashboard.md#전후-관측-근거-비교)를 누르면 활동 판정이 바뀌었는지, 새 관측이나 30일 경과, 수집 상태와 할당 변화가 있었는지 확인할 수 있다. [변경 시점 상세](docs/Allocation-Dashboard.md#변경-시점-상세)는 해당 IP의 원장을 주소 탐색에서 연다.
 
 조회 승인을 받은 DB 운영자는 `verify-rollup --vrf west-hq --cidr 10.10.32.0/24`로 [발행 세대와 같은 시각의 원장을 대조](docs/Observation-Intake.md#발행-세대와-원장-대조)한다. `--expect-generation`에 화면의 세대 번호를 지정하면 다른 세대로 바뀌었을 때 검사를 중단한다. 자동으로 재발행하지 않는다.
 
