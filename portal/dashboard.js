@@ -1,6 +1,6 @@
 // Published counts and one current /24. No client-side enumeration of a /16.
-import {candidateRuns, comparisonFields, dashboardModel, evidenceChanges, evidenceWindow, ledgerTimelineModel, validLabel,
-  timelineWindow, timelineZoom, verificationModel, zoomByType} from './metrics.js';
+import {candidateRuns, changeCombinations, comparisonFields, dashboardModel, evidenceChanges, evidenceWindow,
+  ledgerTimelineModel, validLabel, timelineWindow, timelineZoom, verificationModel, zoomByType} from './metrics.js';
 import {activity, allocation, coverageCheck, openInspection, reviewBlock, showPublication} from './inspection.js';
 
 const $ = id => document.getElementById(id);
@@ -693,6 +693,104 @@ function intervalExplorer({node, exactStamp}, details, list, capture, render) {
   return {root, reset};
 }
 
+// A combination is a shortcut into the current list, not another filter.
+function combinationExplorer({node, exactStamp}, details, list, jump) {
+  const root = node('fieldset', '', 'zoom-combos');
+  root.setAttribute('aria-label', '동시 변경 조합');
+  const active = control => control.isConnected && details.open && !root.disabled;
+  let opened;
+  function close() {
+    if (!opened) return;
+    opened.button.setAttribute('aria-expanded', 'false');
+    opened.button.removeAttribute('aria-controls');
+    opened.panel.remove();
+    opened = null;
+  }
+  function open(button, events) {
+    const panel = node('div', '', 'combo-times'), times = node('div');
+    panel.id = 'dash-combo-times';
+    button.setAttribute('aria-expanded', 'true');
+    button.setAttribute('aria-controls', panel.id);
+    opened = {button, panel};
+    const size = 8;
+    function show(start) {
+      times.replaceChildren(...events.slice(start, start + size).map(event => {
+        const stamp = exactStamp(event.at), link = node('button', stamp, 'combo-time');
+        link.type = 'button';
+        link.setAttribute('aria-label', `조합 시각으로 이동 · ${stamp}`);
+        link.setAttribute('aria-controls', list.id);
+        link.onclick = () => { if (active(link)) jump(event); };
+        return link;
+      }));
+    }
+    if (events.length > size) {
+      const label = node('label', '조합 시각 범위'), pages = node('select');
+      for (let i = 0; i < events.length; i += size) {
+        pages.add(new Option(`${i + 1}–${Math.min(i + size, events.length)} / ${events.length}건`, String(i)));
+      }
+      pages.onchange = () => {
+        if (active(pages) && pages.selectedIndex >= 0) show(pages.selectedIndex * size);
+      };
+      label.append(pages);
+      panel.append(label);
+    }
+    show(0);
+    panel.append(times);
+    button.after(panel);
+  }
+  function draw(events) {
+    close();
+    root.replaceChildren();
+    root.hidden = !events;
+    if (!events) return;
+    const {total, groups} = changeCombinations(events);
+    root.append(node('strong', `동시 변경 조합 · ${groups.length}가지`));
+    if (!total) {
+      root.append(node('p', '동시에 바뀐 항목이 없습니다.'));
+      return;
+    }
+    root.append(node('p', `현재 ${events.length}건 중 동시 변경 ${total}건입니다. 조합을 펼치고 시각을 누르면 해당 변경으로 이동합니다.`));
+    const max = groups[0].events.length, peak = groups[1]?.events.length === max ? '공동 최다' : '최다';
+    function choice({keys, events}) {
+      const button = node('button', '', 'combo-choice');
+      const names = keys.map(key => comparisonFields[key]);
+      const amount = `${events.length}건` + (events.length === max ? ` · ${peak}` : '');
+      button.type = 'button';
+      button.setAttribute('aria-expanded', 'false');
+      button.setAttribute('aria-label', `${names.join(' + ')} · ${amount}`);
+      // Allow wrapping between names, not inside a department label.
+      const label = names.map(name => name.replaceAll(' ', '\u00a0')).join(' + ');
+      button.append(node('span', label), node('b', amount));
+      button.onclick = () => {
+        if (!active(button)) return;
+        const closing = opened?.button === button;
+        close();
+        if (!closing) open(button, events);
+      };
+      return button;
+    }
+    root.append(...groups.slice(0, 3).map(choice));
+    if (groups.length <= 3) return;
+    const label = `나머지 ${groups.length - 3}가지 보기`;
+    const more = node('button', label, 'combo-more'), extra = node('div', '', 'combo-extra');
+    extra.id = 'dash-combo-extra';
+    extra.hidden = true;
+    more.type = 'button';
+    more.setAttribute('aria-controls', extra.id);
+    more.setAttribute('aria-expanded', 'false');
+    more.onclick = () => {
+      if (!active(more)) return;
+      if (opened && extra.contains(opened.button)) close();
+      extra.hidden = !extra.hidden;
+      more.setAttribute('aria-expanded', String(!extra.hidden));
+      more.textContent = extra.hidden ? label : '추가 조합 접기';
+      extra.replaceChildren(...(extra.hidden ? [] : groups.slice(3).map(choice)));
+    };
+    root.append(more, extra);
+  }
+  return {root, draw, close};
+}
+
 function timelineNavigation(context, details, {list, show, reveal, currentPage}, {changes, period}) {
   const {node, exactStamp} = context, total = changes.length;
   const tools = node('div', '', 'timeline-tools'), toggle = node('button', '기간 · 시각 이동');
@@ -713,12 +811,14 @@ function timelineNavigation(context, details, {list, show, reveal, currentPage},
     link.scrollIntoView({block: 'center'});
   }
   const {chart, draw} = timelineTrend(context, details, list, jump);
+  const combinations = combinationExplorer(context, details, list, jump);
   const capture = () => ({page: currentPage(), at: panel.querySelector('select')?.value});
   const zoom = intervalExplorer(context, details, list, capture, render);
   function render({events, bins, counts, filter, zoomTotal}, saved) {
     visible = events;
     show(events, saved?.page);
     draw(bins, Boolean(counts));
+    combinations.draw(counts ? events : null);
     refresh?.(saved?.at);
     count.querySelector('.zoom-note')?.remove();
     if (counts) {
@@ -750,16 +850,16 @@ function timelineNavigation(context, details, {list, show, reveal, currentPage},
     title = label;
     apply(from, to);
   }
-  function close() {
+  function closeTools() {
     refresh = null;
-    zoom.root.disabled = chart.disabled = false;
+    combinations.root.disabled = zoom.root.disabled = chart.disabled = false;
     panel.hidden = true;
     panel.replaceChildren();
     toggle.setAttribute('aria-expanded', 'false');
   }
   toggle.onclick = () => {
     if (!toggle.isConnected || !details.open) return;
-    if (!panel.hidden) return close();
+    if (!panel.hidden) return closeTools();
     const form = node('form'), help = node('p', '날짜(YYYY-MM-DD)만 쓰면 하루 전체가 포함됩니다. 시각은 HH:mm:ss 뒤에 소수점 아래 6자리까지 쓸 수 있습니다.');
     const error = node('p'), actions = node('div'), submit = node('button', '기간 적용'), reset = node('button', '기간 해제');
     form.autocomplete = 'off';
@@ -792,7 +892,7 @@ function timelineNavigation(context, details, {list, show, reveal, currentPage},
     const active = () => form.isConnected && details.open;
     const dirty = () => start.value !== from || end.value !== to;
     function sync() {
-      zoom.root.disabled = chart.disabled = dirty();
+      combinations.root.disabled = zoom.root.disabled = chart.disabled = dirty();
       draft.hidden = !chart.disabled || Boolean(error.textContent);
       picker.disabled = go.disabled = !visible.length || chart.disabled;
     }
@@ -841,8 +941,9 @@ function timelineNavigation(context, details, {list, show, reveal, currentPage},
       jump(visible.find(row => row.at === picker.value));
     };
   };
-  close();
-  return {tools, chart, zoom: zoom.root, count, update, close};
+  closeTools();
+  return {tools, chart, zoom: zoom.root, combinations: combinations.root, count, update,
+    close() { closeTools(); combinations.close(); }};
 }
 
 function timelineFilters(node, details, {types, destinations}, list, {count, update}) {
@@ -944,7 +1045,8 @@ function ledgerTimeline(context, ip, model) {
   summary.onclick = () => { if (details.isConnected && details.open) collapse(); };
   details.ontoggle = () => { if (details.isConnected && !details.open) collapse(); };
   details.append(summary, node('p', '시각을 누르면 상세로 이동합니다. 전후 비교는 변경 1마이크로초 전과 적용 시각을 함께 조회합니다.'),
-    timelineFilters(node, details, model, list, navigation), navigation.tools, navigation.chart, navigation.zoom, list, pages);
+    timelineFilters(node, details, model, list, navigation), navigation.tools, navigation.chart, navigation.zoom,
+    navigation.combinations, list, pages);
   return details;
 }
 

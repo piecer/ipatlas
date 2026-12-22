@@ -4,7 +4,7 @@ import {test} from 'node:test';
 
 const source = await readFile(new URL('../portal/metrics.js', import.meta.url));
 const {dashboardModel, candidateRuns, verificationModel, ledgerPairModel, ledgerTimelineModel, timelineWindow, timelineZoom,
-  zoomByType, evidenceWindow, evidenceChanges} =
+  zoomByType, changeCombinations, evidenceWindow, evidenceChanges} =
   await import(`data:text/javascript;base64,${source.toString('base64')}`);
 const cidr = '10.10.0.0/16', block = '10.10.10.0/24';
 const bucket = (key, allocation = 'FREE', activity = 'QUIET', count = 3) => ({key, allocation, activity, count});
@@ -370,6 +370,49 @@ test('zoom type selection can isolate the last of 499 events without discarding 
   assert.equal(selected.bins.at(-1).to, tick(500));
   assert.equal(zoomByType(zoom, 'activity').events.length, 499);
   assert.equal(zoomByType(zoom, 'department_code').events[0], events.at(-1));
+});
+
+test('exact combinations keep reversions, supersets and ties distinct after zoom and field selection', () => {
+  const tick = n => `2026-01-01T00:00:00.${String(n).padStart(6, '0')}Z`;
+  const target = {vrf: 'core', ip: '10.10.10.2', generation: 3, published_at: tick(0)};
+  const base = {managing_department_code: 'OPS', using_department_code: null, department_code: 'OPS',
+    allocation: 'FREE', activity: 'UNKNOWN'};
+  const seen = {...base, managing_department_code: 'LAB', activity: 'SEEN'};
+  const blocked = {...base, allocation: 'BLOCKED'};
+  const held = {...base, allocation: 'RESERVED', activity: 'QUIET'};
+  const states = [seen, blocked, seen, base, held, base, blocked, seen];
+  const changes = states.map((values, i) => ({at: tick(i + 1), values}));
+  const model = ledgerTimelineModel({...target, as_of: tick(42), at_publication: base, current: seen,
+    timeline: {status: 'COMPLETE', changes}}, target);
+  const zoom = timelineZoom(timelineWindow(model.changes, '', '', model.period), 0);
+  const before = structuredClone(zoom);
+  const {total, groups} = changeCombinations(zoom.events);
+  assert.equal(total, 6);
+  assert.deepEqual(groups.map(g => g.keys), [
+    ['managing_department_code', 'activity'], ['managing_department_code', 'allocation', 'activity'],
+    ['allocation', 'activity']]);
+  assert.deepEqual(groups.map(g => g.events.map(e => model.changes.indexOf(e))), [[0, 3], [1, 2], [4, 5]]);
+  const filtered = changeCombinations(zoomByType(zoom, 'allocation').events);
+  assert.equal(filtered.total, 4);
+  assert.deepEqual(filtered.groups, groups.slice(1));
+  assert.equal(filtered.groups[0].events[1].fields[1].before, 'BLOCKED');
+  assert.deepEqual(changeCombinations([zoom.events.at(-1)]), {total: 0, groups: []});
+  assert.deepEqual(changeCombinations([]), {total: 0, groups: []});
+  assert.deepEqual(zoom, before);
+});
+
+test('exact combinations partition all 499 changes across the five-field key space by frequency', () => {
+  const keys = ['managing_department_code', 'using_department_code', 'department_code', 'allocation', 'activity'];
+  const sets = Array.from({length: 32}, (_, bits) => keys.filter((_, i) => bits & (1 << i))).filter(s => s.length > 1);
+  const events = Array.from({length: 499}, (_, i) => ({fields: (sets[i] ?? sets.at(-1)).map(key => ({key}))}));
+  const {total, groups} = changeCombinations(events);
+  assert.equal(total, 499);
+  assert.equal(groups.length, 26);
+  assert.deepEqual(groups[0].keys, keys);
+  assert.equal(groups[0].events.length, 474);
+  assert.equal(groups[0].events.at(-1), events.at(-1));
+  assert.deepEqual(groups.slice(1).map(g => g.keys), sets.slice(0, -1));
+  assert.equal(new Set(groups.flatMap(g => g.events)).size, total);
 });
 
 test('invalid or reversed periods are not empty matches or silently widened filters', () => {

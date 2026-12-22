@@ -2145,6 +2145,178 @@ class AccountView(unittest.TestCase):
         expect(trend).to_be_visible(timeout=1200)
         return p, pair, calls, events, trend
 
+    def open_combination_zoom(self, patterns):
+        p, panel, data, calls = self.open_ledger_pair()
+        p.set_viewport_size({'width': 320, 'height': 740})
+        prior = data['at_publication']
+        if 'D' in patterns[0]:
+            prior.update(allocation='ASSIGNED', using_department_code='OPS')
+        events = []
+        for tick, fields in enumerate(patterns, 1):
+            current = dict(prior)
+            if 'M' in fields:
+                current['managing_department_code'] = f'OPS-{tick}'
+            if 'A' in fields:
+                current['activity'] = 'UNKNOWN' if prior['activity'] == 'SEEN' else 'SEEN'
+            if 'D' in fields:
+                current.update(using_department_code=f'LAB-{tick}', department_code=f'LAB-{tick}')
+            elif 'U' in fields:
+                assign = prior['allocation'] != 'ASSIGNED'
+                current.update(allocation='ASSIGNED' if assign else 'FREE', department_code='LAB' if assign else 'OPS',
+                               using_department_code='LAB' if assign else None)
+            elif 'H' in fields:
+                current['allocation'] = 'BLOCKED' if prior['allocation'] == 'FREE' else 'FREE'
+            events.append({'at': f'2026-12-17T15:59:00.{tick:06d}Z', 'values': current})
+            prior = current
+        data.update(current=prior, as_of='2026-12-17T15:59:00.003000Z')
+        data['timeline']['changes'] = events
+        panel.locator('.ledger-toggle').nth(1).press('Enter')
+        pair = panel.locator('.ledger-pair')
+        pair.locator('summary').press('Enter')
+        combinations = pair.get_by_role('group', name='동시 변경 조합', exact=True)
+        expect(combinations).to_have_count(0)
+        pair.get_by_role('button', name='구간 확대', exact=True).press('Enter')
+        expect(combinations).to_be_visible(timeout=1200)
+        return p, pair, combinations, events, calls
+
+    def test_dashboard_zoom_combinations_rank_expand_jump_and_retire(self):
+        patterns = ['MA'] * 9 + ['MHA', 'A', 'HA', 'MH', 'MA', 'MHA', 'HA', 'MH', 'MUA', 'MUA', 'MA']
+        p, pair, combos, events, calls = self.open_combination_zoom(patterns)
+        reads, url = [], p.url
+        p.on('request', lambda r: reads.append(r.method) if '/api/v2/' in r.url else None)
+        expect(combos).to_contain_text('동시 변경 조합 · 5가지')
+        expect(combos).to_contain_text('20건 중 동시 변경 19건')
+        expect(combos).not_to_contain_text('OPS-')
+        choices = combos.locator('.combo-choice')
+        times = combos.locator('.combo-time')
+        expect(choices).to_have_count(3)
+        expect(choices.first).to_have_accessible_name('관리 부서 + 활동 · 11건 · 최다')
+        expect(choices.nth(1)).to_have_accessible_name('관리 부서 + 할당 + 활동 · 2건')
+        expect(choices.nth(2)).to_have_accessible_name('할당 + 활동 · 2건')
+        expect(times).to_have_count(0)
+        tools = pair.get_by_role('button', name='기간 · 시각 이동')
+        tools.press('Enter')
+        picker = pair.get_by_role('combobox', name='이동할 변경 시각 (KST)')
+        choices.first.press('Space')
+        expect(times).to_have_count(8)
+        pages = combos.get_by_role('combobox', name='조합 시각 범위')
+        p.keyboard.press('Tab')
+        expect(pages).to_be_focused()
+        old = times.first.element_handle()
+        p.keyboard.press('End')
+        expect(pages).to_be_focused()
+        expect(times).to_have_text([f'2026-12-18 00:59:00.{i:06d} KST' for i in (9, 14, 20)])
+        p.keyboard.press('Tab')
+        p.keyboard.press('Tab')
+        expect(times.nth(1)).to_be_focused()
+        p.keyboard.press('Enter')
+        point = pair.locator('.ledger-point:focus time')
+        expect(point).to_have_attribute('datetime', events[13]['at'])
+        expect(picker).to_have_value(events[13]['at'])
+        expect(pair.locator('.dash-pages [role=status]')).to_have_text('2 / 3')
+        expect(pair.locator('#dash-ledger-events li').nth(5).locator('bdi').first).to_have_text('OPS-13')
+        old.evaluate('b=>b.click()')
+        expect(point).to_have_attribute('datetime', events[13]['at'])
+        more = combos.get_by_role('button', name='나머지 2가지 보기')
+        more.click()
+        expect(choices).to_have_count(5)
+        expect(choices.last).to_have_accessible_name('관리 부서 + 사용 부서 + 담당 부서 + 할당 + 활동 · 2건')
+        choices.last.click()
+        expect(choices.first).to_have_attribute('aria-expanded', 'false')
+        expect(times).to_have_count(2)
+        self.assertTrue(combos.evaluate('''e=>document.documentElement.scrollWidth<=innerWidth &&
+            [e,...e.querySelectorAll('button,span,select')].every(n=>n.scrollWidth<=n.clientWidth)'''))
+        stale = times.first.element_handle()
+        combos.get_by_role('button', name='추가 조합 접기').click()
+        expect(times).to_have_count(0)
+        pair.get_by_role('button', name='할당 · 8건').click()
+        expect(combos).to_contain_text('8건 중 동시 변경 8건')
+        expect(combos).to_contain_text('동시 변경 조합 · 4가지')
+        combos.get_by_role('button', name='나머지 1가지 보기').click()
+        expect(combos.get_by_role('button', name='공동 최다')).to_have_count(4)
+        choices.last.press('Enter')
+        times.last.press('Enter')
+        expect(point).to_have_attribute('datetime', events[18]['at'])
+        expect(picker).to_have_value(events[18]['at'])
+        expect(pair.locator('.zoom-note')).to_have_text('확대 구간 · 할당 8건 / 20건')
+        stale.evaluate('b=>b.click()')
+        expect(point).to_have_attribute('datetime', events[18]['at'])
+        pair.get_by_label('시작 (KST)').fill('2026-12-18')
+        expect(times.first).to_be_disabled()
+        expect(choices.first).to_be_disabled()
+        tools.click()
+        expect(times.first).to_be_enabled()
+        old = times.first.element_handle()
+        pair.get_by_role('button', name='구간 전체 보기').click()
+        expect(times).to_have_count(0)
+        expect(choices).to_have_count(3)
+        old.evaluate('b=>b.click()')
+        expect(pair.locator('.dash-pages [role=status]')).to_have_text('2 / 3')
+        pair.get_by_role('button', name='확대 해제').press('Enter')
+        expect(combos).to_have_count(0)
+        self.assertEqual((url, len(calls), reads), (p.url, 1, []))
+
+    def test_dashboard_zoom_combinations_last_of_499(self):
+        _, pair, combos, events, calls = self.open_combination_zoom(['MA'] * 499)
+        combos.get_by_role('button', name='관리 부서 + 활동 · 499건').press('Enter')
+        pages = combos.get_by_role('combobox', name='조합 시각 범위')
+        expect(pages.locator('option')).to_have_count(63)
+        pages.press('End')
+        times = combos.locator('.combo-time')
+        expect(times).to_have_count(3)
+        times.last.click()
+        expect(pair.locator('.ledger-point:focus time')).to_have_attribute('datetime', events[-1]['at'])
+        expect(pair.locator('.dash-pages [role=status]')).to_have_text('63 / 63')
+        expect(pair.locator('#dash-ledger-events li')).to_have_count(3)
+        pair.locator('summary').press('Enter')
+        expect(pair.locator('.combo-time, .zoom-combos option')).to_have_count(0)
+        self.assertEqual(len(calls), 1)
+
+    def test_dashboard_zoom_combinations_keep_department_names_together_and_drop_old_times(self):
+        _, pair, combos, events, calls = self.open_combination_zoom(['MD'] * 10)
+        choice = combos.locator('.combo-choice')
+        expect(choice).to_have_accessible_name('관리 부서 + 사용 부서 + 담당 부서 · 10건 · 최다')
+        self.assertTrue(choice.evaluate('''button => {
+            const walker = document.createTreeWalker(button, NodeFilter.SHOW_TEXT);
+            const names = [];
+            while (walker.nextNode()) {
+                const t = walker.currentNode;
+                for (const match of t.data.matchAll(/(관리|사용|담당)\\s부서/g)) {
+                    const r = new Range();
+                    r.setStart(t, match.index);
+                    r.setEnd(t, match.index + match[0].length);
+                    if (r.getClientRects().length !== 1) return false;
+                    names.push(match[1]);
+                }
+            }
+            return names.join() === '관리,사용,담당';
+        }'''))
+        choice.click()
+        pages = combos.get_by_role('combobox', name='조합 시각 범위')
+        pages.press('End')
+        old = combos.locator('.combo-time').last.element_handle()
+        pair.get_by_role('button', name='기간 · 시각 이동').press('Enter')
+        pair.get_by_label('시작 (KST)').fill('2026-12-18 00:59:00.000010')
+        expect(pages).to_be_disabled()
+        pair.get_by_role('button', name='기간 적용').press('Enter')
+        expect(combos).to_have_count(0)
+        pair.get_by_role('button', name='구간 확대', exact=True).press('Enter')
+        expect(pages).to_have_count(0)
+        expect(choice).to_have_attribute('aria-expanded', 'false')
+        choice.press('Enter')
+        old.evaluate('b=>b.click()')
+        expect(choice).to_be_focused()
+        combos.locator('.combo-time').press('Enter')
+        expect(pair.locator('.ledger-point:focus time')).to_have_attribute('datetime', events[-1]['at'])
+        self.assertEqual(len(calls), 1)
+
+    def test_dashboard_zoom_combinations_exclude_single_changes(self):
+        _, pair, combos, _, calls = self.open_combination_zoom(['M', 'A', 'M'])
+        expect(combos).to_contain_text('동시에 바뀐 항목이 없습니다')
+        expect(combos.get_by_role('button')).to_have_count(0)
+        expect(pair.locator('#dash-ledger-events li')).to_have_count(3)
+        self.assertEqual(len(calls), 1)
+
     def test_dashboard_zoom_field_filters_replace_and_restore_both_navigation_levels(self):
         from tests.portal_browser import address
 
@@ -2544,15 +2716,19 @@ class AccountView(unittest.TestCase):
         peak = pair.locator('.timeline-trend [data-peak=true]')
         expect(peak).to_be_visible(timeout=1200)
         for action in ('기간 적용', '변경으로 이동', '구간 확대', '동시 변경 · 1건', '활동 · 1건',
-                       '구간 전체 보기', '확대 해제', '최다 구간'):
+                       '구간 전체 보기', '조합 시각으로 이동', '확대 해제', '최다 구간'):
             edge.press('Enter')
             p.wait_for_function('Boolean(window.finishEdge)')
             if action == '기간 적용':
                 pair.get_by_label('시작 (KST)').fill('2026-12-18')
             if action == '최다 구간':
                 peak.press('Enter')
-            else:
+            elif action == '조합 시각으로 이동':
+                pair.locator('.combo-choice').press('Enter')
+                expect(edge).to_have_attribute('aria-expanded', 'true')
                 pair.get_by_role('button', name=action).press('Enter')
+            else:
+                pair.get_by_role('button', name=action, exact=True).press('Enter')
             p.evaluate('finishEdge()')
             expect(pair.locator('.edge-comparison')).to_have_count(0)
             expect(edge).to_have_attribute('aria-expanded', 'false')

@@ -1226,6 +1226,13 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         zoom.get_by_role('button', name='동시 변경 · 1건').click()
         expect(pair.get_by_role('combobox', name='이동할 변경 시각 (KST)')).to_have_value(at)
         assert zoom.evaluate('e=>e.scrollWidth<=e.clientWidth && document.documentElement.scrollWidth<=innerWidth')
+        combos = pair.get_by_role('group', name='동시 변경 조합', exact=True)
+        expect(combos).to_contain_text('1건 중 동시 변경 1건')
+        combos.get_by_role('button', name='사용 부서 + 할당 · 1건 · 최다').press('Enter')
+        combos.get_by_role('button', name='조합 시각으로 이동 · ' + when, exact=True).press('Enter')
+        expect(link).to_be_focused()
+        expect(link.locator('time')).to_have_attribute('datetime', at)
+        expect(zoom.locator('[aria-pressed=true]')).to_have_accessible_name('동시 변경 · 1건')
         trend.get_by_role('button').click()
         expect(link).to_be_focused()
         expect(link.locator('time')).to_have_attribute('datetime', at)
@@ -1237,6 +1244,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         print('PASS HTTPS timeline trend: one instant, one peak, original approval focused without a read')
         print('PASS HTTPS timeline zoom: allocation and using department changed at the same approval instant')
         print('PASS HTTPS zoom type: local field and reset within allocation filter preserve approval without extra reads')
+        print('PASS HTTPS zoom combinations: one exact using department + allocation jump, no extra reads')
         prior = stale_tab.request.get(api + 'addresses', params={'vrf': vrf, 'ip': ip, 'as_of': before.isoformat()})
         assert prior.ok and datetime.fromisoformat(prior.json()['as_of']) == before
         previous, = prior.json()['items']
