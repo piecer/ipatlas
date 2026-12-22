@@ -1998,6 +1998,177 @@ class AccountView(unittest.TestCase):
         expect(filters.locator('[aria-pressed=true]')).to_have_text('전체 1건')
         self.assertEqual(len(calls), 3)
 
+    def test_dashboard_timeline_window_intersection_jump_and_exact_read(self):
+        from tests.portal_browser import address
+
+        p, panel, data, calls = self.open_ledger_pair()
+        p.set_viewport_size({'width': 320, 'height': 720})
+        url = p.url
+        # All instants fall inside one millisecond. Only the even ticks end in UNKNOWN.
+        events = [{'at': f'2026-12-17T15:59:00.{i:06d}Z', 'values': {
+            **data['at_publication'], 'managing_department_code': f'OPS-{i}',
+            'activity': 'SEEN' if i % 2 else 'UNKNOWN'}} for i in range(1, 26)]
+        data['timeline']['changes'] = events
+        data['current'] = events[-1]['values']
+        reads = []
+        p.on('request', lambda r: reads.append(r.url) if '/history?' in r.url or '/addresses?' in r.url else None)
+        panel.locator('.ledger-toggle').nth(1).press('Enter')
+        pair = panel.locator('.ledger-pair')
+        pair.locator('summary').press('Enter')
+        toggle = pair.get_by_role('button', name='기간 · 시각 이동')
+        expect(toggle).to_be_visible(timeout=1200)
+        expect(toggle).to_have_attribute('aria-expanded', 'false')
+        expect(pair.locator('.timeline-tools option')).to_have_count(0)
+        toggle.press('Enter')
+        start, end = pair.get_by_label('시작 (KST)'), pair.get_by_label('종료 (KST)')
+        jump = pair.get_by_role('combobox', name='이동할 변경 시각 (KST)')
+        go = pair.get_by_role('button', name='변경으로 이동')
+        entries = pair.get_by_role('list', name='시각별 원장 변경')
+        count = pair.locator('.timeline-count')
+        expect(jump.locator('option')).to_have_count(25)
+        start.fill('2026-12-18 00:59:00.000004 KST')
+        end.fill('2026-12-18 00:59:00.000022')
+        expect(go).to_be_disabled()
+        expect(pair.locator('.timeline-tools')).to_contain_text('기간을 적용한 뒤 이동하세요')
+        end.press('Enter')
+        expect(count).to_contain_text('기간 내 19건 / 전체 25건')
+        expect(entries.locator('time').first).to_have_attribute('datetime', events[3]['at'])
+        pair.get_by_role('button', name='활동 25건').click()
+        pair.get_by_role('combobox', name='변경 후 활동').select_option('UNKNOWN')
+        expect(count).to_contain_text('활동 → 판정 불가 · 기간 내 10건 / 전체 25건')
+        expect(jump.locator('option')).to_have_text([f'2026-12-18 00:59:00.{i:06d}' for i in range(4, 23, 2)])
+        self.assertEqual(jump.locator('option').evaluate_all('els=>els.map(n=>n.value)'),
+                         [e['at'] for e in events[3:22:2]])
+        self.assertTrue(pair.evaluate('''el => document.documentElement.scrollWidth <= innerWidth &&
+            [el,...el.querySelectorAll('.timeline-tools,button,input,select')].every(n=>n.scrollWidth<=n.clientWidth)'''))
+        jump.press('End')
+        expect(jump).to_be_focused()
+        # A native select can hide the final digit under its arrow even when
+        # scrollWidth == clientWidth. Reserve the arrow separately at 320px.
+        self.assertTrue(jump.evaluate('''el => {
+            const css = getComputedStyle(el), ctx = document.createElement('canvas').getContext('2d');
+            ctx.font = [css.fontWeight, css.fontSize, css.fontFamily].join(' ');
+            ctx.letterSpacing = css.letterSpacing;
+            const width = ctx.measureText(el.selectedOptions[0].textContent).width;
+            return width + parseFloat(css.paddingLeft) + parseFloat(css.paddingRight) + 24 <= el.clientWidth;
+        }'''))
+        expect(entries.locator('time')).to_have_count(8)
+        p.keyboard.press('Tab')
+        expect(go).to_be_focused()
+        p.keyboard.press('Enter')
+        expect(pair.locator('.dash-pages [role=status]')).to_have_text('2 / 2')
+        target = events[21]['at']
+        expect(entries.locator('time')).to_have_count(2)
+        link = entries.locator('.ledger-point').last
+        expect(link).to_be_focused()
+        expect(link.locator('time')).to_have_attribute('datetime', target)
+        expect(entries.locator('li').last.locator('bdi')).to_have_text(['OPS-21', 'OPS-22', '관측', '판정 불가'])
+        self.assertTrue(link.evaluate('''e => {const b=e.getBoundingClientRect(); return e.matches(':focus-visible') &&
+            b.top >= 5 && b.bottom <= innerHeight - 5 && b.left >= 5 && b.right <= innerWidth - 5}'''))
+        self.assertEqual((len(calls), reads, p.url), (1, [], url))
+        p.route('**/addresses?*as_of=*', lambda r: r.fulfill(json={
+            'as_of': target, 'vrf': 'core', 'items': [address('core', 2)], 'next_cursor': None}))
+        p.keyboard.press('Enter')
+        expect(p.locator('#details')).to_be_focused()
+        self.assertEqual([parse_qs(urlsplit(u).query) for u in reads], [
+            {'vrf': ['core'], 'ip': ['10.10.10.2'], 'as_of': [target]}])
+
+    def test_dashboard_timeline_window_keeps_applied_range_separate_from_drafts(self):
+        _, panel, _, calls = self.open_ledger_pair()
+        panel.locator('.ledger-toggle').nth(1).press('Enter')
+        pair = panel.locator('.ledger-pair')
+        summary = pair.locator('summary')
+        summary.press('Enter')
+        toggle = pair.get_by_role('button', name='기간 · 시각 이동')
+        expect(toggle).to_be_visible(timeout=1200)
+        toggle.click()
+        start, end = pair.get_by_label('시작 (KST)'), pair.get_by_label('종료 (KST)')
+        apply = pair.get_by_role('button', name='기간 적용')
+        jump = pair.get_by_role('combobox', name='이동할 변경 시각 (KST)')
+        go = pair.get_by_role('button', name='변경으로 이동')
+        entries = pair.locator('#dash-ledger-events')
+        error = pair.get_by_role('alert')
+        end.fill('2026-12-17')
+        apply.click()
+        expect(entries).to_be_hidden()
+        expect(pair).to_contain_text('조건에 맞는 변경이 없습니다')
+        expect(jump.locator('option')).to_have_count(0)
+        expect(go).to_be_disabled()
+        end.fill('2026-12-18')
+        apply.click()
+        expect(entries).to_be_visible()
+        expect(jump).to_have_value(NOW)
+        start.fill('2026-12-19')
+        apply.press('Enter')
+        expect(error).to_contain_text('종료')
+        expect(end).to_be_focused()
+        expect(end).to_have_attribute('aria-invalid', 'true')
+        expect(entries.locator('time')).to_have_attribute('datetime', NOW)
+        expect(go).to_be_disabled()
+        start.fill('2026-02-29')
+        apply.click()
+        expect(error).to_contain_text('시작')
+        expect(start).to_be_focused()
+        toggle.click()
+        expect(pair.locator('.timeline-tools option')).to_have_count(0)
+        expect(pair.locator('.timeline-count')).to_contain_text('2026-12-18')
+        toggle.press('Enter')
+        expect(start).to_have_value('')
+        expect(end).to_have_value('2026-12-18')
+        expect(go).to_be_enabled()
+        start.fill('2026-12-18')
+        start.press('Enter')
+        expect(pair.locator('.timeline-count')).to_contain_text('2026-12-18')
+        pair.get_by_role('button', name='할당 1건').click()
+        pair.get_by_role('button', name='기간 해제').click()
+        expect(end).to_have_value('')
+        expect(pair.locator('.timeline-count')).to_have_text('할당 · 1건 / 전체 1건')
+        summary.press('Enter')
+        expect(pair.locator('.timeline-tools option')).to_have_count(0)
+        summary.press('Enter')
+        expect(toggle).to_have_attribute('aria-expanded', 'false')
+        self.assertEqual(len(calls), 1)
+
+    def test_dashboard_timeline_window_retires_pending_evidence_and_old_controls(self):
+        p, panel, _, calls = self.open_ledger_pair()
+        panel.locator('.ledger-toggle').nth(1).press('Enter')
+        pair = panel.locator('.ledger-pair')
+        pair.locator('summary').press('Enter')
+        toggle = pair.get_by_role('button', name='기간 · 시각 이동')
+        expect(toggle).to_be_visible(timeout=1200)
+        toggle.press('Enter')
+        p.route('**/history?*', lambda r: r.fulfill(json=self.edge_history()))
+        p.evaluate('''() => {
+            const original = Response.prototype.json;
+            Response.prototype.json = async function() {
+                const data = await original.call(this);
+                if (!this.url.includes('/history?')) return data;
+                return new Promise(resolve => { window.finishEdge = () => {delete window.finishEdge; resolve(data)}; });
+            };
+        }''')
+        edge = pair.locator('.edge-toggle')
+        go = pair.get_by_role('button', name='변경으로 이동')
+        for action in ('기간 적용', '변경으로 이동'):
+            edge.press('Enter')
+            p.wait_for_function('Boolean(window.finishEdge)')
+            if action == '기간 적용':
+                pair.get_by_label('시작 (KST)').fill('2026-12-18')
+            pair.get_by_role('button', name=action).press('Enter')
+            p.evaluate('finishEdge()')
+            expect(pair.locator('.edge-comparison')).to_have_count(0)
+            expect(edge).to_have_attribute('aria-expanded', 'false')
+        expect(pair.locator('.ledger-point')).to_be_focused()
+        old = go.element_handle()
+        panel.locator('.ledger-toggle').first.press('Enter')
+        pair.locator('summary').press('Enter')
+        expect(pair.locator('.timeline-count')).to_have_text('전체 1건 · 시간순')
+        toggle.press('Enter')
+        expect(pair.get_by_label('시작 (KST)')).to_have_value('')
+        go.focus()
+        old.evaluate('b=>b.click()')
+        expect(go).to_be_focused()
+        self.assertEqual(len(calls), 2)
+
     def test_dashboard_ledger_timeline_reversions_and_pages_stay_in_the_same_read(self):
         p, panel, data, calls = self.open_ledger_pair()
         p.set_viewport_size({'width': 320, 'height': 720})
@@ -2063,13 +2234,13 @@ class AccountView(unittest.TestCase):
             expect(pair).to_contain_text(reason, timeout=1500)
             expect(pair).to_contain_text('원장 변화 4개')
             expect(pair).not_to_contain_text('0건')
-            expect(pair.locator('summary,time,.timeline-filters')).to_have_count(0)
+            expect(pair.locator('summary,time,.timeline-filters,.timeline-tools')).to_have_count(0)
             first.click()
         data['as_of'] = NOW
         data['timeline'] = {'status': 'COMPLETE', 'changes': []}
         first.click()
         expect(pair).to_contain_text('원장을 비교하지 못했습니다')
-        expect(pair.locator('table,summary,time,.timeline-filters')).to_have_count(0)
+        expect(pair.locator('table,summary,time,.timeline-filters,.timeline-tools')).to_have_count(0)
         expect(pair).not_to_contain_text('DEV')
 
     def test_dashboard_ledger_pair_exact_values_and_no_partial_state_on_error(self):
