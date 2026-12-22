@@ -202,7 +202,7 @@ function restore() {
     // Keep the original scope through reloads until a request is accepted.
     const registration = accountMode ? params.get('register') : null;
     if (!registration) save();
-    return load(registration);
+    return load({registration});
   }
   if (state.view === 'followup') {
     const permitted = session.followup === true && state.vrf === 'lab';
@@ -279,11 +279,11 @@ function showControls() {
   }
 }
 
-function navigate(values) {
+function navigate(values, options) {
   $('search-error').textContent = '';
   Object.assign(state, values);
   save(true);
-  load();
+  load(options);
 }
 
 function node(tag, text = '', style = '') {
@@ -378,7 +378,7 @@ async function api(channel, path, params, done, onError, payload, key) {
     if (path === 'addresses' && params?.as_of) {
       requireData(utc(params.as_of) && utc(body.as_of) && timeKey(params.as_of) === timeKey(body.as_of));
       requireData(Array.isArray(body.items));
-      for (const item of body.items) validateObservation(item, body.as_of);
+      for (const item of body.items) validateEvidence(item, body.as_of);
     }
     if (path === 'rollups' || path === 'dashboard') done(body, receivedAt);
     else if (timing) done(body, {...timing, remaining: response.headers.get('X-Approval-Remaining-Ms')});
@@ -423,14 +423,20 @@ function clearOperations() {
   for (const channel of ['ops-export', 'ops-audit', 'ops-export-audit']) cancel(channel);
 }
 
-function validateObservation(row, from, to = null) {
+function validateEvidence(row, from, to = null) {
+  // A point includes its own tick; a history interval excludes its end.
+  const start = micros(from), last = to === null ? start : micros(to) - 1n;
+  requireData(row.allocation === 'FREE' ? row.valid_from === null && row.valid_to === null :
+    utc(row.valid_from) && micros(row.valid_from) <= start &&
+    (row.valid_to === null || (utc(row.valid_to) && last < micros(row.valid_to))));
+  requireData(row.last_seen === null ? row.source === null : typeof row.source === 'string' && row.source.length > 0);
   if (row.last_seen !== null) {
     requireData(utc(row.last_seen));
-    const seen = micros(row.last_seen), start = micros(from);
+    const seen = micros(row.last_seen);
     requireData(seen <= start);
     const seenThrough = seen + BigInt(30 * day) * 1000n;
     if (start <= seenThrough) {
-      requireData(row.activity === 'SEEN' && (to === null || micros(to) - 1n <= seenThrough));
+      requireData(row.activity === 'SEEN' && last <= seenThrough);
       return;
     }
   }
@@ -657,6 +663,9 @@ function select(ip, focus = false, push = true) {
   const hold = permitted && assignmentHold(row);
   const release = permitted && releaseReview(row);
   $('evidence').replaceChildren(...(row ? evidence(row, hold, release) : []));
+  if (row?.timelinePoint) {
+    $('evidence').prepend(node('p', `변경 시점 · ${exactStamp(row.mapAt)} 기준으로 다시 조회한 원장입니다.`, 'point-caption'));
+  }
   if (row && incomplete(row)) appendCoverageHandoff($('evidence'), row.vrf, row.mapAt, {ip: row.ip});
   $('to-detail').hidden = $('back').hidden = !row;
   $('to-detail').textContent = `${state.ip} · 상세 보기 ↓`;
@@ -717,13 +726,13 @@ function mapActions() {
   return group;
 }
 
-function render(data, query) {
+function render(data, query, timelinePoint) {
   const flags = reviewBlock({validateRow, inside}, data, query);
   const items = new Map();
   for (const row of data.items) {
     requireData(!query.department_code || query.department_code === (row.department_code ?? '-'));
     if (query.review && row.release_hold) requireData(utc(data.as_of) && utc(row.release_hold.eligible_at));
-    items.set(row.ip, {...row, mapAt: data.as_of, flags: flags.get(row.ip)});
+    items.set(row.ip, {...row, mapAt: data.as_of, flags: flags.get(row.ip), timelinePoint});
   }
   const grid = node('table');
   grid.setAttribute('aria-label', state.cidr + ' · IP 끝자리');
@@ -790,7 +799,7 @@ function clearMap() {
   for (const id of ['map', 'summary', 'ip', 'evidence', 'as-of', 'scope-count', 'vrf-name', 'scope', 'codes', 'next', 'to-detail']) $(id).replaceChildren();
 }
 
-function load(registration = null, recheck = null) {
+function load({registration = null, recheck = null, timelinePoint = false} = {}) {
   if ($('change').open && !publishing) dismissChange();
   cancel('find');
   cancel('map');
@@ -830,7 +839,9 @@ function load(registration = null, recheck = null) {
     unmountDashboard = mountDashboard({state, session, api, cancel, navigate, save, stamp, node, inside, validateRow,
       network, intersects, numericIP, exactStamp, timeKey, rehearsal, appendVerificationHandoff,
       appendCoverageHandoff, openMap, inspect: ip => openMap(`${ip}/32`, '', '', ip),
-      refreshComparison: target => load(null, target)}, recheck);
+      openTimelinePoint: (ip, as_of) => navigate({...initial, vrf: state.vrf, ip, cidr: `${ip}/32`, as_of},
+        {timelinePoint: true}),
+      refreshComparison: target => load({recheck: target})}, recheck);
     return;
   }
   if (state.view === 'followup') {
@@ -866,10 +877,22 @@ function load(registration = null, recheck = null) {
   syncBlocks();
   if (state.group_by) return loadStats();
   $('message').textContent = '주소를 불러오고 있습니다.';
-  const {vrf, cidr, department_code, allocation, activity, as_of} = state;
+  const {vrf, cidr, ip, department_code, allocation, activity, as_of} = state;
   const query = present({vrf, cidr, department_code, allocation, activity, as_of, limit: 500});
   if (accountMode && !as_of && permits('request')) query.review = 'true';
-  api('map', 'addresses', query, data => render(data, query), error => {
+  if (timelinePoint) {
+    $('message').tabIndex = -1;
+    $('message').focus();
+  }
+  // The point endpoint distinguishes a history gap from an empty /32 map.
+  api('map', 'addresses', timelinePoint ? {vrf, ip, as_of} : query, data => {
+    if (timelinePoint) requireData(data.items.length === 1 && data.items[0].ip === ip);
+    render(data, query, timelinePoint);
+    if (timelinePoint && document.activeElement === $('message')) {
+      $('details').focus({preventScroll: true});
+      $('details').scrollIntoView({block: 'start'});
+    }
+  }, error => {
     clearBlocks();
     clearMap();
     $('message').textContent = error;
@@ -1199,19 +1222,15 @@ function showHistory(data, query) {
     }
     validateRow(item, query.vrf);
     requireData(item.ip === query.ip && code === null);
-    validateObservation(item, from, to);
+    validateEvidence(item, from, to);
     const seen = item.last_seen === null ? null : timeKey(item.last_seen);
     const source = item.source;
-    requireData(seen === null ? source === null : typeof source === 'string' && source.length > 0);
     // A ledger gap can contain new evidence, but cannot erase the last observation.
     if (previousKnown) {
       requireData(seen === previousKnown.seen ? source === previousKnown.source :
         seen !== null && seen >= previousKnown.end);
     }
     previousKnown = {seen, source, end: expected};
-    requireData(item.allocation === 'FREE' ? item.valid_from === null && item.valid_to === null :
-      utc(item.valid_from) && timeKey(item.valid_from) <= timeKey(from) &&
-      (item.valid_to === null || (utc(item.valid_to) && timeKey(item.valid_to) >= timeKey(to))));
     const entry = node('div'), section = node('details'), body = node('div');
     if (item.covered) entry.dataset.covered = 'true';
     const toggle = node('summary', `${heading} · ${item.department ?? '미지정'} · ${allocation[item.allocation]} · ${activity[item.activity]}`);

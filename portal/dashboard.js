@@ -357,7 +357,7 @@ function ledgerTable(node, rows) {
   return table;
 }
 
-function ledgerTimeline(node, exactStamp, {status, changes}) {
+function ledgerTimeline({node, exactStamp, openTimelinePoint}, ip, {status, changes}) {
   if (!changes) {
     const reason = {HISTORY_INCOMPLETE: '중간 이력 불완전', RANGE_TOO_DENSE: '이력 경계 500개 초과',
       RANGE_TOO_LONG: '조회 기간 366일 초과'};
@@ -373,9 +373,15 @@ function ledgerTimeline(node, exactStamp, {status, changes}) {
     return cell;
   }
   const {list, pages, show} = verificationList(node, ({at, fields}) => {
-    const item = node('li'), time = node('time', exactStamp(at));
+    const item = node('li'), time = node('time', exactStamp(at)), link = node('button', '', 'ledger-point');
     time.dateTime = at;
-    item.append(time);
+    link.type = 'button';
+    link.setAttribute('aria-label', `${ip} · 변경 시점 상세 · ${exactStamp(at)}`);
+    link.append(time, node('span', '변경 시점 상세 →'));
+    link.onclick = () => {
+      if (link.isConnected && details.open) openTimelinePoint(ip, at);
+    };
+    item.append(link);
     for (const {key, before, after} of fields) {
       const row = node('div', '', 'ledger-field'), arrow = node('span', '→');
       arrow.setAttribute('aria-hidden', 'true');
@@ -387,13 +393,15 @@ function ledgerTimeline(node, exactStamp, {status, changes}) {
   }, '변경 이력');
   list.setAttribute('aria-label', '시각별 원장 변경');
   show(changes);
-  details.append(node('summary', title), node('p', '같은 시각에 바뀐 항목은 한 건으로 묶었습니다.'), list, pages);
+  details.append(node('summary', title), node('p', '같은 시각의 변경은 한 건입니다. 시각을 누르면 그때의 원장과 관측 근거를 다시 조회합니다.'),
+    list, pages);
   return details;
 }
 
 // One disclosure owns one read. Retire the channel as well as the row so
 // a delayed body cannot act on a replacement view of the very same IP.
-function ledgerComparison({node, api, cancel, exactStamp, snapshot}) {
+function ledgerComparison(context) {
+  const {node, api, cancel, exactStamp, snapshot} = context;
   const {vrf, generation, as_of: published_at} = snapshot;
   let active;
   function clear() {
@@ -426,7 +434,7 @@ function ledgerComparison({node, api, cancel, exactStamp, snapshot}) {
         const model = ledgerTimelineModel(data, {vrf, ip, generation, published_at});
         const count = model.rows.filter(row => row.changed).length;
         panel.append(node('p', `발행 시점 · ${exactStamp(published_at)}`), node('p', `현재 · ${exactStamp(data.as_of)}`),
-          ledgerTable(node, model.rows), ledgerTimeline(node, exactStamp, model),
+          ledgerTable(node, model.rows), ledgerTimeline(context, ip, model),
           node('p', '발행 집계가 아니라 두 시점의 원장을 비교합니다. 변화가 없어도 집계와의 차이는 남을 수 있습니다.'));
         status.textContent = `원장 변화 ${count}개` + (!count && model.changes?.length ? ' · 중간에 변경 후 원상복귀' : '');
       }, (_, code, httpStatus) => {
