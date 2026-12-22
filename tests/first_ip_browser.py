@@ -956,6 +956,15 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         verify_panel(inspector, first, verify[-1], compared, again=True, matches=True)
         full.get_by_role('button', name='지속 255개').press('Enter')
         print('PASS HTTPS dashboard verification: /32 only vs 255 real /24 changes and exact historical drill-down')
+        # Keep the inspector's baseline for the later recheck. Drill down in a second tab.
+        stale_tab = inspector.context.new_page()
+        stale_tab.set_default_timeout(8000)
+        stale_errors = []
+        stale_tab.on('pageerror', lambda error: stale_errors.append(error.name))
+        stale_tab.goto(inspector.url)
+        old_panel = verify_panel(stale_tab, first, verify[-1], compared)
+        verify_panel(stale_tab, first, verify[-1], compared, again=True, matches=True)
+        old_panel.get_by_role('button', name='지속 255개').press('Enter')
         generation = f"세대 {first['generation']}"
         expect(manager.locator('#as-of')).to_contain_text(generation)
         expect(manager.locator('[data-open=UNKNOWN]')).to_be_disabled()
@@ -1152,13 +1161,53 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         pending = '''SELECT requester,approver,published_at IS NOT NULL FROM ipam.change_request
                      JOIN ipam.outbox USING(audit_id) WHERE change_id=%s'''
         assert db.execute(pending, (key,)).fetchall() == [('dana', 'mina', False)]
-        # Preserve a separate old view to exercise the 409 recovery path too.
-        stale_tab = inspector.context.new_page()
-        stale_tab.set_default_timeout(8000)
-        stale_tab.goto(inspector.url)
-        old_panel = stale_tab.locator('#dash-verify')
-        expect(old_panel).to_be_visible()
+        stale_tab.set_viewport_size({'width': 320, 'height': 720})
+        old_panel.get_by_role('button', name=ip + ' · 두 시점 원장 비교').press('Enter')
+        pair = old_panel.get_by_role('region', name=ip + ' 두 시점 원장')
+        pair.locator('summary').press('Enter')
+        at = row['valid_from']
+        start = datetime.fromisoformat(at)
+        when = start.astimezone(timezone(timedelta(hours=9))).replace(tzinfo=None).isoformat(sep=' ') + ' KST'
+        link = pair.get_by_role('button', name=ip + ' · 변경 시점 상세 · ' + when)
+        expect(link.locator('time')).to_have_attribute('datetime', at)
+        before = start - timedelta(microseconds=1)
+        prior = stale_tab.request.get(api + 'addresses', params={'vrf': vrf, 'ip': ip, 'as_of': before.isoformat()})
+        assert prior.ok and datetime.fromisoformat(prior.json()['as_of']) == before
+        previous, = prior.json()['items']
+        assert (previous['ip'], previous['allocation'], previous['using_department_code']) == (ip, 'FREE', None)
+        if screenshots:
+            pair.screenshot(path=str(Path(screenshots) / 'ledger-timeline-mobile.png'))
+        with stale_tab.expect_response('**/api/v2/addresses?*as_of=*') as drill:
+            link.press('Enter')
+        response = drill.value
+        assert response.ok and response.request.method == 'GET' and response.headers['cache-control'] == 'no-store'
+        assert parse_qs(urlsplit(response.url).query) == {'vrf': [vrf], 'ip': [ip], 'as_of': [at]}
+        point_data = response.json()
+        assert (point_data['vrf'], point_data['as_of'], point_data['next_cursor']) == (vrf, at, None)
+        item, = point_data['items']
+        for name in ('ip', 'allocation', 'managing_department_code', 'using_department_code', 'valid_from',
+                     'activity', 'covered', 'last_seen', 'source'):
+            assert item[name] == row[name], name
+        assert (item['activity'], item['covered'], item['last_seen'], item['source']) == ('QUIET', True, None, None)
+        details = stale_tab.locator('#details')
+        expect(details).to_be_focused()
+        expect(details.locator('#ip')).to_have_text(ip)
+        expect(details.locator('.point-caption')).to_contain_text(when)
+        expect(details.locator('.tags span')).to_have_text(['할당', '미관측'])
+        expect(details.locator('#evidence')).to_contain_text('HQ-ENG')
+        expect(details.get_by_text('충족', exact=True)).to_be_visible()
+        expect(details.locator('#request')).to_be_hidden()
+        expect(stale_tab.locator('#map button:enabled')).to_have_count(1)
+        expect(stale_tab.locator('#as-of')).to_have_text('과거 조회 · ' + when + ' 기준')
+        assert details.evaluate('e => e.scrollWidth <= e.clientWidth && document.documentElement.scrollWidth <= innerWidth')
+        if screenshots:
+            details.screenshot(path=str(Path(screenshots) / 'ledger-point-mobile.png'))
+        stale_tab.set_viewport_size(width)
+        stale_tab.go_back()
+        expect(old_panel.locator('.verify-head')).to_be_visible()
+        expect(old_panel.locator('.verify-report,.ledger-pair')).to_have_count(0)
         expect(stale_tab.locator('#as-of')).to_contain_text(f"세대 {first['generation']}")
+        print('PASS HTTPS ledger point: FREE one microsecond before approval, ASSIGNED and QUIET at start, Back')
         final = invoke('publish', '--ticket', 'NOC-38')
         assert final['generation'] == first['generation'] + 1
         stale_pair = inspector.request.get(api + 'dashboard/ledger-pair', params=pair_query)
@@ -1186,6 +1235,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         verify_panel(stale_tab, final, verify[-1], matched, again=True)
         expect(old_panel).to_contain_text('일치 256개')
         expect(old_panel.locator('.verify-delta')).to_have_count(0)
+        assert not stale_errors, stale_errors
         stale_tab.close()
         print('PASS HTTPS verify-rollup handoff: /32 and /24 pinned CLI, old pins refused, 255 → 0, 409 recovery')
         inspector.locator('#refresh').click()

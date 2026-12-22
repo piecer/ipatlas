@@ -129,6 +129,10 @@ body[data-pilot] .account label { display: none; }
 #help { margin-top: 12px; }
 #next { border-color: #efc1c8; color: #ac1f30; background: #fff4f5; font-size: 13px; }
 #details { border-top: 3px solid var(--teal); }
+#evidence .point-caption {
+  margin-bottom: 10px; padding: 8px 10px; border-radius: 6px; background: #edf4fb; color: #214e80;
+  font-size: 13px; font-weight: 600; overflow-wrap: anywhere; word-break: keep-all;
+}
 #vrf-name { font-weight: 600; padding: 3px 9px; border-radius: 6px; background: var(--pale); }
 #ip { font-size: 24px; letter-spacing: -.5px; margin: 12px 0; }
 #request { float: right; color: var(--blue); font-size: 13px; min-height: 30px; padding: 4px 8px; }

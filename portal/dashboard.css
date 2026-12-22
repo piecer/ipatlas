@@ -166,7 +166,12 @@
 .ledger-timeline li::before {
   content: ''; position: absolute; left: 2px; top: 16px; bottom: 0; border-left: 2px solid #b7d5ed;
 }
-.ledger-timeline time { color: #174e8f; font-weight: 700; font-variant-numeric: tabular-nums; }
+#dash-verify .ledger-point {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 6px;
+  padding: 4px 2px; text-align: left; white-space: normal; text-decoration: none; line-height: 1.55;
+}
+.ledger-point time { color: #174e8f; font-weight: 700; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.ledger-point span { text-decoration: underline; text-underline-offset: 3px; }
 .ledger-timeline time::before {
   content: ''; position: absolute; left: 0; top: 15px; width: 6px; height: 6px; border-radius: 50%; background: #2566a9;
 }

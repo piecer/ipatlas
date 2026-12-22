@@ -1382,10 +1382,10 @@ class AccountView(unittest.TestCase):
         expect(changes).to_have_count(0)
         self.assertEqual(reads, [('GET', {'vrf': ['core'], 'cidr': [SUBNET], 'limit': ['500']}), ('GET', historical)])
 
-    def open_ledger_pair(self):
+    def open_ledger_pair(self, *, requester=False):
         from tests.portal_browser import SUBNET
 
-        p, _ = self.open_coverage_dashboard(requester=False)
+        p, _ = self.open_coverage_dashboard(requester=requester)
         calls = []
         instant = '2026-12-17T15:59:00Z'
         missing = [{'ip': f'10.10.10.{n}', 'reason': 'MISSING', 'ledger_status': 'COMPLETE',
@@ -1417,6 +1417,162 @@ class AccountView(unittest.TestCase):
         expect(panel.locator('.ledger-toggle')).to_have_count(8, timeout=1500)
         self.assertFalse(calls)
         return p, panel, data, calls
+
+    def test_dashboard_ledger_timestamp_opens_exact_evidence_from_second_page(self):
+        from tests.portal_browser import address
+
+        p, panel, data, calls = self.open_ledger_pair(requester=True)
+        p.set_viewport_size({'width': 320, 'height': 720})
+        ip = '10.10.10.2'
+        reads = []
+        p.on('request', lambda r: reads.append((r.method, parse_qs(urlsplit(r.url).query)))
+             if '/addresses?' in r.url or '/history?' in r.url else None)
+        events = [{'at': f'2026-12-17T15:59:00.{i:06d}Z', 'values': {
+            **data['current'], 'managing_department_code': f'OPS-{i}'}} for i in range(1, 11)]
+        data['timeline']['changes'] = events
+        data['current'] = events[-1]['values']
+        target = events[8]['at']
+        when = '2026-12-18 00:59:00.000009 KST'
+        panel.get_by_role('button', name=ip + ' · 두 시점 원장 비교').press('Enter')
+        pair = panel.locator('.ledger-pair')
+        summary = pair.locator('summary')
+        summary.press('Enter')
+        first = pair.get_by_role('button', name=ip + ' · 변경 시점 상세 · 2026-12-18 00:59:00.000001 KST')
+        expect(first).to_be_visible(timeout=1200)
+        detached = first.element_handle()
+        summary.press('Enter')
+        detached.evaluate('button => button.click()')
+        summary.press('Enter')
+        pair.get_by_role('button', name='변경 이력 다음').press('Enter')
+        detached.evaluate('button => button.click()')
+        expect(pair.locator('li').first.locator('bdi')).to_have_text(['OPS-8', 'OPS-9'])
+        link = pair.get_by_role('button', name=ip + ' · 변경 시점 상세 · ' + when)
+        expect(link).to_be_visible()
+        expect(link.locator('time')).to_have_attribute('datetime', target)
+        p.keyboard.press('Shift+Tab')
+        expect(pair.locator('.ledger-point').last).to_be_focused()
+        p.keyboard.press('Shift+Tab')
+        expect(link).to_be_focused()
+        self.assertTrue(link.evaluate('''el => {
+            const box = el.getBoundingClientRect(), css = getComputedStyle(el);
+            const gap = parseFloat(css.outlineWidth) + parseFloat(css.outlineOffset);
+            return el.matches(':focus-visible') && css.outlineStyle !== 'none' && gap > 0 &&
+                box.left >= gap && box.right + gap <= innerWidth && box.top >= gap && box.bottom + gap <= innerHeight;
+        }'''))
+        p.keyboard.press('Tab')
+        expect(pair.locator('.ledger-point').last).to_be_focused()
+        p.keyboard.press('Shift+Tab')
+        expect(link).to_be_focused()
+        self.assertTrue(link.evaluate('el => el.scrollWidth <= el.clientWidth && el.clientHeight >= 32'))
+        self.assertTrue(panel.evaluate('el => el.scrollWidth <= el.clientWidth'))
+        self.assertEqual(reads, [])
+        self.assertEqual(len(calls), 1)
+        # A later correction is visible only on the new read, not in the timeline.
+        row = dict(address('core', 2), valid_from=target, valid_to=events[9]['at'],
+                   last_seen=target, source='late-arp', covered=False, coverage_reason='OUTAGE')
+        p.route('**/addresses?*as_of=*', lambda r: r.fulfill(json={
+            'as_of': target, 'vrf': 'core', 'items': [row], 'next_cursor': None}))
+        with p.expect_response('**/addresses?*as_of=*'):
+            link.press('Enter')
+        details = p.locator('#details')
+        expect(details).to_be_focused()
+        expect(p.locator('#as-of')).to_have_text('과거 조회 · ' + when + ' 기준')
+        expect(p.locator('#scope')).to_have_text(ip + '/32')
+        expect(p.locator('#ip')).to_have_text(ip)
+        expect(p.locator('#map button:enabled')).to_have_count(1)
+        expect(p.locator('#request')).to_be_hidden()
+        expect(p.locator('#dashboard')).to_be_empty()
+        expect(details).to_contain_text('변경 시점 · ' + when)
+        expect(details).to_contain_text('보안팀 · SEC')
+        expect(details).not_to_contain_text('OPS-9')
+        expect(details).to_contain_text('late-arp')
+        expect(details).to_contain_text('불완전 · OUTAGE')
+        expect(details.locator('#coverage-handoff textarea')).to_have_value(f'--vrf core --ip {ip} --as-of {target}')
+        self.assertTrue(p.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+        self.assertEqual(reads, [('GET', {'vrf': ['core'], 'ip': [ip], 'as_of': [target]})])
+        self.assertEqual(parse_qs(urlsplit(p.url).query), {'vrf': ['core'], 'ip': [ip], 'cidr': [ip + '/32'],
+                                                          'as_of': [target], 'mode': ['allocation']})
+        p.go_back()
+        expect(panel.locator('.verify-head')).to_be_visible()
+        expect(panel.locator('.ledger-pair,.verify-report')).to_have_count(0)
+        expect(p.locator('#evidence')).to_be_empty()
+        self.assertEqual(len(calls), 1)
+
+    def open_timestamp(self):
+        p, panel, _, _ = self.open_ledger_pair()
+        panel.locator('.ledger-toggle').nth(1).press('Enter')
+        panel.locator('.ledger-pair summary').press('Enter')
+        return p, panel.locator('.ledger-point')
+
+    def test_dashboard_ledger_timestamp_rejects_unrelated_or_unavailable_evidence(self):
+        from tests.portal_browser import address
+
+        row = address('core', 2)
+        later = '2026-12-17T16:00:00.000001Z'
+        invalid = '응답을 확인하지 못했습니다'
+        for case, status, fields, message in [
+            ('expired', 200, {'items': [dict(row, valid_to=NOW)]}, invalid),
+            ('future', 200, {'items': [dict(row, valid_from=later)]}, invalid),
+            ('source', 200, {'items': [dict(row, source=None)]}, invalid),
+            ('observation', 200, {'items': [dict(row, last_seen=later)]}, invalid),
+            ('instant', 200, {'as_of': later}, invalid),
+            ('vrf', 200, {'vrf': 'lab'}, invalid),
+            ('item vrf', 200, {'items': [dict(row, vrf='lab')]}, invalid),
+            ('neighbor', 200, {'items': [address('core', 3)]}, invalid),
+            ('empty', 200, {'items': []}, invalid),
+            ('multiple', 200, {'items': [row, row]}, invalid),
+            ('cursor', 200, {'next_cursor': 'more'}, invalid),
+            ('gap', 409, {'code': 'HISTORY_INCOMPLETE'}, '이력 불완전'),
+            ('denied', 403, {'code': 'FORBIDDEN'}, '권한이 없습니다'),
+        ]:
+            with self.subTest(case=case):
+                p, link = self.open_timestamp()
+                body = {'vrf': 'core', 'as_of': NOW, 'items': [row], 'next_cursor': None, **fields} if status == 200 else fields
+                p.route('**/api/v2/addresses?*as_of=*', lambda r, *, body=body, status=status:
+                        r.fulfill(status=status, json=body), times=1)
+                with p.expect_response('**/addresses?*as_of=*') as reply:
+                    link.click()
+                self.assertEqual(reply.value.status, status)
+                expect(p.locator('#message')).to_contain_text(message, timeout=1200)
+                expect(p.locator('#workspace')).to_be_hidden()
+                expect(p.locator('#evidence')).to_be_empty()
+                expect(p.locator('.ledger-pair,#map button')).to_have_count(0)
+                p.close()
+
+    def test_dashboard_ledger_timestamp_late_body_respects_navigation_and_focus(self):
+        from tests.portal_browser import address
+
+        for back in (False, True):
+            with self.subTest(back=back):
+                p, link = self.open_timestamp()
+                p.route('**/api/v2/addresses?*as_of=*', lambda r: r.fulfill(json={
+                    'vrf': 'core', 'as_of': NOW, 'items': [address('core', 2)], 'next_cursor': None}), times=1)
+                p.evaluate('''() => {
+                    const original = Response.prototype.json;
+                    Response.prototype.json = async function() {
+                        const data = await original.call(this);
+                        if (!this.url.includes('/addresses?') || !this.url.includes('as_of=')) return data;
+                        Response.prototype.json = original;
+                        return new Promise(resolve => { window.finishPoint = () => resolve(data); });
+                    };
+                }''')
+                link.press('Enter')
+                p.wait_for_function('Boolean(window.finishPoint)')
+                expect(p.locator('#message')).to_be_focused()
+                if back:
+                    p.go_back()
+                    destination = p.get_by_role('button', name='발행 시점 대조')
+                else:
+                    destination = p.locator('#query')
+                destination.focus()
+                p.evaluate('finishPoint()')
+                if back:
+                    expect(p.locator('#evidence')).to_be_empty()
+                    expect(p.locator('#workspace')).to_be_hidden()
+                else:
+                    expect(p.locator('#evidence')).to_contain_text('IPFIX')
+                expect(destination).to_be_focused()
+                p.close()
 
     def test_dashboard_ledger_timeline_reversions_and_pages_stay_in_the_same_read(self):
         p, panel, data, calls = self.open_ledger_pair()
@@ -2370,7 +2526,7 @@ class AccountView(unittest.TestCase):
             dict(address('core', 6), pool_managed=True, future_reserved=True),
             dict(address('core', 7), pool_managed=True),
             dict(address('core', 2), pool_managed=True),
-            dict(address('core', 8), pool_managed=True, allocation='BLOCKED',
+            dict(address('core', 8), pool_managed=True, allocation='BLOCKED', valid_from='2026-12-01T00:00:00Z',
                  release_hold={'release_id': CURRENT, 'eligible_at': NOW}),
             address('core', 112),
         ]
@@ -2729,7 +2885,8 @@ class AccountView(unittest.TestCase):
         from tests.portal_browser import address, cell
 
         held = {'allocation': 'BLOCKED', 'release_hold': {'release_id': CURRENT, 'eligible_at': NOW}}
-        items: list[dict] = [dict(address('core', i), pool_managed=True, allocation='ASSIGNED') for i in range(10, 18)]
+        items: list[dict] = [dict(address('core', i), pool_managed=True, allocation='ASSIGNED',
+                                  valid_from='2026-12-01T00:00:00Z') for i in range(10, 18)]
         items[0].update(activity='SEEN', covered=False, coverage_reason='OUTAGE',
                         last_seen='2026-12-14T13:12:00Z', source='IPFIX')
         items[1].update(held, covered=False, activity='UNKNOWN', coverage_reason='STALE', reason='COVERAGE_GAP')
