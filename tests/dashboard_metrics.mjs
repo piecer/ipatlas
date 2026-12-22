@@ -3,7 +3,7 @@ import {readFile} from 'node:fs/promises';
 import {test} from 'node:test';
 
 const source = await readFile(new URL('../portal/metrics.js', import.meta.url));
-const {dashboardModel, candidateRuns, verificationModel, ledgerPairModel, ledgerTimelineModel} =
+const {dashboardModel, candidateRuns, verificationModel, ledgerPairModel, ledgerTimelineModel, evidenceWindow} =
   await import(`data:text/javascript;base64,${source.toString('base64')}`);
 const cidr = '10.10.0.0/16', block = '10.10.10.0/24';
 const bucket = (key, allocation = 'FREE', activity = 'QUIET', count = 3) => ({key, allocation, activity, count});
@@ -174,6 +174,18 @@ test('ledger timeline counts effective changes including reversion and the last 
   assert.deepEqual(read([], {as_of: limit}).changes, []);
   assert.throws(() => read([], {as_of: over}));
   assert.equal(inspect({status: 'RANGE_TOO_LONG'}, {as_of: over}).changes, null);
+});
+
+test('evidence window includes precisely the previous tick and change, even across a UTC boundary', () => {
+  for (const [at, from, to] of [
+    ['2026-01-01T00:00:00Z', '2025-12-31T23:59:59.999999Z', '2026-01-01T00:00:00.000001Z'],
+    ['2024-02-29T23:59:59.999999Z', '2024-02-29T23:59:59.999998Z', '2024-03-01T00:00:00.000000Z'],
+    ['1969-12-31T23:59:59.9Z', '1969-12-31T23:59:59.899999Z', '1969-12-31T23:59:59.900001Z'],
+    ['2026-12-17T15:59:00.000001Z', '2026-12-17T15:59:00.000000Z', '2026-12-17T15:59:00.000002Z'],
+    ['2026-12-17T15:59:00.123Z', '2026-12-17T15:59:00.122999Z', '2026-12-17T15:59:00.123001Z'],
+  ]) assert.deepEqual(evidenceWindow(at), {from, to});
+  for (const at of ['0001-01-01T00:00:00Z', '9999-12-31T23:59:59.999999Z', '2026-02-29T00:00:00Z',
+    '2026-12-14T00:00:00.1111111Z', null]) assert.throws(() => evidenceWindow(at));
 });
 
 test('supply is not the longest contiguous interval; unknown is not releasable', () => {

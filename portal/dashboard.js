@@ -1,6 +1,7 @@
 // Published counts and one current /24. No client-side enumeration of a /16.
-import {candidateRuns, comparisonFields, dashboardModel, ledgerTimelineModel, verificationModel} from './metrics.js';
-import {activity, allocation, openInspection, reviewBlock, showPublication} from './inspection.js';
+import {candidateRuns, comparisonFields, dashboardModel, evidenceWindow, ledgerTimelineModel, validLabel,
+  verificationModel} from './metrics.js';
+import {activity, allocation, coverageCheck, openInspection, reviewBlock, showPublication} from './inspection.js';
 
 const $ = id => document.getElementById(id);
 const fmt = n => n.toLocaleString('ko-KR');
@@ -357,7 +358,125 @@ function ledgerTable(node, rows) {
   return table;
 }
 
-function ledgerTimeline({node, exactStamp, openTimelinePoint}, ip, {status, changes}) {
+function edgeTable({node, exactStamp, timeKey}, before, after, from, at) {
+  const sides = [before, after];
+  for (const row of sides) {
+    const assignedSeen = row.allocation === 'ASSIGNED' && row.last_seen !== null &&
+      timeKey(row.last_seen) >= timeKey(row.valid_from);
+    if (row.seen_during_assignment !== assignedSeen ||
+        (row.covered ? row.coverage_reason !== null : !coverageCheck(row.coverage_reason).code) ||
+        (row.source !== null && !validLabel(row.source))) {
+      throw new Error('Invalid observation evidence');
+    }
+  }
+  function clock(key) {
+    // Allow a line break before, not inside, the six distinguishing digits.
+    const stamp = exactStamp(`${key.slice(0, 19)}.${key.slice(19)}Z`);
+    const span = node('span', stamp.slice(0, 19));
+    span.append(node('wbr'), stamp.slice(19));
+    return span;
+  }
+  const table = node('table'), header = table.createTHead().insertRow();
+  table.setAttribute('aria-label', '변경 직전과 적용 시각의 관측 근거');
+  for (const [title, instant] of [['직전', from], ['적용 시각', at]]) {
+    const th = node('th', title);
+    th.scope = 'col';
+    th.append(clock(timeKey(instant)));
+    header.append(th);
+  }
+  let changed = 0;
+  function field(label, read, display = value => value) {
+    const [left, right] = sides.map(read);
+    const body = table.createTBody(), th = node('th', label);
+    th.scope = 'rowgroup';
+    th.colSpan = 2;
+    if (left !== right) {
+      changed++;
+      body.dataset.changed = 'true';
+      th.append(node('span', '변경'));
+    }
+    body.insertRow().append(th);
+    const row = body.insertRow();
+    for (const value of [left, right]) {
+      const cell = row.insertCell();
+      cell.append(value === null ? '기록 없음' : display(value));
+      if (value === null) cell.className = 'ledger-empty';
+    }
+  }
+  field('할당', row => allocation[row.allocation]);
+  field('활동 · 최근 30일', row => activity[row.activity]);
+  field('마지막 관측', row => row.last_seen && timeKey(row.last_seen), clock);
+  field('출처', row => row.source);
+  field('수집 범위', row => row.covered ? '충족' : `불완전 · ${row.coverage_reason}`);
+  field('해당 할당 중 관측', row => row.allocation !== 'ASSIGNED' ? '해당 없음' : row.seen_during_assignment ? '있음' : '없음');
+  const summary = changed ? `비교 항목 ${changed}개 변경` : '비교 항목 변화 없음';
+  const gap = sides.some(row => !row.covered);
+  return {table, summary: summary + (gap ? ' · 수집 불완전' : '')};
+}
+
+function edgeComparison(context, details, ip) {
+  const {node, api, cancel, exactStamp, validateHistory, snapshot} = context;
+  let active;
+  function clear() {
+    if (!active) return;
+    cancel('dash-edge');
+    active.button.setAttribute('aria-expanded', 'false');
+    active.button.removeAttribute('aria-controls');
+    active.panel.remove();
+    active = null;
+  }
+  function toggle(at) {
+    const button = node('button', '전후 관측 근거 비교', 'edge-toggle');
+    button.type = 'button';
+    button.setAttribute('aria-label', `${ip} · 전후 관측 근거 비교 · ${exactStamp(at)}`);
+    button.setAttribute('aria-expanded', 'false');
+    button.onclick = () => {
+      if (!button.isConnected || !details.open) return;
+      const closing = active?.button === button;
+      clear();
+      if (closing) return;
+      const panel = node('section', '', 'edge-comparison'), status = node('b', '관측 근거 조회 중…');
+      panel.id = 'dash-edge-comparison';
+      panel.setAttribute('aria-label', `${ip} 변경 전후 관측 근거`);
+      status.setAttribute('role', 'status');
+      panel.append(status);
+      button.after(panel);
+      active = {button, panel};
+      button.setAttribute('aria-expanded', 'true');
+      button.setAttribute('aria-controls', panel.id);
+      let interval;
+      try {
+        interval = evidenceWindow(at);
+      } catch {
+        status.textContent = '비교할 수 없는 시각입니다.';
+        return;
+      }
+      const query = {vrf: snapshot.vrf, ip, ...interval};
+      api('dash-edge', 'history', query, data => {
+        if (!details.open || !panel.isConnected) return;
+        // A complete two-tick partition is either one coalesced interval or two single ticks.
+        validateHistory(data, query, 2);
+        const before = data.items[0].item, after = data.items.at(-1).item;
+        if (!before || !after) {
+          status.textContent = '이력 불완전 · 두 시점의 관측 근거를 비교할 수 없습니다.';
+          return;
+        }
+        const result = edgeTable(context, before, after, query.from, at);
+        panel.append(result.table, node('p', `재조회 · ${exactStamp(data.as_of)}. 늦게 들어온 기록이나 정정으로 타임라인과 다를 수 있습니다.`));
+        status.textContent = result.summary;
+      }, (_, code, httpStatus) => {
+        if (!details.open || !panel.isConnected) return;
+        status.textContent = httpStatus === 403 || httpStatus === 404 ? '조회 권한과 범위를 확인하세요.' :
+          '관측 근거를 비교하지 못했습니다. 닫고 다시 시도하세요.';
+      });
+    };
+    return button;
+  }
+  return {clear, toggle};
+}
+
+function ledgerTimeline(context, ip, {status, changes}) {
+  const {node, exactStamp, openTimelinePoint} = context;
   if (!changes) {
     const reason = {HISTORY_INCOMPLETE: '중간 이력 불완전', RANGE_TOO_DENSE: '이력 경계 500개 초과',
       RANGE_TOO_LONG: '조회 기간 366일 초과'};
@@ -366,6 +485,10 @@ function ledgerTimeline({node, exactStamp, openTimelinePoint}, ip, {status, chan
   const title = `변경 타임라인 · ${changes.length}건`;
   if (!changes.length) return node('p', `${title} · 이 기간에 다섯 항목의 값이 바뀌지 않았습니다.`, 'ledger-none');
   const details = node('details', '', 'ledger-timeline');
+  const edges = edgeComparison(context, details, ip);
+  const summary = node('summary', title);
+  summary.onclick = () => { if (details.isConnected && details.open) edges.clear(); };
+  details.ontoggle = () => { if (details.isConnected && !details.open) edges.clear(); };
   function valueCell(key, value, label) {
     const cell = node('bdi', ledgerLabel(key, value), value === null ? 'ledger-empty' : '');
     cell.setAttribute('role', 'group');
@@ -389,11 +512,12 @@ function ledgerTimeline({node, exactStamp, openTimelinePoint}, ip, {status, chan
         valueCell(key, after, '변경 후'));
       item.append(row);
     }
+    item.append(edges.toggle(at));
     return item;
-  }, '변경 이력');
+  }, '변경 이력', edges.clear);
   list.setAttribute('aria-label', '시각별 원장 변경');
   show(changes);
-  details.append(node('summary', title), node('p', '같은 시각의 변경은 한 건입니다. 시각을 누르면 그때의 원장과 관측 근거를 다시 조회합니다.'),
+  details.append(summary, node('p', '시각을 누르면 상세로 이동합니다. 전후 비교는 변경 1마이크로초 전과 적용 시각을 함께 조회합니다.'),
     list, pages);
   return details;
 }
@@ -406,6 +530,7 @@ function ledgerComparison(context) {
   let active;
   function clear() {
     cancel('dash-pair');
+    cancel('dash-edge');
     if (!active) return;
     active.button.setAttribute('aria-expanded', 'false');
     active.button.removeAttribute('aria-controls');
@@ -845,6 +970,7 @@ export function mountDashboard(context, recheck = null) {
     cancel('dashboard');
     cancel('dash-verify');
     cancel('dash-pair');
+    cancel('dash-edge');
     cancel('dash-live');
     stopClock?.();
     close?.();

@@ -1177,6 +1177,33 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         assert (previous['ip'], previous['allocation'], previous['using_department_code']) == (ip, 'FREE', None)
         if screenshots:
             pair.screenshot(path=str(Path(screenshots) / 'ledger-timeline-mobile.png'))
+        compare = pair.get_by_role('button', name=ip + ' · 전후 관측 근거 비교 · ' + when)
+        link.press('Tab')
+        expect(compare).to_be_focused()
+        with stale_tab.expect_response('**/api/v2/history?*') as edge:
+            stale_tab.keyboard.press('Enter')
+        history_response = edge.value
+        assert history_response.ok and history_response.request.method == 'GET'
+        assert history_response.headers['cache-control'] == 'no-store' and len(history_response.body()) < 8192
+        after = start + timedelta(microseconds=1)
+        edge_args = {'vrf': vrf, 'ip': ip, 'from': before.isoformat(timespec='microseconds').replace('+00:00', 'Z'),
+                     'to': after.isoformat(timespec='microseconds').replace('+00:00', 'Z')}
+        assert parse_qs(urlsplit(history_response.url).query) == {k: [v] for k, v in edge_args.items()}
+        assert manager.request.get(api + 'history', params=edge_args).status == 404
+        assert approver.request.get(api + 'history', params=edge_args).status == 403
+        left, right = history_response.json()['items']
+        assert left['item'] == previous and left['to'] == right['from'] == at
+        result = pair.get_by_role('region', name=ip + ' 변경 전후 관측 근거')
+        expect(result.locator('td')).to_have_text(['미할당', '할당', '미관측', '미관측', '기록 없음', '기록 없음',
+                                                   '기록 없음', '기록 없음', '충족', '충족', '해당 없음', '없음'])
+        expect(result.locator('[data-changed=true]')).to_have_count(2)
+        expect(compare).to_be_focused()
+        assert result.evaluate('e => e.scrollWidth <= e.clientWidth && document.documentElement.scrollWidth <= innerWidth')
+        if screenshots:
+            result.screenshot(path=str(Path(screenshots) / 'ledger-edges-mobile.png'))
+            stale_tab.set_viewport_size(width)
+            pair.screenshot(path=str(Path(screenshots) / 'ledger-edges.png'))
+            stale_tab.set_viewport_size({'width': 320, 'height': 720})
         with stale_tab.expect_response('**/api/v2/addresses?*as_of=*') as drill:
             link.press('Enter')
         response = drill.value
@@ -1185,6 +1212,9 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         point_data = response.json()
         assert (point_data['vrf'], point_data['as_of'], point_data['next_cursor']) == (vrf, at, None)
         item, = point_data['items']
+        assert item == right['item']
+        expect(stale_tab.locator('.edge-comparison')).to_have_count(0)
+        print('PASS HTTPS ledger edges: both ticks match point reads; narrower history refused')
         for name in ('ip', 'allocation', 'managing_department_code', 'using_department_code', 'valid_from',
                      'activity', 'covered', 'last_seen', 'source'):
             assert item[name] == row[name], name

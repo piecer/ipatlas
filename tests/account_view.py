@@ -1450,7 +1450,11 @@ class AccountView(unittest.TestCase):
         expect(link).to_be_visible()
         expect(link.locator('time')).to_have_attribute('datetime', target)
         p.keyboard.press('Shift+Tab')
+        expect(pair.locator('.edge-toggle').last).to_be_focused()
+        p.keyboard.press('Shift+Tab')
         expect(pair.locator('.ledger-point').last).to_be_focused()
+        p.keyboard.press('Shift+Tab')
+        expect(pair.locator('.edge-toggle').first).to_be_focused()
         p.keyboard.press('Shift+Tab')
         expect(link).to_be_focused()
         self.assertTrue(link.evaluate('''el => {
@@ -1460,7 +1464,10 @@ class AccountView(unittest.TestCase):
                 box.left >= gap && box.right + gap <= innerWidth && box.top >= gap && box.bottom + gap <= innerHeight;
         }'''))
         p.keyboard.press('Tab')
+        expect(pair.locator('.edge-toggle').first).to_be_focused()
+        p.keyboard.press('Tab')
         expect(pair.locator('.ledger-point').last).to_be_focused()
+        p.keyboard.press('Shift+Tab')
         p.keyboard.press('Shift+Tab')
         expect(link).to_be_focused()
         self.assertTrue(link.evaluate('el => el.scrollWidth <= el.clientWidth && el.clientHeight >= 32'))
@@ -1473,7 +1480,7 @@ class AccountView(unittest.TestCase):
         p.route('**/addresses?*as_of=*', lambda r: r.fulfill(json={
             'as_of': target, 'vrf': 'core', 'items': [row], 'next_cursor': None}))
         with p.expect_response('**/addresses?*as_of=*'):
-            link.press('Enter')
+            p.keyboard.press('Enter')
         details = p.locator('#details')
         expect(details).to_be_focused()
         expect(p.locator('#as-of')).to_have_text('과거 조회 · ' + when + ' 기준')
@@ -1503,6 +1510,198 @@ class AccountView(unittest.TestCase):
         panel.locator('.ledger-toggle').nth(1).press('Enter')
         panel.locator('.ledger-pair summary').press('Enter')
         return p, panel.locator('.ledger-point')
+
+    def edge_history(self):
+        from tests.portal_browser import address
+
+        previous, following = '2026-12-17T15:59:59.999999Z', '2026-12-17T16:00:00.000001Z'
+        before = dict(address('core', 6), ip='10.10.10.2', covered=False, coverage_reason='NO_SCOPE',
+                      activity='UNKNOWN', reason='COVERAGE_GAP')
+        after = dict(address('core', 2), valid_from=NOW, last_seen=NOW, source='late-arp', covered=False,
+                     coverage_reason='OUTAGE')
+        return {'as_of': following, 'ip': after['ip'], 'vrf': 'core', 'items': [
+            {'from': previous, 'to': NOW, 'item': before, 'code': None},
+            {'from': NOW, 'to': following, 'item': after, 'code': None}]}
+
+    def test_dashboard_evidence_edges_use_one_fresh_read_and_never_replace_the_timeline(self):
+        p, link = self.open_timestamp()
+        p.set_viewport_size({'width': 320, 'height': 720})
+        history = self.edge_history()
+        before, after = history['items']
+        reads = []
+        p.on('request', lambda r: reads.append((r.method, parse_qs(urlsplit(r.url).query)))
+             if '/history?' in r.url or '/addresses?' in r.url else None)
+        p.route('**/history?*', lambda r: r.fulfill(json=history))
+        when = '2026-12-18 01:00:00.000000 KST'
+        toggle = p.get_by_role('button', name='10.10.10.2 · 전후 관측 근거 비교 · ' + when)
+        link.press('Tab')
+        expect(toggle).to_be_focused(timeout=1000)
+        original = p.url
+        self.assertFalse(reads)
+        p.keyboard.press('Enter')
+        result = p.get_by_role('region', name='10.10.10.2 변경 전후 관측 근거')
+        expect(result.locator('td')).to_have_text([
+            '미할당', '할당', '판정 불가', '관측', '기록 없음', when, '기록 없음', 'late-arp',
+            '불완전 · NO_SCOPE', '불완전 · OUTAGE', '해당 없음', '있음'])
+        expect(result.locator('thead th')).to_have_text(['직전2026-12-18 00:59:59.999999 KST', '적용 시각' + when])
+        self.assertTrue(result.evaluate('''el => [...el.querySelectorAll('thead th,tbody:nth-of-type(3) td:last-child')]
+            .every(cell => {
+                const text = cell.querySelector('span') || cell, range = document.createRange();
+                const walker = document.createTreeWalker(text, NodeFilter.SHOW_TEXT);
+                while (walker.nextNode()) {
+                    const value = walker.currentNode, start = value.data.indexOf('.');
+                    if (start < 0) continue;
+                    range.setStart(value, start);
+                    range.setEnd(value, start + 7);
+                    return range.getClientRects().length === 1;
+                }
+                return false;
+            })'''))
+        expect(result.locator('[data-changed=true]')).to_have_count(6)
+        expect(result).to_contain_text('수집 불완전')
+        expect(result).not_to_contain_text('미관측')
+        expect(result).not_to_contain_text('SEC')
+        expect(toggle).to_be_focused()
+        expect(toggle).to_have_attribute('aria-expanded', 'true')
+        self.assertEqual(p.url, original)
+        self.assertEqual(reads, [('GET', {'vrf': ['core'], 'ip': [history['ip']],
+                                         'from': [before['from']], 'to': [after['to']]})])
+        self.assertTrue(result.evaluate('''el => document.documentElement.scrollWidth <= innerWidth &&
+            [el,...el.querySelectorAll('table,th,td')].every(n => n.scrollWidth <= n.clientWidth)'''))
+        p.keyboard.press('Enter')
+        expect(result).to_have_count(0)
+        expect(toggle).to_have_attribute('aria-expanded', 'false')
+        # A correction since loading the pair can coalesce both ticks into one interval.
+        history['items'] = [{**before, 'to': after['to']}]
+        toggle.click()
+        expect(result).to_contain_text('비교 항목 변화 없음')
+        expect(result.locator('td')).to_have_count(12)
+        expect(result.locator('[data-changed=true]')).to_have_count(0)
+        expect(p.locator('.ledger-field bdi').last).to_have_text('관측')
+        self.assertEqual(len(reads), 2)
+        p.locator('.ledger-pair summary').click()
+        expect(p.locator('.edge-comparison')).to_have_count(0)
+        p.locator('.ledger-pair summary').click()
+        expect(toggle).to_have_attribute('aria-expanded', 'false')
+        self.assertEqual(len(reads), 2)
+
+    def test_dashboard_evidence_edges_separate_expiration_from_new_observations(self):
+        p, _ = self.open_timestamp()
+        p.set_viewport_size({'width': 320, 'height': 720})
+        data = self.edge_history()
+        first, last = data['items']
+        source = '<img src=x>' + '가' * 117
+        seen = dict(first['item'], last_seen='2026-11-17T15:59:59.999999Z', source=source,
+                    covered=True, coverage_reason=None, reason='UNALLOCATED_SEEN', activity='SEEN')
+        first['item'] = seen
+        last['item'] = dict(seen, activity='QUIET', reason=None)
+        p.route('**/history?*', lambda r: r.fulfill(json=data))
+        p.locator('.edge-toggle').press('Enter')
+        result = p.locator('.edge-comparison')
+        expect(result).to_contain_text('비교 항목 1개 변경')
+        expect(result.locator('[data-changed=true] td')).to_have_text(['관측', '미관측'])
+        expect(result.locator('td').filter(has_text=source)).to_have_count(2)
+        expect(result.locator('img')).to_have_count(0)
+        self.assertTrue(result.evaluate('''el => [...el.querySelectorAll('td')]
+            .every(n => n.scrollWidth <= n.clientWidth) && document.documentElement.scrollWidth <= innerWidth'''))
+        p.locator('.verify-triage button').first.click()
+        expect(result).to_have_count(0)
+
+    def test_dashboard_evidence_edges_reject_gaps_mixed_snapshots_and_denials_without_partial_results(self):
+        p, _ = self.open_timestamp()
+        toggle = p.locator('.edge-toggle')
+        expect(toggle).to_be_visible(timeout=1000)
+        result = p.locator('.edge-comparison')
+        data = self.edge_history()
+        a, b = data['items']
+        row = b['item']
+        invalid = '근거를 비교하지 못했습니다'
+        cases = [
+            ({'ip': '10.10.10.1'}, 200, invalid), ({'vrf': 'lab'}, 200, invalid),
+            ({'as_of': NOW}, 200, invalid), ({'items': [b]}, 200, invalid),
+            ({'items': [a, a, b]}, 200, invalid), ({'items': [a, dict(b, to=NOW)]}, 200, invalid),
+            ({'items': [dict(a, to=b['to']), b]}, 200, invalid),
+            ({'items': [dict(a, item=None, code='HISTORY_INCOMPLETE'), b]}, 200, '이력 불완전'),
+            ({'items': [a, dict(b, item=None, code='HISTORY_INCOMPLETE')]}, 200, '이력 불완전'),
+            ({'code': 'FORBIDDEN'}, 403, '조회 권한과 범위'),
+            ({'code': 'NOT_FOUND'}, 404, '조회 권한과 범위'),
+        ]
+        for bad in [{'vrf': 'lab'}, {'ip': '10.10.10.3'}, {'valid_to': NOW}, {'source': None},
+                    {'source': 'x' * 129}, {'last_seen': b['to']}, {'activity': 'UNKNOWN'},
+                    {'allocation': ['ASSIGNED']}, {'covered': True}, {'seen_during_assignment': False},
+                    {'coverage_reason': 'FAKE'}]:
+            cases.append(({'items': [a, dict(b, item=dict(row, **bad))]}, 200, invalid))
+        for delta, status, message in cases:
+            with self.subTest(delta=delta):
+                body = {**data, **delta} if status == 200 else delta
+                p.route('**/history?*', lambda r, *, body=body, status=status:
+                        r.fulfill(status=status, json=body), times=1)
+                toggle.click()
+                expect(result).to_contain_text(message, timeout=1000)
+                expect(result.locator('table')).to_have_count(0)
+                expect(result).not_to_contain_text('late-arp')
+                expect(result).not_to_contain_text('NO_SCOPE')
+                expect(result).not_to_contain_text('FAKE')
+                toggle.click()
+                expect(result).to_have_count(0)
+
+    def test_dashboard_evidence_edges_discard_delayed_replies_on_reopen_page_and_exit(self):
+        p, panel, data, _ = self.open_ledger_pair()
+        data['timeline']['changes'] = [{'at': f'2026-12-17T15:59:59.{n:06d}Z',
+                                        'values': data['current'] if n % 2 else data['at_publication']}
+                                       for n in range(1, 10)]
+        panel.locator('.ledger-toggle').nth(1).press('Enter')
+        pair = panel.locator('.ledger-pair')
+        pair.locator('summary').press('Enter')
+        toggle = pair.locator('.edge-toggle').first
+        expect(toggle).to_be_visible(timeout=1000)
+        result = pair.locator('.edge-comparison')
+        reads = []
+
+        def respond(route):
+            query = parse_qs(urlsplit(route.request.url).query)
+            row = self.edge_history()['items'][1]['item']
+            reads.append(query)
+            row.update(valid_from='2026-12-01T00:00:00Z', last_seen=query['from'][0], source=f'source-{len(reads)}')
+            period = {'from': query['from'][0], 'to': query['to'][0], 'item': row, 'code': None}
+            route.fulfill(json={'vrf': 'core', 'ip': row['ip'], 'as_of': NOW, 'items': [period]})
+
+        p.route('**/history?*', respond)
+        for action in ('reopen', 'page', 'exit'):
+            p.evaluate('''() => {
+                window.finishEdge = null;
+                const original = Response.prototype.json;
+                Response.prototype.json = async function() {
+                    const data = await original.call(this);
+                    if (!this.url.includes('/history?')) return data;
+                    Response.prototype.json = original;
+                    return new Promise(resolve => { window.finishEdge = () => resolve(data); });
+                };
+            }''')
+            toggle.press('Enter')
+            p.wait_for_function('Boolean(window.finishEdge)')
+            retired = toggle.element_handle()
+            if action == 'exit':
+                panel.locator('.ledger-toggle').nth(1).press('Enter')
+                p.evaluate('finishEdge()')
+                retired.evaluate('el => el.click()')
+                expect(pair).to_have_count(0)
+                break
+            if action == 'reopen':
+                toggle.press('Enter')
+            else:
+                pair.get_by_role('button', name='변경 이력 다음').press('Enter')
+                retired.evaluate('el => el.click()')
+            expect(result).to_have_count(0)
+            toggle.press('Enter')
+            expected = 'source-2' if action == 'reopen' else 'source-4'
+            expect(result).to_contain_text(expected)
+            p.evaluate('finishEdge()')
+            expect(result).to_contain_text(expected)
+            expect(toggle).to_be_focused()
+            toggle.press('Enter')
+        self.assertEqual(len(reads), 5)
+        self.assertEqual(reads[-1]['from'], ['2026-12-17T15:59:59.000008Z'])
 
     def test_dashboard_ledger_timestamp_rejects_unrelated_or_unavailable_evidence(self):
         from tests.portal_browser import address
