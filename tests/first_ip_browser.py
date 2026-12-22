@@ -424,6 +424,10 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         if assigned_at:
             assert [event['at'] for event in events] == [assigned_at]
             pair.locator('summary').press('Enter')
+            types = pair.get_by_role('group', name='변경 유형')
+            expect(types.locator('button')).to_have_text([
+                '전체 1건', '동시 변경 1건', '관리 부서 0건', '사용 부서 1건', '담당 부서 0건', '할당 1건', '활동 0건'])
+            expect(types.locator('button:disabled')).to_have_text(['관리 부서 0건', '담당 부서 0건', '활동 0건'])
             stamp = datetime.fromisoformat(assigned_at).astimezone(timezone(timedelta(hours=9)))
             expect(pair.locator('time')).to_have_text(stamp.replace(tzinfo=None).isoformat(sep=' ') + ' KST')
             expect(pair.locator('time')).to_have_attribute('datetime', assigned_at)
@@ -432,6 +436,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         else:
             assert not events
             expect(pair.locator('summary')).to_have_count(0)
+            expect(pair.locator('.timeline-filters')).to_have_count(0)
         print('PASS HTTPS ledger timeline: history and assignment boundary match, changes:', len(events))
         assert pair.evaluate('e => e.scrollWidth <= e.clientWidth')
         if screenshots:
@@ -1165,6 +1170,22 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         old_panel.get_by_role('button', name=ip + ' · 두 시점 원장 비교').press('Enter')
         pair = old_panel.get_by_role('region', name=ip + ' 두 시점 원장')
         pair.locator('summary').press('Enter')
+        filters = pair.get_by_role('group', name='변경 유형')
+        filter_reads = []
+
+        def record_read(request):
+            if '/api/v2/' in request.url:
+                filter_reads.append(urlsplit(request.url).path)
+
+        stale_tab.on('request', record_read)
+        filters.get_by_role('button', name='사용 부서 1건').click()
+        expect(filters.locator('[aria-pressed=true]')).to_have_text('사용 부서 1건')
+        filters.get_by_role('button', name='할당 1건').press('Enter')
+        expect(filters.locator('[aria-pressed=true]')).to_have_text('할당 1건')
+        expect(pair.locator('.ledger-field strong')).to_have_text(['사용 부서', '할당'])
+        stale_tab.remove_listener('request', record_read)
+        assert not filter_reads, filter_reads
+        print('PASS HTTPS timeline filters: one approval, two changed fields, no extra read')
         at = row['valid_from']
         start = datetime.fromisoformat(at)
         when = start.astimezone(timezone(timedelta(hours=9))).replace(tzinfo=None).isoformat(sep=' ') + ' KST'

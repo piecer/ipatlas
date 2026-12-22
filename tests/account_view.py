@@ -1861,6 +1861,143 @@ class AccountView(unittest.TestCase):
                 expect(destination).to_be_focused()
                 p.close()
 
+    def test_dashboard_timeline_filters_keep_the_whole_event_and_real_previous_value(self):
+        from tests.portal_browser import address
+
+        p, panel, data, calls = self.open_ledger_pair()
+        p.set_viewport_size({'width': 320, 'height': 720})
+        initial_url = p.url
+        states = []
+        current = data['at_publication']
+        for i in range(1, 10):
+            seen = dict(current, activity='SEEN')
+            moved = dict(seen, managing_department_code=f'OPS-{i}')
+            current = dict(moved, activity='QUIET', allocation='ASSIGNED' if i % 2 else 'FREE',
+                           using_department_code='OPS' if i % 2 else None)
+            states.extend([seen, moved, current])
+        data['current'] = current
+        events = [{'at': f'2026-12-17T15:59:00.{i:06d}Z', 'values': state} for i, state in enumerate(states, 1)]
+        data['timeline']['changes'] = events
+        reads = []
+        p.on('request', lambda r: reads.append(r.url) if '/history?' in r.url or '/addresses?' in r.url else None)
+        panel.locator('.ledger-toggle').nth(1).press('Enter')
+        pair = panel.locator('.ledger-pair')
+        pair.locator('summary').press('Enter')
+        filters = pair.get_by_role('group', name='변경 유형')
+        expect(filters).to_be_visible(timeout=1200)
+        expect(filters.locator('button')).to_have_text([
+            '전체 27건', '동시 변경 9건', '관리 부서 9건', '사용 부서 9건', '담당 부서 0건', '할당 9건', '활동 18건'])
+        expect(filters.get_by_role('button', name='담당 부서 0건')).to_be_disabled()
+        expect(filters.locator('[aria-pressed=true]')).to_have_text('전체 27건')
+        entries = pair.get_by_role('list', name='시각별 원장 변경')
+        stamps = entries.locator('time')
+        first_page = [e['at'] for e in events[:8]]
+        times = 'nodes => nodes.map(el => el.dateTime)'
+        self.assertEqual(stamps.evaluate_all(times), first_page)
+        next_page = pair.get_by_role('button', name='변경 이력 다음')
+        next_page.press('Enter')
+        expect(pair.locator('.dash-pages [role=status]')).to_have_text('2 / 4')
+        multiple = filters.get_by_role('button', name='동시 변경 9건')
+        multiple.press('Space')
+        expect(multiple).to_be_focused()
+        expect(pair.locator('.dash-pages [role=status]')).to_have_text('1 / 2')
+        self.assertEqual(stamps.evaluate_all(times), [e['at'] for e in events[2::3][:8]])
+        expect(entries.locator('li').first.locator('strong')).to_have_text(['사용 부서', '할당', '활동'])
+        filters.get_by_role('button', name='관리 부서 9건').press('Enter')
+        self.assertEqual(stamps.evaluate_all(times), [e['at'] for e in events[1::3][:8]])
+        expect(entries.locator('li').first.locator('bdi')).to_have_text(['OPS', 'OPS-1'])
+        active = filters.get_by_role('button', name='활동 18건')
+        active.press('Enter')
+        expect(pair.locator('.dash-pages [role=status]')).to_have_text('1 / 3')
+        picker = filters.get_by_role('combobox', name='변경 후 활동')
+        p.keyboard.press('Tab')
+        expect(picker).to_be_focused()
+        expect(picker.locator('option')).to_have_text(['전체 18건', '관측 9건', '미관측 9건', '판정 불가 0건'])
+        expect(picker.locator('option').last).to_be_disabled()
+        picker.select_option('QUIET')
+        expect(filters.locator('[role=status]')).to_have_text('활동 → 미관측 · 9건 / 전체 27건')
+        expect(filters.locator('[aria-pressed=true]')).to_have_text('활동 18건')
+        expect(pair.locator('.dash-pages [role=status]')).to_have_text('1 / 2')
+        self.assertTrue(pair.evaluate('''el => document.documentElement.scrollWidth <= innerWidth &&
+            [el,...el.querySelectorAll('.timeline-filters,button,select')].every(n => n.scrollWidth <= n.clientWidth)'''))
+        next_page.press('Enter')
+        expect(stamps).to_have_count(1)
+        expect(stamps).to_have_attribute('datetime', events[-1]['at'])
+        # The previous filtered entry was QUIET. The immediately preceding tick was SEEN.
+        expect(entries.locator('bdi')).to_have_text(['미지정', 'OPS', '미할당', '할당', '관측', '미관측'])
+        picker.select_option('SEEN')
+        self.assertEqual(stamps.evaluate_all(times), [e['at'] for e in events[::3][:8]])
+        filters.get_by_role('button', name='전체 27건').click()
+        expect(picker).to_be_hidden()
+        self.assertEqual(stamps.evaluate_all(times), first_page)
+        active.press('Enter')
+        expect(picker).to_have_value('all')
+        self.assertEqual(p.url, initial_url)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(reads)
+        picker.select_option('QUIET')
+        next_page.press('Enter')
+        target = events[-1]['at']
+        p.route('**/addresses?*as_of=*', lambda r: r.fulfill(json={
+            'as_of': target, 'vrf': 'core', 'items': [address('core', 2)], 'next_cursor': None}))
+        entries.locator('.ledger-point').press('Enter')
+        expect(p.locator('#details')).to_be_focused()
+        self.assertEqual([parse_qs(urlsplit(url).query) for url in reads], [
+            {'vrf': ['core'], 'ip': ['10.10.10.2'], 'as_of': [target]}])
+
+    def test_dashboard_timeline_filters_cancel_evidence_and_retire_with_the_pair(self):
+        p, panel, _, calls = self.open_ledger_pair()
+        toggle = panel.locator('.ledger-toggle').nth(1)
+        toggle.press('Enter')
+        pair = panel.locator('.ledger-pair')
+        pair.locator('summary').press('Enter')
+        filters = pair.get_by_role('group', name='변경 유형')
+        expect(filters).to_be_visible(timeout=1200)
+        history = self.edge_history()
+        p.route('**/history?*', lambda r: r.fulfill(json=history))
+        p.evaluate('''() => {
+            const original = Response.prototype.json;
+            Response.prototype.json = async function() {
+                const data = await original.call(this);
+                if (!this.url.includes('/history?')) return data;
+                Response.prototype.json = original;
+                return new Promise(resolve => { window.finishFiltered = () => resolve(data); });
+            };
+        }''')
+        edge = pair.locator('.edge-toggle')
+        edge.press('Enter')
+        p.wait_for_function('Boolean(window.finishFiltered)')
+        result = pair.locator('.edge-comparison')
+        activity = filters.get_by_role('button', name='활동 1건')
+        activity.press('Enter')
+        expect(result).to_have_count(0)
+        picker = filters.get_by_role('combobox', name='변경 후 활동')
+        history['items'][1]['item']['source'] = 'new-read'
+        edge.press('Enter')
+        expect(result).to_contain_text('new-read')
+        p.evaluate('finishFiltered()')
+        expect(result).not_to_contain_text('late-arp')
+        expect(result).to_contain_text('new-read')
+        expect(edge).to_be_focused()
+        picker.select_option('SEEN')
+        expect(result).to_have_count(0)
+        expect(edge).to_have_attribute('aria-expanded', 'false')
+        self.assertEqual(len(calls), 1)
+        old = activity.element_handle()
+        panel.locator('.ledger-toggle').first.press('Enter')
+        pair.locator('summary').press('Enter')
+        old.evaluate('el => el.click()')
+        expect(filters.locator('[aria-pressed=true]')).to_have_text('전체 1건')
+        expect(picker).to_be_hidden()
+        activity.press('Enter')
+        panel.get_by_role('button', name='최신 집계로 같은 범위 재대조').press('Enter')
+        panel.get_by_role('button', name='지속 10개').press('Enter')
+        expect(pair).to_have_count(0)
+        toggle.press('Enter')
+        pair.locator('summary').press('Enter')
+        expect(filters.locator('[aria-pressed=true]')).to_have_text('전체 1건')
+        self.assertEqual(len(calls), 3)
+
     def test_dashboard_ledger_timeline_reversions_and_pages_stay_in_the_same_read(self):
         p, panel, data, calls = self.open_ledger_pair()
         p.set_viewport_size({'width': 320, 'height': 720})
@@ -1883,6 +2020,8 @@ class AccountView(unittest.TestCase):
         summary.press('Enter')
         timeline = pair.get_by_role('list', name='시각별 원장 변경')
         expect(timeline).to_be_visible()
+        expect(pair.get_by_role('group', name='변경 유형').locator('button')).to_have_text([
+            '전체 10건', '동시 변경 10건', '관리 부서 10건', '사용 부서 10건', '담당 부서 10건', '할당 10건', '활동 10건'])
         self.assertTrue(summary.evaluate('''el => {
             const css = getComputedStyle(el);
             const edge = el.getBoundingClientRect().bottom + parseFloat(css.outlineWidth) + parseFloat(css.outlineOffset);
@@ -1924,13 +2063,13 @@ class AccountView(unittest.TestCase):
             expect(pair).to_contain_text(reason, timeout=1500)
             expect(pair).to_contain_text('원장 변화 4개')
             expect(pair).not_to_contain_text('0건')
-            expect(pair.locator('summary,time')).to_have_count(0)
+            expect(pair.locator('summary,time,.timeline-filters')).to_have_count(0)
             first.click()
         data['as_of'] = NOW
         data['timeline'] = {'status': 'COMPLETE', 'changes': []}
         first.click()
         expect(pair).to_contain_text('원장을 비교하지 못했습니다')
-        expect(pair.locator('table,summary,time')).to_have_count(0)
+        expect(pair.locator('table,summary,time,.timeline-filters')).to_have_count(0)
         expect(pair).not_to_contain_text('DEV')
 
     def test_dashboard_ledger_pair_exact_values_and_no_partial_state_on_error(self):

@@ -513,7 +513,62 @@ function edgeComparison(context, details, ip) {
   return {clear, toggle};
 }
 
-function ledgerTimeline(context, ip, {status, changes}) {
+function timelineFilters(node, details, {types, destinations}, {list, show}) {
+  const group = node('div', '', 'timeline-filters'), buttons = node('div', '', 'timeline-types');
+  const labels = {all: '전체', multiple: '동시 변경', ...comparisonFields};
+  const count = node('p', '', 'timeline-count');
+  group.setAttribute('role', 'group');
+  group.setAttribute('aria-label', '변경 유형');
+  count.setAttribute('role', 'status');
+  count.setAttribute('aria-atomic', 'true');
+  const destination = node('label', '변경 후 활동'), picker = node('select');
+  picker.setAttribute('aria-controls', list.id);
+  picker.add(new Option(`전체 ${types.get('activity').length}건`, 'all'));
+  for (const [key, events] of destinations) {
+    const option = new Option(`${activity[key]} ${events.length}건`, key);
+    option.disabled = !events.length;
+    picker.add(option);
+  }
+  destination.append(picker);
+  let selected = 'all';
+  function draw() {
+    const target = picker.value;
+    const events = target === 'all' ? types.get(selected) : destinations.get(target);
+    const title = target === 'all' ? labels[selected] : `활동 → ${activity[target]}`;
+    count.textContent = selected === 'all' ? `전체 ${events.length}건 · 시간순` :
+      `${title} · ${events.length}건 / 전체 ${types.get('all').length}건`;
+    show(events);
+  }
+  picker.onchange = () => {
+    if (!picker.isConnected || !details.open || selected !== 'activity') return;
+    if (!destinations.get(picker.value)?.length) picker.value = 'all';
+    draw();
+  };
+  for (const [key, events] of types) {
+    const button = node('button', `${labels[key]} ${events.length}건`);
+    button.type = 'button';
+    button.disabled = !events.length;
+    button.setAttribute('aria-controls', list.id);
+    button.setAttribute('aria-pressed', String(key === selected));
+    button.onclick = () => {
+      if (!button.isConnected || !details.open || button.disabled || key === selected) return;
+      selected = key;
+      for (const item of buttons.children) item.setAttribute('aria-pressed', String(item === button));
+      picker.value = 'all';
+      destination.hidden = key !== 'activity';
+      draw();
+    };
+    buttons.append(button);
+  }
+  destination.hidden = true;
+  group.append(node('p', '한 시각에 여러 항목이 바뀌면 전체는 한 건, 해당 유형은 각각 한 건으로 셉니다.'),
+    buttons, destination, count);
+  draw();
+  return group;
+}
+
+function ledgerTimeline(context, ip, model) {
+  const {status, changes} = model;
   const {node, exactStamp, openTimelinePoint} = context;
   if (!changes) {
     const reason = {HISTORY_INCOMPLETE: '중간 이력 불완전', RANGE_TOO_DENSE: '이력 경계 500개 초과',
@@ -553,10 +608,10 @@ function ledgerTimeline(context, ip, {status, changes}) {
     item.append(edges.toggle(at));
     return item;
   }, '변경 이력', edges.clear);
+  list.id = 'dash-ledger-events';
   list.setAttribute('aria-label', '시각별 원장 변경');
-  show(changes);
   details.append(summary, node('p', '시각을 누르면 상세로 이동합니다. 전후 비교는 변경 1마이크로초 전과 적용 시각을 함께 조회합니다.'),
-    list, pages);
+    timelineFilters(node, details, model, {list, show}), list, pages);
   return details;
 }
 

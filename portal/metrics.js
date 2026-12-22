@@ -202,7 +202,19 @@ export function ledgerTimelineModel({timeline, ...pair}, target) {
     last = timeKey(at);
   }
   check(ledgerKeys.every(key => previous[key] === pair.current[key]));
-  return {rows, status, changes: events};
+  // Index whole events after validating the full chain. A filtered predecessor
+  // is not necessarily the value in effect immediately before the change.
+  const types = new Map([['all', events], ['multiple', []]]);
+  for (const key of ledgerKeys) types.set(key, []);
+  const destinations = new Map([['SEEN', []], ['QUIET', []], ['UNKNOWN', []]]);
+  for (const event of events) {
+    if (event.fields.length > 1) types.get('multiple').push(event);
+    for (const {key, after} of event.fields) {
+      types.get(key).push(event);
+      if (key === 'activity') destinations.get(after).push(event);
+    }
+  }
+  return {rows, status, changes: events, types, destinations};
 }
 
 // A gap may itself be published incorrectly. Count the IP once in the list,

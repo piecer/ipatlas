@@ -162,18 +162,54 @@ test('ledger timeline counts effective changes including reversion and the last 
     [{...a, extra: 1}, b], [{...a, values: {...assigned, purpose: 'private'}}, b],
     [{...a, values: {...assigned, using_department_code: null}}, b]]) assert.throws(() => read(changes));
   const many = Array.from({length: 500}, (_, i) => ({at: tick(i + 1), values: i % 2 ? old : assigned}));
-  assert.equal(read(many.slice(1), {at_publication: assigned, as_of: tick(500)}).changes.length, 499);
+  const max = read(many.slice(1), {at_publication: assigned, as_of: tick(500)});
+  assert.equal(max.changes.length, 499);
+  for (const key of ['all', 'multiple', 'using_department_code', 'allocation']) {
+    assert.deepEqual(max.types.get(key), max.changes);
+  }
+  assert.deepEqual(max.types.get('activity'), []);
+  assert.ok([...max.destinations.values()].every(events => events.length === 0));
   assert.throws(() => read(many, {as_of: tick(500)}));
   for (const timeline of [null, undefined, {}, {status: 'OTHER'}, {status: 'COMPLETE'},
     {status: 'HISTORY_INCOMPLETE', changes: []}, {status: 'COMPLETE', changes: [], extra: true},
     {status: 'RANGE_TOO_LONG'}]) assert.throws(() => inspect(timeline));
   for (const status of ['HISTORY_INCOMPLETE', 'RANGE_TOO_DENSE']) {
-    assert.equal(inspect({status}, {as_of: tick(500)}).changes, null);
+    const unknown = inspect({status}, {as_of: tick(500)});
+    assert.equal(unknown.changes, null);
+    assert.equal(unknown.types, undefined);
+    assert.equal(unknown.destinations, undefined);
   }
   const limit = '2027-12-02T00:00:00Z', over = '2027-12-02T00:00:00.000001Z';
   assert.deepEqual(read([], {as_of: limit}).changes, []);
   assert.throws(() => read([], {as_of: over}));
   assert.equal(inspect({status: 'RANGE_TOO_LONG'}, {as_of: over}).changes, null);
+});
+
+test('timeline filters count instants, preserve simultaneous fields and use the true predecessor', () => {
+  const target = {vrf: 'core', ip: '10.10.10.2', generation: 7, published_at: '2026-12-01T00:00:00Z'};
+  const old = {managing_department_code: 'OPS', using_department_code: null, department_code: 'OPS',
+    allocation: 'FREE', activity: 'UNKNOWN'};
+  const first = {...old, activity: 'SEEN'};
+  const second = {...first, managing_department_code: 'LAB'};
+  const third = {...second, department_code: 'DEV', using_department_code: 'DEV', allocation: 'ASSIGNED', activity: 'QUIET'};
+  const fourth = {...third, activity: 'SEEN'};
+  const items = [first, second, third, fourth, old].map((values, i) =>
+    ({at: `2026-12-01T00:00:00.00000${i + 1}Z`, values}));
+  const inspect = changes => ledgerTimelineModel({...target, as_of: items.at(-1).at, at_publication: old,
+    current: old, timeline: {status: 'COMPLETE', changes}}, target);
+  const {changes, types, destinations, rows} = inspect(items);
+  assert.ok(rows.every(row => !row.changed));
+  assert.equal(types.get('all'), changes);
+  const indices = groups => Object.fromEntries(Array.from(groups, ([key, events]) =>
+    [key, events.map(event => changes.indexOf(event))]));
+  assert.deepEqual(indices(types), {all: [0, 1, 2, 3, 4], multiple: [2, 4], managing_department_code: [1, 4],
+    using_department_code: [2, 4], department_code: [2, 4], allocation: [2, 4], activity: [0, 2, 3, 4]});
+  assert.deepEqual(indices(destinations), {SEEN: [0, 3], QUIET: [2], UNKNOWN: [4]});
+  assert.deepEqual(destinations.get('SEEN')[1].fields, [{key: 'activity', before: 'QUIET', after: 'SEEN'}]);
+  assert.equal(types.get('allocation')[1].fields.length, 5);
+  const empty = inspect([]);
+  assert.ok([...empty.types.values(), ...empty.destinations.values()].every(events => !events.length));
+  assert.throws(() => inspect([...items, items.at(-1)]));
 });
 
 test('evidence window includes precisely the previous tick and change, even across a UTC boundary', () => {
