@@ -1397,7 +1397,8 @@ class AccountView(unittest.TestCase):
                   'allocation': 'FREE', 'activity': 'UNKNOWN'}
         current = dict(before, using_department_code='DEV', department_code='DEV', allocation='ASSIGNED', activity='SEEN')
         data = {'vrf': 'core', 'published_at': instant, 'as_of': NOW, 'generation': 7,
-                'at_publication': before, 'current': current}
+                'at_publication': before, 'current': current,
+                'timeline': {'status': 'COMPLETE', 'changes': [{'at': NOW, 'values': current}]}}
 
         def respond(route):
             query = parse_qs(urlsplit(route.request.url).query)
@@ -1417,6 +1418,78 @@ class AccountView(unittest.TestCase):
         self.assertFalse(calls)
         return p, panel, data, calls
 
+    def test_dashboard_ledger_timeline_reversions_and_pages_stay_in_the_same_read(self):
+        p, panel, data, calls = self.open_ledger_pair()
+        p.set_viewport_size({'width': 320, 'height': 720})
+        first = panel.locator('.ledger-toggle').first
+        pair = panel.locator('.ledger-pair')
+        old = data['at_publication']
+        changed = {**data['current'], 'managing_department_code': '<b>A</b>' + 'X' * 120}
+        data['current'] = old
+        events = [{'at': f'2026-12-17T15:59:00.{i:06d}Z', 'values': changed if i % 2 else old}
+                  for i in range(1, 11)]
+        data['timeline']['changes'] = events
+        first.press('Enter')
+        expect(pair).to_contain_text('원장 변화 0개', timeout=1500)
+        expect(pair).to_contain_text('중간에 변경 후 원상복귀')
+        summary = pair.locator('summary')
+        expect(summary).to_have_text('변경 타임라인 · 10건')
+        expect(first).to_be_focused()
+        first.press('Tab')
+        expect(summary).to_be_focused()
+        summary.press('Enter')
+        timeline = pair.get_by_role('list', name='시각별 원장 변경')
+        expect(timeline).to_be_visible()
+        self.assertTrue(summary.evaluate('''el => {
+            const css = getComputedStyle(el);
+            const edge = el.getBoundingClientRect().bottom + parseFloat(css.outlineWidth) + parseFloat(css.outlineOffset);
+            return el.nextElementSibling.getBoundingClientRect().top >= edge;
+        }'''))
+        expect(timeline.locator('time')).to_have_text([f'2026-12-18 00:59:00.{i:06d} KST' for i in range(1, 9)])
+        items = timeline.get_by_role('listitem')
+        expect(items).to_have_count(8)
+        expect(items.first.locator('bdi')).to_have_text(['OPS', changed['managing_department_code'], '미지정', 'DEV',
+                                                        'OPS', 'DEV', '미할당', '할당', '판정 불가', '관측'])
+        expect(items.nth(1).locator('bdi')).to_have_text([changed['managing_department_code'], 'OPS', 'DEV', '미지정',
+                                                         'DEV', 'OPS', '할당', '미할당', '관측', '판정 불가'])
+        expect(timeline.locator('bdi b')).to_have_count(0)
+        self.assertTrue(p.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+        self.assertTrue(timeline.evaluate('''e => [e, ...e.querySelectorAll("li,bdi")]
+            .every(x => x.scrollWidth <= x.clientWidth)'''))
+        previous = pair.get_by_role('button', name='변경 이력 이전')
+        following = pair.get_by_role('button', name='변경 이력 다음')
+        following.press('Enter')
+        expect(previous).to_be_focused()
+        expect(timeline.locator('time')).to_have_text(['2026-12-18 00:59:00.000009 KST', '2026-12-18 00:59:00.000010 KST'])
+        previous.press('Enter')
+        expect(following).to_be_focused()
+        expect(items).to_have_count(8)
+        self.assertEqual(len(calls), 1)
+        panel.get_by_role('button', name='변화 다음').press('Enter')
+        expect(pair).to_have_count(0)
+        expect(panel).not_to_contain_text(changed['managing_department_code'])
+
+    def test_dashboard_ledger_timeline_unknown_is_not_zero_and_invalid_is_not_partial(self):
+        _, panel, data, _ = self.open_ledger_pair()
+        first = panel.locator('.ledger-toggle').first
+        pair = panel.locator('.ledger-pair')
+        for status, reason in [('HISTORY_INCOMPLETE', '중간 이력 불완전'), ('RANGE_TOO_DENSE', '500개 초과'),
+                               ('RANGE_TOO_LONG', '366일 초과')]:
+            data['timeline'] = {'status': status}
+            data['as_of'] = '2028-01-01T00:00:00Z' if status == 'RANGE_TOO_LONG' else NOW
+            first.click()
+            expect(pair).to_contain_text(reason, timeout=1500)
+            expect(pair).to_contain_text('원장 변화 4개')
+            expect(pair).not_to_contain_text('0건')
+            expect(pair.locator('summary,time')).to_have_count(0)
+            first.click()
+        data['as_of'] = NOW
+        data['timeline'] = {'status': 'COMPLETE', 'changes': []}
+        first.click()
+        expect(pair).to_contain_text('원장을 비교하지 못했습니다')
+        expect(pair.locator('table,summary,time')).to_have_count(0)
+        expect(pair).not_to_contain_text('DEV')
+
     def test_dashboard_ledger_pair_exact_values_and_no_partial_state_on_error(self):
         p, panel, data, calls = self.open_ledger_pair()
         first = panel.get_by_role('button', name='10.10.10.1 · 두 시점 원장 비교')
@@ -1432,12 +1505,15 @@ class AccountView(unittest.TestCase):
         expect(pair.locator('td')).to_have_text(['OPS', 'OPS', '미지정', 'DEV', 'OPS', 'DEV',
                                                 '미할당', '할당', '판정 불가', '관측'])
         expect(pair.locator('tbody th')).to_contain_text(['관리 부서', '사용 부서', '담당 부서', '할당', '활동'])
-        self.assertEqual(calls, [('GET', {'vrf': ['core'], 'ip': ['10.10.10.1'], 'generation': ['7']})])
+        self.assertEqual(calls, [('GET', {'vrf': ['core'], 'ip': ['10.10.10.1'], 'generation': ['7'],
+                                         'include_timeline': ['true']})])
+        expect(pair.locator('td').nth(2)).to_have_accessible_name('미지정 · 부서 코드 없음')
         self.assertNotIn('10.10.10.1', p.url)
         expect(panel.locator('#verify-handoff textarea')).to_have_value('--vrf core --cidr 10.10.10.0/24 --expect-generation 7')
         first.press('Enter')
         expect(pair).to_have_count(0)
         data['current'] = {**data['at_publication'], 'managing_department_code': '<b>QA</b>' + '나' * 119}
+        data['timeline']['changes'][0]['values'] = data['current']
         p.set_viewport_size({'width': 320, 'height': 720})
         first.press('Enter')
         expect(pair).to_contain_text('원장 변화 1개')
@@ -1500,6 +1576,7 @@ class AccountView(unittest.TestCase):
     def test_dashboard_ledger_pair_discards_late_bodies_on_ip_page_filter_close_and_exit(self):
         p, panel, data, calls = self.open_ledger_pair()
         data['current'] = data['at_publication']
+        data['timeline']['changes'] = []
         first = panel.locator('.ledger-toggle').first
         second = panel.locator('.ledger-toggle').nth(1)
         next_page = panel.get_by_role('button', name='변화 다음')
@@ -1520,6 +1597,7 @@ class AccountView(unittest.TestCase):
             if action == 'ip':
                 second.press('Enter')
                 expect(panel.locator('.ledger-pair')).to_contain_text('원장 변화 0개')
+                expect(panel.locator('.ledger-pair')).to_contain_text('변경 타임라인 · 0건')
                 expect(first).to_have_attribute('aria-expanded', 'false')
             elif action == 'page':
                 next_page.press('Enter')

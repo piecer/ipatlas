@@ -377,7 +377,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         toggle.press('Enter')
         expect(group.locator('li')).to_have_count(0)
 
-    def compare_times(panel, published, host, expected_changes):
+    def compare_times(panel, published, host, expected_changes, assigned_at=None):
         button = panel.get_by_role('button', name=host + ' · 두 시점 원장 비교')
         with inspector.expect_response('**/api/v2/dashboard/ledger-pair?*') as read:
             button.press('Enter')
@@ -385,7 +385,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         assert response.ok and response.request.method == 'GET'
         assert response.headers['cache-control'] == 'no-store' and len(response.body()) < 8192
         assert parse_qs(urlsplit(response.url).query) == {
-            'vrf': [vrf], 'ip': [host], 'generation': [str(published['generation'])]}
+            'vrf': [vrf], 'ip': [host], 'generation': [str(published['generation'])], 'include_timeline': ['true']}
         data = response.json()
         assert (data['vrf'], data['ip'], data['generation']) == (vrf, host, published['generation'])
         assert datetime.fromisoformat(data['published_at']) == datetime.fromisoformat(published['as_of'])
@@ -408,6 +408,31 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
                 value = data[side][key]
                 cells.append(names[key][value] if key in names else value or '미지정')
         expect(pair.locator('td')).to_have_text(cells)
+        # Project the ordinary history independently, including the pair's last tick.
+        end = datetime.fromisoformat(data['as_of']) + timedelta(microseconds=1)
+        history = inspector.request.get(api + 'history', params={
+            'vrf': vrf, 'ip': host, 'from': data['published_at'], 'to': end.isoformat()})
+        assert history.ok
+        previous, events = data['at_publication'], []
+        for entry in history.json()['items']:
+            state = {key: entry['item'][key] for key in fields}
+            if previous != state:
+                events.append({'at': entry['from'], 'values': state})
+                previous = state
+        assert previous == data['current'] and data['timeline'] == {'status': 'COMPLETE', 'changes': events}
+        expect(pair).to_contain_text(f'변경 타임라인 · {len(events)}건')
+        if assigned_at:
+            assert [event['at'] for event in events] == [assigned_at]
+            pair.locator('summary').press('Enter')
+            stamp = datetime.fromisoformat(assigned_at).astimezone(timezone(timedelta(hours=9)))
+            expect(pair.locator('time')).to_have_text(stamp.replace(tzinfo=None).isoformat(sep=' ') + ' KST')
+            expect(pair.locator('time')).to_have_attribute('datetime', assigned_at)
+            expect(pair.locator('.ledger-field strong')).to_have_text(['사용 부서', '할당'])
+            expect(pair.locator('.ledger-field bdi')).to_have_text(['미지정', 'HQ-ENG', '미할당', '할당'])
+        else:
+            assert not events
+            expect(pair.locator('summary')).to_have_count(0)
+        print('PASS HTTPS ledger timeline: history and assignment boundary match, changes:', len(events))
         assert pair.evaluate('e => e.scrollWidth <= e.clientWidth')
         if screenshots:
             pair.screenshot(path=str(Path(screenshots) / f'ledger-pair-{len(changed)}.png'))
@@ -868,7 +893,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         rich = {**args, 'include_matches': 'true'}
         assert manager.request.get(api + 'dashboard/verification', params=rich).status == 404
         assert approver.request.get(api + 'dashboard/verification', params=rich).status == 403
-        pair_query = {'vrf': vrf, 'ip': ip, 'generation': first['generation']}
+        pair_query = {'vrf': vrf, 'ip': ip, 'generation': first['generation'], 'include_timeline': 'true'}
         assert manager.request.get(api + 'dashboard/ledger-pair', params=pair_query).status == 404
         assert manager.request.get(api + 'dashboard/ledger-pair', params={**pair_query, 'ip': seen}).ok
         assert approver.request.get(api + 'dashboard/ledger-pair', params=pair_query).status == 403
@@ -1123,7 +1148,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         row = point(ip)
         assert row['allocation'] == 'ASSIGNED' and row['using_department_code'] == 'HQ-ENG'
         assert row['address_version'] == initial['address_version'] + 1
-        compare_times(full, first, ip, ['using_department_code', 'allocation'])
+        compare_times(full, first, ip, ['using_department_code', 'allocation'], row['valid_from'])
         pending = '''SELECT requester,approver,published_at IS NOT NULL FROM ipam.change_request
                      JOIN ipam.outbox USING(audit_id) WHERE change_id=%s'''
         assert db.execute(pending, (key,)).fetchall() == [('dana', 'mina', False)]

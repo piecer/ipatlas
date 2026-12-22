@@ -5,7 +5,7 @@ import {mountPlanning} from './planning.js';
 import {mountDashboard} from './dashboard.js';
 import {activity, allocation, coverageCheck, reviewBlock, showPublication} from './inspection.js';
 import {renderFollowup} from './followup.js';
-import {aggregate, timeKey, utc} from './metrics.js';
+import {aggregate, micros, timeKey, utc} from './metrics.js';
 
 const $ = id => document.getElementById(id);
 const reasons = {
@@ -63,7 +63,6 @@ const kstOffset = 9 * 3600 * 1000;
 const localTime = iso => new Date(Date.parse(iso) + kstOffset).toISOString().slice(0, 19);
 const stamp = iso => iso ? localTime(iso).replace('T', ' ') + ' KST' : '기록 없음';
 // Keep the DB's fractional precision for approval and lifecycle boundaries.
-const micros = iso => BigInt(Date.parse(iso.slice(0, 19) + 'Z')) * 1000n + BigInt(iso.slice(20, -1).padEnd(6, '0'));
 const exactStamp = iso => new Date(Date.parse(iso) + kstOffset).toISOString().split('.')[0].replace('T', ' ') +
   iso.slice(19, -1) + ' KST';
 const integer = n => Number.isSafeInteger(n) && n >= 0;

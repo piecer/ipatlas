@@ -91,23 +91,55 @@ export const comparisonFields = {managing_department_code: '관리 부서', usin
 
 // UTC wire timestamps can differ by a single microsecond.
 export const timeKey = iso => iso.slice(0, 19) + iso.slice(20, -1).padEnd(6, '0');
+export const micros = iso => BigInt(Date.parse(iso.slice(0, 19) + 'Z')) * 1000n + BigInt(iso.slice(20, -1).padEnd(6, '0'));
+
+const ledgerKeys = Object.keys(comparisonFields);
+function checkLedger(row) {
+  check(Object.keys(row).length === ledgerKeys.length && ledgerKeys.every(key => Object.hasOwn(row, key)) &&
+    ['ASSIGNED', 'RESERVED', 'BLOCKED', 'FREE'].includes(row.allocation) &&
+    ['SEEN', 'QUIET', 'UNKNOWN'].includes(row.activity) &&
+    [row.managing_department_code, row.using_department_code, row.department_code].every(v => v === null || text(v)) &&
+    row.using_department_code === (row.allocation === 'ASSIGNED' ? row.department_code : null));
+}
 
 export function ledgerPairModel(data, target) {
   const {vrf, ip, generation, published_at} = target;
   const {at_publication: prior, current, as_of} = data;
   check(Object.keys(data).length === 7 && data.vrf === vrf && data.ip === ip && data.generation === generation &&
     data.published_at === published_at && utc(published_at) && utc(as_of) && timeKey(as_of) >= timeKey(published_at));
-  const keys = Object.keys(comparisonFields);
-  for (const row of [prior, current]) {
-    check(Object.keys(row).length === keys.length && keys.every(key => Object.hasOwn(row, key)) &&
-      ['ASSIGNED', 'RESERVED', 'BLOCKED', 'FREE'].includes(row.allocation) &&
-      ['SEEN', 'QUIET', 'UNKNOWN'].includes(row.activity) &&
-      [row.managing_department_code, row.using_department_code, row.department_code].every(v => v === null || text(v)) &&
-      row.using_department_code === (row.allocation === 'ASSIGNED' ? row.department_code : null));
-  }
-  const rows = keys.map(key => ({key, before: prior[key], after: current[key], changed: prior[key] !== current[key]}));
+  checkLedger(prior);
+  checkLedger(current);
+  const rows = ledgerKeys.map(key => ({key, before: prior[key], after: current[key], changed: prior[key] !== current[key]}));
   check(timeKey(as_of) !== timeKey(published_at) || rows.every(row => !row.changed));
   return rows;
+}
+
+export function ledgerTimelineModel({timeline, ...pair}, target) {
+  const rows = ledgerPairModel(pair, target);
+  const {status, changes} = timeline;
+  const elapsed = micros(pair.as_of) - micros(pair.published_at);
+  check((elapsed > 366n * 86400n * 1000000n) === (status === 'RANGE_TOO_LONG'));
+  if (status !== 'COMPLETE') {
+    check(Object.keys(timeline).length === 1 && (status === 'RANGE_TOO_LONG' ||
+      (status === 'RANGE_TOO_DENSE' && elapsed >= 500n) || (status === 'HISTORY_INCOMPLETE' && elapsed >= 2n)));
+    return {rows, status, changes: null};
+  }
+  check(Object.keys(timeline).length === 2 && Array.isArray(changes) && changes.length <= 499);
+  const events = [], end = timeKey(pair.as_of);
+  let previous = pair.at_publication, last = timeKey(pair.published_at);
+  for (const event of changes) {
+    const {at, values} = event;
+    check(Object.keys(event).length === 2 && utc(at) && last < timeKey(at) && timeKey(at) <= end);
+    checkLedger(values);
+    const fields = ledgerKeys.filter(key => previous[key] !== values[key])
+      .map(key => ({key, before: previous[key], after: values[key]}));
+    check(fields.length > 0);
+    events.push({at, fields});
+    previous = values;
+    last = timeKey(at);
+  }
+  check(ledgerKeys.every(key => previous[key] === pair.current[key]));
+  return {rows, status, changes: events};
 }
 
 // A gap may itself be published incorrectly. Count the IP once in the list,

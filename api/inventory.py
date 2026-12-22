@@ -146,7 +146,7 @@ def addresses(db, actor, params, cursors):
 
 # Include changes in ownership, names, quality and evidence. Inclusive observations
 # expire one PostgreSQL timestamp tick *after* the 720-hour boundary.
-TIMELINE = """
+HISTORY_TIMES = """
 WITH target AS (
     SELECT id, vrf, ip FROM ipam.address WHERE vrf=%(vrf)s AND ip=%(ip)s
 ), assignments AS (
@@ -172,6 +172,9 @@ WITH target AS (
 ), times AS (
     SELECT DISTINCT ts FROM boundaries WHERE ts >= %(start)s AND ts < %(end)s ORDER BY ts LIMIT 501
 )
+"""
+
+TIMELINE = HISTORY_TIMES + """
 SELECT times.ts, r.*, h.release_id, h.eligible_at
 FROM times CROSS JOIN LATERAL ipam.inventory_at(%(vrf)s,%(net)s,times.ts) r
 LEFT JOIN ipam.release_hold h ON r.allocation='BLOCKED' AND h.address_id=r.id AND h.released_at=r.valid_from

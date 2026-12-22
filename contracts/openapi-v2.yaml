@@ -663,6 +663,10 @@ paths:
           in: query
           required: true
           schema: {type: integer, minimum: 1, maximum: 9007199254740991}
+        - name: include_timeline
+          in: query
+          description: true일 때만 같은 스냅샷에서 발행 시각 이후부터 조회 시각까지의 원장 변경을 포함한다.
+          schema: {type: string, const: 'true'}
       responses:
         '200':
           description: published_at은 해당 세대의 발행 기준 시각, as_of는 두 원장을 함께 조회한 기준 시각이다.
@@ -1275,7 +1279,29 @@ components:
         as_of: {$ref: '#/components/schemas/UTC'}
         at_publication: {$ref: '#/components/schemas/LedgerValues'}
         current: {$ref: '#/components/schemas/LedgerValues'}
+        timeline:
+          description: 발행 시각 포함 500개 경계 또는 366일을 초과하거나 중간 이력이 불완전하면 사유만 반환한다.
+          type: object
+          additionalProperties: false
+          required: [status]
+          if: {properties: {status: {const: COMPLETE}}}
+          then: {required: [changes]}
+          else: {not: {required: [changes]}}
+          properties:
+            status: {enum: [COMPLETE, HISTORY_INCOMPLETE, RANGE_TOO_DENSE, RANGE_TOO_LONG]}
+            changes:
+              description: 발행 시점은 제외하고 as_of를 포함한다. 바뀐 시각마다 변경 직후 값을 한 번씩 시간순으로 반환한다.
+              type: array
+              maxItems: 499
+              items:
+                type: object
+                additionalProperties: false
+                required: [at, values]
+                properties:
+                  at: {$ref: '#/components/schemas/UTC'}
+                  values: {$ref: '#/components/schemas/LedgerValues'}
     LedgerValues:
+      description: 사용 부서 코드는 ASSIGNED일 때 담당 부서 코드와 같고, 그 외에는 null이다.
       type: object
       additionalProperties: false
       required: [managing_department_code, using_department_code, department_code, allocation, activity]
