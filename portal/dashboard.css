@@ -161,7 +161,18 @@
 .ledger-pair .ledger-warning { background: #fff4e3; color: #7a390a; }
 .ledger-timeline summary { color: #174e8f; line-height: 2; font-size: 13px; }
 .ledger-timeline summary + p { margin-top: 7px; }
-.ledger-timeline :is(summary,button) { scroll-margin-block: 10px; }
+.ledger-timeline :is(summary,button,select) { scroll-margin-block: 10px; }
+.timeline-filters { display: grid; gap: 9px; margin-top: 7px; font-variant-numeric: tabular-nums; }
+.timeline-types { display: flex; flex-wrap: wrap; gap: 7px; }
+#dash-verify .timeline-types button {
+  flex: 1 1 96px; min-width: 0; padding: 5px 4px; border: 1px solid #abc5df;
+  color: #174e8f; background: white; text-decoration: none; font-size: 12px; white-space: normal;
+}
+#dash-verify .timeline-types button[aria-pressed=true] { color: white; background: #214e80; border-color: #214e80; }
+#dash-verify .timeline-types button:disabled { color: #516781; background: transparent; border-style: dashed; opacity: 1; }
+.timeline-filters label { flex-wrap: wrap; gap: 6px; }
+.timeline-filters select { flex: 1; min-width: 110px; max-width: 100%; }
+.timeline-filters .timeline-count { color: #12395e; font-weight: 700; }
 .ledger-timeline ul { margin: 8px 0 0; padding: 0 8px; }
 .ledger-timeline li { grid-template-columns: minmax(0,1fr); padding: 9px 0 9px 10px; gap: 5px; position: relative; }
 .ledger-timeline li::before {
