@@ -2129,6 +2129,112 @@ class AccountView(unittest.TestCase):
         expect(toggle).to_have_attribute('aria-expanded', 'false')
         self.assertEqual(len(calls), 1)
 
+    def test_dashboard_timeline_trend_uses_all_pages_and_jumps_within_applied_filters(self):
+        from tests.portal_browser import address
+
+        p, panel, data, calls = self.open_ledger_pair()
+        p.set_viewport_size({'width': 320, 'height': 720})
+        url = p.url
+        ticks = [*range(1, 13), 14, *range(21, 31), 45, 46, 48, 51, 60]
+        events = [{'at': f'2026-12-17T15:59:00.{tick:06d}Z', 'values': dict(
+            data['at_publication'], managing_department_code=f'OPS-{tick}',
+            activity='UNKNOWN' if i % 2 else 'SEEN')} for i, tick in enumerate(ticks)]
+        data.update(current=events[-1]['values'], as_of=events[-1]['at'])
+        data['timeline']['changes'] = events
+        panel.locator('.ledger-toggle').nth(1).press('Enter')
+        pair = panel.locator('.ledger-pair')
+        pair.locator('summary').press('Enter')
+        trend = pair.get_by_role('group', name='변경 추이')
+        expect(trend).to_be_visible(timeout=1200)
+        bars = trend.get_by_role('button')
+        expect(bars.locator('b')).to_have_text(['10', '3', '10', '0', '3', '2'])
+        expect(trend).to_contain_text('최다 10건 · 2개 구간')
+        expect(trend.locator('[data-peak=true]')).to_have_count(2)
+        expect(bars.nth(3)).to_be_disabled()
+        expect(bars.nth(2)).to_have_accessible_name(
+            '3구간 · 10건 · 최다 · 2026-12-18 00:59:00.000021 KST ~ 2026-12-18 00:59:00.000030 KST · 첫 변경 시각으로 이동')
+        heights = bars.locator('i').evaluate_all('els=>els.map(e=>e.getBoundingClientRect().height)')
+        self.assertEqual(heights[0], heights[2])
+        self.assertGreater(heights[0], heights[1])
+        self.assertGreater(heights[1], heights[-1])
+        self.assertGreater(heights[-1], 0)
+        self.assertEqual(heights[3], 0)
+        self.assertTrue(trend.evaluate('''e=>document.documentElement.scrollWidth<=innerWidth &&
+            [e,...e.querySelectorAll('button,span,b')].every(x=>x.scrollWidth<=x.clientWidth) &&
+            [...e.querySelectorAll('button')].every(b=>b.clientWidth>=24 && b.clientHeight>=44)'''))
+        reads = []
+        p.on('request', lambda r: reads.append(r.url) if '/api/v2/' in r.url else None)
+        entries = pair.get_by_role('list', name='시각별 원장 변경')
+        focused = entries.locator('.ledger-point:focus time')
+        bars.nth(1).press('Tab')
+        expect(bars.nth(2)).to_be_focused()
+        expect(trend.locator('.trend-range')).to_contain_text('00:59:00.000021')
+        bars.last.hover()
+        expect(bars.nth(2)).to_be_focused()
+        expect(trend.locator('.trend-range')).to_contain_text('3구간 · 10건', timeout=1000)
+        p.keyboard.press('Tab')
+        expect(bars.nth(3)).to_be_focused()
+        expect(trend.locator('.trend-range')).to_contain_text('4구간 · 0건')
+        expect(trend.locator('.trend-range span')).to_have_text(['00:59:00.000031', '00:59:00.000040'])
+        p.keyboard.press('Enter')
+        p.keyboard.press('Space')
+        expect(bars.nth(3)).to_be_focused()
+        expect(pair.locator('.dash-pages [role=status]')).to_have_text('1 / 4')
+        p.keyboard.press('Shift+Tab')
+        expect(bars.nth(2)).to_be_focused()
+        p.keyboard.press('Enter')
+        expect(focused).to_have_attribute('datetime', events[13]['at'])
+        expect(pair.locator('.dash-pages [role=status]')).to_have_text('2 / 4')
+        expect(entries.locator('li').nth(5).locator('bdi')).to_have_text(['OPS-14', 'OPS-21', '관측', '판정 불가'])
+        expect(entries.locator('li')).to_have_count(8)
+        old = bars.nth(2).element_handle()
+        pair.get_by_role('button', name='활동 28건').click()
+        pair.get_by_role('combobox', name='변경 후 활동').select_option('SEEN')
+        expect(bars.locator('b')).to_have_text(['5', '2', '5', '0', '1', '1'])
+        pair.get_by_role('button', name='기간 · 시각 이동').click()
+        pair.get_by_label('시작 (KST)').fill('2026-12-18 00:59:00.000008')
+        expect(bars.nth(0)).to_be_disabled()
+        end = pair.get_by_label('종료 (KST)')
+        end.fill('2026-12-18 00:59:00.000031')
+        end.press('Enter')
+        expect(bars.locator('b')).to_have_text(['2', '1', '0', '1', '2', '2'])
+        expect(trend).to_contain_text('최다 2건 · 3개 구간')
+        expect(bars.nth(2)).to_be_disabled()
+        bars.last.click()
+        target = events[20]['at']
+        expect(focused).to_have_attribute('datetime', target)
+        expect(pair.get_by_role('combobox', name='이동할 변경 시각 (KST)')).to_have_value(target)
+        expect(pair.locator('.timeline-count')).to_contain_text('활동 → 관측 · 기간 내 8건 / 전체 28건')
+        old.evaluate('el=>el.click()')
+        expect(focused).to_have_attribute('datetime', target)
+        self.assertEqual((p.url, len(calls), reads), (url, 1, []))
+        p.route('**/addresses?*as_of=*', lambda r: r.fulfill(json={
+            'as_of': target, 'vrf': 'core', 'items': [address('core', 2)], 'next_cursor': None}))
+        p.keyboard.press('Enter')
+        expect(p.locator('#details')).to_be_focused()
+        self.assertEqual([parse_qs(urlsplit(u).query) for u in reads if '/addresses?' in u], [
+            {'vrf': ['core'], 'ip': ['10.10.10.2'], 'as_of': [target]}])
+
+    def test_dashboard_timeline_trend_ignores_retired_period_edits(self):
+        _, panel, _, _ = self.open_ledger_pair()
+        panel.locator('.ledger-toggle').first.press('Enter')
+        pair = panel.locator('.ledger-pair')
+        pair.locator('summary').press('Enter')
+        tools = pair.get_by_role('button', name='기간 · 시각 이동')
+        peak = pair.locator('.timeline-trend [data-peak=true]')
+        tools.press('Enter')
+        draft = pair.get_by_label('시작 (KST)')
+        old = draft.element_handle()
+        tools.press('Enter')
+        old.evaluate("el=>{el.value='2026-12-19'; el.dispatchEvent(new Event('input', {bubbles:true}))}")
+        expect(peak).to_be_enabled(timeout=1000)
+        tools.press('Enter')
+        draft.fill('2026-12-20')
+        old.evaluate("el=>{el.value=''; el.dispatchEvent(new Event('input', {bubbles:true}))}")
+        expect(peak).to_be_disabled(timeout=1000)
+        tools.press('Enter')
+        expect(peak).to_be_enabled()
+
     def test_dashboard_timeline_window_retires_pending_evidence_and_old_controls(self):
         p, panel, _, calls = self.open_ledger_pair()
         panel.locator('.ledger-toggle').nth(1).press('Enter')
@@ -2148,17 +2254,23 @@ class AccountView(unittest.TestCase):
         }''')
         edge = pair.locator('.edge-toggle')
         go = pair.get_by_role('button', name='변경으로 이동')
-        for action in ('기간 적용', '변경으로 이동'):
+        peak = pair.locator('.timeline-trend [data-peak=true]')
+        expect(peak).to_be_visible(timeout=1200)
+        for action in ('기간 적용', '변경으로 이동', '최다 구간'):
             edge.press('Enter')
             p.wait_for_function('Boolean(window.finishEdge)')
             if action == '기간 적용':
                 pair.get_by_label('시작 (KST)').fill('2026-12-18')
-            pair.get_by_role('button', name=action).press('Enter')
+            if action == '최다 구간':
+                peak.press('Enter')
+            else:
+                pair.get_by_role('button', name=action).press('Enter')
             p.evaluate('finishEdge()')
             expect(pair.locator('.edge-comparison')).to_have_count(0)
             expect(edge).to_have_attribute('aria-expanded', 'false')
         expect(pair.locator('.ledger-point')).to_be_focused()
         old = go.element_handle()
+        old_peak = peak.element_handle()
         panel.locator('.ledger-toggle').first.press('Enter')
         pair.locator('summary').press('Enter')
         expect(pair.locator('.timeline-count')).to_have_text('전체 1건 · 시간순')
@@ -2166,6 +2278,7 @@ class AccountView(unittest.TestCase):
         expect(pair.get_by_label('시작 (KST)')).to_have_value('')
         go.focus()
         old.evaluate('b=>b.click()')
+        old_peak.evaluate('b=>b.click()')
         expect(go).to_be_focused()
         self.assertEqual(len(calls), 2)
 
@@ -2234,7 +2347,7 @@ class AccountView(unittest.TestCase):
             expect(pair).to_contain_text(reason, timeout=1500)
             expect(pair).to_contain_text('원장 변화 4개')
             expect(pair).not_to_contain_text('0건')
-            expect(pair.locator('summary,time,.timeline-filters,.timeline-tools')).to_have_count(0)
+            expect(pair.locator('summary,time,.timeline-filters,.timeline-tools,.timeline-trend')).to_have_count(0)
             first.click()
         data['as_of'] = NOW
         data['timeline'] = {'status': 'COMPLETE', 'changes': []}

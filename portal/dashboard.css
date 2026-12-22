@@ -176,6 +176,41 @@
 .timeline-count span { display: block; margin-top: 3px; font-weight: 500; }
 .timeline-count bdi { display: inline-block; max-width: 100%; }
 .timeline-count .timeline-empty { color: #7a390a; }
+.timeline-trend {
+  margin-top: 9px; min-width: 0; padding: 9px 6px; border: 0; border-radius: 8px;
+  background: white; font-variant-numeric: tabular-nums; color: #163f69;
+}
+.trend-head, .trend-axis { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 3px; }
+.trend-head strong { font-size: 13px; }
+.trend-head span { color: #005748; background: #e4f5f1; border-radius: 10px; padding: 2px 6px; font-size: 11px; }
+.trend-bars {
+  display: flex; gap: 5px; margin: 9px 0 6px; border-bottom: 1px solid #acc5de;
+  background: linear-gradient(to top, transparent 27px, #d6e4f2 27px 28px, transparent 28px);
+}
+#dash-verify .trend-bars button {
+  flex: 1; display: grid; grid-template-rows: 20px 56px; padding: 0; border-radius: 4px 4px 0 0;
+  background: transparent; text-decoration: none; font-size: 12px; color: #214e80; outline-offset: 1px;
+}
+#dash-verify .trend-bars button[data-peak=true] { color: #006452; }
+#dash-verify .trend-bars button[data-preview] { background: #eaf2fa; text-decoration: underline; }
+#dash-verify .trend-bars button[aria-disabled=true] { color: #526881; cursor: default; }
+.trend-bars span { display: flex; align-items: end; justify-content: center; }
+.trend-bars i { width: min(68%, 40px); border-radius: 4px 4px 0 0; background: #5088c6; }
+.trend-bars button:not([aria-disabled]) i { min-height: 2px; }
+.trend-bars [data-peak=true] i {
+  background: repeating-linear-gradient(135deg, #007865 0 5px, #159782 5px 8px);
+}
+.trend-axis { color: #526881; font-size: 11px; }
+.trend-axis b { flex-basis: 100%; text-align: center; }
+.trend-axis span:last-child { margin-left: auto; }
+.trend-range { margin: 7px 0 4px; padding: 6px; border-radius: 5px; background: #edf5fc; font-size: 11px; }
+.trend-range b { display: block; font-size: 12px; }
+.trend-range span { display: inline-block; max-width: 100%; }
+.timeline-trend p { font-size: 11px; }
+@media (forced-colors: active) {
+  .trend-bars i { background: ButtonText; forced-color-adjust: none; }
+  .trend-bars [data-peak=true] i { background: Highlight; }
+}
 .timeline-tools { margin-top: 8px; }
 #dash-verify .timeline-tools button {
   font-size: 12px; padding: 5px 8px; border: 1px solid #abc5df; text-decoration: none; color: #174e8f;

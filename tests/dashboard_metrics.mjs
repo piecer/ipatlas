@@ -179,6 +179,7 @@ test('ledger timeline counts effective changes including reversion and the last 
     assert.equal(unknown.changes, null);
     assert.equal(unknown.types, undefined);
     assert.equal(unknown.destinations, undefined);
+    assert.equal(unknown.period, undefined);
   }
   const limit = '2027-12-02T00:00:00Z', over = '2027-12-02T00:00:00.000001Z';
   assert.deepEqual(read([], {as_of: limit}).changes, []);
@@ -233,6 +234,51 @@ test('timeline window uses KST calendar dates and inclusive microseconds without
   assert.equal(filtered.length, 10);
   assert.equal(filtered[0], original[480]);
   assert.equal(filtered[9], original[498]);
+});
+
+test('timeline trend retains idle time, original first events, and simultaneous changes on the filtered axis', () => {
+  const tick = n => `2026-12-31T15:00:00.${String(n).padStart(6, '0')}Z`;
+  const local = n => `2027-01-01 00:00:00.${String(n).padStart(6, '0')}`;
+  const target = {vrf: 'core', ip: '10.10.10.2', generation: 7, published_at: tick(0)};
+  const base = {managing_department_code: 'A', using_department_code: null, department_code: 'A',
+    allocation: 'FREE', activity: 'UNKNOWN'};
+  const changes = [3, 4, 7, 8, 10, 13].map((n, i) => ({at: tick(n), values: {...base,
+    managing_department_code: String(n), activity: i % 2 ? 'UNKNOWN' : 'SEEN'}}));
+  const model = ledgerTimelineModel({...target, as_of: tick(13), at_publication: base, current: changes.at(-1).values,
+    timeline: {status: 'COMPLETE', changes}}, target);
+  const read = (from = '', to = '', rows = model.changes) => timelineWindow(rows, from, to, model.period);
+  const {bins, events} = read('2026-12-31', '2027-01-01', model.types.get('multiple'));
+  assert.equal(events.length, changes.length);
+  assert.deepEqual(bins.map(b => [b.from, b.to]), [[1,2],[3,4],[5,6],[7,8],[9,10],[11,13]].map(pair => pair.map(tick)));
+  assert.deepEqual(bins.map(b => b.count), [0, 2, 0, 2, 1, 1]);
+  assert.equal(bins[0].first, undefined);
+  assert.equal(bins[1].first, model.changes[0]);
+  assert.equal(bins[3].first, model.changes[2]);
+  assert.equal(bins[5].first, model.changes.at(-1));
+  assert.deepEqual(read('', '', model.destinations.get('UNKNOWN')).bins.map(b => b.count), [0, 1, 0, 1, 0, 1]);
+  assert.deepEqual(read(local(6), local(8)).bins.map(b => b.count), [0, 1, 1]);
+  assert.deepEqual(read(local(7), local(7)).bins, [{from: tick(7), to: tick(7), count: 1, first: model.changes[2]}]);
+  assert.equal(read(local(10)).bins.at(-1).to, tick(13));
+  assert.equal(read('', local(7)).bins[0].from, tick(1));
+  assert.deepEqual(read(local(5), local(6)), {events: [], bins: []});
+  assert.deepEqual(read('2027-01-02'), {events: [], bins: []});
+  assert.deepEqual(read(local(7), local(6)), {error: 'order'});
+});
+
+test('timeline trend partitions subsecond boundaries before the epoch and the full 499-event budget', () => {
+  const events = ['1969-12-31T23:59:59.999999Z','1970-01-01T00:00:00Z','1970-01-01T00:00:00.000001Z'].map(at => ({at}));
+  const axis = {published_at: '1969-12-31T23:59:59.999998Z', as_of: events[2].at};
+  const {bins} = timelineWindow(events, '', '', axis);
+  assert.deepEqual(bins.map(b => b.from), [events[0].at, '1970-01-01T00:00:00.000000Z', events[2].at]);
+  assert.equal(bins[1].first, events[1]);
+  const max = Array.from({length: 499}, (_, i) => ({at: `2026-01-01T00:00:00.${String(i+1).padStart(6,'0')}Z`}));
+  const period = {published_at: '2026-01-01T00:00:00Z', as_of: max.at(-1).at};
+  const dense = timelineWindow(max, '', '', period).bins;
+  assert.deepEqual(dense.map(b => b.count), [83,83,83,83,83,84]);
+  assert.equal(dense.at(-1).first, max[415]);
+  const year = timelineWindow(max, '', '', {...period, as_of: '2027-01-02T00:00:00Z'}).bins;
+  assert.deepEqual(year.map(b => b.count), [499,0,0,0,0,0]);
+  assert.equal(year.at(-1).to, '2027-01-02T00:00:00.000000Z');
 });
 
 test('invalid or reversed periods are not empty matches or silently widened filters', () => {

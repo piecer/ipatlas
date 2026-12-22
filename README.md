@@ -46,6 +46,8 @@ HTTPS 계정 화면에서는 [대조 조건 복사](docs/Allocation-Dashboard.md
 
 타임라인의 [변경 유형별 필터](docs/Allocation-Dashboard.md#변경-유형별-필터)로 부서·할당·활동별 건수를 보고, 여러 항목이 동시에 바뀌었거나 활동이 **판정 불가**로 바뀐 시각만 골라 볼 수 있다. [기간 · 시각 이동](docs/Allocation-Dashboard.md#기간과-시각-이동)에서 KST 기간을 좁히고 원하는 변경으로 바로 이동할 수 있다.
 
+[변경 추이](docs/Allocation-Dashboard.md#변경-추이)는 선택한 기간과 유형에서 변경이 가장 많았던 구간을 표시한다. 막대를 누르면 그 구간의 첫 변경으로 이동한다.
+
 각 시각의 [전후 관측 근거 비교](docs/Allocation-Dashboard.md#전후-관측-근거-비교)를 누르면 활동 판정이 바뀌었는지, 새 관측이나 30일 경과, 수집 상태와 할당 변화가 있었는지 확인할 수 있다. [변경 시점 상세](docs/Allocation-Dashboard.md#변경-시점-상세)는 해당 IP의 원장을 주소 탐색에서 연다.
 
 조회 승인을 받은 DB 운영자는 `verify-rollup --vrf west-hq --cidr 10.10.32.0/24`로 [발행 세대와 같은 시각의 원장을 대조](docs/Observation-Intake.md#발행-세대와-원장-대조)한다. `--expect-generation`에 화면의 세대 번호를 지정하면 다른 세대로 바뀌었을 때 검사를 중단한다. 자동으로 재발행하지 않는다.

@@ -142,18 +142,20 @@ export function evidenceChanges(before, after, at) {
   return result;
 }
 
-// History excludes `to`. Keep subsecond ticks out of Date's millisecond rounding.
+// Only the whole second goes through Date, including for pre-epoch instants.
+function tickStamp(tick) {
+  const fraction = ((tick % 1000000n) + 1000000n) % 1000000n;
+  const second = new Date(Number((tick - fraction) / 1000n)).toISOString().split('.')[0];
+  const iso = `${second}.${String(fraction).padStart(6, '0')}Z`;
+  check(utc(iso));
+  return iso;
+}
+
+// History excludes `to`.
 export function evidenceWindow(at) {
   check(utc(at));
   const point = micros(at);
-  function stamp(tick) {
-    const fraction = ((tick % 1000000n) + 1000000n) % 1000000n;
-    const second = new Date(Number((tick - fraction) / 1000n)).toISOString().split('.')[0];
-    const iso = `${second}.${String(fraction).padStart(6, '0')}Z`;
-    check(utc(iso));
-    return iso;
-  }
-  return {from: stamp(point - 1n), to: stamp(point + 1n)};
+  return {from: tickStamp(point - 1n), to: tickStamp(point + 1n)};
 }
 
 const ledgerKeys = Object.keys(comparisonFields);
@@ -214,7 +216,8 @@ export function ledgerTimelineModel({timeline, ...pair}, target) {
       if (key === 'activity') destinations.get(after).push(event);
     }
   }
-  return {rows, status, changes: events, types, destinations};
+  const period = {published_at: pair.published_at, as_of: pair.as_of};
+  return {rows, status, changes: events, types, destinations, period};
 }
 
 // Parse the same wall time shown on the timeline, without browser-local time
@@ -229,16 +232,40 @@ function timelineBound(value, endOfDay) {
   return utc(wall) ? micros(wall) - 9n * 3600n * 1000000n : undefined;
 }
 
-export function timelineWindow(events, from, to) {
-  const start = timelineBound(from, false), end = timelineBound(to, true);
+// Divide elapsed ticks, not row positions. Adjacent inclusive bins differ in
+// width by at most one tick, even when there are fewer than six instants.
+function timelineBins(events, start, end) {
+  if (!events.length) return [];
+  const span = end - start + 1n, size = span < 6n ? span : 6n;
+  const bins = [];
+  let cursor = 0, left = start;
+  for (let i = 1n; i <= size; i++) {
+    const next = start + span * i / size, begin = cursor;
+    while (cursor < events.length && micros(events[cursor].at) < next) cursor++;
+    bins.push({from: tickStamp(left), to: tickStamp(next - 1n), count: cursor - begin,
+      first: cursor > begin ? events[begin] : undefined});
+    left = next;
+  }
+  return bins;
+}
+
+export function timelineWindow(events, from, to, period) {
+  let start = timelineBound(from, false), end = timelineBound(to, true);
   if (start === undefined) return {error: 'start'};
   if (end === undefined) return {error: 'end'};
-  if (start === null && end === null) return {events};
   if (start !== null && end !== null && start > end) return {error: 'order'};
-  return {events: events.filter(({at}) => {
+  // The verified comparison covers (publication, read]. Do not manufacture
+  // quiet intervals outside it or shrink the axis to the first and last hit.
+  if (period) {
+    const first = micros(period.published_at) + 1n, last = micros(period.as_of);
+    if (start === null || start < first) start = first;
+    if (end === null || end > last) end = last;
+  }
+  const visible = events.filter(({at}) => {
     const instant = micros(at);
     return (start === null || start <= instant) && (end === null || instant <= end);
-  })};
+  });
+  return period ? {events: visible, bins: timelineBins(visible, start, end)} : {events: visible};
 }
 
 // A gap may itself be published incorrectly. Count the IP once in the list,

@@ -519,7 +519,68 @@ function edgeComparison(context, details, ip) {
   return {clear, toggle};
 }
 
-function timelineNavigation({node, exactStamp}, details, {list, show, reveal}, total) {
+function timelineTrend({node, exactStamp}, details, list, jump) {
+  const chart = node('fieldset', '', 'timeline-trend');
+  chart.setAttribute('aria-label', '변경 추이');
+  function draw(bins) {
+    chart.replaceChildren();
+    chart.hidden = !bins.length;
+    if (!bins.length) return;
+    const max = Math.max(...bins.map(bin => bin.count));
+    const peaks = bins.filter(bin => bin.count === max).length;
+    const header = node('div', '', 'trend-head'), bars = node('div', '', 'trend-bars');
+    const range = node('div', '', 'trend-range');
+    header.append(node('strong', '변경 추이'), node('span', `최다 ${max}건` + (peaks > 1 ? ` · ${peaks}개 구간` : '')));
+    const day = exactStamp(bins[0].from).split(' ')[0];
+    const short = bins.length > 1 && day === exactStamp(bins.at(-1).to).split(' ')[0];
+    const clock = iso => short ? exactStamp(iso).split(' ')[1] : exactStamp(iso).replace(/ KST$/, '');
+    chart.append(header, bars);
+    if (bins.length > 1) {
+      const axis = node('div', '', 'trend-axis');
+      if (short) axis.append(node('b', `${day} KST`));
+      axis.append(node('span', clock(bins[0].from)), node('span', clock(bins.at(-1).to)));
+      chart.append(axis);
+    }
+    chart.append(range, node('p', '막대를 누르면 구간의 첫 변경으로 이동합니다.'));
+    let current;
+    bins.forEach(({count, first, from, to}, index) => {
+      const button = node('button'), track = node('span'), fill = node('i');
+      const peak = count === max, label = `${index + 1}구간 · ${count}건` + (peak ? ' · 최다' : '');
+      const interval = from === to ? exactStamp(from) : `${exactStamp(from)} ~ ${exactStamp(to)}`;
+      button.type = 'button';
+      // Empty intervals still need keyboard focus to expose their exact range.
+      if (!count) button.setAttribute('aria-disabled', 'true');
+      button.dataset.peak = String(peak);
+      button.setAttribute('aria-label', `${label} · ${interval}` + (count ? ' · 첫 변경 시각으로 이동' : ''));
+      button.setAttribute('aria-controls', list.id);
+      fill.style.height = `${100 * count / max}%`;
+      track.append(fill);
+      button.append(node('b', String(count)), track);
+      bars.append(button);
+      function preview() {
+        current?.removeAttribute('data-preview');
+        current = button;
+        current.dataset.preview = 'true';
+        range.replaceChildren(node('b', `${label} · KST`), node('span', clock(from)));
+        if (from !== to) range.append(' ~ ', node('span', clock(to)));
+      }
+      if (peak && !current) preview();
+      button.onfocus = preview;
+      button.onpointerenter = () => {
+        if (!bars.contains(document.activeElement)) preview();
+      };
+      button.onclick = () => {
+        if (!button.isConnected || !details.open || chart.disabled || !first) return;
+        preview();
+        jump(first);
+      };
+    });
+  }
+  return {chart, draw};
+}
+
+function timelineNavigation(context, details, {list, show, reveal}, {changes, period}) {
+  const {node, exactStamp} = context, total = changes.length;
   const tools = node('div', '', 'timeline-tools'), toggle = node('button', '기간 · 시각 이동');
   const count = node('p', '', 'timeline-count'), panel = node('div');
   count.setAttribute('role', 'status');
@@ -529,22 +590,32 @@ function timelineNavigation({node, exactStamp}, details, {list, show, reveal}, t
   toggle.setAttribute('aria-controls', panel.id);
   tools.append(toggle, panel);
   let from = '', to = '', subset, title, visible, refresh;
+  function jump(event) {
+    const link = reveal(event)?.querySelector('.ledger-point');
+    if (!link) return;
+    const picker = panel.querySelector('select');
+    if (picker) picker.value = event.at;
+    link.focus({preventScroll: true});
+    link.scrollIntoView({block: 'center'});
+  }
+  const {chart, draw} = timelineTrend(context, details, list, jump);
   function apply(start, end) {
-    const {events, error} = timelineWindow(subset, start, end);
+    const {events, error, bins} = timelineWindow(subset, start, end, period);
     if (error) return error;
     from = start.replace(/ KST$/, '');
     to = end.replace(/ KST$/, '');
     visible = events;
-    const period = from || to;
-    count.textContent = !period && title === '전체' ? `전체 ${total}건 · 시간순` :
-      `${title} · ${period ? '기간 내 ' : ''}${events.length}건 / 전체 ${total}건`;
-    if (period) {
+    const limited = from || to;
+    count.textContent = !limited && title === '전체' ? `전체 ${total}건 · 시간순` :
+      `${title} · ${limited ? '기간 내 ' : ''}${events.length}건 / 전체 ${total}건`;
+    if (limited) {
       const range = node('span', '적용 기간 (KST) ');
       range.append(node('bdi', from || '처음'), ' ~ ', node('bdi', to || '끝'));
       count.append(range);
     }
     if (!events.length) count.append(node('span', '조건에 맞는 변경이 없습니다. 기간이나 유형을 바꿔 보세요.', 'timeline-empty'));
     show(events);
+    draw(bins);
     refresh?.();
   }
   function update(rows, label) {
@@ -554,6 +625,7 @@ function timelineNavigation({node, exactStamp}, details, {list, show, reveal}, t
   }
   function close() {
     refresh = null;
+    chart.disabled = false;
     panel.hidden = true;
     panel.replaceChildren();
     toggle.setAttribute('aria-expanded', 'false');
@@ -593,8 +665,9 @@ function timelineNavigation({node, exactStamp}, details, {list, show, reveal}, t
     const active = () => form.isConnected && details.open;
     const dirty = () => start.value !== from || end.value !== to;
     function sync() {
-      draft.hidden = !dirty() || Boolean(error.textContent);
-      picker.disabled = go.disabled = !visible.length || dirty();
+      chart.disabled = dirty();
+      draft.hidden = !chart.disabled || Boolean(error.textContent);
+      picker.disabled = go.disabled = !visible.length || chart.disabled;
     }
     refresh = () => {
       picker.replaceChildren(...visible.map(({at}) => new Option(exactStamp(at).replace(/ KST$/, ''), at)));
@@ -606,7 +679,11 @@ function timelineNavigation({node, exactStamp}, details, {list, show, reveal}, t
       start.removeAttribute('aria-invalid');
       end.removeAttribute('aria-invalid');
     }
-    form.oninput = () => { clearError(); sync(); };
+    form.oninput = () => {
+      if (!active()) return;
+      clearError();
+      sync();
+    };
     form.onsubmit = event => {
       event.preventDefault();
       if (!active()) return;
@@ -633,14 +710,11 @@ function timelineNavigation({node, exactStamp}, details, {list, show, reveal}, t
     };
     go.onclick = () => {
       if (!active() || dirty() || go.disabled) return;
-      const event = visible.find(row => row.at === picker.value);
-      const link = reveal(event)?.querySelector('.ledger-point');
-      link?.focus({preventScroll: true});
-      link?.scrollIntoView({block: 'center'});
+      jump(visible.find(row => row.at === picker.value));
     };
   };
   close();
-  return {tools, count, update, close};
+  return {tools, chart, count, update, close};
 }
 
 function timelineFilters(node, details, {types, destinations}, list, {count, update}) {
@@ -735,7 +809,7 @@ function ledgerTimeline(context, ip, model) {
   const {list, pages} = pager;
   list.id = 'dash-ledger-events';
   list.setAttribute('aria-label', '시각별 원장 변경');
-  const navigation = timelineNavigation(context, details, pager, changes.length);
+  const navigation = timelineNavigation(context, details, pager, model);
   function collapse() {
     edges.clear();
     navigation.close();
@@ -743,7 +817,7 @@ function ledgerTimeline(context, ip, model) {
   summary.onclick = () => { if (details.isConnected && details.open) collapse(); };
   details.ontoggle = () => { if (details.isConnected && !details.open) collapse(); };
   details.append(summary, node('p', '시각을 누르면 상세로 이동합니다. 전후 비교는 변경 1마이크로초 전과 적용 시각을 함께 조회합니다.'),
-    timelineFilters(node, details, model, list, navigation), navigation.tools, list, pages);
+    timelineFilters(node, details, model, list, navigation), navigation.tools, navigation.chart, list, pages);
   return details;
 }
 
