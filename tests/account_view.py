@@ -2129,12 +2129,9 @@ class AccountView(unittest.TestCase):
         expect(toggle).to_have_attribute('aria-expanded', 'false')
         self.assertEqual(len(calls), 1)
 
-    def test_dashboard_timeline_trend_uses_all_pages_and_jumps_within_applied_filters(self):
-        from tests.portal_browser import address
-
+    def open_timeline_trend(self):
         p, panel, data, calls = self.open_ledger_pair()
         p.set_viewport_size({'width': 320, 'height': 720})
-        url = p.url
         ticks = [*range(1, 13), 14, *range(21, 31), 45, 46, 48, 51, 60]
         events = [{'at': f'2026-12-17T15:59:00.{tick:06d}Z', 'values': dict(
             data['at_publication'], managing_department_code=f'OPS-{tick}',
@@ -2146,6 +2143,173 @@ class AccountView(unittest.TestCase):
         pair.locator('summary').press('Enter')
         trend = pair.get_by_role('group', name='변경 추이')
         expect(trend).to_be_visible(timeout=1200)
+        return p, pair, calls, events, trend
+
+    def test_dashboard_timeline_zoom_restores_the_parent_page_and_exact_event(self):
+        from tests.portal_browser import address
+
+        p, pair, calls, events, trend = self.open_timeline_trend()
+        url, reads = p.url, []
+        p.on('request', lambda r: reads.append(r.url) if '/api/v2/' in r.url else None)
+        controls = pair.get_by_role('group', name='구간 탐색')
+        expect(controls).to_be_visible(timeout=1200)
+        choose = controls.get_by_role('combobox', name='확대할 구간')
+        enter = controls.get_by_role('button', name='구간 확대', exact=True)
+        leave = controls.get_by_role('button', name='확대 해제', exact=True)
+        expect(choose.locator('option')).to_have_text([
+            '1구간 · 10건 · 최다', '2구간 · 3건', '3구간 · 10건 · 최다', '5구간 · 3건', '6구간 · 2건'])
+        expect(choose).to_have_value('1')
+        pair.get_by_role('button', name='기간 · 시각 이동').click()
+        picker = pair.get_by_role('combobox', name='이동할 변경 시각 (KST)')
+        picker.select_option(events[-1]['at'])
+        pair.get_by_role('button', name='변경으로 이동').press('Enter')
+        page = pair.locator('.dash-pages [role=status]')
+        expect(page).to_have_text('4 / 4')
+        choose.focus()
+        p.keyboard.press('ArrowDown')
+        p.keyboard.press('ArrowDown')
+        expect(choose).to_have_value('3')
+        expect(controls).to_contain_text('00:59:00.000021')
+        expect(controls).to_contain_text('00:59:00.000030')
+        expect(page).to_have_text('4 / 4')
+        p.keyboard.press('Tab')
+        expect(enter).to_be_focused()
+        detached = enter.element_handle()
+        p.keyboard.press('Enter')
+        expect(leave).to_be_focused()
+        expect(enter).to_have_count(0)
+        expect(controls).to_contain_text('3구간 확대 · 10건')
+        expect(controls.locator('.zoom-counts b')).to_have_text(['10건', '10건', '0건', '0건', '0건', '10건'])
+        expect(trend.locator('.trend-bars b')).to_have_text(['1', '2', '2', '1', '2', '2'])
+        expect(page).to_have_text('1 / 2')
+        self.assertEqual(picker.locator('option').evaluate_all('els=>els.map(e=>e.value)'),
+                         [event['at'] for event in events[13:23]])
+        entries = pair.locator('#dash-ledger-events')
+        expect(entries.locator('li')).to_have_count(8)
+        expect(entries.locator('li').first.locator('bdi')).to_have_text(['OPS-14', 'OPS-21', '관측', '판정 불가'])
+        self.assertTrue(controls.evaluate('''el => document.documentElement.scrollWidth <= innerWidth &&
+            [el,...el.querySelectorAll('button,select,span,b')].every(n=>n.scrollWidth<=n.clientWidth)'''))
+        trend.get_by_role('button').last.press('Enter')
+        expect(page).to_have_text('2 / 2')
+        expect(entries.locator('.ledger-point:focus time')).to_have_attribute('datetime', events[21]['at'])
+        leave.press('Enter')
+        expect(enter).to_be_focused()
+        expect(choose).to_have_value('3')
+        expect(page).to_have_text('4 / 4')
+        expect(picker).to_have_value(events[-1]['at'])
+        detached.evaluate('b=>b.click()')
+        expect(page).to_have_text('4 / 4')
+        pair.get_by_role('button', name='활동 28건').click()
+        verdict = pair.get_by_role('combobox', name='변경 후 활동')
+        verdict.select_option('SEEN')
+        choose.select_option('3')
+        enter.click()
+        expect(controls.locator('.zoom-counts b')).to_have_text(['5건', '5건', '0건', '0건', '0건', '5건'])
+        expect(trend.locator('.trend-bars b')).to_have_text(['0', '1', '1', '1', '1', '1'])
+        expect(entries.locator('li').first.locator('bdi')).to_have_text(['OPS-21', 'OPS-22', '판정 불가', '관측'])
+        verdict.select_option('UNKNOWN')
+        expect(leave).to_have_count(0)
+        expect(picker.locator('option')).to_have_count(14)
+        choose.select_option('3')
+        enter.click()
+        target = events[21]['at']
+        picker.select_option(target)
+        pair.get_by_role('button', name='변경으로 이동').press('Enter')
+        expect(entries.locator('.ledger-point:focus time')).to_have_attribute('datetime', target)
+        self.assertEqual((p.url, reads, len(calls)), (url, [], 1))
+        p.route('**/addresses?*as_of=*', lambda r: r.fulfill(json={
+            'as_of': target, 'vrf': 'core', 'items': [address('core', 2)], 'next_cursor': None}))
+        p.keyboard.press('Enter')
+        expect(p.locator('#details')).to_be_focused()
+        self.assertEqual([parse_qs(urlsplit(u).query) for u in reads if '/addresses?' in u], [
+            {'vrf': ['core'], 'ip': ['10.10.10.2'], 'as_of': [target]}])
+
+    def test_dashboard_timeline_zoom_period_edits_and_all_499_instants(self):
+        p, panel, data, calls = self.open_ledger_pair()
+        p.set_viewport_size({'width': 320, 'height': 720})
+        events = [{'at': f'2026-12-17T15:59:00.{i:06d}Z', 'values': dict(
+            data['at_publication'], managing_department_code=f'OPS-{i}')} for i in range(1, 500)]
+        data.update(current=events[-1]['values'], as_of=events[-1]['at'])
+        data['timeline']['changes'] = events
+        panel.locator('.ledger-toggle').nth(1).press('Enter')
+        pair = panel.locator('.ledger-pair')
+        pair.locator('summary').press('Enter')
+        choose = pair.get_by_role('combobox', name='확대할 구간')
+        expect(choose).to_have_value('6', timeout=1200)
+        reads = []
+        p.on('request', lambda r: reads.append(r.url) if '/api/v2/' in r.url else None)
+        bars = pair.locator('.trend-bars button')
+        enter = pair.get_by_role('button', name='구간 확대', exact=True)
+        leave = pair.get_by_role('button', name='확대 해제', exact=True)
+        entries = pair.locator('#dash-ledger-events')
+        for n in range(6):
+            bars.nth(n).press('Enter')
+            expect(entries.locator('.ledger-point:focus time')).to_have_attribute('datetime', events[n*83]['at'])
+            expect(entries.locator('li')).to_have_count(8)
+        enter.click()
+        expect(pair.locator('.zoom-counts b')).to_have_text(['0건', '84건', '0건', '0건', '0건', '0건'])
+        expect(bars.locator('b')).to_have_text(['14'] * 6)
+        bars.last.click()
+        expect(entries.locator('.ledger-point:focus time')).to_have_attribute('datetime', events[485]['at'])
+        pair.get_by_role('button', name='기간 · 시각 이동').press('Enter')
+        picker = pair.get_by_role('combobox', name='이동할 변경 시각 (KST)')
+        expect(picker.locator('option')).to_have_count(84)
+        picker.press('End')
+        pair.get_by_role('button', name='변경으로 이동').press('Enter')
+        expect(entries.locator('li')).to_have_count(4)
+        expect(entries.locator('.ledger-point:focus time')).to_have_attribute('datetime', events[-1]['at'])
+        start = pair.get_by_label('시작 (KST)')
+        start.fill('2026-02-30')
+        start.press('Enter')
+        expect(leave).to_be_disabled()
+        expect(entries.locator('li')).to_have_count(4)
+        start.fill('2026-12-18 00:59:00.000498')
+        start.press('Enter')
+        expect(leave).to_have_count(0)
+        expect(choose.locator('option')).to_have_count(2)
+        expect(choose).to_have_value('1')
+        expect(picker.locator('option')).to_have_count(2)
+        start.fill('2026-12-19')
+        expect(enter).to_be_disabled()
+        expect(choose).to_be_disabled()
+        start.press('Enter')
+        expect(pair.locator('.timeline-zoom')).to_be_hidden()
+        expect(pair.locator('.timeline-zoom button')).to_have_count(0)
+        self.assertEqual((len(calls), reads), (1, []))
+
+    def test_dashboard_timeline_zoom_distribution_keeps_one_late_change_visible(self):
+        p, panel, data, calls = self.open_ledger_pair()
+        p.set_viewport_size({'width': 320, 'height': 720})
+        events = [{'at': f'2026-12-17T15:59:00.{i:06d}Z', 'values': dict(
+            data['at_publication'], managing_department_code=f'OPS-{i}',
+            activity='SEEN' if i == 499 else 'UNKNOWN')} for i in range(1, 500)]
+        data.update(current=events[-1]['values'])
+        data['timeline']['changes'] = events
+        toggle = panel.locator('.ledger-toggle').nth(1)
+        toggle.press('Enter')
+        pair = panel.locator('.ledger-pair')
+        pair.locator('summary').press('Enter')
+        pair.get_by_role('button', name='구간 확대', exact=True).press('Enter')
+        stats = pair.get_by_role('group', name='확대 구간의 변경 유형')
+        expect(stats.locator('b')).to_have_text(['1건', '499건', '0건', '0건', '0건', '1건'])
+        widths = stats.locator('i').evaluate_all('els=>els.map(e=>e.getBoundingClientRect().width)')
+        self.assertEqual(widths[0], widths[-1])
+        self.assertGreaterEqual(widths[0], 1)
+        self.assertGreater(widths[1], widths[0])
+        self.assertEqual(widths[2:5], [0, 0, 0])
+        panel.get_by_role('button', name='최신 집계로 같은 범위 재대조').press('Enter')
+        panel.get_by_role('button', name='지속 10개').press('Enter')
+        toggle.press('Enter')
+        pair.locator('summary').press('Enter')
+        expect(stats).to_have_count(0)
+        expect(pair.get_by_role('button', name='구간 확대', exact=True)).to_be_enabled()
+        self.assertEqual(len(calls), 2)
+
+    def test_dashboard_timeline_trend_uses_all_pages_and_jumps_within_applied_filters(self):
+        from tests.portal_browser import address
+
+        p, pair, calls, events, trend = self.open_timeline_trend()
+        url = p.url
         bars = trend.get_by_role('button')
         expect(bars.locator('b')).to_have_text(['10', '3', '10', '0', '3', '2'])
         expect(trend).to_contain_text('최다 10건 · 2개 구간')
@@ -2256,7 +2420,7 @@ class AccountView(unittest.TestCase):
         go = pair.get_by_role('button', name='변경으로 이동')
         peak = pair.locator('.timeline-trend [data-peak=true]')
         expect(peak).to_be_visible(timeout=1200)
-        for action in ('기간 적용', '변경으로 이동', '최다 구간'):
+        for action in ('기간 적용', '변경으로 이동', '구간 확대', '확대 해제', '최다 구간'):
             edge.press('Enter')
             p.wait_for_function('Boolean(window.finishEdge)')
             if action == '기간 적용':
@@ -2271,6 +2435,8 @@ class AccountView(unittest.TestCase):
         expect(pair.locator('.ledger-point')).to_be_focused()
         old = go.element_handle()
         old_peak = peak.element_handle()
+        pair.get_by_role('button', name='구간 확대', exact=True).press('Enter')
+        old_leave = pair.get_by_role('button', name='확대 해제').element_handle()
         panel.locator('.ledger-toggle').first.press('Enter')
         pair.locator('summary').press('Enter')
         expect(pair.locator('.timeline-count')).to_have_text('전체 1건 · 시간순')
@@ -2279,6 +2445,8 @@ class AccountView(unittest.TestCase):
         go.focus()
         old.evaluate('b=>b.click()')
         old_peak.evaluate('b=>b.click()')
+        old_leave.evaluate('b=>b.click()')
+        expect(pair.locator('.zoom-counts')).to_have_count(0)
         expect(go).to_be_focused()
         self.assertEqual(len(calls), 2)
 
@@ -2347,7 +2515,7 @@ class AccountView(unittest.TestCase):
             expect(pair).to_contain_text(reason, timeout=1500)
             expect(pair).to_contain_text('원장 변화 4개')
             expect(pair).not_to_contain_text('0건')
-            expect(pair.locator('summary,time,.timeline-filters,.timeline-tools,.timeline-trend')).to_have_count(0)
+            expect(pair.locator('summary,time,.timeline-filters,.timeline-tools,.timeline-trend,.timeline-zoom')).to_have_count(0)
             first.click()
         data['as_of'] = NOW
         data['timeline'] = {'status': 'COMPLETE', 'changes': []}
