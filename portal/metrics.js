@@ -295,6 +295,22 @@ export function zoomByType(zoom, key) {
   return {events, bins, counts: zoom.counts, filter: key, zoomTotal: zoom.events.length};
 }
 
+// The validated timeline has one event per instant, in ledger key order.
+// Group the complete set, not its pairs; stable ties keep the earliest hit.
+export function changeCombinations(events) {
+  const bySet = new Map();
+  let total = 0;
+  for (const event of events) {
+    if (event.fields.length < 2) continue;
+    const keys = event.fields.map(field => field.key), id = keys.join(',');
+    if (!bySet.has(id)) bySet.set(id, {keys, events: []});
+    bySet.get(id).events.push(event);
+    total++;
+  }
+  const groups = [...bySet.values()].sort((a, b) => b.events.length - a.events.length);
+  return {total, groups};
+}
+
 // A gap may itself be published incorrectly. Count the IP once in the list,
 // but reconcile both counters before exposing any address or drill-down.
 export function verificationModel(data, target, publishedTotal, prior) {

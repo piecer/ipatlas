@@ -246,6 +246,28 @@
   .trend-bars i, .zoom-counts i { background: ButtonText; forced-color-adjust: none; }
   .trend-bars [data-peak=true] i { background: Highlight; }
 }
+.zoom-combos, .combo-extra, .combo-times, .combo-times > div {
+  display: grid; grid-template-columns: minmax(0,1fr); gap: 7px; min-width: 0;
+}
+.zoom-combos {
+  margin: 8px 0 0; padding: 9px; border: 1px solid #c7d8eb; border-radius: 8px;
+  background: white; font-variant-numeric: tabular-nums;
+}
+.zoom-combos strong { color: #12395e; font-size: 13px; }
+.zoom-combos p { font-size: 11px; text-wrap: pretty; }
+#dash-verify .zoom-combos button {
+  padding: 6px; min-height: 36px; white-space: normal; font-size: 12px; text-decoration: none;
+  border: 1px solid #b8cfe5; background: #f7fbff; color: #174e8f;
+}
+#dash-verify .zoom-combos button:enabled:hover { text-decoration: underline; border-color: #174e8f; }
+.combo-choice { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; text-align: left; }
+.combo-choice span { word-break: keep-all; text-wrap: balance; }
+.combo-choice b { margin-left: auto; }
+#dash-verify .combo-choice[aria-expanded=true] { background: #214e80; border-color: #214e80; color: white; }
+.combo-times label { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.combo-times select { flex: 1 1 116px; min-width: 0; padding: 5px; font-size: 12px; }
+.combo-times > div { grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); }
+#dash-verify .combo-times .combo-time { background: white; color: #006452; text-wrap: balance; }
 .timeline-tools { margin-top: 8px; }
 #dash-verify .timeline-tools button {
   font-size: 12px; padding: 5px 8px; border: 1px solid #abc5df; text-decoration: none; color: #174e8f;
