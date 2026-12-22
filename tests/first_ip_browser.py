@@ -436,7 +436,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         else:
             assert not events
             expect(pair.locator('summary')).to_have_count(0)
-            expect(pair.locator('.timeline-filters')).to_have_count(0)
+            expect(pair.locator('.timeline-filters,.timeline-tools')).to_have_count(0)
         print('PASS HTTPS ledger timeline: history and assignment boundary match, changes:', len(events))
         assert pair.evaluate('e => e.scrollWidth <= e.clientWidth')
         if screenshots:
@@ -1183,15 +1183,31 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         filters.get_by_role('button', name='할당 1건').press('Enter')
         expect(filters.locator('[aria-pressed=true]')).to_have_text('할당 1건')
         expect(pair.locator('.ledger-field strong')).to_have_text(['사용 부서', '할당'])
-        stale_tab.remove_listener('request', record_read)
-        assert not filter_reads, filter_reads
-        print('PASS HTTPS timeline filters: one approval, two changed fields, no extra read')
         at = row['valid_from']
         start = datetime.fromisoformat(at)
         when = start.astimezone(timezone(timedelta(hours=9))).replace(tzinfo=None).isoformat(sep=' ') + ' KST'
         link = pair.get_by_role('button', name=ip + ' · 변경 시점 상세 · ' + when)
         expect(link.locator('time')).to_have_attribute('datetime', at)
         before = start - timedelta(microseconds=1)
+        pair.get_by_role('button', name='기간 · 시각 이동').press('Enter')
+        earlier = before.astimezone(timezone(timedelta(hours=9))).replace(tzinfo=None).isoformat(sep=' ')
+        end_field = pair.get_by_label('종료 (KST)')
+        end_field.fill(earlier)
+        end_field.press('Enter')
+        expect(pair).to_contain_text('조건에 맞는 변경이 없습니다')
+        expect(link).to_have_count(0)
+        pair.get_by_label('시작 (KST)').fill(when)
+        end_field.fill(when)
+        pair.get_by_role('button', name='기간 적용').click()
+        expect(pair.get_by_role('combobox', name='이동할 변경 시각 (KST)')).to_have_value(at)
+        expect(pair.locator('.timeline-count')).to_contain_text('할당 · 기간 내 1건 / 전체 1건')
+        pair.get_by_role('button', name='변경으로 이동').press('Enter')
+        expect(link).to_be_focused()
+        expect(pair.locator('.ledger-field strong')).to_have_text(['사용 부서', '할당'])
+        stale_tab.remove_listener('request', record_read)
+        assert not filter_reads, filter_reads
+        print('PASS HTTPS timeline filters: one approval, two changed fields, no extra read')
+        print('PASS HTTPS timeline window: excluded one tick before approval, included and focused at exact start')
         prior = stale_tab.request.get(api + 'addresses', params={'vrf': vrf, 'ip': ip, 'as_of': before.isoformat()})
         assert prior.ok and datetime.fromisoformat(prior.json()['as_of']) == before
         previous, = prior.json()['items']

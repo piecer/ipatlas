@@ -3,7 +3,8 @@ import {readFile} from 'node:fs/promises';
 import {test} from 'node:test';
 
 const source = await readFile(new URL('../portal/metrics.js', import.meta.url));
-const {dashboardModel, candidateRuns, verificationModel, ledgerPairModel, ledgerTimelineModel, evidenceWindow, evidenceChanges} =
+const {dashboardModel, candidateRuns, verificationModel, ledgerPairModel, ledgerTimelineModel, timelineWindow,
+  evidenceWindow, evidenceChanges} =
   await import(`data:text/javascript;base64,${source.toString('base64')}`);
 const cidr = '10.10.0.0/16', block = '10.10.10.0/24';
 const bucket = (key, allocation = 'FREE', activity = 'QUIET', count = 3) => ({key, allocation, activity, count});
@@ -210,6 +211,40 @@ test('timeline filters count instants, preserve simultaneous fields and use the 
   const empty = inspect([]);
   assert.ok([...empty.types.values(), ...empty.destinations.values()].every(events => !events.length));
   assert.throws(() => inspect([...items, items.at(-1)]));
+});
+
+test('timeline window uses KST calendar dates and inclusive microseconds without changing the source', () => {
+  const events = ['2024-02-28T14:59:59.999999Z', '2024-02-28T15:00:00Z', '2024-02-28T15:00:00.000001Z',
+    '2024-02-29T14:59:59.999999Z', '2024-02-29T15:00:00.000000Z'].map(at => ({at}));
+  const read = (start, end) => timelineWindow(events, start, end).events.map(e => events.indexOf(e));
+  const day = '2024-02-29', midnight = `${day} 00:00:00`;
+  assert.deepEqual(read('', ''), [0, 1, 2, 3, 4]);
+  assert.deepEqual(read(day, day), [1, 2, 3]);
+  assert.deepEqual(read('', midnight), [0, 1]);
+  assert.deepEqual(read(`${midnight}.000000 KST`, `${midnight}.0`), [1]);
+  assert.deepEqual(read(`${midnight}.000001`, ''), [2, 3, 4]);
+  assert.deepEqual(read(`${midnight}.000002`, `${day} 23:59:59.999998`), []);
+  assert.deepEqual(read('2024-03-01', '2024-03-01'), [4]);
+  assert.deepEqual(timelineWindow([], day, day), {events: []});
+  const original = Object.freeze(Array.from({length: 499}, (_, i) => Object.freeze({
+    at: `2026-12-31T15:00:00.${String(i + 1).padStart(6, '0')}Z`, fields: [{before: i, after: i + 1}]})));
+  const subset = original.filter((_, i) => i % 2 === 0);
+  const {events: filtered} = timelineWindow(subset, '2027-01-01 00:00:00.000480', '2027-01-01 00:00:00.000499');
+  assert.equal(filtered.length, 10);
+  assert.equal(filtered[0], original[480]);
+  assert.equal(filtered[9], original[498]);
+});
+
+test('invalid or reversed periods are not empty matches or silently widened filters', () => {
+  const tick = '2026-01-01 00:00:00';
+  for (const bad of [null, undefined, [], {}, 0, false, ' ', '0000-01-01', '2026-02-29', '2026-04-31',
+    '2026-13-01', '2026-1-01', '2026-01-01 24:00:00', '2026-01-01 12:59:60', '2026-01-01 01:02',
+    '2026-01-01T00:00:00Z', tick + 'Z', tick + '+09:00', tick + ' UTC', tick + '.0000001', tick + '.']) {
+    assert.deepEqual(timelineWindow([], bad, ''), {error: 'start'});
+    assert.deepEqual(timelineWindow([], '', bad), {error: 'end'});
+  }
+  assert.deepEqual(timelineWindow([], tick + '.000001', tick), {error: 'order'});
+  assert.deepEqual(timelineWindow([], '2026-01-02', '2026-01-01'), {error: 'order'});
 });
 
 test('evidence window includes precisely the previous tick and change, even across a UTC boundary', () => {

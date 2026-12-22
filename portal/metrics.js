@@ -217,6 +217,30 @@ export function ledgerTimelineModel({timeline, ...pair}, target) {
   return {rows, status, changes: events, types, destinations};
 }
 
+// Parse the same wall time shown on the timeline, without browser-local time
+// or Date's millisecond rounding. Only a bare end date spans the whole day.
+function timelineBound(value, endOfDay) {
+  if (value === '') return null;
+  if (typeof value !== 'string') return undefined;
+  const parts = /^(\d{4}-\d\d-\d\d)(?: (\d\d:\d\d:\d\d(?:\.\d{1,6})?)(?: KST)?)?$/.exec(value);
+  if (!parts) return undefined;
+  const clock = parts[2] ?? (endOfDay ? '23:59:59.999999' : '00:00:00');
+  const wall = `${parts[1]}T${clock}Z`;
+  return utc(wall) ? micros(wall) - 9n * 3600n * 1000000n : undefined;
+}
+
+export function timelineWindow(events, from, to) {
+  const start = timelineBound(from, false), end = timelineBound(to, true);
+  if (start === undefined) return {error: 'start'};
+  if (end === undefined) return {error: 'end'};
+  if (start === null && end === null) return {events};
+  if (start !== null && end !== null && start > end) return {error: 'order'};
+  return {events: events.filter(({at}) => {
+    const instant = micros(at);
+    return (start === null || start <= instant) && (end === null || instant <= end);
+  })};
+}
+
 // A gap may itself be published incorrectly. Count the IP once in the list,
 // but reconcile both counters before exposing any address or drill-down.
 export function verificationModel(data, target, publishedTotal, prior) {

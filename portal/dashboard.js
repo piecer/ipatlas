@@ -1,6 +1,6 @@
 // Published counts and one current /24. No client-side enumeration of a /16.
 import {candidateRuns, comparisonFields, dashboardModel, evidenceChanges, evidenceWindow, ledgerTimelineModel, validLabel,
-  verificationModel} from './metrics.js';
+  timelineWindow, verificationModel} from './metrics.js';
 import {activity, allocation, coverageCheck, openInspection, reviewBlock, showPublication} from './inspection.js';
 
 const $ = id => document.getElementById(id);
@@ -266,7 +266,13 @@ function verificationList(node, render, prefix = '', beforeDraw) {
   }
   prev.onclick = () => { draw(page - 1); if (prev.disabled) next.focus(); };
   next.onclick = () => { draw(page + 1); if (next.disabled) prev.focus(); };
-  return {list, pages, show(subset) { rows = subset; draw(0); }};
+  function reveal(row) {
+    const index = rows.indexOf(row);
+    if (index < 0) return;
+    draw(Math.floor(index / size));
+    return list.children[index % size];
+  }
+  return {list, pages, reveal, show(subset) { rows = subset; draw(0); }};
 }
 
 function issueAddress({node, openMap, exactStamp}, row, instant, action) {
@@ -513,14 +519,135 @@ function edgeComparison(context, details, ip) {
   return {clear, toggle};
 }
 
-function timelineFilters(node, details, {types, destinations}, {list, show}) {
-  const group = node('div', '', 'timeline-filters'), buttons = node('div', '', 'timeline-types');
-  const labels = {all: '전체', multiple: '동시 변경', ...comparisonFields};
-  const count = node('p', '', 'timeline-count');
-  group.setAttribute('role', 'group');
-  group.setAttribute('aria-label', '변경 유형');
+function timelineNavigation({node, exactStamp}, details, {list, show, reveal}, total) {
+  const tools = node('div', '', 'timeline-tools'), toggle = node('button', '기간 · 시각 이동');
+  const count = node('p', '', 'timeline-count'), panel = node('div');
   count.setAttribute('role', 'status');
   count.setAttribute('aria-atomic', 'true');
+  toggle.type = 'button';
+  panel.id = 'dash-timeline-period';
+  toggle.setAttribute('aria-controls', panel.id);
+  tools.append(toggle, panel);
+  let from = '', to = '', subset, title, visible, refresh;
+  function apply(start, end) {
+    const {events, error} = timelineWindow(subset, start, end);
+    if (error) return error;
+    from = start.replace(/ KST$/, '');
+    to = end.replace(/ KST$/, '');
+    visible = events;
+    const period = from || to;
+    count.textContent = !period && title === '전체' ? `전체 ${total}건 · 시간순` :
+      `${title} · ${period ? '기간 내 ' : ''}${events.length}건 / 전체 ${total}건`;
+    if (period) {
+      const range = node('span', '적용 기간 (KST) ');
+      range.append(node('bdi', from || '처음'), ' ~ ', node('bdi', to || '끝'));
+      count.append(range);
+    }
+    if (!events.length) count.append(node('span', '조건에 맞는 변경이 없습니다. 기간이나 유형을 바꿔 보세요.', 'timeline-empty'));
+    show(events);
+    refresh?.();
+  }
+  function update(rows, label) {
+    subset = rows;
+    title = label;
+    apply(from, to);
+  }
+  function close() {
+    refresh = null;
+    panel.hidden = true;
+    panel.replaceChildren();
+    toggle.setAttribute('aria-expanded', 'false');
+  }
+  toggle.onclick = () => {
+    if (!toggle.isConnected || !details.open) return;
+    if (!panel.hidden) return close();
+    const form = node('form'), help = node('p', '날짜(YYYY-MM-DD)만 쓰면 하루 전체가 포함됩니다. 시각은 HH:mm:ss 뒤에 소수점 아래 6자리까지 쓸 수 있습니다.');
+    const error = node('p'), actions = node('div'), submit = node('button', '기간 적용'), reset = node('button', '기간 해제');
+    form.autocomplete = 'off';
+    help.id = 'dash-period-help';
+    error.id = 'dash-period-error';
+    error.setAttribute('role', 'alert');
+    form.append(help);
+    function bound(label, value, placeholder) {
+      const field = node('label', label), input = node('input');
+      input.value = value;
+      input.placeholder = placeholder;
+      input.setAttribute('aria-describedby', `${help.id} ${error.id}`);
+      field.append(input);
+      form.append(field);
+      return input;
+    }
+    const start = bound('시작 (KST)', from, '비우면 처음부터'), end = bound('종료 (KST)', to, '비우면 끝까지');
+    submit.type = 'submit';
+    reset.type = 'button';
+    actions.append(submit, reset);
+    form.append(actions, error);
+    const target = node('label', '이동할 변경 시각 (KST)'), picker = node('select');
+    const go = node('button', '변경으로 이동', 'timeline-jump'), draft = node('p', '기간을 적용한 뒤 이동하세요.');
+    target.append(picker);
+    go.type = 'button';
+    go.setAttribute('aria-controls', list.id);
+    panel.append(form, draft, target, go);
+    panel.hidden = false;
+    toggle.setAttribute('aria-expanded', 'true');
+    const active = () => form.isConnected && details.open;
+    const dirty = () => start.value !== from || end.value !== to;
+    function sync() {
+      draft.hidden = !dirty() || Boolean(error.textContent);
+      picker.disabled = go.disabled = !visible.length || dirty();
+    }
+    refresh = () => {
+      picker.replaceChildren(...visible.map(({at}) => new Option(exactStamp(at).replace(/ KST$/, ''), at)));
+      sync();
+    };
+    refresh();
+    function clearError() {
+      error.textContent = '';
+      start.removeAttribute('aria-invalid');
+      end.removeAttribute('aria-invalid');
+    }
+    form.oninput = () => { clearError(); sync(); };
+    form.onsubmit = event => {
+      event.preventDefault();
+      if (!active()) return;
+      clearError();
+      const problem = apply(start.value.trim(), end.value.trim());
+      if (problem) {
+        const invalid = problem === 'start' ? start : end;
+        error.textContent = problem === 'order' ? '종료 시각이 시작보다 이릅니다.' :
+          `${problem === 'start' ? '시작' : '종료'} 날짜와 시각을 확인하세요.`;
+        invalid.setAttribute('aria-invalid', 'true');
+        sync();
+        invalid.focus();
+        return;
+      }
+      start.value = from;
+      end.value = to;
+      sync();
+    };
+    reset.onclick = () => {
+      if (!active()) return;
+      clearError();
+      start.value = end.value = '';
+      apply('', '');
+    };
+    go.onclick = () => {
+      if (!active() || dirty() || go.disabled) return;
+      const event = visible.find(row => row.at === picker.value);
+      const link = reveal(event)?.querySelector('.ledger-point');
+      link?.focus({preventScroll: true});
+      link?.scrollIntoView({block: 'center'});
+    };
+  };
+  close();
+  return {tools, count, update, close};
+}
+
+function timelineFilters(node, details, {types, destinations}, list, {count, update}) {
+  const group = node('div', '', 'timeline-filters'), buttons = node('div', '', 'timeline-types');
+  const labels = {all: '전체', multiple: '동시 변경', ...comparisonFields};
+  group.setAttribute('role', 'group');
+  group.setAttribute('aria-label', '변경 유형');
   const destination = node('label', '변경 후 활동'), picker = node('select');
   picker.setAttribute('aria-controls', list.id);
   picker.add(new Option(`전체 ${types.get('activity').length}건`, 'all'));
@@ -535,9 +662,7 @@ function timelineFilters(node, details, {types, destinations}, {list, show}) {
     const target = picker.value;
     const events = target === 'all' ? types.get(selected) : destinations.get(target);
     const title = target === 'all' ? labels[selected] : `활동 → ${activity[target]}`;
-    count.textContent = selected === 'all' ? `전체 ${events.length}건 · 시간순` :
-      `${title} · ${events.length}건 / 전체 ${types.get('all').length}건`;
-    show(events);
+    update(events, title);
   }
   picker.onchange = () => {
     if (!picker.isConnected || !details.open || selected !== 'activity') return;
@@ -561,7 +686,7 @@ function timelineFilters(node, details, {types, destinations}, {list, show}) {
     buttons.append(button);
   }
   destination.hidden = true;
-  group.append(node('p', '한 시각에 여러 항목이 바뀌면 전체는 한 건, 해당 유형은 각각 한 건으로 셉니다.'),
+  group.append(node('p', '유형별 건수는 전체 기간 기준입니다. 같은 시각에 여러 항목이 바뀌면 전체는 한 건으로 셉니다.'),
     buttons, destination, count);
   draw();
   return group;
@@ -580,15 +705,14 @@ function ledgerTimeline(context, ip, model) {
   const details = node('details', '', 'ledger-timeline');
   const edges = edgeComparison(context, details, ip);
   const summary = node('summary', title);
-  summary.onclick = () => { if (details.isConnected && details.open) edges.clear(); };
-  details.ontoggle = () => { if (details.isConnected && !details.open) edges.clear(); };
+
   function valueCell(key, value, label) {
     const cell = node('bdi', ledgerLabel(key, value), value === null ? 'ledger-empty' : '');
     cell.setAttribute('role', 'group');
     cell.setAttribute('aria-label', value === null ? `${label} 부서 코드 없음` : label);
     return cell;
   }
-  const {list, pages, show} = verificationList(node, ({at, fields}) => {
+  const pager = verificationList(node, ({at, fields}) => {
     const item = node('li'), time = node('time', exactStamp(at)), link = node('button', '', 'ledger-point');
     time.dateTime = at;
     link.type = 'button';
@@ -608,10 +732,18 @@ function ledgerTimeline(context, ip, model) {
     item.append(edges.toggle(at));
     return item;
   }, '변경 이력', edges.clear);
+  const {list, pages} = pager;
   list.id = 'dash-ledger-events';
   list.setAttribute('aria-label', '시각별 원장 변경');
+  const navigation = timelineNavigation(context, details, pager, changes.length);
+  function collapse() {
+    edges.clear();
+    navigation.close();
+  }
+  summary.onclick = () => { if (details.isConnected && details.open) collapse(); };
+  details.ontoggle = () => { if (details.isConnected && !details.open) collapse(); };
   details.append(summary, node('p', '시각을 누르면 상세로 이동합니다. 전후 비교는 변경 1마이크로초 전과 적용 시각을 함께 조회합니다.'),
-    timelineFilters(node, details, model, {list, show}), list, pages);
+    timelineFilters(node, details, model, list, navigation), navigation.tools, list, pages);
   return details;
 }
 
