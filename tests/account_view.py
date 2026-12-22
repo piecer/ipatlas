@@ -2145,6 +2145,113 @@ class AccountView(unittest.TestCase):
         expect(trend).to_be_visible(timeout=1200)
         return p, pair, calls, events, trend
 
+    def test_dashboard_zoom_field_filters_replace_and_restore_both_navigation_levels(self):
+        from tests.portal_browser import address
+
+        p, panel, data, calls = self.open_ledger_pair()
+        p.set_viewport_size({'width': 320, 'height': 740})
+        prior = data['at_publication']
+        events = []
+        for tick in [1, *range(61, 91), 180]:
+            current = dict(prior)
+            if tick % 3:
+                current['managing_department_code'] = f'OPS-{tick}'
+            if tick % 3 != 1:
+                current['activity'] = 'UNKNOWN' if prior['activity'] == 'SEEN' else 'SEEN'
+            events.append({'at': f'2026-12-17T15:59:00.{tick:06d}Z', 'values': current})
+            prior = current
+        data.update(current=prior, as_of=events[-1]['at'])
+        data['timeline']['changes'] = events
+        panel.locator('.ledger-toggle').nth(1).press('Enter')
+        pair = panel.locator('.ledger-pair')
+        pair.locator('summary').press('Enter')
+        pair.get_by_role('button', name='기간 · 시각 이동').click()
+        picker = pair.get_by_role('combobox', name='이동할 변경 시각 (KST)')
+        go = pair.get_by_role('button', name='변경으로 이동')
+        enter = pair.get_by_role('button', name='구간 확대', exact=True)
+        leave = pair.get_by_role('button', name='확대 해제')
+        page = pair.locator('.dash-pages [role=status]')
+        url, reads = p.url, []
+        p.on('request', lambda r: reads.append(r.url) if '/api/v2/' in r.url else None)
+        picker.select_option(events[-1]['at'])
+        go.press('Enter')
+        expect(page).to_have_text('4 / 4')
+        enter.press('Enter')
+        group = pair.get_by_role('group', name='확대 구간의 변경 유형')
+        multiple = group.get_by_role('button', name='동시 변경 · 10건')
+        manager = group.get_by_role('button', name='관리 부서 · 20건')
+        activity = group.get_by_role('button', name='활동 · 20건')
+        reset = pair.get_by_role('button', name='구간 전체 보기')
+        expect(multiple).to_be_visible(timeout=1200)
+        expect(group.get_by_role('button', name='할당 · 0건')).to_be_disabled()
+        expect(reset).to_be_disabled()
+        expect(leave).to_be_focused()
+        p.keyboard.press('Tab')
+        expect(multiple).to_be_focused()
+        expect(group.locator('b')).to_have_text(['10건', '20건', '0건', '0건', '0건', '20건'])
+        picker.select_option(events[18]['at'])
+        go.press('Enter')
+        expect(page).to_have_text('3 / 4')
+        multiple.press('Space')
+        expect(multiple).to_be_focused()
+        expect(multiple).to_have_attribute('aria-pressed', 'true')
+        expect(page).to_have_text('1 / 2')
+        entries = pair.locator('#dash-ledger-events')
+        bars = pair.locator('.trend-bars button')
+        expect(bars.locator('b')).to_have_text(['2', '1', '2', '2', '1', '2'])
+        expect(pair.locator('.trend-axis span')).to_have_text(['00:59:00.000061', '00:59:00.000090'])
+        self.assertEqual(picker.locator('option').evaluate_all('els=>els.map(e=>e.value)'),
+                         [e['at'] for e in events[2:31:3]])
+        expect(entries.locator('li').first.locator('bdi')).to_have_text(['OPS-61', 'OPS-62', '판정 불가', '관측'])
+        bars.last.press('Enter')
+        expect(page).to_have_text('2 / 2')
+        expect(entries.locator('.ledger-point:focus time')).to_have_attribute('datetime', events[26]['at'])
+        manager.locator('i').click()
+        expect(group.locator('[aria-pressed=true]')).to_have_count(1)
+        expect(manager).to_have_attribute('aria-pressed', 'true')
+        expect(bars.locator('b')).to_have_text(['4', '3', '3', '4', '3', '3'])
+        expect(entries.locator('time').first).to_have_attribute('datetime', events[1]['at'])
+        manager.press('Tab')
+        expect(activity).to_be_focused()
+        p.keyboard.press('Enter')
+        expect(bars.locator('b')).to_have_text(['3', '3', '4', '3', '3', '4'])
+        expect(pair.locator('.zoom-note')).to_have_text('확대 구간 · 활동 20건 / 30건')
+        expect(group.locator('b')).to_have_text(['10건', '20건', '0건', '0건', '0건', '20건'])
+        expect(picker.locator('option')).to_have_count(20)
+        self.assertTrue(group.evaluate('''el=>document.documentElement.scrollWidth<=innerWidth &&
+            [...el.querySelectorAll('button')].every(b=>b.clientHeight>=32 && b.scrollWidth<=b.clientWidth)'''))
+        reset.press('Enter')
+        expect(activity).to_be_focused()
+        expect(page).to_have_text('3 / 4')
+        expect(picker).to_have_value(events[18]['at'])
+        expect(group.locator('[aria-pressed=true]')).to_have_count(0)
+        expect(pair.locator('.zoom-note')).to_have_count(1)
+        expect(entries.locator('time').first).to_have_attribute('datetime', events[17]['at'])
+        multiple.click()
+        multiple.click()
+        expect(page).to_have_text('3 / 4')
+        expect(picker).to_have_value(events[18]['at'])
+        manager.click()
+        old = activity.element_handle()
+        leave.press('Enter')
+        expect(page).to_have_text('4 / 4')
+        expect(picker).to_have_value(events[-1]['at'])
+        expect(pair.locator('.zoom-note')).to_have_count(0)
+        enter.press('Enter')
+        old.evaluate('b=>b.click()')
+        expect(group.locator('[aria-pressed=true]')).to_have_count(0)
+        expect(leave).to_be_focused()
+        multiple.click()
+        bars.last.click()
+        target = events[26]['at']
+        self.assertEqual((p.url, len(calls), reads), (url, 1, []))
+        p.route('**/addresses?*as_of=*', lambda r: r.fulfill(json={
+            'as_of': target, 'vrf': 'core', 'items': [address('core', 2)], 'next_cursor': None}))
+        p.keyboard.press('Enter')
+        expect(p.locator('#details')).to_be_focused()
+        self.assertEqual([parse_qs(urlsplit(u).query) for u in reads if '/addresses?' in u], [
+            {'vrf': ['core'], 'ip': ['10.10.10.2'], 'as_of': [target]}])
+
     def test_dashboard_timeline_zoom_restores_the_parent_page_and_exact_event(self):
         from tests.portal_browser import address
 
@@ -2297,6 +2404,22 @@ class AccountView(unittest.TestCase):
         self.assertGreaterEqual(widths[0], 1)
         self.assertGreater(widths[1], widths[0])
         self.assertEqual(widths[2:5], [0, 0, 0])
+        activity = stats.get_by_role('button', name='활동 · 1건')
+        expect(activity).to_be_visible(timeout=1200)
+        activity.click()
+        expect(pair.locator('#dash-ledger-events time')).to_have_attribute('datetime', events[-1]['at'])
+        expect(pair.locator('.dash-pages')).to_be_hidden()
+        tools = pair.get_by_role('button', name='기간 · 시각 이동')
+        tools.click()
+        pair.get_by_label('종료 (KST)').fill('2026-02-29')
+        expect(activity).to_be_disabled()
+        expect(pair.get_by_role('button', name='구간 전체 보기')).to_be_disabled()
+        tools.click()
+        expect(activity).to_have_attribute('aria-pressed', 'true')
+        expect(activity).to_be_enabled()
+        stats.get_by_role('button', name='관리 부서 · 499건').click()
+        expect(pair.locator('.dash-pages [role=status]')).to_have_text('1 / 63')
+        expect(pair.locator('#dash-ledger-events li')).to_have_count(8)
         panel.get_by_role('button', name='최신 집계로 같은 범위 재대조').press('Enter')
         panel.get_by_role('button', name='지속 10개').press('Enter')
         toggle.press('Enter')
@@ -2420,7 +2543,8 @@ class AccountView(unittest.TestCase):
         go = pair.get_by_role('button', name='변경으로 이동')
         peak = pair.locator('.timeline-trend [data-peak=true]')
         expect(peak).to_be_visible(timeout=1200)
-        for action in ('기간 적용', '변경으로 이동', '구간 확대', '확대 해제', '최다 구간'):
+        for action in ('기간 적용', '변경으로 이동', '구간 확대', '동시 변경 · 1건', '활동 · 1건',
+                       '구간 전체 보기', '확대 해제', '최다 구간'):
             edge.press('Enter')
             p.wait_for_function('Boolean(window.finishEdge)')
             if action == '기간 적용':

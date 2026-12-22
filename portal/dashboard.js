@@ -1,6 +1,6 @@
 // Published counts and one current /24. No client-side enumeration of a /16.
 import {candidateRuns, comparisonFields, dashboardModel, evidenceChanges, evidenceWindow, ledgerTimelineModel, validLabel,
-  timelineWindow, timelineZoom, verificationModel} from './metrics.js';
+  timelineWindow, timelineZoom, verificationModel, zoomByType} from './metrics.js';
 import {activity, allocation, coverageCheck, openInspection, reviewBlock, showPublication} from './inspection.js';
 
 const $ = id => document.getElementById(id);
@@ -580,18 +580,53 @@ function timelineTrend({node, exactStamp}, details, list, jump) {
   return {chart, draw};
 }
 
-function zoomDistribution(node, {counts, events}) {
+const timelineLabels = {all: '전체', multiple: '동시 변경', ...comparisonFields};
+
+function zoomDistribution(node, zoom, {list, active, capture, render}) {
   const rows = node('div', '', 'zoom-counts');
   rows.setAttribute('role', 'group');
   rows.setAttribute('aria-label', '확대 구간의 변경 유형');
-  for (const [key, amount] of Object.entries(counts)) {
-    const row = node('div'), track = node('span'), fill = node('i');
+  const reset = node('button', '구간 전체 보기');
+  reset.type = 'button';
+  reset.disabled = true;
+  reset.setAttribute('aria-controls', list.id);
+  // Keep one bookmark for the unfiltered zoom, independent of its parent.
+  let selected, saved;
+  function restore() {
+    if (!selected || !active(reset)) return;
+    selected.setAttribute('aria-pressed', 'false');
+    render(zoom, saved);
+    selected.focus();
+    selected = saved = null;
+    reset.disabled = true;
+  }
+  reset.onclick = restore;
+  for (const [key, amount] of Object.entries(zoom.counts)) {
+    const row = node('button'), track = node('span'), fill = node('i');
+    row.type = 'button';
+    row.disabled = !amount;
+    row.setAttribute('aria-label', `${timelineLabels[key]} · ${amount}건`);
+    row.setAttribute('aria-controls', list.id);
+    row.setAttribute('aria-pressed', 'false');
     track.setAttribute('aria-hidden', 'true');
-    fill.style.width = amount ? `max(1px, ${100 * amount / events.length}%)` : '0';
+    fill.style.width = amount ? `max(1px, ${100 * amount / zoom.events.length}%)` : '0';
     track.append(fill);
-    row.append(node('span', key === 'multiple' ? '동시 변경' : comparisonFields[key]), track, node('b', `${amount}건`));
+    row.append(node('span', timelineLabels[key]), track, node('b', `${amount}건`));
+    row.onclick = () => {
+      if (!active(row) || row.disabled) return;
+      if (selected === row) return restore();
+      const next = zoomByType(zoom, key);
+      if (!next) return;
+      if (!selected) saved = capture();
+      selected?.setAttribute('aria-pressed', 'false');
+      selected = row;
+      row.setAttribute('aria-pressed', 'true');
+      reset.disabled = false;
+      render(next);
+    };
     rows.append(row);
   }
+  rows.append(reset);
   return rows;
 }
 
@@ -643,8 +678,13 @@ function intervalExplorer({node, exactStamp}, details, list, capture, render) {
         render(view, saved);
         reset(view, selected).focus();
       };
-      root.replaceChildren(title, bounds(bins[selected]), leave, zoomDistribution(node, zoom),
-        node('p', '한 시각에 바뀐 항목은 각각 셉니다. 유형별 건수는 합산하지 마세요.'));
+      title.id = 'dash-zoom-title';
+      const range = bounds(bins[selected]);
+      range.id = 'dash-zoom-range';
+      leave.setAttribute('aria-describedby', `${title.id} ${range.id}`);
+      root.replaceChildren(title, range, leave,
+        node('p', '가로 막대를 누르면 그 유형만 표시합니다. 한 시각에 여러 항목이 바뀌면 각각 셉니다.'),
+        zoomDistribution(node, zoom, {list, active, capture, render}));
       render(zoom);
       leave.focus();
     };
@@ -675,13 +715,17 @@ function timelineNavigation(context, details, {list, show, reveal, currentPage},
   const {chart, draw} = timelineTrend(context, details, list, jump);
   const capture = () => ({page: currentPage(), at: panel.querySelector('select')?.value});
   const zoom = intervalExplorer(context, details, list, capture, render);
-  function render({events, bins, counts}, saved) {
+  function render({events, bins, counts, filter, zoomTotal}, saved) {
     visible = events;
     show(events, saved?.page);
     draw(bins, Boolean(counts));
     refresh?.(saved?.at);
-    if (counts) count.append(node('span', `확대 구간만 표시 · ${events.length}건`, 'zoom-note'));
-    else count.querySelector('.zoom-note')?.remove();
+    count.querySelector('.zoom-note')?.remove();
+    if (counts) {
+      const note = filter ? `확대 구간 · ${timelineLabels[filter]} ${events.length}건 / ${zoomTotal}건` :
+        `확대 구간만 표시 · ${events.length}건`;
+      count.append(node('span', note, 'zoom-note'));
+    }
   }
   function apply(start, end) {
     const view = timelineWindow(subset, start, end, period);
@@ -803,7 +847,6 @@ function timelineNavigation(context, details, {list, show, reveal, currentPage},
 
 function timelineFilters(node, details, {types, destinations}, list, {count, update}) {
   const group = node('div', '', 'timeline-filters'), buttons = node('div', '', 'timeline-types');
-  const labels = {all: '전체', multiple: '동시 변경', ...comparisonFields};
   group.setAttribute('role', 'group');
   group.setAttribute('aria-label', '변경 유형');
   const destination = node('label', '변경 후 활동'), picker = node('select');
@@ -819,7 +862,7 @@ function timelineFilters(node, details, {types, destinations}, list, {count, upd
   function draw() {
     const target = picker.value;
     const events = target === 'all' ? types.get(selected) : destinations.get(target);
-    const title = target === 'all' ? labels[selected] : `활동 → ${activity[target]}`;
+    const title = target === 'all' ? timelineLabels[selected] : `활동 → ${activity[target]}`;
     update(events, title);
   }
   picker.onchange = () => {
@@ -828,7 +871,7 @@ function timelineFilters(node, details, {types, destinations}, list, {count, upd
     draw();
   };
   for (const [key, events] of types) {
-    const button = node('button', `${labels[key]} ${events.length}건`);
+    const button = node('button', `${timelineLabels[key]} ${events.length}건`);
     button.type = 'button';
     button.disabled = !events.length;
     button.setAttribute('aria-controls', list.id);

@@ -4,7 +4,7 @@ import {test} from 'node:test';
 
 const source = await readFile(new URL('../portal/metrics.js', import.meta.url));
 const {dashboardModel, candidateRuns, verificationModel, ledgerPairModel, ledgerTimelineModel, timelineWindow, timelineZoom,
-  evidenceWindow, evidenceChanges} =
+  zoomByType, evidenceWindow, evidenceChanges} =
   await import(`data:text/javascript;base64,${source.toString('base64')}`);
 const cidr = '10.10.0.0/16', block = '10.10.10.0/24';
 const bucket = (key, allocation = 'FREE', activity = 'QUIET', count = 3) => ({key, allocation, activity, count});
@@ -323,6 +323,53 @@ test('zoom preserves a 499-change burst across page boundaries and partitions th
   assert.equal(last.bins.at(-1).to, tick(499));
   assert.equal(last.counts.activity, 84);
   assert.equal(last.counts.multiple, 0);
+});
+
+test('zoom type selection preserves the full sub-axis, actual predecessors and original distribution', () => {
+  const at = i => `2026-12-17T15:00:00.${String(i).padStart(6, '0')}Z`;
+  const target = {vrf: 'core', ip: '10.10.10.2', generation: 3, published_at: at(0)};
+  const base = {managing_department_code: 'OPS', using_department_code: null, department_code: 'OPS',
+    allocation: 'FREE', activity: 'UNKNOWN'};
+  const seen = {...base, activity: 'SEEN'};
+  const moved = {...base, managing_department_code: 'LAB'};
+  const assigned = {...moved, activity: 'SEEN', allocation: 'ASSIGNED', using_department_code: 'OPS'};
+  const changes = [seen, moved, assigned, moved, seen].map((values, i) => ({at: at(11 + i * 2), values}));
+  const model = ledgerTimelineModel({...target, as_of: at(60), at_publication: base, current: seen,
+    timeline: {status: 'COMPLETE', changes}}, target);
+  const view = timelineWindow(model.destinations.get('SEEN'), '2026-12-18', '2026-12-18', model.period);
+  const zoom = timelineZoom(view, 1);
+  const before = structuredClone(zoom);
+  const selected = zoomByType(zoom, 'allocation');
+  assert.equal(selected.filter, 'allocation');
+  assert.equal(selected.zoomTotal, 3);
+  assert.equal(selected.events.length, 1);
+  assert.equal(selected.events[0], model.changes[2]);
+  assert.deepEqual(selected.events[0].fields.map(f => [f.key, f.before]),
+    [['using_department_code', null], ['allocation', 'FREE'], ['activity', 'UNKNOWN']]);
+  assert.deepEqual(selected.bins.map(b => [b.from, b.to]), zoom.bins.map(b => [b.from, b.to]));
+  assert.deepEqual(selected.bins.map(b => b.count), [0, 0, 1, 0, 0, 0]);
+  assert.equal(selected.bins[2].first, model.changes[2]);
+  assert.deepEqual(selected.counts, before.counts);
+  assert.deepEqual(zoomByType(zoom, 'multiple').events, [model.changes[2], model.changes[4]]);
+  assert.deepEqual(zoomByType(zoom, 'managing_department_code').events, [model.changes[4]]);
+  assert.deepEqual(zoomByType(zoom, 'activity').events, zoom.events);
+  for (const key of ['department_code', 'all', '', '__proto__', 'toString', null, ['activity']]) {
+    assert.equal(zoomByType(zoom, key), null);
+  }
+  assert.deepEqual(zoom, before);
+});
+
+test('zoom type selection can isolate the last of 499 events without discarding empty time', () => {
+  const tick = n => `2026-01-01T00:00:00.${String(n).padStart(6, '0')}Z`;
+  const events = Array.from({length: 499}, (_, i) => ({at: tick(i + 1), fields: [{key: 'activity'}]}));
+  events.at(-1).fields.push({key: 'department_code'});
+  const zoom = timelineZoom(timelineWindow(events, '', '', {published_at: tick(0), as_of: tick(3000)}), 0);
+  const selected = zoomByType(zoom, 'multiple');
+  assert.deepEqual(selected.bins.map(b => b.count), [0, 0, 0, 0, 0, 1]);
+  assert.equal(selected.bins.at(-1).first, events.at(-1));
+  assert.equal(selected.bins.at(-1).to, tick(500));
+  assert.equal(zoomByType(zoom, 'activity').events.length, 499);
+  assert.equal(zoomByType(zoom, 'department_code').events[0], events.at(-1));
 });
 
 test('invalid or reversed periods are not empty matches or silently widened filters', () => {
