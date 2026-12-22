@@ -268,6 +268,23 @@ export function timelineWindow(events, from, to, period) {
   return period ? {events: visible, bins: timelineBins(visible, start, end)} : {events: visible};
 }
 
+// Slice the verified, filtered window by original event identity. A field may
+// have changed alongside the selected type, even on a later page.
+export function timelineZoom(view, index) {
+  const bin = integer(index) && view.bins[index];
+  if (!bin?.first) return null;
+  const offset = view.events.indexOf(bin.first);
+  if (offset < 0) return null;
+  const events = view.events.slice(offset, offset + bin.count);
+  const counts = {multiple: 0};
+  for (const key of ledgerKeys) counts[key] = 0;
+  for (const {fields} of events) {
+    if (fields.length > 1) counts.multiple++;
+    for (const {key} of fields) counts[key]++;
+  }
+  return {events, counts, bins: timelineBins(events, micros(bin.from), micros(bin.to))};
+}
+
 // A gap may itself be published incorrectly. Count the IP once in the list,
 // but reconcile both counters before exposing any address or drill-down.
 export function verificationModel(data, target, publishedTotal, prior) {

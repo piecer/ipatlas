@@ -436,7 +436,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         else:
             assert not events
             expect(pair.locator('summary')).to_have_count(0)
-            expect(pair.locator('.timeline-filters,.timeline-tools,.timeline-trend')).to_have_count(0)
+            expect(pair.locator('.timeline-filters,.timeline-tools,.timeline-trend,.timeline-zoom')).to_have_count(0)
         print('PASS HTTPS ledger timeline: history and assignment boundary match, changes:', len(events))
         assert pair.evaluate('e => e.scrollWidth <= e.clientWidth')
         if screenshots:
@@ -1199,6 +1199,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         trend = pair.get_by_role('group', name='변경 추이')
         expect(trend).to_be_hidden()
         expect(pair.locator('.timeline-trend button')).to_have_count(0)
+        expect(pair.locator('.timeline-zoom button')).to_have_count(0)
         pair.get_by_label('시작 (KST)').fill(when)
         end_field.fill(when)
         pair.get_by_role('button', name='기간 적용').click()
@@ -1208,6 +1209,13 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         expect(link).to_be_focused()
         expect(trend.get_by_role('button')).to_have_count(1)
         expect(trend.locator('[data-peak=true] b')).to_have_text('1')
+        zoom = pair.get_by_role('group', name='구간 탐색')
+        zoom.get_by_role('button', name='구간 확대', exact=True).press('Enter')
+        expect(zoom.locator('.zoom-counts b')).to_have_text(['1건', '0건', '1건', '0건', '1건', '0건'])
+        expect(zoom).to_contain_text('1구간 확대 · 1건')
+        expect(zoom.get_by_role('button', name='확대 해제')).to_be_focused()
+        expect(pair.get_by_role('combobox', name='이동할 변경 시각 (KST)')).to_have_value(at)
+        assert zoom.evaluate('e=>e.scrollWidth<=e.clientWidth && document.documentElement.scrollWidth<=innerWidth')
         trend.get_by_role('button').click()
         expect(link).to_be_focused()
         expect(link.locator('time')).to_have_attribute('datetime', at)
@@ -1217,6 +1225,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         print('PASS HTTPS timeline filters: one approval, two changed fields, no extra read')
         print('PASS HTTPS timeline window: excluded one tick before approval, included and focused at exact start')
         print('PASS HTTPS timeline trend: one instant, one peak, original approval focused without a read')
+        print('PASS HTTPS timeline zoom: allocation and using department changed at the same approval instant')
         prior = stale_tab.request.get(api + 'addresses', params={'vrf': vrf, 'ip': ip, 'as_of': before.isoformat()})
         assert prior.ok and datetime.fromisoformat(prior.json()['as_of']) == before
         previous, = prior.json()['items']

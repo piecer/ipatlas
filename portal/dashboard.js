@@ -1,6 +1,6 @@
 // Published counts and one current /24. No client-side enumeration of a /16.
 import {candidateRuns, comparisonFields, dashboardModel, evidenceChanges, evidenceWindow, ledgerTimelineModel, validLabel,
-  timelineWindow, verificationModel} from './metrics.js';
+  timelineWindow, timelineZoom, verificationModel} from './metrics.js';
 import {activity, allocation, coverageCheck, openInspection, reviewBlock, showPublication} from './inspection.js';
 
 const $ = id => document.getElementById(id);
@@ -272,7 +272,7 @@ function verificationList(node, render, prefix = '', beforeDraw) {
     draw(Math.floor(index / size));
     return list.children[index % size];
   }
-  return {list, pages, reveal, show(subset) { rows = subset; draw(0); }};
+  return {list, pages, reveal, currentPage: () => page, show(subset, index = 0) { rows = subset; draw(index); }};
 }
 
 function issueAddress({node, openMap, exactStamp}, row, instant, action) {
@@ -522,7 +522,7 @@ function edgeComparison(context, details, ip) {
 function timelineTrend({node, exactStamp}, details, list, jump) {
   const chart = node('fieldset', '', 'timeline-trend');
   chart.setAttribute('aria-label', '변경 추이');
-  function draw(bins) {
+  function draw(bins, zoomed) {
     chart.replaceChildren();
     chart.hidden = !bins.length;
     if (!bins.length) return;
@@ -530,7 +530,8 @@ function timelineTrend({node, exactStamp}, details, list, jump) {
     const peaks = bins.filter(bin => bin.count === max).length;
     const header = node('div', '', 'trend-head'), bars = node('div', '', 'trend-bars');
     const range = node('div', '', 'trend-range');
-    header.append(node('strong', '변경 추이'), node('span', `최다 ${max}건` + (peaks > 1 ? ` · ${peaks}개 구간` : '')));
+    header.append(node('strong', zoomed ? '구간 내 변경 추이' : '변경 추이'),
+      node('span', `최다 ${max}건` + (peaks > 1 ? ` · ${peaks}개 구간` : '')));
     const day = exactStamp(bins[0].from).split(' ')[0];
     const short = bins.length > 1 && day === exactStamp(bins.at(-1).to).split(' ')[0];
     const clock = iso => short ? exactStamp(iso).split(' ')[1] : exactStamp(iso).replace(/ KST$/, '');
@@ -579,7 +580,80 @@ function timelineTrend({node, exactStamp}, details, list, jump) {
   return {chart, draw};
 }
 
-function timelineNavigation(context, details, {list, show, reveal}, {changes, period}) {
+function zoomDistribution(node, {counts, events}) {
+  const rows = node('div', '', 'zoom-counts');
+  rows.setAttribute('role', 'group');
+  rows.setAttribute('aria-label', '확대 구간의 변경 유형');
+  for (const [key, amount] of Object.entries(counts)) {
+    const row = node('div'), track = node('span'), fill = node('i');
+    track.setAttribute('aria-hidden', 'true');
+    fill.style.width = amount ? `max(1px, ${100 * amount / events.length}%)` : '0';
+    track.append(fill);
+    row.append(node('span', key === 'multiple' ? '동시 변경' : comparisonFields[key]), track, node('b', `${amount}건`));
+    rows.append(row);
+  }
+  return rows;
+}
+
+// A single zoom owns the parent page and time selection. Rebuilding this
+// control on a filter change retires the old buttons and their saved view.
+function intervalExplorer({node, exactStamp}, details, list, capture, render) {
+  const root = node('fieldset', '', 'timeline-zoom');
+  root.setAttribute('aria-label', '구간 탐색');
+  const active = button => button.isConnected && details.open && !root.disabled;
+  function bounds(bin) {
+    const range = node('p', '', 'zoom-range');
+    range.append(node('span', exactStamp(bin.from)));
+    if (bin.from !== bin.to) range.append(' ~ ', node('span', exactStamp(bin.to)));
+    return range;
+  }
+  function reset(view, previous) {
+    const {bins} = view;
+    root.replaceChildren();
+    root.hidden = !bins.length;
+    if (!bins.length) return;
+    const max = Math.max(...bins.map(b => b.count));
+    const label = node('label', '확대할 구간'), picker = node('select');
+    bins.forEach(({count}, i) => {
+      if (count) picker.add(new Option(`${i + 1}구간 · ${count}건` + (count === max ? ' · 최다' : ''), String(i + 1)));
+    });
+    picker.value = String((previous ?? bins.findIndex(b => b.count === max)) + 1);
+    const index = () => Number(picker.value) - 1;
+    const enter = node('button', '구간 확대'), preview = node('div');
+    enter.type = 'button';
+    enter.setAttribute('aria-controls', list.id);
+    label.append(picker);
+    preview.setAttribute('role', 'status');
+    preview.replaceChildren(bounds(bins[index()]));
+    picker.onchange = () => {
+      if (active(picker) && bins[index()]) preview.replaceChildren(bounds(bins[index()]));
+    };
+    root.append(label, preview, enter);
+    enter.onclick = () => {
+      if (!active(enter)) return;
+      const selected = index(), zoom = timelineZoom(view, selected);
+      if (!zoom) return;
+      const saved = capture();
+      const title = node('strong', `${selected + 1}구간 확대 · ${zoom.events.length}건`);
+      const leave = node('button', '확대 해제');
+      leave.type = 'button';
+      leave.setAttribute('aria-controls', list.id);
+      leave.onclick = () => {
+        if (!active(leave)) return;
+        render(view, saved);
+        reset(view, selected).focus();
+      };
+      root.replaceChildren(title, bounds(bins[selected]), leave, zoomDistribution(node, zoom),
+        node('p', '한 시각에 바뀐 항목은 각각 셉니다. 유형별 건수는 합산하지 마세요.'));
+      render(zoom);
+      leave.focus();
+    };
+    return enter;
+  }
+  return {root, reset};
+}
+
+function timelineNavigation(context, details, {list, show, reveal, currentPage}, {changes, period}) {
   const {node, exactStamp} = context, total = changes.length;
   const tools = node('div', '', 'timeline-tools'), toggle = node('button', '기간 · 시각 이동');
   const count = node('p', '', 'timeline-count'), panel = node('div');
@@ -599,12 +673,22 @@ function timelineNavigation(context, details, {list, show, reveal}, {changes, pe
     link.scrollIntoView({block: 'center'});
   }
   const {chart, draw} = timelineTrend(context, details, list, jump);
+  const capture = () => ({page: currentPage(), at: panel.querySelector('select')?.value});
+  const zoom = intervalExplorer(context, details, list, capture, render);
+  function render({events, bins, counts}, saved) {
+    visible = events;
+    show(events, saved?.page);
+    draw(bins, Boolean(counts));
+    refresh?.(saved?.at);
+    if (counts) count.append(node('span', `확대 구간만 표시 · ${events.length}건`, 'zoom-note'));
+    else count.querySelector('.zoom-note')?.remove();
+  }
   function apply(start, end) {
-    const {events, error, bins} = timelineWindow(subset, start, end, period);
+    const view = timelineWindow(subset, start, end, period);
+    const {events, error} = view;
     if (error) return error;
     from = start.replace(/ KST$/, '');
     to = end.replace(/ KST$/, '');
-    visible = events;
     const limited = from || to;
     count.textContent = !limited && title === '전체' ? `전체 ${total}건 · 시간순` :
       `${title} · ${limited ? '기간 내 ' : ''}${events.length}건 / 전체 ${total}건`;
@@ -614,9 +698,8 @@ function timelineNavigation(context, details, {list, show, reveal}, {changes, pe
       count.append(range);
     }
     if (!events.length) count.append(node('span', '조건에 맞는 변경이 없습니다. 기간이나 유형을 바꿔 보세요.', 'timeline-empty'));
-    show(events);
-    draw(bins);
-    refresh?.();
+    render(view);
+    zoom.reset(view);
   }
   function update(rows, label) {
     subset = rows;
@@ -625,7 +708,7 @@ function timelineNavigation(context, details, {list, show, reveal}, {changes, pe
   }
   function close() {
     refresh = null;
-    chart.disabled = false;
+    zoom.root.disabled = chart.disabled = false;
     panel.hidden = true;
     panel.replaceChildren();
     toggle.setAttribute('aria-expanded', 'false');
@@ -665,12 +748,13 @@ function timelineNavigation(context, details, {list, show, reveal}, {changes, pe
     const active = () => form.isConnected && details.open;
     const dirty = () => start.value !== from || end.value !== to;
     function sync() {
-      chart.disabled = dirty();
+      zoom.root.disabled = chart.disabled = dirty();
       draft.hidden = !chart.disabled || Boolean(error.textContent);
       picker.disabled = go.disabled = !visible.length || chart.disabled;
     }
-    refresh = () => {
+    refresh = at => {
       picker.replaceChildren(...visible.map(({at}) => new Option(exactStamp(at).replace(/ KST$/, ''), at)));
+      if (at) picker.value = at;
       sync();
     };
     refresh();
@@ -714,7 +798,7 @@ function timelineNavigation(context, details, {list, show, reveal}, {changes, pe
     };
   };
   close();
-  return {tools, chart, count, update, close};
+  return {tools, chart, zoom: zoom.root, count, update, close};
 }
 
 function timelineFilters(node, details, {types, destinations}, list, {count, update}) {
@@ -817,7 +901,7 @@ function ledgerTimeline(context, ip, model) {
   summary.onclick = () => { if (details.isConnected && details.open) collapse(); };
   details.ontoggle = () => { if (details.isConnected && !details.open) collapse(); };
   details.append(summary, node('p', '시각을 누르면 상세로 이동합니다. 전후 비교는 변경 1마이크로초 전과 적용 시각을 함께 조회합니다.'),
-    timelineFilters(node, details, model, list, navigation), navigation.tools, navigation.chart, list, pages);
+    timelineFilters(node, details, model, list, navigation), navigation.tools, navigation.chart, navigation.zoom, list, pages);
   return details;
 }
 

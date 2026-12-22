@@ -3,7 +3,7 @@ import {readFile} from 'node:fs/promises';
 import {test} from 'node:test';
 
 const source = await readFile(new URL('../portal/metrics.js', import.meta.url));
-const {dashboardModel, candidateRuns, verificationModel, ledgerPairModel, ledgerTimelineModel, timelineWindow,
+const {dashboardModel, candidateRuns, verificationModel, ledgerPairModel, ledgerTimelineModel, timelineWindow, timelineZoom,
   evidenceWindow, evidenceChanges} =
   await import(`data:text/javascript;base64,${source.toString('base64')}`);
 const cidr = '10.10.0.0/16', block = '10.10.10.0/24';
@@ -279,6 +279,50 @@ test('timeline trend partitions subsecond boundaries before the epoch and the fu
   const year = timelineWindow(max, '', '', {...period, as_of: '2027-01-02T00:00:00Z'}).bins;
   assert.deepEqual(year.map(b => b.count), [499,0,0,0,0,0]);
   assert.equal(year.at(-1).to, '2027-01-02T00:00:00.000000Z');
+});
+
+test('zoom uses the selected original bounds and counts whole filtered changes, not adjacent visible values', () => {
+  const tick = n => `2026-01-01T00:00:00.${String(n).padStart(6, '0')}Z`;
+  const target = {vrf: 'core', ip: '10.10.10.2', generation: 7, published_at: tick(0)};
+  const old = {managing_department_code: 'A', using_department_code: null, department_code: 'A',
+    allocation: 'FREE', activity: 'UNKNOWN'};
+  const first = {...old, activity: 'SEEN'};
+  const other = {...old, managing_department_code: 'B'};
+  const last = {...other, activity: 'SEEN', using_department_code: 'C', department_code: 'C', allocation: 'ASSIGNED'};
+  const changes = [first, other, last].map((values, i) => ({at: tick([13, 15, 18][i]), values}));
+  const model = ledgerTimelineModel({...target, as_of: tick(60), at_publication: old, current: last,
+    timeline: {status: 'COMPLETE', changes}}, target);
+  const view = timelineWindow(model.destinations.get('SEEN'), '', '', model.period);
+  const zoom = timelineZoom(view, 1);
+  assert.equal(zoom.events[0], model.changes[0]);
+  assert.equal(zoom.events[1], model.changes[2]);
+  assert.equal(zoom.events.length, 2);
+  assert.deepEqual(zoom.counts, {multiple: 1, managing_department_code: 0, using_department_code: 1,
+    department_code: 1, allocation: 1, activity: 2});
+  assert.deepEqual(zoom.bins.map(b => b.count), [0, 1, 0, 0, 1, 0]);
+  assert.equal(zoom.bins[0].from, tick(11));
+  assert.equal(zoom.bins.at(-1).to, tick(20));
+  assert.equal(zoom.bins[4].first, model.changes[2]);
+  assert.equal(view.bins[1].count, 2);
+  for (const bad of [0, -1, 6, 1.5, '1', null]) assert.equal(timelineZoom(view, bad), null);
+  const instant = timelineWindow(model.changes, '2026-01-01 09:00:00.000015', '2026-01-01 09:00:00.000015', model.period);
+  assert.deepEqual(timelineZoom(instant, 0).bins, instant.bins);
+});
+
+test('zoom preserves a 499-change burst across page boundaries and partitions the last bin inclusively', () => {
+  const tick = n => `2026-01-01T00:00:00.${String(n).padStart(6, '0')}Z`;
+  const events = Array.from({length: 499}, (_, i) => ({at: tick(i + 1), fields: [{key: 'activity'}]}));
+  const window = end => timelineWindow(events, '', '', {published_at: tick(0), as_of: tick(end)});
+  const burst = timelineZoom(window(3000), 0);
+  assert.equal(burst.counts.activity, 499);
+  assert.equal(burst.events.at(-1), events.at(-1));
+  const last = timelineZoom(window(499), 5);
+  assert.deepEqual(last.bins.map(b => b.count), [14, 14, 14, 14, 14, 14]);
+  assert.equal(last.events[0], events[415]);
+  assert.equal(last.events[83], events[498]);
+  assert.equal(last.bins.at(-1).to, tick(499));
+  assert.equal(last.counts.activity, 84);
+  assert.equal(last.counts.multiple, 0);
 });
 
 test('invalid or reversed periods are not empty matches or silently widened filters', () => {
