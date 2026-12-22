@@ -1170,7 +1170,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         old_panel.get_by_role('button', name=ip + ' · 두 시점 원장 비교').press('Enter')
         pair = old_panel.get_by_role('region', name=ip + ' 두 시점 원장')
         pair.locator('summary').press('Enter')
-        filters = pair.get_by_role('group', name='변경 유형')
+        filters = pair.get_by_role('group', name='변경 유형', exact=True)
         filter_reads = []
 
         def record_read(request):
@@ -1214,6 +1214,16 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         expect(zoom.locator('.zoom-counts b')).to_have_text(['1건', '0건', '1건', '0건', '1건', '0건'])
         expect(zoom).to_contain_text('1구간 확대 · 1건')
         expect(zoom.get_by_role('button', name='확대 해제')).to_be_focused()
+        local_type = zoom.get_by_role('button', name='사용 부서 · 1건')
+        local_type.press('Enter')
+        expect(local_type).to_have_attribute('aria-pressed', 'true')
+        expect(pair.locator('.zoom-note')).to_have_text('확대 구간 · 사용 부서 1건 / 1건')
+        expect(filters.locator('[aria-pressed=true]')).to_have_text('할당 1건')
+        expect(zoom.get_by_role('button', name='활동 · 0건')).to_be_disabled()
+        zoom.get_by_role('button', name='구간 전체 보기').press('Enter')
+        expect(local_type).to_be_focused()
+        expect(local_type).to_have_attribute('aria-pressed', 'false')
+        zoom.get_by_role('button', name='동시 변경 · 1건').click()
         expect(pair.get_by_role('combobox', name='이동할 변경 시각 (KST)')).to_have_value(at)
         assert zoom.evaluate('e=>e.scrollWidth<=e.clientWidth && document.documentElement.scrollWidth<=innerWidth')
         trend.get_by_role('button').click()
@@ -1226,6 +1236,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         print('PASS HTTPS timeline window: excluded one tick before approval, included and focused at exact start')
         print('PASS HTTPS timeline trend: one instant, one peak, original approval focused without a read')
         print('PASS HTTPS timeline zoom: allocation and using department changed at the same approval instant')
+        print('PASS HTTPS zoom type: local field and reset within allocation filter preserve approval without extra reads')
         prior = stale_tab.request.get(api + 'addresses', params={'vrf': vrf, 'ip': ip, 'as_of': before.isoformat()})
         assert prior.ok and datetime.fromisoformat(prior.json()['as_of']) == before
         previous, = prior.json()['items']

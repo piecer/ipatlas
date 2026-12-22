@@ -285,6 +285,16 @@ export function timelineZoom(view, index) {
   return {events, counts, bins: timelineBins(events, micros(bin.from), micros(bin.to))};
 }
 
+// Always filter the original zoom, never the previously selected bar. Keep
+// the full interval as the time axis and its counts as the denominator.
+export function zoomByType(zoom, key) {
+  if (typeof key !== 'string' || !Object.hasOwn(zoom.counts, key) || !zoom.counts[key]) return null;
+  const events = zoom.events.filter(({fields}) => key === 'multiple'
+    ? fields.length > 1 : fields.some(field => field.key === key));
+  const bins = timelineBins(events, micros(zoom.bins[0].from), micros(zoom.bins.at(-1).to));
+  return {events, bins, counts: zoom.counts, filter: key, zoomTotal: zoom.events.length};
+}
+
 // A gap may itself be published incorrectly. Count the IP once in the list,
 // but reconcile both counters before exposing any address or drill-down.
 export function verificationModel(data, target, publishedTotal, prior) {

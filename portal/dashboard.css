@@ -217,18 +217,29 @@
 .timeline-zoom strong { font-size: 13px; color: #005748; }
 .timeline-zoom p { font-size: 11px; text-wrap: pretty; }
 .zoom-range span { display: inline-block; max-width: 100%; }
-#dash-verify .timeline-zoom button {
+#dash-verify .timeline-zoom > button {
   border: 1px solid #007865; background: #007865; color: white; text-decoration: none; padding: 5px 9px;
 }
-#dash-verify .timeline-zoom button:enabled:hover { background: #005e52; }
-.zoom-counts { display: grid; gap: 5px; padding-top: 3px; }
-.zoom-counts div { display: grid; grid-template-columns: 5.5em minmax(0,1fr) 4em; align-items: center; gap: 5px; }
+#dash-verify .timeline-zoom > button:enabled:hover { background: #005e52; }
+.zoom-counts { display: grid; grid-template-columns: minmax(0,1fr); gap: 6px; }
+#dash-verify .zoom-counts button {
+  min-height: 36px; padding: 5px 8px; font-size: 12px; text-decoration: none;
+  color: #005748; background: white; border: 1px solid #90bdb5;
+}
+#dash-verify .zoom-counts button[aria-pressed] {
+  display: grid; grid-template-columns: 5.5em minmax(0,1fr) 3.5em; align-items: center; gap: 5px; text-align: left;
+}
+#dash-verify .zoom-counts button:enabled:hover { border-color: #007865; text-decoration: underline; }
+#dash-verify .zoom-counts button:disabled { color: #516781; background: transparent; border-style: dashed; opacity: 1; }
+#dash-verify .zoom-counts button[aria-pressed=true] {
+  background: #d8f4ed; border: 2px solid #006452; padding: 4px 7px; font-weight: 700;
+}
 .zoom-counts span[aria-hidden] { background: #dbeae9; height: 7px; border-radius: 4px; }
 .zoom-counts i { display: block; background: #008572; height: 100%; border-radius: inherit; }
 .zoom-counts b { text-align: right; }
 @container (min-width: 440px) {
   .timeline-zoom { grid-template-columns: minmax(0,1fr) auto; align-items: center; }
-  .timeline-zoom button { grid-row: 1; grid-column: 2; }
+  .timeline-zoom > button { grid-row: 1; grid-column: 2; }
   .timeline-zoom > :is(div,p) { grid-column: 1 / -1; }
 }
 @media (forced-colors: active) {
