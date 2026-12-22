@@ -3,7 +3,7 @@ import {readFile} from 'node:fs/promises';
 import {test} from 'node:test';
 
 const source = await readFile(new URL('../portal/metrics.js', import.meta.url));
-const {dashboardModel, candidateRuns, verificationModel, ledgerPairModel} =
+const {dashboardModel, candidateRuns, verificationModel, ledgerPairModel, ledgerTimelineModel} =
   await import(`data:text/javascript;base64,${source.toString('base64')}`);
 const cidr = '10.10.0.0/16', block = '10.10.10.0/24';
 const bucket = (key, allocation = 'FREE', activity = 'QUIET', count = 3) => ({key, allocation, activity, count});
@@ -134,6 +134,46 @@ test('ledger comparison requires both closed states for the same IP, generation 
     {purpose: 'private'}, {department_code: 'bad\n'}]) {
     for (const key of ['at_publication', 'current']) assert.throws(() => inspect({[key]: {...data[key], ...extra}}));
   }
+});
+
+test('ledger timeline counts effective changes including reversion and the last microsecond', () => {
+  const target = {vrf: 'core', ip: '10.10.10.2', generation: 7, published_at: '2026-12-01T00:00:00Z'};
+  const old = {managing_department_code: 'OPS', using_department_code: null, department_code: 'OPS',
+    allocation: 'FREE', activity: 'UNKNOWN'};
+  const assigned = {...old, using_department_code: 'OPS', allocation: 'ASSIGNED'};
+  const tick = n => `2026-12-01T00:00:00.${String(n).padStart(6, '0')}Z`;
+  const data = {...target, as_of: tick(2), at_publication: old, current: old};
+  const inspect = (timeline, extra) => ledgerTimelineModel({...data, timeline, ...extra}, target);
+  const read = (changes, extra) => inspect({status: 'COMPLETE', changes}, extra);
+  const a = {at: tick(1), values: assigned}, b = {at: tick(2), values: old};
+  assert.deepEqual(read([a, b]).changes, [
+    {at: tick(1), fields: [{key: 'using_department_code', before: null, after: 'OPS'},
+      {key: 'allocation', before: 'FREE', after: 'ASSIGNED'}]},
+    {at: tick(2), fields: [{key: 'using_department_code', before: 'OPS', after: null},
+      {key: 'allocation', before: 'ASSIGNED', after: 'FREE'}]},
+  ]);
+  assert.equal(read([a, b]).rows.filter(row => row.changed).length, 0);
+  assert.deepEqual(read([], {as_of: tick(0)}).changes, []);
+  assert.throws(() => read([], {current: assigned}));
+  assert.throws(() => read([a, b], {generation: 8}));
+  assert.throws(() => read([a, b], {ip: '10.10.10.3'}));
+  for (const changes of [null, {}, [null], [a], [b], [a, a, b], [b, a], [a, {...b, at: tick(1)}],
+    [a, {...b, at: tick(3)}], [{...a, at: tick(0)}, b], [{...a, at: '2026-12-01T00:00:00.0000001Z'}, b],
+    [{...a, extra: 1}, b], [{...a, values: {...assigned, purpose: 'private'}}, b],
+    [{...a, values: {...assigned, using_department_code: null}}, b]]) assert.throws(() => read(changes));
+  const many = Array.from({length: 500}, (_, i) => ({at: tick(i + 1), values: i % 2 ? old : assigned}));
+  assert.equal(read(many.slice(1), {at_publication: assigned, as_of: tick(500)}).changes.length, 499);
+  assert.throws(() => read(many, {as_of: tick(500)}));
+  for (const timeline of [null, undefined, {}, {status: 'OTHER'}, {status: 'COMPLETE'},
+    {status: 'HISTORY_INCOMPLETE', changes: []}, {status: 'COMPLETE', changes: [], extra: true},
+    {status: 'RANGE_TOO_LONG'}]) assert.throws(() => inspect(timeline));
+  for (const status of ['HISTORY_INCOMPLETE', 'RANGE_TOO_DENSE']) {
+    assert.equal(inspect({status}, {as_of: tick(500)}).changes, null);
+  }
+  const limit = '2027-12-02T00:00:00Z', over = '2027-12-02T00:00:00.000001Z';
+  assert.deepEqual(read([], {as_of: limit}).changes, []);
+  assert.throws(() => read([], {as_of: over}));
+  assert.equal(inspect({status: 'RANGE_TOO_LONG'}, {as_of: over}).changes, null);
 });
 
 test('supply is not the longest contiguous interval; unknown is not releasable', () => {

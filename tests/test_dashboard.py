@@ -109,6 +109,35 @@ class Dashboard(SeededHTTP):
                         *({**query, 'generation': n} for n in ('0', '01', '１', '+1', 2**53))]:
             self.call(path, invalid, status=422)
 
+    def test_ledger_timeline_is_opt_in_under_the_same_grant_and_generation(self):
+        from jsonschema import ValidationError
+
+        from contracts.check_v2 import validate
+
+        path = 'dashboard/ledger-pair'
+        query = {'vrf': 'core', 'ip': '10.10.10.2', 'generation': self.call('dashboard', AREA)['generation'],
+                 'include_timeline': 'true'}
+        pair = self.call(path, query, role='soc')
+        self.assertEqual(pair['timeline'], {'status': 'COMPLETE', 'changes': []})
+        self.assertEqual(pair['at_publication'], pair['current'])
+        for role, status in [(None, 401), ('viewer', 403), ('security', 404)]:
+            self.call(path, query, role=role, status=status)
+        stale = {**query, 'generation': query['generation'] + 1}
+        self.call(path, stale, role='security', status=404)
+        self.assertEqual(self.call(path, stale, status=409)['code'], 'GENERATION_MISMATCH')
+        for invalid in [{**query, 'include_timeline': value} for value in ('false', '1', 'TRUE', '')]:
+            self.call(path, invalid, status=422)
+        self.call(path, [*query.items(), ('include_timeline', 'true')], status=422)
+        self.call(path, {**query, 'as_of': pair['as_of']}, status=422)
+        event = {'at': pair['as_of'], 'values': pair['current']}
+        for bad in [None, {}, {'status': 'COMPLETE'}, {'status': 'UNKNOWN'},
+                    {'status': 'HISTORY_INCOMPLETE', 'changes': []},
+                    {'status': 'COMPLETE', 'changes': [event] * 500},
+                    {'status': 'COMPLETE', 'changes': [{**event, 'source': 'private'}]},
+                    {'status': 'COMPLETE', 'changes': [{**event, 'values': {**pair['current'], 'purpose': 'private'}}]}]:
+            with self.assertRaises(ValidationError):
+                validate('/api/v2/' + path, 'get', 200, {**pair, 'timeline': bad})
+
     def test_incomplete_spatial_view_does_not_mean_zero_capacity(self):
         with patch('api.dashboard.spans', return_value=[]):
             self.call('dashboard', AREA, status=503)
@@ -147,6 +176,102 @@ class Dashboard(SeededHTTP):
 
 @unittest.skipUnless(DOCKER, 'requires private PostgreSQL')
 class VerificationSnapshot(Client):
+    def test_timeline_includes_last_tick_and_reversions_but_never_bridges_a_gap(self):
+        from datetime import timedelta
+
+        import psycopg
+
+        from api import dashboard
+        from api.inventory import utc
+        from ops.http_test import serve
+        from tests.test_pools import sandbox
+
+        self.enterContext(sandbox())
+        db = self.enterContext(psycopg.connect(autocommit=True))
+        self.url = self.enterContext(serve())
+        ip = '10.10.22.253'
+        (aid,), = db.execute("INSERT INTO ipam.address(vrf,ip) VALUES ('core',%s) RETURNING id", (ip,)).fetchall()
+        (generation, start), = db.execute('SELECT generation, as_of FROM ipam.rollup_head').fetchall()
+        args = {'vrf': 'core', 'ip': ip, 'generation': generation, 'include_timeline': 'true'}
+        a, b, c, end, outside = [start + timedelta(microseconds=i) for i in range(1, 6)]
+        db.execute('INSERT INTO ipam.address_lifecycle(address_id,valid_from) VALUES (%s,%s)', (aid, start))
+        db.execute('''INSERT INTO ipam.allocation(address_id,state,department_code,purpose,valid_from,valid_to)
+            VALUES (%s,'ASSIGNED','DEV','one',%s,%s), (%s,'ASSIGNED','DEV','two',%s,%s),
+                   (%s,'BLOCKED',NULL,'outside',%s,NULL)''', (aid, a, b, aid, b, c, aid, outside))
+        db.execute("INSERT INTO ipam.prefix VALUES ('core',%s,'SEC',%s,%s)", (ip, a, c))
+        db.execute('''INSERT INTO ipam.last_observation VALUES (%s,'old',%s), (%s,'new',%s)''',
+                   (aid, c - timedelta(hours=720, microseconds=1), aid, end))
+        # Freeze the server's read clock, not the request, to hit exact boundaries.
+        pin = dashboard._pinned_head
+
+        def clock(*params):
+            gen, published, actual = pin(*params)
+            self.assertLess(end, actual)
+            return gen, published, end
+
+        path = 'dashboard/ledger-pair'
+        with patch('api.dashboard._pinned_head', side_effect=clock):
+            pair = self.call(path, args)
+            prior = pair['at_publication']
+            self.assertEqual(prior, pair['current'])
+            self.assertEqual(prior['activity'], 'SEEN')
+            self.assertEqual(pair['timeline'], {'status': 'COMPLETE', 'changes': [
+                {'at': utc(a), 'values': {**prior, 'allocation': 'ASSIGNED', 'using_department_code': 'DEV',
+                                          'department_code': 'DEV', 'managing_department_code': 'SEC'}},
+                {'at': utc(c), 'values': {**prior, 'activity': 'UNKNOWN'}},
+                {'at': utc(end), 'values': prior}]})
+            db.execute('UPDATE ipam.address_lifecycle SET valid_to=%s WHERE address_id=%s', (b, aid))
+            db.execute('INSERT INTO ipam.address_lifecycle(address_id,valid_from) VALUES (%s,%s)', (aid, c))
+            self.assertEqual(self.call(path, args), {**pair, 'timeline': {'status': 'HISTORY_INCOMPLETE'}})
+            db.execute('UPDATE ipam.address_lifecycle SET valid_to=%s WHERE address_id=%s AND valid_from=%s',
+                       (end, aid, c))
+            self.assertEqual(self.call(path, args, status=409)['code'], 'HISTORY_INCOMPLETE')
+
+    def test_timeline_limits_apply_to_raw_boundaries_before_coalescing(self):
+        from datetime import timedelta
+
+        import psycopg
+        from fastapi.responses import JSONResponse
+
+        from api import dashboard
+        from ops.http_test import serve
+        from tests.test_pools import sandbox
+
+        self.enterContext(sandbox())
+        db = self.enterContext(psycopg.connect(autocommit=True))
+        self.url = self.enterContext(serve())
+        ip = '10.10.22.254'
+        (aid,), = db.execute("INSERT INTO ipam.address(vrf,ip) VALUES ('core',%s) RETURNING id", (ip,)).fetchall()
+        db.execute("INSERT INTO ipam.address_lifecycle(address_id,valid_from) VALUES (%s,'2020-01-01Z')", (aid,))
+        (gen, now), = db.execute('SELECT generation, as_of FROM ipam.rollup_head').fetchall()
+        path = 'dashboard/ledger-pair'
+        args = {'vrf': 'core', 'ip': ip, 'generation': gen, 'include_timeline': 'true'}
+        start = now - timedelta(days=366)
+        db.execute('UPDATE ipam.rollup_head SET as_of=%s', (start,))
+        pin = dashboard._pinned_head
+        with patch('api.dashboard._pinned_head', side_effect=lambda *p: (*pin(*p)[:2], now)):
+            self.assertEqual(self.call(path, args)['timeline'], {'status': 'COMPLETE', 'changes': []})
+            codes = [chr(0x20000 + i) * 128 for i in (1, 2)]
+            for code in codes:
+                db.execute('INSERT INTO ipam.department VALUES (%s,%s)', (code, '테스트'))
+                db.execute("INSERT INTO ipam.department_history(code,name,valid_from) VALUES (%s,'테스트','2020-01-01Z')",
+                           (code,))
+            db.execute("INSERT INTO ipam.prefix VALUES ('core',%s,%s,%s,NULL)", (ip, codes[0], start))
+            db.execute('''INSERT INTO ipam.allocation(address_id,state,department_code,valid_from,valid_to)
+                SELECT %s, 'ASSIGNED', CASE WHEN i%%2=1 THEN %s ELSE %s END,
+                       %s+i*interval '1 second', %s+(i+1)*interval '1 second'
+                FROM generate_series(1,498) i''', (aid, *codes, start, start))
+            result = self.call(path, args)
+            self.assertEqual(len(result['timeline']['changes']), 499)
+            self.assertEqual(result['timeline']['changes'][-1]['values'], result['current'])
+            self.assertLess(len(JSONResponse(result).body), 1024 * 1024)
+            db.execute("UPDATE ipam.allocation SET state='BLOCKED', department_code=NULL WHERE address_id=%s", (aid,))
+            db.execute("INSERT INTO ipam.last_observation VALUES (%s,'sample',%s)", (aid, now))
+            with self.subTest('500 boundaries after publication'):
+                self.assertEqual(self.call(path, args)['timeline'], {'status': 'RANGE_TOO_DENSE'})
+            db.execute("UPDATE ipam.rollup_head SET as_of=as_of-interval '1 microsecond'")
+            self.assertEqual(self.call(path, args)['timeline'], {'status': 'RANGE_TOO_LONG'})
+
     def test_ledger_pair_does_not_mix_publications_or_return_one_sided_history(self):
         import psycopg
 
@@ -173,8 +298,8 @@ class VerificationSnapshot(Client):
         db.execute("UPDATE ipam.address_lifecycle SET valid_from='2020-01-01Z',valid_to=now() WHERE address_id=%s", (aid,))
         self.assertEqual(self.call(path, query, status=409)['code'], 'HISTORY_INCOMPLETE')
         db.execute('UPDATE ipam.address_lifecycle SET valid_to=NULL WHERE address_id=%s', (aid,))
-        db.execute("""INSERT INTO ipam.allocation(address_id,state,department_code,purpose,valid_from)
-            VALUES (%s,'ASSIGNED','SEC','private-purpose',clock_timestamp())""", (aid,))
+        (assigned,), = db.execute("""INSERT INTO ipam.allocation(address_id,state,department_code,purpose,valid_from)
+            VALUES (%s,'ASSIGNED','SEC','private-purpose',clock_timestamp()) RETURNING valid_from""", (aid,)).fetchall()
         read = dashboard._ledger_at
 
         def replace(reader, *args):
@@ -187,8 +312,10 @@ class VerificationSnapshot(Client):
             return result
 
         with patch('api.dashboard._ledger_at', side_effect=replace) as lookup:
-            result = self.call(path, query, role='security')
+            result = self.call(path, {**query, 'include_timeline': 'true'}, role='security')
             self.assertEqual(lookup.call_count, 2)
+        self.assertEqual(result['timeline'], {'status': 'COMPLETE', 'changes': [
+            {'at': assigned.isoformat().replace('+00:00', 'Z'), 'values': result['current']}]})
         self.assertEqual(result['published_at'], head['as_of'])
         self.assertEqual(result['at_publication']['allocation'], 'FREE')
         self.assertIsNone(result['at_publication']['using_department_code'])

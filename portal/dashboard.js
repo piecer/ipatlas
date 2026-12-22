@@ -1,5 +1,5 @@
 // Published counts and one current /24. No client-side enumeration of a /16.
-import {candidateRuns, comparisonFields, dashboardModel, ledgerPairModel, verificationModel} from './metrics.js';
+import {candidateRuns, comparisonFields, dashboardModel, ledgerTimelineModel, verificationModel} from './metrics.js';
 import {activity, allocation, openInspection, reviewBlock, showPublication} from './inspection.js';
 
 const $ = id => document.getElementById(id);
@@ -326,6 +326,10 @@ function persistentFilters(node, {rows, groups, fields}, list, show) {
   return {panel, all, priority};
 }
 
+function ledgerLabel(key, value) {
+  return key === 'activity' ? activity[value] : key === 'allocation' ? allocation[value] : value ?? '미지정';
+}
+
 function ledgerTable(node, rows) {
   const table = node('table');
   table.setAttribute('aria-label', '발행 시점과 현재 원장 값');
@@ -343,11 +347,48 @@ function ledgerTable(node, rows) {
     row.append(th);
     for (const value of [before, after]) {
       const cell = row.insertCell();
-      cell.textContent = key === 'activity' ? activity[value] : key === 'allocation' ? allocation[value] : value ?? '미지정';
-      if (value === null) cell.className = 'ledger-empty';
+      cell.textContent = ledgerLabel(key, value);
+      if (value === null) {
+        cell.className = 'ledger-empty';
+        cell.setAttribute('aria-label', '미지정 · 부서 코드 없음');
+      }
     }
   }
   return table;
+}
+
+function ledgerTimeline(node, exactStamp, {status, changes}) {
+  if (!changes) {
+    const reason = {HISTORY_INCOMPLETE: '중간 이력 불완전', RANGE_TOO_DENSE: '이력 경계 500개 초과',
+      RANGE_TOO_LONG: '조회 기간 366일 초과'};
+    return node('p', `변경 타임라인 확인 불가 · ${reason[status]}. 두 시점의 값만 표시합니다.`, 'ledger-warning');
+  }
+  const title = `변경 타임라인 · ${changes.length}건`;
+  if (!changes.length) return node('p', `${title} · 이 기간에 다섯 항목의 값이 바뀌지 않았습니다.`, 'ledger-none');
+  const details = node('details', '', 'ledger-timeline');
+  function valueCell(key, value, label) {
+    const cell = node('bdi', ledgerLabel(key, value), value === null ? 'ledger-empty' : '');
+    cell.setAttribute('role', 'group');
+    cell.setAttribute('aria-label', value === null ? `${label} 부서 코드 없음` : label);
+    return cell;
+  }
+  const {list, pages, show} = verificationList(node, ({at, fields}) => {
+    const item = node('li'), time = node('time', exactStamp(at));
+    time.dateTime = at;
+    item.append(time);
+    for (const {key, before, after} of fields) {
+      const row = node('div', '', 'ledger-field'), arrow = node('span', '→');
+      arrow.setAttribute('aria-hidden', 'true');
+      row.append(node('strong', comparisonFields[key]), valueCell(key, before, '변경 전'), arrow,
+        valueCell(key, after, '변경 후'));
+      item.append(row);
+    }
+    return item;
+  }, '변경 이력');
+  list.setAttribute('aria-label', '시각별 원장 변경');
+  show(changes);
+  details.append(node('summary', title), node('p', '같은 시각에 바뀐 항목은 한 건으로 묶었습니다.'), list, pages);
+  return details;
 }
 
 // One disclosure owns one read. Retire the channel as well as the row so
@@ -381,13 +422,13 @@ function ledgerComparison({node, api, cancel, exactStamp, snapshot}) {
       active = {button, panel};
       button.setAttribute('aria-expanded', 'true');
       button.setAttribute('aria-controls', panel.id);
-      api('dash-pair', 'dashboard/ledger-pair', {vrf, ip, generation}, data => {
-        const rows = ledgerPairModel(data, {vrf, ip, generation, published_at});
-        const count = rows.filter(row => row.changed).length;
-        const table = ledgerTable(node, rows);
+      api('dash-pair', 'dashboard/ledger-pair', {vrf, ip, generation, include_timeline: 'true'}, data => {
+        const model = ledgerTimelineModel(data, {vrf, ip, generation, published_at});
+        const count = model.rows.filter(row => row.changed).length;
         panel.append(node('p', `발행 시점 · ${exactStamp(published_at)}`), node('p', `현재 · ${exactStamp(data.as_of)}`),
-          table, node('p', '발행 집계가 아니라 두 시점의 원장을 비교합니다. 변화가 없어도 집계와의 차이는 남을 수 있습니다.'));
-        status.textContent = `원장 변화 ${count}개`;
+          ledgerTable(node, model.rows), ledgerTimeline(node, exactStamp, model),
+          node('p', '발행 집계가 아니라 두 시점의 원장을 비교합니다. 변화가 없어도 집계와의 차이는 남을 수 있습니다.'));
+        status.textContent = `원장 변화 ${count}개` + (!count && model.changes?.length ? ' · 중간에 변경 후 원상복귀' : '');
       }, (_, code, httpStatus) => {
         if (httpStatus === 409 && code === 'GENERATION_MISMATCH') return stale();
         status.textContent = code === 'HISTORY_INCOMPLETE' ? '이력 불완전 · 두 시점의 원장을 확인할 수 없습니다.' :

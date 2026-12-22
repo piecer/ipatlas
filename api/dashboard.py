@@ -1,12 +1,13 @@
 """One authorized /16, two rollup axes and spatial evidence in one snapshot."""
 import re
 from collections import Counter
+from datetime import timedelta
 from ipaddress import IPv4Network
 
 from projections.verification import compare_block
 
 from .inputs import Problem, check_keys, host, network
-from .inventory import rollups, scope, utc
+from .inventory import HISTORY_TIMES, rollups, scope, utc
 from .spacing import spans
 
 
@@ -68,6 +69,10 @@ def _ledger_at(db, vrf, net, instant):
         raise Problem(404, 'NOT_FOUND')
     if not row[0]:
         raise Problem(409, 'HISTORY_INCOMPLETE')
+    return _ledger_values(row)
+
+
+def _ledger_values(row):
     if any(code is not None and (not 1 <= len(code) <= 128 or not code.isprintable() or code != code.strip())
            for code in row[1:4]):
         raise Problem(503, 'ROLLUP_NOT_READY')
@@ -75,14 +80,50 @@ def _ledger_at(db, vrf, net, instant):
             'allocation': row[4], 'activity': row[5]}
 
 
+def _timeline(db, vrf, net, published, now, prior, current):
+    if now - published > timedelta(days=366):
+        return {'status': 'RANGE_TOO_LONG'}
+    # History uses [start, end). Include the last database tick of this pair.
+    params = {'vrf': vrf, 'ip': net.network_address, 'start': published, 'end': now + timedelta(microseconds=1)}
+    times = [ts for ts, in db.execute(HISTORY_TIMES + 'SELECT ts FROM times ORDER BY ts', params)]
+    # Bound the number of point evaluations before joining the inventory.
+    if len(times) > 500:
+        return {'status': 'RANGE_TOO_DENSE'}
+    if not times or times[0] != published:
+        raise Problem(503, 'ROLLUP_NOT_READY')
+    steps = times[1:]
+    changes = []
+    if steps:
+        rows = db.execute('''SELECT t.ts, r.history_complete, r.managing_department_code, r.using_department_code,
+                r.department_code, r.allocation, r.activity
+            FROM unnest(%s::timestamptz[]) t(ts)
+            CROSS JOIN LATERAL ipam.inventory_at(%s, %s, t.ts) r ORDER BY t.ts''', (steps, vrf, net)).fetchall()
+        if [row[0] for row in rows] != steps or not all(row[1] for row in rows):
+            return {'status': 'HISTORY_INCOMPLETE'}
+        for ts, *row in rows:
+            values = _ledger_values(row)
+            if values != prior:
+                changes.append({'at': utc(ts), 'values': values})
+                prior = values
+    if prior != current:
+        raise Problem(503, 'ROLLUP_NOT_READY')
+    return {'status': 'COMPLETE', 'changes': changes}
+
+
 def ledger_pair(db, actor, params):
     """Reconstruct both instants in this read snapshot; never return stored rollup values."""
-    check_keys(params, ('vrf', 'ip', 'generation'))
+    check_keys(params, ('vrf', 'ip', 'generation'), ('include_timeline',))
+    if 'include_timeline' in params and params['include_timeline'] != 'true':
+        raise Problem()
     vrf, net = params['vrf'], IPv4Network(host(params['ip']))
     generation, published, now = _pinned_head(db, actor, vrf, net, params['generation'])
-    return {'vrf': vrf, 'ip': str(net.network_address), 'generation': generation,
-            'published_at': utc(published), 'as_of': utc(now),
-            'at_publication': _ledger_at(db, vrf, net, published), 'current': _ledger_at(db, vrf, net, now)}
+    prior = _ledger_at(db, vrf, net, published)
+    current = _ledger_at(db, vrf, net, now)
+    result = {'vrf': vrf, 'ip': str(net.network_address), 'generation': generation,
+              'published_at': utc(published), 'as_of': utc(now), 'at_publication': prior, 'current': current}
+    if 'include_timeline' in params:
+        result['timeline'] = _timeline(db, vrf, net, published, now, prior, current)
+    return result
 
 
 def verification(db, actor, params):
