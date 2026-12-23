@@ -9,13 +9,18 @@ const ip = n => [24, 16, 8, 0].map(shift => (n >>> shift) & 255).join('.');
 
 const status = {APPLIED: '적용 완료', PENDING: '승인 대기', EXPIRED: '기한 만료'};
 
-// Load these assets only for a server advertising the pool capability.
-for (const href of ['/pool_tree.css', '/pools.css']) {
-  const link = document.createElement('link');
-  link.rel = 'stylesheet';
-  link.href = href;
-  document.head.append(link);
+// Keep the lazy import pending until both the tree and history can wrap on mobile.
+function loadStyle(href) {
+  return new Promise((resolve, reject) => {
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = href;
+    link.onload = resolve;
+    link.onerror = reject;
+    document.head.append(link);
+  });
 }
+await Promise.all(['/pool_tree.css', '/pools.css'].map(loadStyle));
 
 function reveal(element) {
   element.focus({preventScroll: true});
