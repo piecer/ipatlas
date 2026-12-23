@@ -391,7 +391,7 @@ class AccountView(unittest.TestCase):
         self.assertIn('내 계정', button.aria_snapshot())
 
     def open_map(self, items, *, flags=None, requester=True, map_time=lambda: NOW,
-                 origin='https://atlas.invalid', account=True):
+                 origin='https://atlas.invalid', account=True, lab_items=None):
         from api.signin import portal
 
         p = self.browser.new_page(offline=True, service_workers='block')
@@ -409,19 +409,23 @@ class AccountView(unittest.TestCase):
             'as_of': NOW, 'subject': 'operator', 'name': '담당자', 'admin': False, 'must_change': False,
             'csrf_token': '0' * 64, 'idle_at': '2026-12-17T17:00:00Z', 'expires_at': '2026-12-18T09:00:00Z'}))
         actions = ['read', 'history'] + (['request'] if requester else [])
+        maps = {'core': items}
+        if lab_items is not None:
+            maps['lab'] = lab_items
         p.route(origin + '/api/v2/session', lambda r: r.fulfill(json={
-            'as_of': NOW, 'subject': 'operator' if account else 'manager', 'name': '담당자', 'actions': actions, 'vrfs': ['core'],
-            'write_enabled': True, 'groups': [], 'grants': [{'vrf': 'core', 'cidr': '10.10.0.0/16',
-                'department_code': None, 'actions': actions, 'group_name': '운영팀', 'group_id': 'ops'}]}))
+            'as_of': NOW, 'subject': 'operator' if account else 'manager', 'name': '담당자', 'actions': actions, 'vrfs': list(maps),
+            'write_enabled': True, 'groups': [], 'grants': [{'vrf': vrf, 'cidr': '10.10.0.0/16',
+                'department_code': None, 'actions': actions, 'group_name': '운영팀', 'group_id': 'ops'} for vrf in maps]}))
 
         def addresses(route):
             query = parse_qs(urlsplit(route.request.url).query)
             basis = query['as_of'][0] if 'as_of' in query else map_time()
-            data = {'as_of': basis, 'vrf': 'core', 'items': items, 'next_cursor': None}
+            vrf = query['vrf'][0]
+            data = {'as_of': basis, 'vrf': vrf, 'items': maps[vrf], 'next_cursor': None}
             if query.get('review') == ['true']:
                 assert requester and 'as_of' not in query
                 data['restrictions'] = flags if flags is not None else [
-                    {'ip': row['ip'], 'protected': False, 'scheduled': False} for row in items]
+                    {'ip': row['ip'], 'protected': False, 'scheduled': False} for row in maps[vrf]]
             route.fulfill(json=data)
 
         p.route(origin + '/api/v2/addresses?*', addresses)
@@ -3690,6 +3694,114 @@ class AccountView(unittest.TestCase):
         expect(p.locator('#dashboard')).to_be_visible()
         self.assertEqual(len(reads), 4)
 
+    def test_managed_usage_guide_selects_only_reviewed_candidates_and_keeps_purpose(self):
+        from tests.portal_browser import address, cell
+
+        items = [dict(address('core', i), pool_managed=True) for i in (2, 4, 6, 7, 8, 9, 10, 112)]
+        items[2]['future_reserved'] = True
+        flags = [{'ip': row['ip'], 'protected': i == 8, 'scheduled': i == 9}
+                 for i, row in zip((2, 4, 6, 7, 8, 9), items[:6], strict=True)]
+        p = self.open_map(items, flags=flags)
+        p.set_viewport_size({'width': 320, 'height': 780})
+        guide = p.get_by_role('group', name='IP 사용 등록', exact=True)
+        expect(guide).to_be_visible(timeout=1200)
+        expect(p.locator('#usage-card')).to_contain_text('사용 등록됨')
+        expect(p.locator('#usage-card')).to_contain_text('<img src=x>')
+        expect(p.locator('#usage-card img')).to_have_count(0)
+        expect(guide.locator('option')).to_have_text(['10.10.10.7'])
+        jump = guide.get_by_role('button', name='IP 선택')
+        jump.press('Enter')
+        expect(p.locator('#ip')).to_have_text('10.10.10.7')
+        expect(p.locator('#request')).to_be_focused()
+        p.keyboard.press('Enter')
+        expect(p.locator('#change-title')).to_have_text('IP 사용 등록')
+        expect(p.locator('#purpose')).to_be_focused()
+        expect(p.locator('#usage-guide')).to_contain_text('승인 후')
+        expect(p.locator('#target-department')).to_have_value('IDC')
+        expect(p.locator('#target-department')).to_have_accessible_name('사용 부서 코드 (배정 부서로 고정)')
+        expect(p.locator('#target-department')).not_to_be_editable()
+        p.locator('#purpose').fill('사내 업무 포털 · 운영 1호기')
+        p.locator('#action').select_option('RESERVE')
+        expect(p.locator('#usage-guide')).to_contain_text('예약')
+        expect(p.locator('#purpose-help')).to_contain_text('예약 기간')
+        p.locator('#action').select_option('ASSIGN')
+        expect(p.locator('#purpose')).to_have_value('사내 업무 포털 · 운영 1호기')
+        self.assertEqual(parse_qs(urlsplit(p.url).query), {
+            'vrf': ['core'], 'cidr': ['10.10.10.0/24'], 'ip': ['10.10.10.7'], 'mode': ['allocation']})
+        self.assertTrue(p.locator('#change').evaluate('e=>e.scrollWidth<=e.clientWidth'))
+        p.keyboard.press('Escape')
+        p.locator('#slice').select_option('2')
+        expect(p.locator('#ip')).to_have_text('10.10.10.8')
+        expect(p.locator('#usage-card')).to_contain_text('보호')
+        for host, notice in [(8, '보호'), (9, '예정'), (10, '미확인')]:
+            cell(p, host).click()
+            expect(p.locator('#request')).to_be_disabled()
+            expect(p.locator('#assignment-hold')).to_contain_text(notice)
+            p.locator('#request').dispatch_event('click')
+            expect(p.locator('#change')).not_to_be_visible()
+        p.locator('#slice').select_option('0')
+        cell(p, 112).click()
+        expect(p.locator('#request')).to_be_disabled()
+        old = jump.element_handle()
+        p.locator('#as-of-input').fill('2026-12-14T23:00:00')
+        p.get_by_role('button', name='필터 적용').click()
+        expect(p.locator('#as-of')).to_contain_text('과거 조회')
+        old.evaluate('b=>b.click()')
+        expect(guide).to_have_count(0)
+        expect(p.locator('#request')).to_be_hidden()
+        expect(p.locator('#usage-card')).to_be_hidden()
+        reader = self.open_map(items, requester=False)
+        expect(reader.locator('#usage-picker')).to_have_count(0)
+        expect(reader.locator('#request')).to_be_hidden()
+        expect(reader.locator('#usage-card')).to_be_hidden()
+
+    def test_managed_demo_uses_the_same_evidence_for_map_and_picker(self):
+        from tests.portal_browser import address, cell
+
+        items = [dict(address('core', i), pool_managed=True) for i in (4, 6, 7, 112)]
+        items[1]['future_reserved'] = True
+        page = self.open_map(items, account=False)
+        expect(page.locator('#usage-picker option')).to_have_text(['10.10.10.7'])
+        for host, hold in [(6, '향후 예약'), (4, '최근 30일 내 관측'), (112, '수집 공백')]:
+            cell(page, host).click()
+            expect(page.locator('#request')).to_be_disabled()
+            expect(page.locator('#assignment-hold')).to_contain_text(hold)
+            page.locator('#request').dispatch_event('click')
+            expect(page.locator('#change')).to_be_hidden()
+        cell(page, 7).click()
+        page.locator('#request').click()
+        expect(page.locator('#purpose')).to_be_focused()
+
+    def test_managed_same_ip_in_another_vrf_replaces_owner_usage_and_candidates(self):
+        from tests.portal_browser import address
+
+        core = [dict(address('core', i), pool_managed=True) for i in (6, 7)]
+        lab = [dict(address('lab', i), pool_managed=True, managing_department_code='LAB',
+                    managing_department_name='연구소') for i in (6, 7)]
+        lab[1].update(allocation='ASSIGNED', using_department_code='LAB', using_department_name='연구소',
+                      purpose='연구 전용', valid_from=NOW)
+        page = self.open_map(core, lab_items=lab)
+        page.locator('#usage-picker').select_option('10.10.10.7')
+        jump = page.get_by_role('button', name='IP 선택', exact=True)
+        old = jump.element_handle()
+        jump.click()
+        page.locator('#request').click()
+        expect(page.locator('#target-department')).to_have_value('IDC')
+        page.locator('#purpose').fill('운영 전용')
+        page.keyboard.press('Escape')
+        page.locator('#vrf').select_option('lab')
+        expect(page.locator('#vrf-name')).to_contain_text('lab')
+        expect(page.locator('#usage-picker option')).to_have_text(['10.10.10.6'])
+        expect(page.locator('#usage-card')).to_contain_text('연구 전용')
+        expect(page.locator('#usage-card')).to_contain_text('LAB')
+        expect(page.locator('#request')).to_have_text('반납 검토')
+        jump.click()
+        old.evaluate('b=>b.click()')
+        expect(page.locator('#ip')).to_have_text('10.10.10.6')
+        page.locator('#request').click()
+        expect(page.locator('#target-department')).to_have_value('LAB')
+        expect(page.locator('#purpose')).to_have_value('')
+
     def test_managed_request_hold(self):
         from tests.portal_browser import address, cell
 
@@ -3718,6 +3830,8 @@ class AccountView(unittest.TestCase):
             self.assertTrue(notice.is_visible())
             self.assertIn('예약·할당 보류', notice.inner_text())
             self.assertIn(reason, notice.inner_text())
+            guidance = notice.inner_text().split('예약·할당 보류: ')[1]
+            self.assertEqual(p.locator('#details').inner_text().count(guidance), 1)
             expect(request).to_have_accessible_description(notice.inner_text())
             if code:
                 self.assertIn(code, p.locator('#evidence').inner_text())
@@ -3902,8 +4016,11 @@ class AccountView(unittest.TestCase):
         p.route('**/api/v2/changes', submit)
         p.locator('#preview').click()
         send = p.locator('#submit-change')
+        if action == 'ASSIGN':
+            expect(p.locator('.change-next')).to_contain_text('신청 전')
         send.click()
         expect(send).to_have_text('같은 요청 재시도')
+        expect(p.locator('.change-next')).to_have_count(0)
         send.click()
         expect(p.locator('#change-error')).to_contain_text('권한 정책')
         expect(p.locator('#action')).to_be_disabled()

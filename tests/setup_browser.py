@@ -131,6 +131,10 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
     manager.reload()
     expect(manager.locator('#pool-cidr')).to_have_value('10.10.32.0/20')
     expect(manager.locator('#pool-action')).to_have_value('POOL_REGISTER')
+    expect(manager.locator('#pool-steps')).to_be_visible()
+    manager.get_by_role('button', name='관리 대역 추가', exact=True).click()
+    expect(manager.locator('#pool-cidr')).to_have_value('10.10.32.0/20')
+    expect(manager.locator('#pool-cidr')).to_be_focused()
     assert not changes
     expect(manager.locator('#pool-history [data-pool-change]')).to_have_count(0)
     expect(approver.locator('#pool-preview')).not_to_be_visible()
@@ -151,6 +155,11 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
             approver.locator('#approve').click()
         assert response.value.status == 200
         expect(approver.locator('#diff')).to_contain_text('적용 완료')
+        next_step = '부서 배정' if label == '상위 대역 등록' else 'IP 사용 등록'
+        handoff = approver.locator('#diff .change-next')
+        expect(handoff).to_contain_text('신청자')
+        expect(handoff).to_contain_text(next_step)
+        expect(approver.locator('#pool-steps')).to_be_hidden()
         approver.locator('#close').click()
         manager.reload()
         expect(manager.locator(f'[data-pool-change="{key}"]')).to_contain_text('적용 완료')
@@ -158,14 +167,31 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
     manager.locator('#pool-name').fill('본사 상위 대역')
     submit_and_approve('상위 대역 등록')
     assert 'register' not in parse_qs(urlsplit(manager.url).query)
+    manager.get_by_role('combobox', name='미배정 구간', exact=True).select_option('10.10.32.0/20')
+    manager.get_by_role('button', name='부서 배정', exact=True).press('Enter')
+    expect(manager.locator('#pool-action')).to_have_value('POOL_ALLOCATE')
+    expect(manager.locator('#pool-cidr')).to_be_focused()
     manager.locator('#pool-cidr').fill('10.10.32.0/24')
     manager.locator('#pool-team').select_option('HQ-ENG')
     submit_and_approve('부서 배정')
-    manager.locator('#pool-tree [data-pool-cidr="10.10.32.0/24"]').first.click()
-    expect(manager.locator('#pool-info')).to_contain_text('HQ-ENG')
-    manager.locator('#pool-explore').click()
+    assigned = manager.get_by_role('combobox', name='부서 배정 대역', exact=True)
+    expect(assigned.locator('option:checked')).to_contain_text('HQ-ENG')
+    expect(assigned).to_have_value('10.10.32.0/24')
+    expect(manager.locator('#pool-owner')).to_contain_text('본사 개발팀 · HQ-ENG')
+    expect(manager.locator('#pool-steps [aria-current=step] button')).to_have_text('IP 사용 등록')
+    for width in (320, 768, 1366):
+        manager.set_viewport_size({'width': width, 'height': 910})
+        assert manager.evaluate('document.documentElement.scrollWidth<=innerWidth')
+        if screenshots:
+            manager.locator('#pool-steps').screenshot(path=str(Path(screenshots) / f'pool-steps-{width}.png'))
+    manager.get_by_role('button', name='IP 사용 등록', exact=True).press('Enter')
     expect(manager.locator('#map button.FREE')).to_have_count(254)
     expect(manager.locator('#map button.BLOCKED')).to_have_count(2)
+    guide = manager.get_by_role('group', name='IP 사용 등록', exact=True)
+    expect(guide).to_be_focused()
+    expect(guide).to_contain_text('필수 관측 범위')
+    expect(guide).to_contain_text('운영자')
+    expect(guide.locator('select')).to_have_count(0)
 
     def unrelated_edit():
         # Advance the directory revision without changing either user's grants.

@@ -142,6 +142,67 @@ function calculator(ctx, data, select, canRequest) {
   };
 }
 
+function workflow(ctx, data, leaves, canRequest, choose) {
+  const {session, registration, openMap} = ctx;
+  const steps = el('steps'), free = el('free'), assigned = el('assigned');
+  el('approval-help').textContent = !session.write_enabled ? '읽기 전용 · 미리보기까지만 가능하며 신청·승인은 할 수 없습니다.' :
+    canRequest ? '각 단계는 다른 승인자가 승인해야 적용됩니다. 승인 후 새로고침하세요. 대역 신청은 아래 이력에서, 개별 IP는 요청 ID로 확인합니다.' :
+    '대역 신청은 신청·승인 이력에서 검토하세요. 개별 IP는 상단의 요청 확인 · 승인에서 요청 ID로 조회하세요.';
+  if (!canRequest) return leaves[0];
+  steps.hidden = false;
+  const add = el('add'), allocate = el('allocate'), use = el('use');
+  const teams = new Map(data.departments.map(d => [d.code, d.name]));
+  const available = leaves.filter(l => l.state === 'FREE');
+  const delegated = leaves.filter(l => l.state === 'DELEGATED' && teams.has(l.department_code));
+  for (const leaf of available) free.add(new Option(`${leaf.cidr} · 호스트 ${fmt(usable(leaf.cidr))}개`, leaf.cidr));
+  for (const {cidr, department_code: code} of delegated) {
+    const option = new Option(`${cidr} · ${code}`, cidr);
+    option.dataset.owner = `${teams.get(code)} · ${code}`;
+    assigned.add(option);
+  }
+  add.disabled = data.pools.reduce((sum, r) => sum + size(r.cidr), 0) === size(data.scope);
+  if (add.disabled) el('add-help').textContent = '관리 범위가 모두 등록됐습니다. 미배정 구간이나 기존 부서 대역을 선택하세요.';
+  free.parentElement.hidden = !available.length;
+  allocate.disabled = !available.length || !teams.size;
+  if (!available.length) el('allocate-help').textContent = data.pools.length ? '미배정 구간이 없습니다. 대역 트리에서 구성을 확인하세요.' :
+    '먼저 관리 대역을 추가하고 승인을 받으세요.';
+  else if (!teams.size) el('allocate-help').textContent = '권한 관리자에게 부서 등록을 요청하세요.';
+  assigned.parentElement.hidden = use.disabled = !delegated.length;
+  if (use.disabled) el('use-help').textContent = '현재 배정된 활성 부서 대역이 없습니다. 부서 배정 승인 후 진행하세요.';
+  for (const [picker, options] of [[assigned, delegated], [free, available]]) {
+    picker.onchange = () => {
+      const leaf = options.find(l => l.cidr === picker.value);
+      if (picker.isConnected && leaf) choose(leaf, null, false);
+    };
+  }
+  add.onclick = () => {
+    if (!add.isConnected || add.disabled) return;
+    if (el('action').value !== 'POOL_REGISTER') choose(null, registration);
+    reveal(el('cidr'));
+  };
+  allocate.onclick = () => {
+    const leaf = available.find(l => l.cidr === free.value);
+    if (!allocate.isConnected || allocate.disabled || !leaf) return;
+    if (el('action').value !== 'POOL_ALLOCATE' || el('edit').dataset.source !== leaf.cidr) choose(leaf);
+    reveal(el('cidr'));
+  };
+  use.onclick = () => {
+    const leaf = delegated.find(l => l.cidr === assigned.value);
+    if (!use.isConnected || !leaf) return;
+    if (size(leaf.cidr) <= 256) return openMap(leaf.cidr, true);
+    if (el('edit').dataset.source !== leaf.cidr) choose(leaf);
+    else if (!el('edit').hidden) el('maintain').click();
+    reveal(el('block'));
+  };
+  // A receipt is only a hint. Select an actual current leaf, never a pending draft.
+  const last = data.history.find(entry => entry.status === 'APPLIED')?.payload;
+  if (last?.action === 'POOL_REGISTER') {
+    const fresh = available.find(l => ctx.intersects(l.cidr, last.cidr));
+    if (fresh) return fresh;
+  }
+  return delegated.find(l => l.cidr === (last?.destination || last?.cidr)) || delegated[0] || available[0] || leaves[0];
+}
+
 function editor(ctx, data, canRequest) {
   const {vrf, session, actions, network, numericIP, intersects, openMap, previewPool} = ctx;
   const form = el('edit'), action = el('action'), cidr = el('cidr'), team = el('team');
@@ -152,7 +213,16 @@ function editor(ctx, data, canRequest) {
     DELEGATED: ['TRANSFER', 'MOVE', 'RECLAIM'], LEGACY: []};
   let leaf, root, parent;
   el('mode').textContent = session.write_enabled ? '다른 사용자의 승인을 거쳐 반영됩니다.' : '읽기 전용 · 미리보기만 가능합니다.';
-  el('explore').onclick = () => openMap(block.value);
+  const maintain = el('maintain');
+  maintain.onclick = () => {
+    if (!maintain.isConnected || maintain.hidden) return;
+    form.hidden = !form.hidden;
+    maintain.setAttribute('aria-expanded', String(!form.hidden));
+    if (!form.hidden) reveal(action);
+  };
+  el('explore').onclick = () => {
+    if (block.isConnected && !el('drill').hidden && block.value) openMap(block.value, canRequest && leaf.state === 'DELEGATED');
+  };
 
   function explain() {
     const op = action.value, target = cidr.value.trim(), net = network(target);
@@ -189,6 +259,11 @@ function editor(ctx, data, canRequest) {
 
   function fields(target) {
     const op = action.value;
+    const adding = op === 'POOL_REGISTER', allocating = op === 'POOL_ALLOCATE';
+    el('cidr-label').textContent = adding ? '추가할 관리 대역 (CIDR)' : allocating ? '부서에 배정할 범위 (CIDR)' : '대상 CIDR';
+    el('form-help').textContent = adding ? '예: 10.10.32.0/24. 승인 후 부서에 배정해야 개별 IP를 선택할 수 있습니다.' :
+      allocating ? `선택한 ${leaf.cidr} 전체 또는 더 작은 범위를 입력하고 관리 부서를 고르세요. 개별 IP 사용 등록은 다음 단계입니다.` :
+      '대역 전체에 적용하는 작업입니다. 개별 IP를 변경하려면 주소 탐색을 이용하세요.';
     for (const [field, live] of [[el('name'), op === 'POOL_REGISTER'], [dest, op === 'POOL_MOVE'],
       [team, ['POOL_ALLOCATE', 'POOL_TRANSFER'].includes(op)]]) {
       field.disabled = field.parentElement.hidden = !live;
@@ -219,7 +294,17 @@ function editor(ctx, data, canRequest) {
     leaf = selection;
     root = leaf && data.pools.find(r => contains(r.cidr, leaf.cidr));
     form.reset();
+    form.dataset.source = leaf?.cidr || '';
     const inactive = leaf?.state === 'DELEGATED' && !data.departments.some(d => d.code === leaf.department_code);
+    if (leaf?.state === 'FREE') el('free').value = leaf.cidr;
+    if (leaf?.state === 'DELEGATED' && !inactive) el('assigned').value = leaf.cidr;
+    el('owner').textContent = el('assigned').selectedOptions[0]?.dataset.owner || '';
+    const step = !leaf ? 'add' : leaf.state === 'FREE' ? 'allocate' : leaf.state === 'DELEGATED' && !inactive ? 'use' : '';
+    for (const id of ['add', 'allocate', 'use']) {
+      const card = el(id).parentElement;
+      if (id === step) card.setAttribute('aria-current', 'step');
+      else card.removeAttribute('aria-current');
+    }
     const choices = leaf ? options[leaf.state].filter(op => !inactive || op !== 'MOVE') : ['REGISTER'];
     if (leaf?.state === 'FREE') {
       const bits = network(leaf.cidr).bits, width = size(leaf.cidr) * 2;
@@ -228,12 +313,13 @@ function editor(ctx, data, canRequest) {
       if (bits > network(root.cidr).bits && root.leaves.some(l => l.state === 'FREE' && l.cidr !== leaf.cidr &&
           size(l.cidr) === width / 2 && contains(parent, l.cidr))) choices.push('MERGE');
     }
-    el('selected').textContent = leaf ? `${states[leaf.state]} · ${leaf.cidr}` : canRequest ? '상위 대역 등록' : '대역 검토';
+    el('selected').textContent = leaf ? `${states[leaf.state]} · ${leaf.cidr}` : canRequest ? '관리 대역 추가' : '대역 검토';
     el('info').textContent = !leaf ? (canRequest ? `${data.scope} 내 /16~24 대역을 등록하세요.` : '이력에서 신청 내용을 확인하세요.') :
       leaf.state === 'LEGACY' ? '기존 원장 보호 구간입니다. 일괄 변경할 수 없습니다.' :
       leaf.state === 'DELEGATED' ? `${leaf.department_code} · 할당 ${fmt(leaf.assigned)} · 예약 ${fmt(leaf.reserved)} · 제외 ${fmt(leaf.blocked)}` :
       `${root.name} · ${fmt(size(leaf.cidr))}개`;
     if (inactive) el('info').append(' · 현재 부서 목록에 없음. 활성 부서로 이관하거나 회수하세요.');
+    if (step === 'use' && size(leaf.cidr) > 256) el('info').append(' · 조회할 /24 구간을 고르고 주소 탐색을 누르세요.');
     el('drill').hidden = !leaf?.registered || inactive;
     block.replaceChildren();
     if (leaf?.registered) {
@@ -243,8 +329,11 @@ function editor(ctx, data, canRequest) {
         block.add(new Option(value, value));
       }
     }
-    form.hidden = !canRequest || !choices.length;
-    if (!form.hidden) {
+    maintain.hidden = !canRequest || step !== 'use';
+    maintain.setAttribute('aria-expanded', 'false');
+    form.hidden = !canRequest || !choices.length || !maintain.hidden;
+    action.replaceChildren();
+    if (canRequest && choices.length) {
       action.replaceChildren(...choices.map(a => new Option(actions['POOL_' + a], 'POOL_' + a)));
       team.replaceChildren(new Option('부서 선택', ''), ...data.departments.filter(d => d.code !== leaf?.department_code)
         .map(d => new Option(`${d.name} · ${d.code}`, d.code)));
@@ -269,10 +358,15 @@ export function mountPools(ctx) {
     container.replaceChildren(el('template').content.cloneNode(true));
     el('meta').textContent = `${vrf} · ${data.scope} · 정책 v${data.policy_version}`;
     $('as-of').textContent = `${stamp(data.as_of)} 원장 기준`;
-    const select = editor(ctx, data, canRequest);
-    const highlight = renderTree(el('tree'), data, item => select(item));
     const leaves = data.pools.flatMap(r => r.leaves);
-    const first = leaves.find(l => l.state === 'FREE') || leaves[0];
+    const select = editor(ctx, data, canRequest);
+    const tree = el('tree'), highlight = renderTree(tree, data, item => select(item));
+    const choose = (leaf, target, focus) => {
+      if (!tree.isConnected) return;
+      highlight(leaf?.cidr ?? null);
+      select(leaf, target, focus);
+    };
+    const first = workflow(ctx, data, leaves, canRequest, choose);
     if (canRequest && ctx.registration) {
       highlight(null);
       select(null, ctx.registration, false);
@@ -281,9 +375,7 @@ export function mountPools(ctx) {
       if (first) highlight(first.cidr);
       select(first, null, false);
     }
-    el('add').hidden = !canRequest || data.pools.reduce((sum, r) => sum + size(r.cidr), 0) === size(data.scope);
-    el('add').onclick = () => { highlight(null); select(null); };
-    calculator(ctx, data, (source, target) => { highlight(source.cidr); select(source, target); }, canRequest);
+    calculator(ctx, data, choose, canRequest);
     historyPane(ctx, data);
     $('message').textContent = '';
     container.hidden = false;

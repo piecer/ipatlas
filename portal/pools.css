@@ -3,6 +3,32 @@
 #pools .pool-top, .pool-line { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
 #pools .pool-top > :first-child { margin-right: auto; }
 #pools h2 { font-size: 22px; letter-spacing: -.6px; }
+#pool-steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+#pool-steps section {
+  min-width: 0; display: grid; grid-template-rows: auto 1fr auto auto; gap: 10px;
+  padding: 16px; border-radius: 12px; border: 1px solid var(--line); background: white;
+}
+#pool-steps h3 { display: flex; align-items: center; gap: 9px; font-size: 16px; }
+#pool-steps h3 span {
+  padding: 4px 8px; background: #e6effb; color: #194e82; border-radius: 7px; font-size: 13px;
+}
+#pool-steps p, #pool-approval-help { font-size: 13px; color: var(--dim); }
+#pool-steps label { display: grid; gap: 5px; min-width: 0; }
+#pool-steps select { width: 100%; font-size: 13px; }
+#pool-owner { font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+#pool-steps button { grid-row: 4; color: #174e8f; border-color: #a7c2df; min-height: 40px; }
+#pool-steps button:disabled { color: var(--dim); background: var(--pale); border-color: var(--line); opacity: 1; }
+#pool-steps [aria-current=step] { background: #f5fffc; border-color: var(--teal); box-shadow: inset 0 2px var(--teal); }
+#pool-steps [aria-current=step] h3 span, #pool-steps [aria-current=step] button:enabled {
+  background: var(--teal); color: white; border-color: var(--teal);
+}
+#pool-steps [aria-current=step] button:enabled:hover { background: #005e52; }
+#pool-approval-help { padding-left: 10px; border-left: 3px solid var(--blue); }
+#pool-maintain { color: var(--dim); font-size: 13px; }
+#pool-maintain::after { content: ' ＋'; }
+#pool-maintain[aria-expanded=true]::after { content: ' −'; }
+#pool-cidr { scroll-margin: 180px; }
+#pool-block { scroll-margin: 130px; }
 #pool-meta, #pool-log-info, #pools .pool-card p, #pool-result { font-size: 13px; color: var(--dim); }
 .pool-layout { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr) minmax(330px, 29%); align-items: start; }
 .pool-side, #pools .pool-card, #pool-edit { display: grid; gap: 12px; }
@@ -39,6 +65,13 @@
   #pool-history button { grid-template-columns: 90px minmax(0,1fr); gap: 7px 12px; }
   #pool-history button > span { grid-column: 2; }
   #pool-history button > span:last-child { grid-column: 1; grid-row: 2; text-align: center; }
+}
+@media (max-width: 840px) {
+  #pool-steps { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  #pool-steps section { padding: 12px; gap: 7px; grid-template-rows: auto; }
+  #pool-steps button:disabled { min-height: 32px; font-size: 13px; }
+  .pool-side { grid-row: 1; }
+  #pool-work { grid-row: 1; }
 }
 @media (max-width: 560px) {
   #pools > .pool-top > div { width: 100%; }

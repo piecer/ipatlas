@@ -121,8 +121,17 @@ function canRequest(row) {
 
 // Never disable the whole editor when a delegation or return may need review.
 function assignmentHold(row) {
-  if (!accountMode || row.pool_managed !== true || row.allocation !== 'FREE') return '';
-  return evidenceHold(row);
+  if (row.pool_managed !== true || row.allocation !== 'FREE') return '';
+  // Demo maps carry evidence too, but only account maps request restriction flags.
+  return evidenceHold(row) || (accountMode ? restrictionHold(row) : '');
+}
+
+function restrictionHold(row) {
+  if (!row.flags) return '보호 정보 미확인. 권한과 조회 범위를 확인하세요.';
+  const issues = [];
+  if (row.flags.protected) issues.push('보호 정책이나 의존 자산이 남아 있습니다.');
+  if (row.flags.scheduled && !row.future_reserved) issues.push('예정 구간이 있습니다. 일정을 확인하세요.');
+  return issues.join(' ');
 }
 
 function evidenceHold(row) {
@@ -445,11 +454,7 @@ const department = (name, code) => !code ? '미지정' : name ? `${name} · ${co
 // Evaluate only the selected, authorized address, using its own ledger snapshot.
 function releaseReview(row) {
   if (!accountMode || row.pool_managed !== true || row.allocation === 'FREE') return null;
-  const issues = [evidenceHold(row)];
-  if (!row.flags) issues.push('보호 정보 미확인. 권한과 조회 범위를 확인하세요.');
-  if (row.flags?.protected) issues.push('보호 정책이나 의존 자산이 남아 있습니다.');
-  if (row.flags?.scheduled && !row.future_reserved) issues.push('예정 구간이 있습니다. 일정을 확인하세요.');
-  const blocked = issues.filter(Boolean).join(' ');
+  const blocked = [evidenceHold(row), restrictionHold(row)].filter(Boolean).join(' ');
   if (!row.release_hold) {
     return {blocked, title: blocked ? '반납 보류' : '반납 검토',
       note: blocked || '실제 사용 여부와 의존성을 확인하세요. 승인 후 최소 24시간은 재사용할 수 없습니다.'};
@@ -568,17 +573,12 @@ function evidence(row, hold = '', release = null) {
   const tags = node('div', '', 'tags');
   tags.append(node('span', allocation[row.allocation], row.allocation), node('span', activity[row.activity], row.activity));
   const parts = [tags];
-  if (hold) {
-    const notice = node('p', `예약·할당 보류: ${hold}`, 'notice');
-    notice.id = 'assignment-hold';
-    parts.push(notice);
-  }
   if (release) {
     const panel = node('div');
     panel.id = 'release-review';
     showRelease(panel, release);
     parts.push(panel);
-  } else if (row.pool_managed) parts.push(node('p', '부서 배정 대역 · 개별 IP는 관리 부서에만 할당할 수 있습니다.', 'notice'));
+  } else if (row.pool_managed && !hold) parts.push(node('p', '부서 배정 대역 · 개별 IP는 관리 부서에만 할당할 수 있습니다.', 'notice'));
   if (row.release_hold && !release) parts.push(node('p', `반납 유예 · ${display(row.release_hold.eligible_at)}부터 재검증 가능. ` +
     '확정 승인 전에는 재사용할 수 없습니다.', 'notice'));
   if (row.reason && !((hold || release) && row.reason === 'COVERAGE_GAP')) parts.push(node('p', reasons[row.reason], 'notice'));
@@ -627,6 +627,32 @@ $('slice').onchange = () => {
   else showSector(value);
 };
 
+function usageCard(row, permitted, hold) {
+  const card = $('usage-card'), request = $('request');
+  card.replaceChildren();
+  card.hidden = !permitted || row.pool_managed !== true;
+  request.textContent = '변경 미리보기';
+  request.classList.remove('primary');
+  if (card.hidden) return;
+  const {allocation: kind} = row;
+  const name = {ASSIGNED: '사용 등록됨', RESERVED: '예약 중', BLOCKED: row.release_hold ? '반납 유예 중' : '할당 제외',
+    FREE: hold ? '사용 등록 보류' : '미할당'}[kind];
+  card.append(node('strong', name));
+  if (kind === 'ASSIGNED' || kind === 'RESERVED') {
+    if (kind === 'ASSIGNED') card.append(node('p', `사용 부서 · ${department(row.using_department_name, row.using_department_code)}`));
+    card.append(node('p', `용도 · ${row.purpose || '미등록'}`));
+  } else if (hold) {
+    const notice = node('p', `예약·할당 보류: ${hold}`);
+    notice.id = 'assignment-hold';
+    card.append(notice);
+  } else if (kind === 'FREE') {
+    card.append(node('p', '용도를 입력해 할당을 신청하세요. 기간을 정하려면 작업에서 예약을 선택하세요.'));
+  }
+  request.textContent = kind === 'FREE' ? '이 IP 사용 등록' : row.release_hold ? '반납 확정·취소 검토' : '반납 검토';
+  if (!session.write_enabled) request.textContent += ' · 미리보기만';
+  request.classList.toggle('primary', kind === 'FREE' && !hold);
+}
+
 function select(ip, focus = false, push = true) {
   clearHistory();
   const row = rows.find(r => r.ip === ip);
@@ -644,6 +670,9 @@ function select(ip, focus = false, push = true) {
   const permitted = canRequest(row);
   const hold = permitted && assignmentHold(row);
   const release = permitted && releaseReview(row);
+  usageCard(row, permitted, hold);
+  const picker = $('usage-picker');
+  if (picker && row && [...picker.options].some(option => option.value === row.ip)) picker.value = row.ip;
   $('evidence').replaceChildren(...(row ? evidence(row, hold, release) : []));
   if (row?.timelinePoint) {
     $('evidence').prepend(node('p', `변경 시점 · ${exactStamp(row.mapAt)} 기준으로 다시 조회한 원장입니다.`, 'point-caption'));
@@ -679,6 +708,54 @@ function summary(field, names) {
   bar.setAttribute('aria-label', [...group.children].map(item => item.textContent).join(', '));
   group.prepend(bar);
   return group;
+}
+
+function usagePicker() {
+  if (state.as_of || !permits('request') || pilotMode || rehearsal) return [];
+  const managed = rows.filter(row => row.pool_managed === true && canRequest(row));
+  if (!managed.length && !session.pool_vrfs?.includes(state.vrf)) return [];
+  const group = node('div', '', 'usage-picker');
+  group.tabIndex = -1;
+  group.setAttribute('role', 'group');
+  group.setAttribute('aria-label', 'IP 사용 등록');
+  if (!managed.length) {
+    const pools = node('button', 'IP 자원 관리로 이동');
+    pools.onclick = () => {
+      if (!pools.isConnected) return;
+      $('show-pools').focus();
+      $('show-pools').click();
+    };
+    group.append(node('strong', '관리 대역을 추가하거나 부서에 배정하려면'), pools);
+    return [group];
+  }
+  // These are review candidates within this map, not a promise of availability.
+  const free = managed.filter(row => row.allocation === 'FREE');
+  const candidates = free.filter(row => !assignmentHold(row));
+  group.append(node('strong', session.write_enabled ? 'IP 사용 등록' : 'IP 사용 등록 · 미리보기만'));
+  if (candidates.length) {
+    const label = node('label', `검토 후보 ${candidates.length}개`), picker = node('select');
+    picker.id = 'usage-picker';
+    picker.autocomplete = 'off';
+    for (const row of candidates) picker.add(new Option(row.ip, row.ip));
+    const go = node('button', 'IP 선택');
+    go.setAttribute('aria-controls', 'details');
+    go.onclick = () => {
+      if (!go.isConnected) return;
+      const row = candidates.find(item => item.ip === picker.value);
+      if (!row || !rows.includes(row) || !canRequest(row)) return;
+      select(row.ip);
+      $('request').focus({preventScroll: true});
+      $('details').scrollIntoView({block: 'start'});
+    };
+    label.append(picker);
+    group.append(label, go, node('small', '현재 조회한 미할당·미관측 IP 중에서 고르세요. 승인 전까지 사용이 확정되지 않습니다.'));
+  } else {
+    const advice = free.length && free.every(row => row.coverage_reason === 'NO_SCOPE') ?
+      '필수 관측 범위가 없습니다. 운영자에게 범위 등록과 수집 이력 확인을 요청하세요.' :
+      '지도에서 IP를 골라 할당·예약 상태와 관측 근거를 확인하세요.';
+    group.append(node('small', `현재 조회 결과에 등록 후보가 없습니다. ${advice}`));
+  }
+  return [group];
 }
 
 function mapActions() {
@@ -750,7 +827,7 @@ function render(data, query, timelinePoint) {
   $('next').textContent = `미할당 관측 ${count}개 · 다음 위치 →`;
   const codes = new Map(rows.filter(row => row.department_code).map(row => [row.department_code, row.department]));
   $('codes').replaceChildren(new Option('미지정', '-'), ...Array.from(codes, ([code, name]) => new Option(name || code, code)));
-  $('summary').replaceChildren(summary('allocation', allocation), summary('activity', activity), mapActions());
+  $('summary').replaceChildren(...usagePicker(), summary('allocation', allocation), summary('activity', activity), mapActions());
   $('workspace').hidden = false;
   $('message').textContent = rows.length ? '' : '조회 결과가 없습니다. 대역이나 필터를 확인하세요.';
   select(items.has(state.ip) ? state.ip : rows[0]?.ip, false, false);
@@ -778,10 +855,13 @@ function clearMap() {
   $('stats-title').replaceChildren();
   rows = [];
   $('workspace').hidden = true;
+  $('usage-card').hidden = true;
+  $('usage-card').replaceChildren();
+  $('request').hidden = true;
   for (const id of ['map', 'summary', 'ip', 'evidence', 'as-of', 'scope-count', 'vrf-name', 'scope', 'codes', 'next', 'to-detail']) $(id).replaceChildren();
 }
 
-function load({registration = null, recheck = null, timelinePoint = false} = {}) {
+function load({registration = null, recheck = null, timelinePoint = false, focusUsage = false} = {}) {
   if ($('change').open && !publishing) dismissChange();
   cancel('find');
   cancel('map');
@@ -806,7 +886,7 @@ function load({registration = null, recheck = null, timelinePoint = false} = {})
     import('./pools.js').then(({mountPools}) => {
       if (retired || owner !== session) return;
       mountPools({vrf, session, registration, api, cancel, stamp, node, network, intersects, numericIP, requireData,
-        actions, previewPool, reviewPool, openMap: cidr => navigate({...initial, vrf, cidr, ip: ''})});
+        actions, previewPool, reviewPool, openMap: (cidr, focusUsage) => navigate({...initial, vrf, cidr, ip: ''}, {focusUsage})});
     }).catch(() => {
       if (!retired) $('message').textContent = 'IP 자원 관리 화면을 불러오지 못했습니다. 새로고침하세요.';
     });
@@ -862,7 +942,7 @@ function load({registration = null, recheck = null, timelinePoint = false} = {})
   const {vrf, cidr, ip, department_code, allocation, activity, as_of} = state;
   const query = present({vrf, cidr, department_code, allocation, activity, as_of, limit: 500});
   if (accountMode && !as_of && permits('request')) query.review = 'true';
-  if (timelinePoint) {
+  if (timelinePoint || focusUsage) {
     $('message').tabIndex = -1;
     $('message').focus();
   }
@@ -870,9 +950,10 @@ function load({registration = null, recheck = null, timelinePoint = false} = {})
   api('map', 'addresses', timelinePoint ? {vrf, ip, as_of} : query, data => {
     if (timelinePoint) requireData(data.items.length === 1 && data.items[0].ip === ip);
     render(data, query, timelinePoint);
-    if (timelinePoint && document.activeElement === $('message')) {
-      $('details').focus({preventScroll: true});
-      $('details').scrollIntoView({block: 'start'});
+    if ((timelinePoint || focusUsage) && document.activeElement === $('message')) {
+      const target = focusUsage ? $('usage-picker') || $('summary').querySelector('.usage-picker') || $('query') : $('details');
+      target.focus({preventScroll: true});
+      target.scrollIntoView({block: focusUsage ? 'center' : 'start'});
     }
   }, error => {
     clearBlocks();
@@ -1331,6 +1412,7 @@ function trackApproval(result, timing, title, impact) {
   }
   function block(status, text) {
     stopApprovalClock();
+    $('diff').querySelector('.change-next')?.remove();
     title.textContent = `${status} · ${impact}`;
     panel.dataset.state = 'blocked';
     counter.remove();
@@ -1385,6 +1467,8 @@ function dismissChange() {
   $('lookup-form').reset();
   $('editor').disabled = false;
   $('target').textContent = '';
+  $('usage-guide').hidden = $('purpose-help').hidden = true;
+  $('usage-guide').textContent = '';
   $('release-guide').hidden = true;
   $('release-guide').replaceChildren();
   $('reservation-guide').hidden = true;
@@ -1454,6 +1538,18 @@ function actionFields() {
     $(id).disabled = $(id).parentElement.hidden = !ready || !enabled;
   }
   const reserving = accountMode && ready && action === 'RESERVE';
+  const usage = ready && active.purpose && selected.pool_managed === true;
+  $('target-label').textContent = usage ? '사용 부서 코드 (배정 부서로 고정)' : '대상 부서 코드';
+  $('purpose-help').hidden = !ready || !active.purpose;
+  $('purpose-help').textContent = action === 'RESERVE' ? '예약 기간에 이 IP를 사용할 서비스명이나 장비명을 적으세요.' :
+    '이 IP를 어디에 쓰나요? 서비스명이나 장비명을 적으세요. 승인 후 주소 상세에 표시됩니다.';
+  $('usage-guide').hidden = !usage;
+  $('change-title').textContent = usage ? (action === 'ASSIGN' ? 'IP 사용 등록' : 'IP 예약') : '변경 미리보기';
+  if (usage) {
+    const guide = action === 'ASSIGN' ? '할당 승인 후 이 IP에 사용 부서와 용도가 등록됩니다.' :
+      '예약은 정해진 기간에만 적용됩니다. 사용 등록과는 다릅니다.';
+    $('usage-guide').textContent = guide + (session.write_enabled ? ' 미리보기 후 다른 승인자에게 요청하세요.' : ' 읽기 전용으로 미리보기만 가능합니다.');
+  }
   const period = reservationGuide(reserving);
   $('preview').disabled = !ready || (reserving && !period);
 }
@@ -1491,10 +1587,12 @@ function openChange(isRequest) {
     if (selected.release_hold) $('action').value = selected.release?.early ? '' : 'FINALIZE';
     else $('action').value = ['ASSIGNED', 'RESERVED'].includes(selected.allocation) ? 'RELEASE' : 'ASSIGN';
     actionFields();
-  } else $('change-id').value = lastId;
-  $('change-title').textContent = isRequest ? '변경 미리보기' : '요청 확인 · 승인';
+  } else {
+    $('change-id').value = lastId;
+    $('change-title').textContent = '요청 확인 · 승인';
+  }
   $('change').showModal();
-  const field = $(isRequest ? 'action' : 'change-id');
+  const field = $(!isRequest ? 'change-id' : $('usage-guide').hidden ? 'action' : 'purpose');
   (field.disabled ? $('close') : field).focus();
 }
 
@@ -1544,6 +1642,14 @@ function showChange(result, timing) {
       ['차이 해시', result.diff_hash],
     ])];
   if (pool) parts.push(node('p', '대역 단위 변경입니다. 기존 원장은 보호되며 개인별 접근 권한과 개별 IP 할당은 별도입니다.', 'notice'));
+  if (p.action === 'ASSIGN' || ['POOL_REGISTER', 'POOL_ALLOCATE'].includes(p.action)) {
+    const next = {ASSIGN: '승인 시점에 사용 등록이 적용됐습니다. 신청자는 주소 탐색에서 사용 부서와 용도를 확인할 수 있습니다.',
+      POOL_REGISTER: '관리 대역이 등록됐습니다. 신청자는 IP 자원 관리를 새로고침한 뒤 부서 배정을 진행할 수 있습니다.',
+      POOL_ALLOCATE: '부서 배정이 적용됐습니다. 신청자는 IP 자원 관리에서 배정된 대역을 선택해 IP 사용 등록을 시작할 수 있습니다.'};
+    const note = result.status === 'APPLIED' ? next[p.action] : result.status === 'PREVIEW' ?
+      '아직 신청 전입니다. 대상과 입력 내용을 확인하세요.' : '아직 적용되지 않았습니다. 승인자가 요청을 검토해야 합니다.';
+    parts.splice(1, 0, node('p', note, 'change-next'));
+  }
   if (reservation) parts.push(node('p', result.status === 'APPLIED' ?
     '예약 일정을 등록했습니다. 현재 상태는 주소 탐색에서 새로고침해 확인하세요.' : reservationNote(p), 'notice'));
   const note = (result.status === 'APPLIED' ? appliedNotes : transitionNotes)[p.action];
@@ -1649,6 +1755,7 @@ async function publish(approve) {
   const path = approve ? `changes/${review.change_id}/approve` : 'changes';
   const body = approve ? {diff_hash: review.diff_hash} : preview.payload;
   publishing = true;
+  $('diff').querySelector('.change-next')?.remove();
   $('submit-change').hidden = $('approve').hidden = true;
   $('lookup').disabled = $('change-id').disabled = $('editor').disabled = $('close').disabled = true;
   $('change-error').textContent = '처리 중입니다. 창을 닫지 마세요.';
