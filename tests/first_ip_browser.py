@@ -716,6 +716,19 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         expect(manager.locator('#ip')).to_have_text(ip)
         expect(manager.locator('#request')).to_be_visible()
         expect(manager.locator('#request')).to_be_enabled()
+        picker = manager.get_by_role('group', name='IP 사용 등록', exact=True)
+        expect(picker.locator('option')).to_have_count(253)
+        expect(picker.locator(f'option[value="{seen}"]')).to_have_count(0)
+        manager.locator('#show-pools').click()
+        manager.get_by_role('button', name='IP 사용 등록', exact=True).press('Enter')
+        expect(picker.locator('select')).to_be_focused()
+        expect(picker.locator('option')).to_have_count(253)
+        picker.locator('select').select_option(ip)
+        picker.get_by_role('button', name='IP 선택').press('Enter')
+        expect(manager.locator('#ip')).to_have_text(ip)
+        expect(manager.locator('#request')).to_be_focused()
+        if screenshots:
+            manager.screenshot(path=str(Path(screenshots) / 'usage-map.png'), full_page=True)
         eligible = point(ip)
         assert eligible['activity'] == 'QUIET' and eligible['covered']
         print('PASS HTTPS intake: linked completion refused, checked regular file clears the hold')
@@ -733,13 +746,23 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         expect(manager.locator('#request')).to_be_enabled()
 
         def submit():
-            manager.locator('#request').click()
+            manager.get_by_role('button', name='이 IP 사용 등록', exact=True).click()
+            expect(manager.locator('#purpose')).to_be_focused()
+            expect(manager.locator('#usage-guide')).to_contain_text('승인 후')
             expect(manager.locator('#target-department')).to_have_value('HQ-ENG')
             assert manager.locator('#target-department').evaluate('e=>e.readOnly')
             for field, value in [('purpose', '본사 업무'), ('ticket', 'NOC-37'), ('reason', '사내 서비스')]:
                 manager.locator('#' + field).fill(value)
-            manager.locator('#preview').click()
+            if screenshots:
+                manager.locator('#change').screenshot(path=str(Path(screenshots) / 'usage-form.png'))
+            with manager.expect_response('**/changes/preview') as preview:
+                manager.locator('#preview').click()
+            payload = preview.value.request.post_data_json
+            assert (payload['action'], payload['ip'], payload['purpose'], payload['reason']) == (
+                'ASSIGN', ip, '본사 업무', '사내 서비스')
             expect(manager.locator('#diff')).to_contain_text(ip)
+            expect(manager.locator('#diff')).to_contain_text('본사 업무')
+            expect(manager.locator('#diff .change-next')).to_contain_text('신청 전')
             manager.locator('#submit-change').click()
             expect(manager.locator('#diff')).to_contain_text('본인 승인 불가')
             expect(manager.locator('#approval-time')).to_contain_text('남은 시간')
@@ -762,6 +785,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
             assert reply.value.json()['status'] == 'PENDING'
             expect(page.locator('#receipt')).to_have_text(key)
             expect(page.locator('#approval-time')).to_contain_text('승인 기한 만료')
+            expect(page.locator('#diff .change-next')).to_have_count(0)
             expect(page.locator('#approve')).to_be_hidden()
             page.locator('#close').click()
         assert db.execute('SELECT audit_id FROM ipam.change_request WHERE change_id=%s', (key,)).fetchone() == (None,)
@@ -1158,9 +1182,12 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         print('PASS scope-status --gaps: remaining outage matched HTTPS refusal until the second replay')
         expect(approver.locator('#diff')).to_contain_text('적용 완료')
         expect(approver.locator('#approval-time')).to_have_count(0)
+        expect(approver.locator('#diff')).to_contain_text('본사 업무')
+        expect(approver.locator('#diff .change-next')).to_contain_text('사용 등록이 적용')
         approver.locator('#close').click()
         row = point(ip)
         assert row['allocation'] == 'ASSIGNED' and row['using_department_code'] == 'HQ-ENG'
+        assert row['purpose'] == '본사 업무'
         assert row['address_version'] == initial['address_version'] + 1
         compare_times(full, first, ip, ['using_department_code', 'allocation'], row['valid_from'])
         pending = '''SELECT requester,approver,published_at IS NOT NULL FROM ipam.change_request
@@ -1359,6 +1386,9 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
 
         manager.locator('[data-host="8"]').click()
         expect(manager.locator('#release-review')).to_contain_text('반납 검토')
+        expect(manager.locator('#usage-card')).to_contain_text('사용 등록됨')
+        expect(manager.locator('#usage-card')).to_contain_text('본사 업무')
+        print('PASS HTTPS guided management: range → department → IP purpose → separate approval → stored use')
         release = review_return(manager, approver, ip)
         released_at = approve_return(approver, release, '반납 유예를 시작했습니다')
         with manager.expect_response('**/addresses?*review=true') as refreshed:

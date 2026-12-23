@@ -136,6 +136,27 @@ body[data-pilot] .account label { display: none; }
 #vrf-name { font-weight: 600; padding: 3px 9px; border-radius: 6px; background: var(--pale); }
 #ip { font-size: 24px; letter-spacing: -.5px; margin: 12px 0; }
 #request { float: right; color: var(--blue); font-size: 13px; min-height: 30px; padding: 4px 8px; }
+.usage-picker, #usage-card, #usage-guide, .change-next {
+  padding: 12px; font-size: 13px; line-height: 1.55; color: #134e46; background: #e8f7f3;
+  border-radius: 9px; word-break: keep-all; overflow-wrap: anywhere;
+}
+.usage-picker { grid-column: 1/-1; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
+.usage-picker strong, #usage-card strong { font-size: 15px; }
+.usage-picker label { flex-wrap: wrap; margin-left: auto; }
+.usage-picker select { min-width: 155px; font-variant-numeric: tabular-nums; }
+.usage-picker button { border-color: var(--teal); color: #006452; }
+.usage-picker small { flex-basis: 100%; }
+#usage-card { margin-bottom: 8px; background: var(--pale); color: var(--ink); }
+#usage-card:has(#assignment-hold) { color: #854319; background: #fff2db; }
+#usage-card p { margin-top: 3px; }
+#usage-card:not([hidden]) + #request { width: 100%; float: none; margin-bottom: 12px; min-height: 40px; }
+#request.primary { color: white; }
+#details { scroll-margin: 14px; }
+#usage-guide, .change-next { margin: 10px 0; }
+#target { font-weight: 650; overflow-wrap: anywhere; }
+#editor #target-department:read-only { background: var(--pale); }
+#purpose-help { display: block; margin-top: -6px; word-break: keep-all; }
+#preview { width: 100%; }
 .tags { gap: 5px; min-height: 30px; }
 .tags span { padding: 3px 10px; border-radius: 5px; font-weight: 650; font-size: 13px; color: var(--fg); background: var(--fill); }
 dl { clear: both; display: grid; grid-template-columns: minmax(94px, 32%) 1fr; gap: 6px 8px; font-size: 13px; }
@@ -211,6 +232,8 @@ dialog .attest { display: flex; color: var(--ink); gap: 10px; }
 }
 @media (max-width: 759px) {
   .wrap { width: calc(100% - 24px); }
+  .usage-picker label { width: 100%; margin: 0; }
+  .usage-picker select, .usage-picker button { flex: auto; }
   .bar, .account, .filters, .toolbar, .head { gap: 8px; }
   .bar { justify-content: space-between; }
   h1 { display: none; }
