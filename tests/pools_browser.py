@@ -5,6 +5,40 @@ import re
 from tests.test_pools import AREA, sandbox
 
 
+def check_pool_styles(page):
+    from playwright.sync_api import expect
+
+    # A populated tree and approval history both need their responsive styles.
+    page.set_viewport_size({'width': 320, 'height': 910})
+    pending = []
+
+    def hold(route):
+        pending.append(route)
+        page.evaluate('window.heldPoolStyle = true')
+
+    for css in ('pools.css', 'pool_tree.css'):
+        page.route('**/' + css, hold, times=1)
+        page.reload(wait_until='domcontentloaded')
+        try:
+            page.wait_for_function('''() => window.heldPoolStyle &&
+                [...document.querySelectorAll('link[href*="pool"]')].some(link => link.sheet)''')
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), css
+            expect(page.locator('#pools')).to_be_hidden()
+        finally:
+            while pending:
+                pending.pop().continue_()
+        expect(page.locator('#pool-tree')).to_contain_text('DEV')
+        expect(page.locator('#pool-history')).to_contain_text('적용 완료')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), css
+
+    page.route('**/pools.css', lambda route: route.abort('failed'), times=1)
+    page.reload()
+    expect(page.locator('#message')).to_contain_text('IP 자원 관리 화면을 불러오지 못했습니다')
+    expect(page.locator('#pools')).to_be_hidden()
+    page.reload()
+    expect(page.locator('#pool-steps')).to_be_visible()
+
+
 def exercise(base):
     from playwright.sync_api import expect, sync_playwright
 
@@ -175,6 +209,7 @@ def exercise(base):
         expect(manager.locator('#ip')).to_have_text(other.split('/')[0])
         manager.go_back()
         expect(assigned.locator('option')).to_have_count(2)
+        check_pool_styles(manager)
         old = steps.get_by_role('button', name='IP 사용 등록').element_handle()
         manager.locator('#vrf').select_option('lab')
         expect(manager.locator('#pool-cidr')).to_have_value(AREA)
