@@ -127,6 +127,34 @@ class AccessHTTP(SeededHTTP):
         self.user('ac-test', ['ac-desk'], update=True)
         self.assertEqual(['core'], self.call('session', role='ac-test')['vrfs'])
 
+    def test_user_and_membership_changes_must_both_persist(self):
+        import psycopg
+
+        self.user('member-change', ['observers'])
+        change = {'subject': 'member-change', 'name': '이동', 'enabled': True, 'groups': ['security-team', 'operations']}
+        with psycopg.connect(autocommit=True) as db:
+            db.execute('''CREATE FUNCTION ipam.skip_member() RETURNS trigger LANGUAGE plpgsql
+                          AS $$ BEGIN RETURN NULL; END $$''')
+            try:
+                db.execute('''CREATE TRIGGER skip_member BEFORE INSERT ON ipam.access_member
+                              FOR EACH ROW WHEN (NEW.subject='member-change' AND NEW.group_id='security-team')
+                              EXECUTE FUNCTION ipam.skip_member()''')
+                db.execute('''CREATE TRIGGER skip_user BEFORE UPDATE ON ipam.access_user
+                              FOR EACH ROW WHEN (NEW.subject='member-change' AND NOT NEW.enabled)
+                              EXECUTE FUNCTION ipam.skip_member()''')
+                for edit in (change, dict(change, enabled=False, groups=[])):
+                    self.assertEqual('WRITE_FAILED', self.edit('update_user', 503, **edit)['code'])
+                current = self.call('access', role='access')
+                for key in ('users', 'revision', 'audit'):
+                    self.assertEqual(self.policy[key], current[key])
+            finally:
+                db.execute('DROP TRIGGER IF EXISTS skip_member ON ipam.access_member')
+                db.execute('DROP TRIGGER IF EXISTS skip_user ON ipam.access_user')
+                db.execute('DROP FUNCTION ipam.skip_member()')
+        self.edit('update_user', **change)
+        self.assertEqual({'operations', 'security-team'},
+                         {g['id'] for g in self.call('session', role='member-change')['groups']})
+
     def test_rules_do_not_form_cartesian_products_or_double_count(self):
         self.group('partial', 'security-team')
         self.grant('partial', cidr='10.10.10.128/25')

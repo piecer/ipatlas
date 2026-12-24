@@ -230,6 +230,12 @@ def update(db, actor, payload, request_id, *, setup=False):
         table, key, target = apply(db, data, op, payload)
         before = _lookup(data[table], key, target)
         after = _lookup(catalog(db, True)[table], key, target)
+        # User metadata and direct memberships are separate writes. Do not
+        # acknowledge or audit a partially persisted change as successful.
+        if table == 'users' and (after is None or after['name'] != payload['name']
+                                 or after['enabled'] != payload['enabled']
+                                 or set(after['groups']) != set(payload['groups'])):
+            raise Problem(503, 'WRITE_FAILED')
     if before == after:
         raise Problem(409, 'NO_CHANGE')
     changed = db.execute('UPDATE ipam.access_state SET revision=revision+1 WHERE revision=%s RETURNING revision',

@@ -38,7 +38,7 @@ def snapshot():
         dict(id=1, group_id='net', vrf='core', cidr='10.10.0.0/16', department_code=None,
              actions=['read', 'history']),
         dict(id=2, group_id='ops', vrf='lab', cidr='10.10.2.0/24', department_code='QA',
-             actions=['read', 'approve']),
+             actions=['approve', 'read']),
     ], vrfs=['core', 'lab'], departments=[dict(code='QA', name='품질')], audit=[
         dict(revision=7, actor='access', op='update_group', reason=UNTRUSTED, at=TIME, target='ops'),
     ])
@@ -96,6 +96,169 @@ def inspect_rights(page):
     assert page.evaluate('calls.length') == 1
 
 
+def inspect_trace(page):
+    assert '직접 부여 1건 · 상속 1건' in page.locator('#acl-rule-summary').inner_text()
+    page.locator('#acl-children [data-link=east]').press('Enter')
+    assert '상속 2건' in page.locator('#acl-rule-summary').inner_text()
+    assert page.locator('#acl-lineage button').count() == 2
+    page.locator('#acl-scope').select_option('*')
+    assert page.locator('#acl-rights [data-grant]').count() == 1
+    assert page.locator('#acl-origin-links [data-link=net]').is_visible()
+    page.locator('#acl-scope').select_option('QA')
+    assert page.locator('#acl-rights [data-grant]').count() == 2
+    page.locator('#acl-specific').check()
+    assert not page.locator('#acl-rights [data-grant="1"], [data-grant] button').count()
+    page.locator('#acl-origin-links [data-link=ops]').click()
+    assert page.locator('[data-group=ops][aria-current=true]').is_visible()
+    assert page.locator('#acl-specific').is_checked()
+    assert page.locator('[data-grant="2"] button').is_enabled()
+    page.locator('#acl-add-grant').click()
+    assert page.locator('#acl-department').input_value() == 'QA'
+    page.keyboard.press('Escape')
+    page.locator('#acl-affected button').filter(has_text='김담당').click()
+    assert page.locator('#acl-scope').input_value() == 'QA' and page.locator('#acl-specific').is_checked()
+    page.locator('#acl-rights-reset').click()
+    assert '네트워크 › 운영팀 › 동부 · east' in page.locator('#acl-direct').inner_text()
+    assert '소속 그룹 1건 · 상속 1건' in page.locator('#acl-rule-summary').inner_text()
+    assert '소속 그룹' in page.locator('[data-grant="2"] .acl-source').inner_text()
+    page.locator('#acl-edit-user').click()
+    preview = page.locator('#acl-membership-preview')
+    assert '적용 규칙 2건' in preview.inner_text()
+    page.locator('#acl-memberships [value=ops]').uncheck()
+    assert '적용 규칙 2건' in preview.inner_text()  # inherited through east
+    preview.locator('summary').click()
+    assert '10.10.2.0/24' in preview.inner_text() and '운영팀' in preview.inner_text()
+    page.locator('#acl-enabled').uncheck()
+    assert '적용 규칙 0건' in preview.inner_text() and '10.10.' not in preview.inner_text()
+    page.locator('#acl-memberships [value=east]').uncheck()
+    page.locator('#acl-enabled').check()
+    assert '적용 규칙 0건' in preview.inner_text()
+    page.keyboard.press('Escape')
+    page.locator('#acl-action').select_option('history')
+    page.locator('#acl-direct [data-link=ops]').click()
+    assert page.locator('#acl-action').input_value() == 'history'
+    assert page.locator('#acl-scope').input_value() == ''
+    page.locator('#acl-lineage [data-link=net]').click()
+    assert page.locator('#acl-action').input_value() == 'history'
+    page.locator('#acl-children [data-link=ops]').click()
+    assert page.locator('#acl-action').input_value() == 'history'
+    page.locator('#acl-rights-reset').click()
+    assert page.evaluate('calls.length') == 1
+
+
+def inspect_teams(page):
+    # One user belongs to two nested groups. Two source rules, not four;
+    # a disabled teammate never contributes to the active user count.
+    page.locator('#acl-reload').click()
+    data = snapshot()
+    data['departments'].insert(0, {'code': 'QA-OPS', 'name': '품질운영'})
+    data['departments'].append({'code': 'OPS', 'name': '운영지원팀'})
+    data['write_enabled'] = False
+    reply(page, data)
+    before = page.evaluate('calls.length')
+    page.get_by_role('button', name='팀별 권한', exact=True).press('Enter')
+    search = page.get_by_role('searchbox', name='부서명 또는 코드 검색')
+    search.fill('qa')
+    assert page.locator('[data-dept="QA"][aria-current=true]').is_visible()
+    summary = page.locator('#acl-team-summary')
+    assert all(s in summary.inner_text() for s in ['대상 그룹 3개', '활성 사용자 1명', '부서 지정 1건', '전체 부서 1건'])
+    group = page.locator('[data-effective-group=east]')
+    assert '부서 지정 포함' in group.locator('.acl-team-head').inner_text()
+    assert '전체 부서만' in page.locator('[data-effective-group=net] .acl-team-head').inner_text()
+    assert '네트워크 › 운영팀 › 동부' in group.inner_text()
+    assert group.locator('[data-rule]').count() == 2
+    assert '운영팀' in group.locator('[data-rule="2"]').inner_text()
+    assert '품질' in group.locator('[data-rule="2"]').inner_text()
+    assert '전체 부서' in group.locator('[data-rule="1"]').inner_text()
+    assert '직접' in page.locator('[data-effective-group=ops] [data-rule="2"]').inner_text()
+    page.locator('#acl-team-action').select_option('approve')
+    assert page.locator('[data-effective-group]').count() == 2
+    assert not page.locator('[data-effective-group] [data-rule="1"]').count()
+    page.locator('#acl-team-vrf').select_option('core')
+    assert not page.locator('[data-effective-group]').count()  # never combine core with lab approval
+    assert '일치하는 권한' in page.locator('#acl-team-results').inner_text()
+    page.locator('#acl-team-vrf').select_option('lab')
+    page.locator('#acl-team-specific').check()
+    group.get_by_role('button', name='동부 · east 그룹 보기').press('Enter')
+    assert page.locator('[data-group=east][aria-current=true]').is_visible()
+    assert page.locator('#acl-edit-group').is_disabled()
+    assert page.locator('#acl-scope').input_value() == 'QA' and page.locator('#acl-specific').is_checked()
+    assert page.locator('#acl-action').input_value() == 'approve' and page.locator('#acl-vrf').input_value() == 'lab'
+    assert page.locator('#acl-rights [data-grant]').count() == 1
+    page.locator('#acl-origin-links [data-link=ops]').press('Enter')
+    assert page.locator('[data-grant="2"] button').is_disabled()
+    page.locator('#acl-team-back').click()
+    assert search.input_value() == 'qa' and page.locator('#acl-team-specific').is_checked()
+    assert page.locator('#acl-team-vrf').input_value() == 'lab'
+    assert page.locator('#acl-team-action').input_value() == 'approve'
+    search.fill('운영지원')
+    assert not page.locator('[data-effective-group]').count()
+    page.locator('#acl-team-reset').click()
+    assert '부서 지정 0건' in summary.inner_text() and '전체 부서 1건' in summary.inner_text()
+    assert not page.locator('[data-rule="2"]').count()
+    search.fill('결과 없음')
+    assert not page.locator('[data-effective-group], #acl-team-summary').count()
+    search.fill('qa')
+    for width in (320, 768, 1366):
+        page.set_viewport_size({'width': width, 'height': 800})
+        no_overflow(page)
+    assert page.evaluate('calls.length') == before
+    # Department identifiers are case-sensitive, even though searches are not.
+    data['departments'].append({'code': 'qa', 'name': '별도 부서'})
+    page.locator('#acl-reload').click()
+    reply(page, data)
+    search.fill('')
+    search.fill('qa')
+    assert page.locator('[data-dept="qa"][aria-current=true]').is_visible()
+    assert not page.locator('[data-rule="2"]').count()
+    search.fill('QA')
+    assert page.locator('[data-dept="QA"][aria-current=true]').is_visible()
+    assert page.locator('[data-rule="2"]').count() == 2
+    # Existing directory data need not follow the newer registration pattern.
+    data['departments'].append({'code': '*', 'name': '기존 부서'})
+    data['grants'].append({**data['grants'][1], 'id': 3, 'department_code': '*'})
+    page.locator('#acl-reload').click()
+    reply(page, data)
+    search.fill('*')
+    page.locator('[data-effective-group=ops] .acl-jump').click()
+    page.locator('#acl-scope').select_option(label='전체 부서 규칙만')
+    assert page.locator('[data-grant]').count() == 1
+    assert page.locator('[data-grant="1"]').is_visible()
+    page.locator('#acl-scope').select_option(label='기존 부서 · *')
+    page.locator('#acl-specific').check()
+    assert page.locator('[data-grant]').count() == 1 and page.locator('[data-grant="3"]').is_visible()
+    page.locator('#acl-team-back').click()
+    search.fill('QA')
+
+
+def inspect_team_limits(page):
+    data = snapshot()
+    data['groups'].extend({'id': f'branch-{i}', 'name': '같은 이름', 'parent_id': 'net', 'protected': False}
+                          for i in range(59))
+    data['grants'].extend({'id': i + 3, 'group_id': 'net', 'vrf': 'core', 'cidr': f'10.10.1.{i}/32',
+                           'department_code': None, 'actions': ['read']} for i in range(126))
+    page.locator('#acl-reload').click()
+    reply(page, data)
+    before = page.evaluate('calls.length')
+    assert '대상 그룹 62개' in page.locator('#acl-team-summary').inner_text()
+    assert '전체 부서 127건' in page.locator('#acl-team-summary').inner_text()
+    assert page.locator('[data-effective-group]').count() == 6
+    assert page.locator('[data-rule]').count() == 18
+    page.get_by_role('button', name='다음 그룹').click()
+    first = page.locator('[data-effective-group]').first
+    key = first.get_attribute('data-effective-group')
+    first.locator('summary').click()
+    page.wait_for_function('document.querySelectorAll("[data-effective-group] details[open] [data-rule]").length === 124')
+    page.set_viewport_size({'width': 320, 'height': 780})
+    no_overflow(page)
+    first.locator('.acl-jump').click()
+    assert page.locator('[aria-current=true]').get_attribute('data-group') == key
+    page.locator('#acl-team-back').click()
+    assert first.get_attribute('data-effective-group') == key
+    assert page.locator('[data-rule]').count() == 18
+    assert page.evaluate('calls.length') == before
+
+
 def submit(page, data, op, *, confirm=False, **fields):
     save = page.locator('#acl-save')
     page.locator('#acl-reason').fill('  조직 개편  ')
@@ -118,6 +281,47 @@ def publish(page, data):
     reply(page, data)
     assert not page.locator('dialog[open]').count()
     assert f"버전 {data['revision']}" in page.locator('#access-console').inner_text()
+
+
+def check_edit_targets(page):
+    search = page.locator('#acl-search')
+    current = page.locator('.acl-directory [aria-current=true]')
+    search.fill('EAST')
+    assert page.locator('[data-group="ops"]').is_visible()  # ancestor, not the target
+    assert current.get_attribute('data-group') == 'east'
+    page.locator('#acl-create-group').click()
+    assert page.locator('#acl-parent').input_value() == 'east'
+    page.keyboard.press('Escape')
+    search.fill('없는 그룹')
+    assert not current.count() and not page.locator('.acl-detail button').count()
+    assert '조건에 맞는 그룹' in page.locator('.acl-detail').inner_text()
+    search.fill('ops')
+    page.locator('#acl-edit-group').click()
+    page.locator('#acl-reason').fill('조직 개편')
+    page.locator('#acl-name').fill('  운영팀  ')
+    page.locator('#acl-save').click()
+    assert '변경된 내용' in page.locator('#acl-error').inner_text()
+    page.keyboard.press('Escape')
+    page.locator('#acl-users').click()
+    search.fill('박담당')
+    assert current.get_attribute('data-user') == 'park'
+    assert page.locator('#acl-switch').is_disabled()
+    search.fill('없는 사람')
+    assert not current.count() and not page.locator('.acl-detail button').count()
+    search.fill('kim')
+    page.locator('#acl-edit-user').click()
+    page.locator('#acl-reason').fill('소속 변경')
+    page.locator('#acl-save').click()
+    assert '변경된 내용' in page.locator('#acl-error').inner_text()
+    page.locator('#acl-memberships [value=lab]').check()
+    page.locator('#acl-name').fill('김\u200b담당')
+    page.locator('#acl-save').click()
+    assert '이름' in page.locator('#acl-error').inner_text()
+    assert page.locator('#acl-memberships [value=lab]').is_checked()
+    page.keyboard.press('Escape')
+    page.locator('#acl-groups').click()
+    assert search.input_value() == '' and current.get_attribute('data-group') == 'ops'
+    assert page.evaluate('calls.length') == 1
 
 
 def edit_groups(page, data):
@@ -154,7 +358,9 @@ def edit_groups(page, data):
     data['groups'].pop()
     publish(page, data)
     assert not page.locator('[data-group="west"]').count()
+    assert page.locator('[data-group="ops"][aria-current=true]').is_visible()
     page.locator('#acl-create-group').click()
+    assert page.locator('#acl-parent').input_value() == 'ops'
     page.locator('#acl-id').fill('new')
     page.locator('#acl-name').fill('신규')
     page.locator('#acl-parent').select_option('')
@@ -214,6 +420,34 @@ def edit_users(page, data):
 
 def edit_grants(page, data):
     page.locator('[data-group="ops"]').click()
+    page.locator('#acl-vrf').select_option('lab')
+    page.locator('#acl-search').fill('ops')
+    page.locator('#acl-add-grant').click()
+    assert page.locator('#acl-grant-vrf').input_value() == 'lab'
+    page.locator('#acl-cidr').fill('10.10.2.0/24')
+    page.locator('#acl-department').select_option('QA')
+    page.locator('#acl-actions [value=approve]').check()
+    page.locator('#acl-reason').fill('조직 개편')
+    before = page.evaluate('calls.length')
+    page.locator('#acl-save').click()
+    assert page.evaluate('calls.length') == before
+    assert '이미' in page.locator('#acl-error').inner_text()
+    assert page.locator('#acl-reason').input_value() == '조직 개편'
+    # Grants on the same scope with different actions are distinct.
+    page.locator('#acl-actions [value=approve]').uncheck()
+    page.locator('#acl-actions [value=request]').check()
+    other = {'group_id': 'ops', 'vrf': 'lab', 'cidr': '10.10.2.0/24', 'department_code': 'QA', 'actions': ['read', 'request']}
+    submit(page, data, 'add_grant', **other)
+    data['grants'].append(dict(other, id=3))
+    publish(page, data)
+    assert '승인' in page.locator('[data-grant="2"] button').get_attribute('aria-label')
+    revoke = page.locator('[data-grant="3"] button')
+    assert '변경 요청' in revoke.get_attribute('aria-label')
+    revoke.click()
+    submit(page, data, 'revoke_grant', confirm=True, id=3)
+    data['grants'].pop()
+    publish(page, data)
+    assert page.locator('[data-grant="2"]').is_visible()
     page.locator('#acl-add-grant').click()
     page.set_viewport_size({'width': 320, 'height': 690})
     no_overflow(page)
@@ -287,6 +521,15 @@ def inspect_limits(page, data):
     page.locator('#acl-id').fill('Invalid ID')
     assert not page.locator('#acl-id').evaluate('field => field.checkValidity()')
     no_overflow(page)
+    page.locator('#acl-id').fill('sibling')
+    page.locator('#acl-name').fill('새 그룹')
+    page.locator('#acl-reason').fill('조직 개편')
+    before = page.evaluate('calls.length')
+    page.locator('#acl-save').click()
+    assert page.evaluate('calls.length') == before
+    assert '8단계' in page.locator('#acl-error').inner_text()
+    page.locator('#acl-parent').select_option('chain-6')
+    assert page.locator('#acl-id').input_value() == 'sibling'
     page.locator('#acl-cancel').click()
     search.fill('')
     page.locator('[data-group="ops"]').click()
@@ -296,6 +539,42 @@ def inspect_limits(page, data):
     page.locator('#acl-reload').click()
     reply(page, data)  # valid but older snapshot
     assert not page.locator('#acl-edit-group').count() and '새로고침' in page.locator('#acl-status').inner_text()
+
+
+def review_conflicts(page):
+    page.reload()
+    data = snapshot()
+    reply(page, data)
+
+    def conflict():
+        before = page.evaluate('calls.length')
+        page.evaluate("calls.at(-1).fail('다른 변경이 먼저 저장됐습니다.', 'POLICY_STALE')")
+        page.locator('#acl-reload').click()
+        assert page.evaluate('calls.length') == before + 1 and not page.evaluate('calls.at(-1).payload')
+        data['revision'] += 1
+        reply(page, data)
+        page.locator('#acl-groups').click()
+        page.locator('#acl-search').fill('lab')
+        page.locator('#acl-restore').click()
+        assert page.evaluate('calls.length') == before + 1
+
+    page.locator('#acl-users').click()
+    page.locator('[data-user=kim]').click()
+    page.locator('#acl-edit-user').click()
+    page.locator('#acl-memberships [value=lab]').check()
+    user = dict(data['users'][1], groups=['ops', 'east', 'lab'])
+    submit(page, data, 'update_user', **user)
+    data['users'][2]['name'] = '다른 사용자'
+    conflict()
+    assert page.locator('[data-user=kim][aria-current=true]').count()
+    assert page.locator('#acl-memberships [value=lab]').is_checked()
+    assert page.locator('#acl-reason').input_value() == '조직 개편'
+    submit(page, data, 'update_user', **user)
+    # Same IDs, but lab would now confer net's inherited rights.
+    data['groups'][-1]['parent_id'] = 'net'
+    conflict()
+    assert not page.locator('dialog[open]').count()
+    assert '이전 초안' in page.locator('#acl-status').inner_text()
 
 
 def inspect_setup(page):
@@ -313,13 +592,50 @@ def inspect_setup(page):
     page.locator('#acl-setup summary').click()
     ready = page.locator('#setup-readiness')
     assert '신청 1명 · 승인 1명' in ready.inner_text() and '별도 승인자' in ready.inner_text()
-    assert page.locator('#acl-setup button:enabled').evaluate_all('els => els.map(e=>e.id)') == ['setup-copy']
+    assert page.locator('#acl-setup button:enabled').evaluate_all('els => els.map(e=>e.id)') == [
+        'setup-team-rights', 'setup-copy']
+    before = page.evaluate('calls.length')
+    page.locator('#setup-team-rights').click()
+    assert page.locator('[data-dept="QA"][aria-current=true]').is_visible()
+    assert page.evaluate('calls.length') == before
+    page.locator('#acl-groups').click()
+    page.locator('[data-group="ops"]').click()
+    assert page.locator('#setup-group').input_value() == 'ops'
+    page.locator('#setup-group').select_option('east')
+    assert page.locator('[aria-current=true][data-group]').get_attribute('data-group') == 'east'
+    page.locator('#setup-cidr').fill('10.10.32.0/20')
     page.locator('#setup-vrf').select_option('lab')
+    assert not page.locator('#setup-handoff').input_value()
+    assert page.locator('#setup-copy').is_disabled()
     assert '신청 0명 · 승인 0명' in ready.inner_text()
     page.locator('#acl-reload').click()
     data['grants'][1]['cidr'] = '10.10.0.0/16'
     reply(page, data)
     assert '신청 0명 · 승인 0명' in ready.inner_text()  # still department-restricted
+    data['write_enabled'] = True
+    page.locator('#acl-reload').click()
+    data['revision'] = 20
+    data['audit'] = [dict(data['audit'][0], revision=i) for i in range(1, 21)]
+    reply(page, data)
+    assert page.locator('#acl-audit .acl-record').count() == 20
+    page.locator('#acl-search').fill('없는 그룹')
+    assert not page.locator('#setup-group').input_value()
+    assert page.locator('#setup-request').is_disabled() and page.locator('#setup-user-add').is_disabled()
+    page.locator('#setup-group').select_option('ops')
+    assert page.locator('#acl-search').input_value() == ''
+    assert page.locator('#setup-request').is_enabled() and page.locator('#setup-user-add').is_enabled()
+    page.locator('#acl-add-grant').click()
+    assert page.locator('#acl-grant-vrf').input_value() == 'lab'
+    page.keyboard.press('Escape')
+    page.locator('#setup-department-add').click()
+    page.locator('#acl-id').fill('HQ-ENG')
+    page.locator('#acl-name').fill('본사 개발팀')
+    page.locator('#acl-reason').fill('조직 개편\n부서 신설')
+    before = page.evaluate('calls.length')
+    page.locator('#acl-save').click()
+    assert page.evaluate('calls.length') == before and '한 줄' in page.locator('#acl-error').inner_text()
+    assert page.locator('#acl-id').input_value() == 'HQ-ENG'
+    page.keyboard.press('Escape')
     for key, size in [('vrfs', 129), ('departments', 257)]:
         page.locator('#acl-reload').click()
         reply(page, {**data, key: [data[key][0]] * size})
@@ -340,6 +656,8 @@ def main():
         data = snapshot()
         reply(page, data)
         inspect_rights(page)
+        inspect_trace(page)
+        check_edit_targets(page)
         edit_groups(page, data)
         edit_users(page, data)
         edit_grants(page, data)
@@ -349,6 +667,11 @@ def main():
         reply(page, data)
         assert not page.locator('#access-console > *').count()
         inspect_setup(page)
+        review_conflicts(page)
+        page.reload()
+        reply(page, snapshot())
+        inspect_teams(page)
+        inspect_team_limits(page)
         assert not errors, errors
         browser.close()
     print('access_console: OK')

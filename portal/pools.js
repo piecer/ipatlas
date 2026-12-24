@@ -33,7 +33,8 @@ function validateLedger({vrf, network, numericIP, intersects, requireData}, data
   const count = n => Number.isSafeInteger(n) && n >= 0;
   requireData(data.vrf === vrf && data.scope === '10.10.0.0/16' && count(data.policy_version) &&
     data.pools.length <= 256 && data.legacy.length <= 256 && data.departments.length <= 256);
-  requireData(Array.isArray(data.departments) && data.departments.every(d => typeof d.code === 'string' && d.code.trim()));
+  requireData(Array.isArray(data.departments) && data.departments.every(d => typeof d.code === 'string' && d.code.trim() &&
+    typeof d.name === 'string' && d.name.trim()) && new Set(data.departments.map(d => d.code)).size === data.departments.length);
   let limit = 512, end = 0;
   for (const root of [...data.pools, ...data.legacy.map(l => ({cidr: l.cidr, leaves: [l], outside: true}))]
     .sort((a, b) => numericIP(network(a.cidr).ip) - numericIP(network(b.cidr).ip))) {
@@ -57,7 +58,7 @@ function validateLedger({vrf, network, numericIP, intersects, requireData}, data
   }
 }
 
-function historyPane(ctx, data) {
+function historyPane(ctx, data, syncDirectory) {
   const {api, vrf, actions, stamp, node, requireData, reviewPool} = ctx;
   const log = el('history');
   function display(page, previous) {
@@ -92,6 +93,7 @@ function historyPane(ctx, data) {
   function load(before) {
     el('error').textContent = '';
     api('pool-log', 'pools', before ? {vrf, before} : {vrf}, page => {
+      if (!syncDirectory(page)) return;
       display(page, Boolean(before));
       reveal(el('log'));
     }, error => { el('error').textContent = error; });
@@ -100,14 +102,33 @@ function historyPane(ctx, data) {
   display(data, false);
 }
 
-function calculator(ctx, data, select, canRequest) {
+function calculator(ctx, data, select, canRequest, syncDirectory) {
   const {vrf, api, cancel, node, network, intersects, requireData} = ctx;
   const root = el('root'), demand = el('demand'), result = el('result');
   el('fit').hidden = !data.pools.length;
   root.parentElement.hidden = data.pools.length < 2;
   root.add(new Option('등록 대역 전체', ''));
   for (const r of data.pools) root.add(new Option(`${r.name} · ${r.cidr}`, r.cidr));
+  let ready;
+  function syncAdopt() {
+    const current = result.querySelector('#pool-adopt');
+    if (!ready || !canRequest || !data.departments.length) {
+      current?.remove();
+      return;
+    }
+    if (current) return;
+    const recommendation = ready;
+    const adopt = node('button', '이 대역으로 배정안 작성 ↓');
+    adopt.type = 'button';
+    adopt.id = 'pool-adopt';
+    adopt.onclick = () => {
+      if (adopt.isConnected && ready === recommendation && data.departments.length &&
+          demand.valueAsNumber === ready.count && root.value === ready.root) select(ready.source, ready.cidr);
+    };
+    result.append(adopt);
+  }
   function reset() {
+    ready = null;
     cancel('pool-fit');
     result.textContent = '경계 주소를 제외하고 한 구간에 들어가는 가장 작은 CIDR을 찾습니다.';
   }
@@ -115,19 +136,17 @@ function calculator(ctx, data, select, canRequest) {
   el('fit').oninput = reset;
   el('fit').onsubmit = event => {
     event.preventDefault();
+    ready = null;
     const count = demand.valueAsNumber;
     const params = {vrf, demand: count};
     if (root.value) params.root = root.value;
     result.textContent = '미배정 대역을 확인하고 있습니다.';
     api('pool-fit', 'pools', params, page => {
       requireData(page.vrf === vrf && page.demand === count && page.scope === data.scope);
-      if (page.policy_version !== data.policy_version) {
-        result.textContent = '대역 구성이 바뀌었습니다. 새로고침 후 다시 확인하세요.';
-        return;
-      }
+      if (!syncDirectory(page)) return;
       const match = page.recommendation;
       if (match === null) {
-        result.textContent = '한 구간에 수용할 수 없습니다. 다른 상위 대역이나 미배정 형제 구간의 병합을 검토하세요.';
+        result.textContent = '수요와 구간 수 한도에 맞는 추천이 없습니다. 다른 상위 대역이나 미배정 형제 구간의 병합을 검토하세요.';
         return;
       }
       const source = data.pools.find(r => r.cidr === match.root)?.leaves.find(l =>
@@ -136,15 +155,11 @@ function calculator(ctx, data, select, canRequest) {
         usable(match.cidr) === match.usable && match.usable >= count);
       result.replaceChildren(node('strong', match.cidr, 'mono'),
         node('p', `전체 ${fmt(size(match.cidr))}개 · 호스트 ${fmt(match.usable)}개 · 수요 외 ${fmt(match.usable - count)}개`));
-      if (canRequest) {
-        const adopt = node('button', '이 대역으로 배정안 작성 ↓');
-        adopt.type = 'button';
-        adopt.id = 'pool-adopt';
-        adopt.onclick = () => select(source, match.cidr);
-        result.append(adopt);
-      }
+      ready = {source, cidr: match.cidr, count, root: params.root || ''};
+      syncAdopt();
     }, error => { result.textContent = error; });
   };
+  return syncAdopt;
 }
 
 function workflow(ctx, data, leaves, canRequest, choose) {
@@ -188,7 +203,11 @@ function workflow(ctx, data, leaves, canRequest, choose) {
   allocate.onclick = () => {
     const leaf = available.find(l => l.cidr === free.value);
     if (!allocate.isConnected || allocate.disabled || !leaf) return;
-    if (el('action').value !== 'POOL_ALLOCATE' || el('edit').dataset.source !== leaf.cidr) choose(leaf);
+    if (el('edit').dataset.source !== leaf.cidr) choose(leaf);
+    else if (el('action').value !== 'POOL_ALLOCATE') {
+      el('action').value = 'POOL_ALLOCATE';
+      el('action').dispatchEvent(new Event('change'));
+    }
     reveal(el('cidr'));
   };
   use.onclick = () => {
@@ -200,12 +219,17 @@ function workflow(ctx, data, leaves, canRequest, choose) {
     reveal(el('block'));
   };
   // A receipt is only a hint. Select an actual current leaf, never a pending draft.
-  const last = data.history.find(entry => entry.status === 'APPLIED')?.payload;
-  if (last?.action === 'POOL_REGISTER') {
+  const last = data.history.filter(entry => entry.status === 'APPLIED')
+    .sort((a, b) => b.audit_id - a.audit_id)[0]?.payload;
+  if (last?.action === 'POOL_REGISTER' || last?.action === 'POOL_SPLIT') {
     const fresh = available.find(l => ctx.intersects(l.cidr, last.cidr));
     if (fresh) return fresh;
   }
-  return delegated.find(l => l.cidr === (last?.destination || last?.cidr)) || delegated[0] || available[0] || leaves[0];
+  if (last) {
+    const changed = leaves.find(l => l.cidr === (last.destination || last.cidr));
+    if (changed) return changed;
+  }
+  return delegated[0] || available[0] || leaves[0];
 }
 
 function editor(ctx, data, canRequest) {
@@ -216,7 +240,7 @@ function editor(ctx, data, canRequest) {
   const contains = (outer, inner) => intersects(outer, inner) && size(outer) >= size(inner);
   const options = {FREE: ['ALLOCATE', 'HOLD', 'SPLIT'], HELD: ['UNHOLD'],
     DELEGATED: ['TRANSFER', 'MOVE', 'RECLAIM'], LEGACY: []};
-  let leaf, root, parent;
+  let leaf, root, parent, draftCidr;
   el('mode').textContent = session.write_enabled ? '다른 사용자의 승인을 거쳐 반영됩니다.' : '읽기 전용 · 미리보기만 가능합니다.';
   const maintain = el('maintain');
   maintain.onclick = () => {
@@ -256,13 +280,17 @@ function editor(ctx, data, canRequest) {
         }
       }
     }
+    if (!error && !team.parentElement.hidden && team.options.length === 1) {
+      error = op === 'POOL_TRANSFER' ? '이관할 다른 활성 부서가 없습니다. 권한 관리자에게 부서 등록을 요청하세요.' :
+        '배정할 활성 부서가 없습니다. 권한 관리자에게 부서 등록을 요청하세요.';
+    }
     impact.textContent = error || note;
     impact.classList.toggle('invalid', Boolean(error));
     el('preview').disabled = Boolean(error);
     return !error;
   }
 
-  function fields(target) {
+  function fields() {
     const op = action.value;
     const adding = op === 'POOL_REGISTER', allocating = op === 'POOL_ALLOCATE';
     el('cidr-label').textContent = adding ? '추가할 관리 대역 (CIDR)' : allocating ? '부서에 배정할 범위 (CIDR)' : '대상 CIDR';
@@ -273,12 +301,15 @@ function editor(ctx, data, canRequest) {
       [team, ['POOL_ALLOCATE', 'POOL_TRANSFER'].includes(op)]]) {
       field.disabled = field.parentElement.hidden = !live;
     }
+    if (team.options.length === 1) team.disabled = true;
+    // Split/merge operate on whole leaves, not on the user's narrower allocation draft.
     cidr.readOnly = !['POOL_REGISTER', 'POOL_ALLOCATE', 'POOL_HOLD'].includes(op);
-    cidr.value = target || (op === 'POOL_MERGE' ? parent : leaf?.cidr || (data.pools.length ? '' : data.scope));
+    cidr.value = cidr.readOnly ? (op === 'POOL_MERGE' ? parent : leaf.cidr) : draftCidr;
     explain();
   }
-  action.onchange = () => fields();
-  cidr.oninput = dest.oninput = explain;
+  action.onchange = fields;
+  cidr.oninput = () => { draftCidr = cidr.value; explain(); };
+  dest.oninput = explain;
   form.onsubmit = event => {
     event.preventDefault();
     if (!canRequest || form.hidden || !explain()) return;
@@ -295,11 +326,55 @@ function editor(ctx, data, canRequest) {
     previewPool(body);
   };
 
-  return (selection, target, focus = true) => {
+  function populateTeams(previous = '') {
+    team.replaceChildren(new Option('부서 선택', ''), ...data.departments.filter(d => d.code !== leaf?.department_code)
+      .map(d => new Option(`${d.name} · ${d.code}`, d.code)));
+    team.value = previous;
+    if (team.selectedIndex < 0) team.value = '';
+    fields();
+  }
+
+  // A recommendation or history page also carries a fresh directory. Merge only
+  // changes that leave every displayed owner's identity and eligibility intact.
+  let directoryAt = data.as_of;
+  function syncDirectory(page) {
+    ctx.requireData(page.vrf === vrf);
+    if (page.policy_version !== data.policy_version) {
+      ctx.retire();
+      $('message').textContent = '대역 구성이 바뀌었습니다. 새로고침 후 다시 확인하세요.';
+      return false;
+    }
+    if (!canRequest || ctx.timeKey(page.as_of) < ctx.timeKey(directoryAt)) return true;
+    validateLedger(ctx, page);
+    directoryAt = page.as_of;
+    if (JSON.stringify(page.departments) === JSON.stringify(data.departments)) return true;
+    const names = list => new Map(list.map(d => [d.code, d.name]));
+    const before = names(data.departments), after = names(page.departments);
+    if (data.pools.some(r => r.leaves.some(l => l.department_code && before.get(l.department_code) !== after.get(l.department_code)))) {
+      ctx.retire();
+      $('message').textContent = '배정된 부서 정보가 바뀌었습니다. 원장을 새로고침하세요.';
+      return false;
+    }
+    data.departments = page.departments;
+    if (el('free').options.length) {
+      el('allocate').disabled = !after.size;
+      el('allocate-help').textContent = after.size ? '구간 전체 또는 일부를 관리할 부서에 맡깁니다.' : '권한 관리자에게 부서 등록을 요청하세요.';
+    }
+    if (action.options.length) populateTeams(team.value);
+    return true;
+  }
+
+  function select(selection, target, focus = true) {
+    if (selection && selection === leaf && target == null) {
+      if (focus) reveal(el('work'));
+      return;
+    }
     leaf = selection;
     root = leaf && data.pools.find(r => contains(r.cidr, leaf.cidr));
     form.reset();
     form.dataset.source = leaf?.cidr || '';
+    draftCidr = target ?? leaf?.cidr ?? (data.pools.length ? '' : data.scope);
+
     const inactive = leaf?.state === 'DELEGATED' && !data.departments.some(d => d.code === leaf.department_code);
     if (leaf?.state === 'FREE') el('free').value = leaf.cidr;
     if (leaf?.state === 'DELEGATED' && !inactive) el('assigned').value = leaf.cidr;
@@ -340,12 +415,11 @@ function editor(ctx, data, canRequest) {
     action.replaceChildren();
     if (canRequest && choices.length) {
       action.replaceChildren(...choices.map(a => new Option(actions['POOL_' + a], 'POOL_' + a)));
-      team.replaceChildren(new Option('부서 선택', ''), ...data.departments.filter(d => d.code !== leaf?.department_code)
-        .map(d => new Option(`${d.name} · ${d.code}`, d.code)));
-      fields(target);
+      populateTeams();
     }
     if (focus) reveal(el('work'));
-  };
+  }
+  return {select, syncDirectory};
 }
 
 export function mountPools(ctx) {
@@ -364,7 +438,7 @@ export function mountPools(ctx) {
     el('meta').textContent = `${vrf} · ${data.scope} · 정책 v${data.policy_version}`;
     $('as-of').textContent = `${stamp(data.as_of)} 원장 기준`;
     const leaves = data.pools.flatMap(r => r.leaves);
-    const select = editor(ctx, data, canRequest);
+    const {select, syncDirectory} = editor(ctx, data, canRequest);
     const tree = el('tree'), highlight = renderTree(tree, data, item => select(item));
     const choose = (leaf, target, focus) => {
       if (!tree.isConnected) return;
@@ -380,8 +454,12 @@ export function mountPools(ctx) {
       if (first) highlight(first.cidr);
       select(first, null, false);
     }
-    calculator(ctx, data, choose, canRequest);
-    historyPane(ctx, data);
+    const syncAdopt = calculator(ctx, data, choose, canRequest, syncDirectory);
+    historyPane(ctx, data, page => {
+      if (!syncDirectory(page)) return false;
+      syncAdopt();
+      return true;
+    });
     $('message').textContent = '';
     container.hidden = false;
   }, error => {
