@@ -82,7 +82,11 @@ def report(db, actor, params):
                          ORDER BY cidr LIMIT %s''', (vrf, LIMIT + 1)).fetchall()
     if len(rows) > LIMIT or len(departments) > 256:
         raise Problem(503, 'POOL_LIMIT')
-    outside = sorted(b for b in legacy(db, vrf, at) if not any(b.subnet_of(r) for r in roots))
+    recorded = {n for _, n, state, _ in rows if state == 'LEGACY'}
+    outside = sorted(legacy(db, vrf, at) - recorded)
+    # Never report capacity from a partition contradicted by a new protected /24.
+    if any(b.subnet_of(r) for b in outside for r in roots):
+        raise Problem(409, 'HISTORY_INCOMPLETE')
     counts = _counts(db, vrf, at, outside + [n for _, n, _, _ in rows])
 
     def leaf(net, state, code):
@@ -106,8 +110,10 @@ def report(db, actor, params):
         from workflow.space import recommend, usable
         match = recommend(candidates, demand)
         if match:
-            parent = next(r for r in roots if match.subnet_of(r))
-            recommendation = {'cidr': str(match), 'root': str(parent), 'usable': usable(match)}
+            # Each split adds one leaf. The budget is shared across roots.
+            parent, source = next((r, n) for r, n, _, _ in rows if match.subnet_of(n))
+            if len(rows) + match.prefixlen - source.prefixlen <= LIMIT:
+                recommendation = {'cidr': str(match), 'root': str(parent), 'usable': usable(match)}
     history, cursor = _history(db, actor, vrf, at, before)
     return {'vrf': vrf, 'scope': INVENTORY, 'as_of': stamp(at), 'policy_version': version,
             'departments': [{'code': code, 'name': name} for code, name in departments],

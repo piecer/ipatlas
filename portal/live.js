@@ -365,8 +365,15 @@ async function api(channel, path, params, done, onError, payload, key) {
     }
     if (session && channel !== 'access' && (response.status === 401 || (rev && rev !== String(session.revision)))) {
       const previous = session;
-      const keep = response.status !== 401 && $('change').open && await samePermissions(owner, rev, previous);
+      // A department can be registered in a different tab while a pool draft is open.
+      const poolRead = state.view === 'pools' && path === 'pools' && !payload && response.ok;
+      // A concurrent history or recommendation read can advance the same
+      // session before this response arrives or during its permission check.
+      const stalePoolRead = () => poolRead && session === previous && Number(rev) < previous.revision;
+      const keep = !stalePoolRead() && response.status !== 401 && ($('change').open || (poolRead && !publishing)) &&
+        await samePermissions(owner, rev, previous);
       if (channels.get(channel) !== owner) return;
+      if (stalePoolRead()) return onError('이전 응답입니다. 다시 조회하세요.');
       if (!keep || session !== previous) {
         if (publishing) reconnectAfterPublish = true;
         else connect(true);
@@ -453,8 +460,8 @@ function facts(entries) {
 const department = (name, code) => !code ? '미지정' : name ? `${name} · ${code}` : code;
 // Evaluate only the selected, authorized address, using its own ledger snapshot.
 function releaseReview(row) {
-  if (!accountMode || row.pool_managed !== true || row.allocation === 'FREE') return null;
-  const blocked = [evidenceHold(row), restrictionHold(row)].filter(Boolean).join(' ');
+  if (row.pool_managed !== true || row.allocation === 'FREE') return null;
+  const blocked = [evidenceHold(row), accountMode && restrictionHold(row)].filter(Boolean).join(' ');
   if (!row.release_hold) {
     return {blocked, title: blocked ? '반납 보류' : '반납 검토',
       note: blocked || '실제 사용 여부와 의존성을 확인하세요. 승인 후 최소 24시간은 재사용할 수 없습니다.'};
@@ -885,8 +892,9 @@ function load({registration = null, recheck = null, timelinePoint = false, focus
     $('message').textContent = '대역 원장을 불러오고 있습니다.';
     import('./pools.js').then(({mountPools}) => {
       if (retired || owner !== session) return;
-      mountPools({vrf, session, registration, api, cancel, stamp, node, network, intersects, numericIP, requireData,
-        actions, previewPool, reviewPool, openMap: (cidr, focusUsage) => navigate({...initial, vrf, cidr, ip: ''}, {focusUsage})});
+      mountPools({vrf, session, registration, api, cancel, stamp, timeKey, node, network, intersects, numericIP, requireData,
+        actions, previewPool, reviewPool, retire: unmountPools,
+        openMap: (cidr, focusUsage) => navigate({...initial, vrf, cidr, ip: ''}, {focusUsage})});
     }).catch(() => {
       if (!retired) $('message').textContent = 'IP 자원 관리 화면을 불러오지 못했습니다. 새로고침하세요.';
     });
@@ -1461,6 +1469,8 @@ function clearDiff() {
 
 function dismissChange() {
   if (publishing) return;
+  cancel('targets');
+  $('targets').replaceChildren();
   $('change').close();
   clearDiff();
   $('draft').reset();
@@ -1479,13 +1489,12 @@ function dismissChange() {
 
 function draftActions(row) {
   if (rehearsal) return ['ASSIGN'];
-  if (accountMode && row.pool_managed === true) {
+  if (row.pool_managed === true) {
     if (row.release?.blocked) return [];
     if (row.release_hold) return row.release.early ? ['COMPENSATE'] : ['FINALIZE', 'COMPENSATE'];
     return row.allocation === 'FREE' ? ['ASSIGN', 'RESERVE'] : ['RELEASE'];
   }
-  const options = ['ASSIGN', 'RESERVE', 'RELEASE'];
-  if (!row.pool_managed) options.push('DELEGATE');
+  const options = ['ASSIGN', 'RESERVE', 'RELEASE', 'DELEGATE'];
   if (row.release_hold) options.push('FINALIZE', 'COMPENSATE');
   return options;
 }
@@ -1554,6 +1563,31 @@ function actionFields() {
   $('preview').disabled = !ready || (reserving && !period);
 }
 
+function departmentOptions(row) {
+  const targets = $('targets');
+  if (row.pool_managed) {
+    targets.replaceChildren(new Option(row.managing_department_name || row.managing_department_code, row.managing_department_code));
+    return;
+  }
+  const grants = session.grants?.filter(g => g.vrf === row.vrf && g.actions.includes('request') &&
+    intersects(g.cidr, `${row.ip}/32`)) || [];
+  // The directory is already part of the authorized pool snapshot. Partial
+  // grants get only visible suggestions, never a broader directory request.
+  if (session.pool_vrfs?.includes(row.vrf) && grants.some(g => g.cidr === '10.10.0.0/16' && g.department_code === null)) {
+    api('targets', 'pools', {vrf: row.vrf}, page => {
+      if (selected !== row) return;
+      requireData(page.vrf === row.vrf && Array.isArray(page.departments) && page.departments.length <= 256 &&
+        page.departments.every(d => typeof d.code === 'string' && d.code.trim() && typeof d.name === 'string'));
+      targets.replaceChildren(...page.departments.map(d => new Option(d.name, d.code)));
+    }, () => { /* Suggestions are optional. Manual codes still require server validation. */ });
+    return;
+  }
+  const codes = grants.some(g => g.department_code === null) ?
+    rows.flatMap(r => [r.managing_department_code, r.department_code, r.using_department_code]) :
+    grants.map(g => g.department_code);
+  targets.replaceChildren(...[...new Set(codes.filter(Boolean))].sort().map(code => new Option(code, code)));
+}
+
 function openChange(isRequest) {
   dismissChange();
   $('draft').hidden = !isRequest;
@@ -1562,12 +1596,8 @@ function openChange(isRequest) {
     const row = rows.find(item => item.ip === state.ip);
     if (!canRequest(row) || assignmentHold(row)) return;
     selected = {...row, release: releaseReview(row)};
-    const grants = session.grants?.filter(g => g.vrf === state.vrf && g.actions.includes('request') &&
-      intersects(g.cidr, `${selected.ip}/32`)) || [];
-    const codes = grants.some(g => g.department_code === null) ? ['IDC','SEC','DEV','NET','BIZ','LAB','QA'] :
-      [...new Set(grants.map(g => g.department_code))];
-    $('targets').replaceChildren(...codes.map(code => new Option(code, code)));
     const managed = selected.pool_managed === true;
+    departmentOptions(selected);
     const options = draftActions(selected);
     $('action').disabled = !options.length;
     for (const option of $('action').options) {
@@ -1716,6 +1746,7 @@ $('draft').onsubmit = event => {
 };
 
 function requestPreview(payload) {
+  cancel('targets');
   $('diff').textContent = '영향을 확인하고 있습니다.';
   api('change', 'changes/preview', null, result => {
     requireData(result.status === 'PREVIEW');

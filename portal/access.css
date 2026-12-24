@@ -32,8 +32,8 @@
 }
 #access-console .acl-workspace { display: grid; gap: 16px; align-items: start; grid-template-columns: minmax(235px, 24%) minmax(0, 1fr); }
 #access-console .acl-sidebar { padding: 12px; }
-#access-console .acl-tabs { display: grid; grid-template-columns: 1fr 1fr; background: var(--pale); padding: 4px; border-radius: 10px; }
-#access-console .acl-tabs button { color: var(--dim); background: transparent; border: 1px solid transparent; }
+#access-console .acl-tabs { display: grid; grid-template-columns: 1fr 1.15fr 1.15fr; background: var(--pale); padding: 4px; border-radius: 10px; }
+#access-console .acl-tabs button { color: var(--dim); background: transparent; border: 1px solid transparent; padding-inline: 3px; font-size: 13px; word-break: keep-all; }
 #access-console .acl-tabs [aria-pressed=true] { color: var(--blue); background: white; border-color: var(--line); box-shadow: 0 1px 4px #12355514; }
 #access-console .acl-directory { position: relative; max-height: min(60vh, 640px); overflow: auto; margin-top: 10px; padding: 4px; }
 #access-console ul { list-style: none; margin: 0; padding: 0; }
@@ -48,7 +48,13 @@
 #access-console .acl-links button { background: var(--pale); color: var(--blue); font-size: 13px; min-height: 32px; padding: 4px 8px; border-color: transparent; }
 #access-console .acl-links button:enabled:hover { border-color: var(--blue); }
 #access-console .acl-filters { padding: 15px 0 7px; border-top: 1px solid var(--line); }
-#access-console .acl-filters small { margin-right: auto; }
+#access-console .acl-filters small { margin-right: 6px; }
+#acl-add-grant, #acl-rights-reset { margin-left: auto; }
+#acl-rule-summary { color: var(--navy); font-size: 14px; }
+#access-console .acl-scopes select { max-width: min(240px, 100%); }
+#access-console .acl-scopes { padding: 10px; border-radius: 8px; background: var(--pale); }
+#access-console #acl-lineage { margin-top: 0; padding: 0; color: var(--dim); }
+#access-console #acl-origin-links button { background: #f4effb; color: #58347e; }
 #access-console #acl-rights { margin-top: 12px; }
 #access-console .acl-grant { display: grid; align-items: center; grid-template-columns: 1fr 1.3fr 1fr auto; gap: 14px; padding-block: 13px; border-top: 1px solid var(--line); }
 #access-console :is(.acl-scope, .acl-source) { display: grid; gap: 2px; }
@@ -56,6 +62,24 @@
 #access-console .acl-badges span { color: #144c87; background: #e8f2ff; font-weight: 600; font-size: 13px; padding: 3px 7px; border-radius: 5px; }
 #access-console .acl-source b { color: var(--teal); }
 #access-console .acl-source .acl-inherited { color: #674497; }
+#access-console .acl-caption { color: var(--dim); margin: 4px 0 12px; }
+#access-console .acl-jump { color: var(--blue); font-size: 13px; border-color: #c6dbef; padding: 5px 9px; }
+#access-console #acl-team-back { display: block; margin-bottom: 10px; }
+#acl-team-summary { display: grid; gap: 8px; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 8px 0; }
+#acl-team-summary strong { color: var(--navy); padding: 10px; background: var(--pale); border-radius: 8px; text-align: center; }
+#acl-team-summary strong:nth-child(3) { color: #075e52; background: #e2f6f0; }
+#access-console :is(.acl-filters, .acl-scopes) .acl-check { cursor: pointer; min-height: 36px; flex-direction: row; align-items: center; gap: 6px; }
+#acl-team-reset { margin-left: auto; font-size: 13px; }
+#access-console .acl-team-card { margin-top: 12px; border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px 4px; }
+#access-console .acl-team-head { color: var(--navy); }
+#access-console .acl-team-head .acl-jump { margin-left: auto; }
+#access-console .acl-team-head small { padding: 3px 7px; border-radius: 5px; font-weight: 600; background: var(--pale); }
+#access-console .acl-team-head .acl-designated { background: #e2f6f0; color: #075e52; }
+#access-console .acl-team-head strong { font-size: 16px; }
+#access-console .acl-team-card .acl-links { margin-block: 2px 4px; }
+#access-console .acl-team-card .acl-grant { grid-template-columns: 1fr 1.3fr 1fr; padding-block: 9px; }
+#access-console .acl-team-card summary { cursor: pointer; color: var(--blue); font-weight: 600; padding: 8px 0; border-top: 1px solid var(--line); }
+#access-console .acl-pages { justify-content: center; margin-top: 12px; }
 #access-console #acl-audit { margin-top: 16px; }
 #access-console .acl-record { display: grid; gap: 12px; grid-template-columns: minmax(195px, 23%) 1fr 2fr; align-items: baseline; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
 #access-console .acl-create { width: 100%; color: var(--blue); margin-top: 10px; }
@@ -95,9 +119,16 @@
 #access-console #acl-dialog .acl-check { display: flex; align-items: center; gap: 8px; min-height: 36px; margin: 0; cursor: pointer; }
 #access-console .acl-check input { width: 17px; height: 17px; min-height: 0; flex: none; margin: 0; accent-color: var(--teal); }
 #access-console #acl-memberships { margin: 12px 0 6px; border: 1px solid var(--line); border-radius: 8px; padding: 5px 12px; max-height: 190px; overflow: auto; }
+#acl-membership-preview { padding: 10px 12px; background: var(--pale); border-radius: 8px; margin: 8px 0; }
+#acl-membership-preview summary { cursor: pointer; font-weight: 650; color: var(--navy); }
+#acl-membership-preview ul { max-height: 190px; overflow: auto; }
+#acl-membership-preview li { display: grid; gap: 2px; margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); }
 #access-console legend { font-weight: 650; padding-inline: 4px; }
 #access-console #acl-actions { display: flex; flex-wrap: wrap; column-gap: 16px; margin-top: 10px; }
 @media (max-width: 960px) {
+  #acl-team-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #access-console .acl-team-card .acl-grant { grid-template-columns: 1fr 1fr; }
+  #access-console .acl-team-card .acl-source { grid-column: 1 / -1; display: flex; gap: 6px; flex-wrap: wrap; }
   #access-console .acl-login-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   #acl-login-detail { grid-template-columns: 1fr 1fr; }
   #acl-login-detail > div:last-of-type { grid-column: 1 / -1; }
@@ -109,11 +140,14 @@
   #access-console .acl-directory { max-height: 210px; }
   #access-console .acl-heading { gap: 6px; }
   #access-console .acl-heading small { order: 1; width: 100%; }
-  #access-console .acl-filters label { flex: 1 1 128px; }
-  #access-console .acl-filters select { flex: 1; padding-inline: 5px; }
+  #access-console :is(.acl-filters, .acl-scopes) label { flex: 1 1 128px; }
+  #access-console :is(.acl-filters, .acl-scopes) select { flex: 1; padding-inline: 5px; }
   #access-console .acl-record { grid-template-columns: 1fr; gap: 4px; }
 }
 @media (max-width: 500px) {
+  #access-console .acl-team-card { padding-inline: 10px; }
+  #acl-team-summary strong { font-size: 13px; padding: 8px 3px; }
+  #access-console .acl-team-card .acl-grant { grid-template-columns: minmax(0,1fr); }
   #access-console .acl-login-cards { grid-template-columns: 1fr 1fr; gap: 6px; }
   #acl-login-overview button { padding: 8px; }
   #acl-login-overview strong { font-size: 21px; }

@@ -108,6 +108,70 @@ class Pools(Client):
             finally:
                 db.rollback()
 
+    def test_new_legacy_delegation_protects_whole_24_after_registration(self):
+        import psycopg
+
+        import workflow
+        from api.inputs import Problem
+        from api.pools import report
+        from auth.policy import resolve
+
+        vrf, root = 'lab', '10.10.128.0/23'
+        src, dst = '10.10.128.0/31', '10.10.129.0/31'
+        self.apply(self.body('REGISTER', root, vrf, name='추가 위임'))
+        self.apply(self.body('ALLOCATE', src, vrf, department_code='DEV'))
+        move = self.submit(self.body('MOVE', src, vrf, from_department='DEV', destination=dst))
+        allocate = self.body('ALLOCATE', '10.10.129.2/32', vrf, department_code='QA')
+        with psycopg.connect() as db, db.transaction(force_rollback=True):
+            manager, reviewer = resolve(db, 'manager'), resolve(db, 'approver')
+            # A separate scheduled delegation arrived while the move was pending.
+            db.execute("""INSERT INTO ipam.prefix(vrf,network,department_code,valid_from)
+                          VALUES ('lab','10.10.129.255/32','LAB',now()+interval '1 day')""")
+            workflow.preview(db, manager, dict(allocate, cidr='10.10.128.2/32'))
+            with self.subTest('ledger'), self.assertRaisesRegex(Problem, 'HISTORY_INCOMPLETE'):
+                report(db, manager, {'vrf': vrf, 'root': root, 'demand': '254'})
+            with self.subTest('allocate'), self.assertRaisesRegex(workflow.ChangeError, 'POOL_CONFLICT'):
+                workflow.preview(db, manager, allocate)
+            with self.subTest('move'), self.assertRaisesRegex(workflow.ChangeError, 'POOL_CONFLICT'):
+                workflow.approve(db, reviewer, move['change_id'], move['diff_hash'])
+        self.approve(move)
+        rows = self.call('addresses', {'vrf': vrf, 'cidr': dst})['items']
+        self.assertEqual(['FREE', 'FREE'], [row['allocation'] for row in rows])
+
+    def test_recommendation_respects_vrf_leaf_limit_even_for_selected_root(self):
+        import psycopg
+
+        import workflow
+        from api.pools import report
+        from auth.policy import resolve, seed_grants
+
+        with psycopg.connect() as db, db.transaction(force_rollback=True):
+            db.execute("INSERT INTO ipam.vrf VALUES ('edge')")
+            db.execute("INSERT INTO ipam.policy_history(vrf,version,valid_from) VALUES ('edge',1,now())")
+            seed_grants(db, ('edge',))
+            actor = resolve(db, 'manager')
+            # Two roots, each fully split into /31s. Only exact fits remain possible.
+            db.execute("""INSERT INTO ipam.pool VALUES ('edge','10.10.0.0/23','A'), ('edge','10.10.2.0/23','B')""")
+            db.execute("""INSERT INTO ipam.pool_leaf(vrf, root, cidr, state)
+                          SELECT vrf,cidr,network(set_masklen(cidr::inet + i,31)),'FREE'
+                          FROM ipam.pool CROSS JOIN generate_series(0,510,2) i WHERE vrf='edge'""")
+            params = {'vrf': 'edge', 'root': '10.10.2.0/23'}
+            body = {'action': 'POOL_ALLOCATE', 'vrf': 'edge', 'policy_version': 1,
+                    'department_code': 'DEV', 'ticket': 'IP-512', 'reason': '구간 한도'}
+            exact = report(db, actor, dict(params, demand='2'))['recommendation']
+            self.assertEqual('10.10.2.0/31', exact['cidr'])
+            workflow.preview(db, actor, dict(body, cidr=exact['cidr']))
+            with self.assertRaisesRegex(workflow.ChangeError, 'POOL_LIMIT'):
+                workflow.preview(db, actor, dict(body, cidr='10.10.2.0/32'))
+            self.assertIsNone(report(db, actor, dict(params, demand='1'))['recommendation'])
+            # Merge two siblings in the other root. One split now lands exactly on 512.
+            db.execute("""DELETE FROM ipam.pool_leaf WHERE vrf='edge' AND cidr <<= '10.10.0.0/30'""")
+            db.execute("""INSERT INTO ipam.pool_leaf(vrf,root,cidr,state)
+                          VALUES ('edge','10.10.0.0/23','10.10.0.0/30','FREE')""")
+            last = report(db, actor, dict(params, demand='1'))['recommendation']
+            self.assertEqual('10.10.2.0/32', last['cidr'])
+            workflow.preview(db, actor, dict(body, cidr=last['cidr']))
+
     def test_register_and_allocate_500(self):
         report = self.report(demand=500)
         self.assertEqual([], report['pools'])

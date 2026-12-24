@@ -134,6 +134,9 @@ def prepare(db, body, net, at):
             after = space.mutate(before, op, net, body.get('department_code'), dest)
         except ValueError:
             raise ChangeError(409, 'POOL_CONFLICT') from None
+        # A new import or scheduled prefix can protect a disjoint sibling
+        # in the same /24 after registration, even while approval is pending.
+        protected = legacy(db, vrf, at)
         for block in (net, dest):
             if block is None:
                 continue
@@ -144,6 +147,7 @@ def prepare(db, body, net, at):
             require(owners == ([(net, body['from_department'], True)] if enrolled else []), 409, 'POOL_CONFLICT')
             if enrolled or block == dest or op == 'POOL_ALLOCATE':
                 _idle(db, vrf, root, block, at, enrolled)
+            require(not any(block.overlaps(b) for b in protected), 409, 'POOL_CONFLICT')
     count, = db.execute('SELECT count(*) FROM ipam.pool_leaf WHERE vrf=%s', (vrf,)).fetchone()
     require(count + len(after) - len(before) <= LIMIT, 409, 'POOL_LIMIT')
     return Transition(root, before, after)

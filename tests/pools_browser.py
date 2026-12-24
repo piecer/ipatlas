@@ -39,6 +39,108 @@ def check_pool_styles(page):
     expect(page.locator('#pool-steps')).to_be_visible()
 
 
+def check_directory_refresh(page, admin, apply):
+    from playwright.sync_api import expect
+
+    # Use the real history cursor, but shorten the first page to a single receipt.
+    pools = '**/api/v2/pools?*'
+    teams = 1
+
+    def directory(route):
+        reply = route.fetch()
+        data = reply.json()
+        data['departments'] = data['departments'][:teams]
+        if data['history']:
+            data['next_before'] = data['history'][0]['change_id']
+        route.fulfill(response=reply, json=data)
+
+    page.route(pools, directory)
+    page.reload()
+    older = page.locator('#pool-older')
+    adopt = page.locator('#pool-adopt')
+    ticket = page.locator('#pool-ticket')
+    expect(older).to_be_visible()
+    ticket.fill('IP-KEEP')
+
+    def edit_directory(name):
+        admin.locator('#acl-create-group').click()
+        admin.locator('#acl-id').fill(name)
+        admin.locator('#acl-name').fill('다른 팀')
+        admin.locator('#acl-parent').select_option('')
+        admin.locator('#acl-reason').fill('조직 개편')
+        admin.locator('#acl-save').click()
+        expect(admin.locator(f'[data-group="{name}"]')).to_be_visible()
+
+    pending = []
+
+    def hold(route):
+        pending.append((route, route.fetch()))
+        page.evaluate('window.heldDirectoryReply = true')
+
+    # A history response, or its permission recheck, can finish after a newer
+    # recommendation. Neither may reset the pool form or regress its revision.
+    for recheck in (False, True):
+        if recheck:
+            edit_directory('before-check')
+        page.evaluate('window.heldDirectoryReply = false')
+        page.route('**/api/v2/session' if recheck else '**/api/v2/pools?*before=*', hold, times=1)
+        older.click()
+        page.wait_for_function('() => window.heldDirectoryReply')
+        edit_directory('late-recheck' if recheck else 'late-history')
+        page.locator('#pool-demand').fill('250' if recheck else '125')
+        page.locator('#pool-suggest').click()
+        expect(adopt).to_be_visible()
+        route, reply = pending.pop()
+        route.fulfill(response=reply)
+        expect(page.locator('#pool-error')).to_contain_text('이전 응답')
+        expect(ticket).to_have_value('IP-KEEP')
+        expect(older).to_be_visible()
+    old = adopt.element_handle()
+    teams = 0
+    older.click()
+    expect(page.locator('#pool-allocate')).to_be_disabled()
+    expect(adopt).to_have_count(0)
+    old.evaluate('button => button.click()')
+    expect(ticket).to_have_value('IP-KEEP')
+    teams = 1
+    page.locator('#pool-first').click()
+    expect(page.locator('#pool-allocate')).to_be_enabled()
+    expect(adopt).to_be_visible()
+    expect(ticket).to_have_value('IP-KEEP')
+
+    # Another writer holds the recommended block while this page keeps its
+    # earlier snapshot. A same-grant directory change must not mask the hold.
+    page.locator('#pool-demand').fill('500')
+    page.locator('#pool-suggest').click()
+    expect(adopt).to_be_visible()
+    old = adopt.element_handle()
+    recommended = page.locator('#pool-result strong').inner_text()
+    sibling = page.context.browser.new_page()
+    sibling.set_default_timeout(8000)
+    sibling.goto(page.url)
+    sibling.locator('#pool-suggest').click()
+    sibling.locator('#pool-adopt').click()
+    expect(sibling.locator('#pool-cidr')).to_have_value(recommended)
+    sibling.locator('#pool-action').select_option('POOL_HOLD')
+    apply('예비 지정', sibling)
+    edit_directory('new-policy')
+    older.click()
+    expect(page.locator('#message')).to_contain_text('대역 구성이 바뀌었습니다')
+    old.evaluate('button => button.click()')
+    expect(page.locator('#pools')).to_be_empty()
+    page.locator('#refresh').click()
+    expect(page.locator('#pool-action')).to_have_value('POOL_UNHOLD')
+    expect(page.locator('#pool-cidr')).to_have_value(recommended)
+    apply('예비 해제', sibling)
+    sibling.close()
+    page.locator('#pool-suggest').click()
+    expect(page.locator('#message')).to_contain_text('대역 구성이 바뀌었습니다')
+    expect(page.locator('#pools')).to_be_empty()
+    page.unroute(pools, directory)
+    page.reload()
+    expect(page.locator('#pool-allocate')).to_be_enabled()
+
+
 def exercise(base):
     from playwright.sync_api import expect, sync_playwright
 
@@ -53,6 +155,16 @@ def exercise(base):
             page.on('pageerror', errors.append)
             page.goto(base)
             expect(page.locator('#show-pools')).to_be_visible()
+        # An unrestricted legacy address can target any active department,
+        # including those with no addresses yet on the current map.
+        manager.locator('#map button.FREE').first.click()
+        with manager.expect_response('**/api/v2/pools?vrf=core') as directory:
+            manager.locator('#request').click()
+        codes = [d['code'] for d in directory.value.json()['departments']]
+        assert codes
+        expect(manager.locator('#targets option')).to_have_count(len(codes))
+        assert manager.locator('#targets option').evaluate_all('options=>options.map(o=>o.value)') == codes
+        manager.keyboard.press('Escape')
         approver.locator('#actor').select_option('approver')
         expect(approver.locator('#show-pools')).to_be_visible()
         manager.get_by_role('button', name='IP 자원 관리로 이동', exact=True).press('Enter')
@@ -66,7 +178,7 @@ def exercise(base):
         expect(manager.locator('#pool-cidr')).to_be_focused()
         expect(manager.locator('#pool-form-help')).to_contain_text('개별 IP')
 
-        def apply(title):
+        def apply(title, manager=manager):
             manager.locator('#pool-ticket').fill('NET-500')
             manager.locator('#pool-reason').fill('신규 서비스 주소 계획')
             manager.locator('#pool-preview').click()
@@ -90,12 +202,27 @@ def exercise(base):
 
         manager.locator('#pool-name').fill('본사 서비스망')
         apply('상위 대역 등록')
+        admin = browser.new_page()
+        admin.set_default_timeout(8000)
+        admin.on('pageerror', errors.append)
+        admin.goto(base)
+        admin.locator('#actor').select_option('access')
+        expect(admin.locator('#acl-groups')).to_be_visible()
+        check_directory_refresh(manager, admin, apply)
+        admin.close()
         expect(steps.get_by_role('button', name='관리 대역 추가')).to_be_disabled()
         expect(steps.get_by_role('button', name='부서 배정')).to_be_enabled()
         expect(steps.get_by_role('button', name='IP 사용 등록')).to_be_disabled()
         manager.locator('#pool-demand').fill('500')
         manager.locator('#pool-suggest').click()
         expect(manager.locator('#pool-result')).to_contain_text('510')
+        obsolete = manager.locator('#pool-adopt').element_handle()
+        manager.locator('#pool-demand').fill('501')
+        before = manager.locator('#pool-cidr').input_value()
+        obsolete.evaluate('b=>b.click()')
+        expect(manager.locator('#pool-cidr')).to_have_value(before)
+        manager.locator('#pool-demand').fill('500')
+        manager.locator('#pool-suggest').click()
         manager.locator('#pool-adopt').click()
         net = manager.locator('#pool-cidr').input_value()
         assert net.endswith('/23')
@@ -181,6 +308,32 @@ def exercise(base):
         expect(manager.locator('#pool-action option')).to_have_text(['부서 이관', '대역 회수'])
         expect(manager.locator('#pool-team option[value="DEV"]')).to_have_count(0)
         manager.unroute('**/api/v2/pools?*', expired)
+
+        def no_teams(route):
+            reply = route.fetch()
+            route.fulfill(response=reply, json={**reply.json(), 'departments': []})
+
+        manager.route('**/api/v2/pools?*', no_teams)
+        manager.reload()
+        expect(manager.locator('#pool-allocate')).to_be_disabled()
+        manager.locator('#pool-free').select_option(index=1)
+        expect(manager.locator('#pool-preview')).to_be_disabled()
+        expect(manager.locator('#pool-impact')).to_contain_text('부서 등록')
+        manager.locator('#pool-action').select_option('POOL_HOLD')
+        expect(manager.locator('#pool-preview')).to_be_enabled()
+        manager.locator('#pool-demand').fill('1')
+        manager.locator('#pool-suggest').click()
+        expect(manager.locator('#pool-result')).to_contain_text('/32')
+        expect(manager.locator('#pool-adopt')).to_have_count(0)
+        manager.unroute('**/api/v2/pools?*', no_teams)
+        manager.reload()
+        expect(manager.locator('#pool-tree')).to_contain_text('DEV')
+        # Never adopt a recommendation from an outdated owner directory.
+        manager.route('**/api/v2/pools?*', expired, times=1)
+        manager.locator('#pool-suggest').click()
+        expect(manager.locator('#message')).to_contain_text('부서 정보가 바뀌었습니다')
+        expect(manager.locator('#pool-adopt')).to_have_count(0)
+        expect(manager.locator('#pools')).to_be_empty()
         manager.reload()
         expect(manager.locator('#pool-tree')).to_contain_text('DEV')
         # A second department must not inherit the previous drill-down or destination.
@@ -190,6 +343,30 @@ def exercise(base):
         steps.get_by_role('button', name='부서 배정').press('Enter')
         expect(manager.locator('#pool-cidr')).to_have_value(source)
         other = source.split('/')[0] + '/32'
+        assert other != source
+        manager.locator('#pool-cidr').fill(other)
+        manager.locator('#pool-team').select_option('SEC')
+        manager.locator('#pool-ticket').fill('NET-501')
+        # Switching operations must not silently widen a single-host draft.
+        action = manager.locator('#pool-action')
+        action.select_option('POOL_HOLD')
+        expect(manager.locator('#pool-cidr')).to_have_value(other)
+        action.select_option('POOL_SPLIT')
+        expect(manager.locator('#pool-cidr')).to_have_value(source)
+        expect(manager.locator('#pool-cidr')).not_to_be_editable()
+        action.select_option('POOL_HOLD')
+        steps.get_by_role('button', name='부서 배정').click()
+        expect(action).to_have_value('POOL_ALLOCATE')
+        expect(manager.locator('#pool-cidr')).to_have_value(other)
+        expect(manager.locator('#pool-team')).to_have_value('SEC')
+        manager.locator(f'#pool-tree [data-pool-cidr="{source}"]').click()
+        expect(manager.locator('#pool-cidr')).to_have_value(other)
+        expect(manager.locator('#pool-ticket')).to_have_value('NET-501')
+        free.select_option(index=0)
+        expect(manager.locator('#pool-cidr')).to_have_value(free.input_value())
+        expect(manager.locator('#pool-team')).to_have_value('')
+        expect(manager.locator('#pool-ticket')).to_have_value('')
+        free.select_option(source)
         manager.locator('#pool-cidr').fill(other)
         manager.locator('#pool-team').select_option('SEC')
         apply('부서 배정')
@@ -209,6 +386,42 @@ def exercise(base):
         expect(manager.locator('#ip')).to_have_text(other.split('/')[0])
         manager.go_back()
         expect(assigned.locator('option')).to_have_count(2)
+        # Review the actual post-approval leaf, not a different department's first range.
+        manager.locator('#pool-maintain').click()
+        expect(action).to_have_value('POOL_TRANSFER')
+        expect(manager.locator('#pool-team option[value="SEC"]')).to_have_count(0)
+        manager.locator('#pool-team').select_option('DEV')
+        apply('부서 이관')
+        expect(assigned).to_have_value(other)
+        expect(manager.locator('#pool-owner')).to_contain_text('DEV')
+        manager.locator('#pool-maintain').click()
+        action.select_option('POOL_MOVE')
+        destination = other.replace('.0/32', '.1/32')
+        assert destination != other
+        manager.locator('#pool-destination').fill(destination)
+        apply('대역 재배치')
+        expect(assigned).to_have_value(destination)
+        expect(free.locator(f'option[value="{other}"]')).to_have_count(1)
+        manager.locator('#pool-maintain').click()
+        action.select_option('POOL_RECLAIM')
+        apply('대역 회수')
+        expect(assigned.locator('option')).to_have_count(1)
+        expect(manager.locator('#pool-selected')).to_contain_text(destination)
+        expect(action).to_have_value('POOL_ALLOCATE')
+        expect(free).to_have_value(destination)
+        action.select_option('POOL_MERGE')
+        merged = manager.locator('#pool-cidr').input_value()
+        assert merged.endswith('/31')
+        apply('형제 구간 병합')
+        expect(free).to_have_value(merged)
+        action.select_option('POOL_SPLIT')
+        apply('균등 분할')
+        expect(free).to_have_value(other)
+        action.select_option('POOL_HOLD')
+        apply('예비 지정')
+        expect(action).to_have_value('POOL_UNHOLD')
+        apply('예비 해제')
+        expect(free).to_have_value(other)
         check_pool_styles(manager)
         old = steps.get_by_role('button', name='IP 사용 등록').element_handle()
         manager.locator('#vrf').select_option('lab')

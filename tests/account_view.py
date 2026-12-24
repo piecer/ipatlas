@@ -3758,7 +3758,7 @@ class AccountView(unittest.TestCase):
     def test_managed_demo_uses_the_same_evidence_for_map_and_picker(self):
         from tests.portal_browser import address, cell
 
-        items = [dict(address('core', i), pool_managed=True) for i in (4, 6, 7, 112)]
+        items = [dict(address('core', i), pool_managed=True) for i in (4, 6, 7, 112, 3)]
         items[1]['future_reserved'] = True
         page = self.open_map(items, account=False)
         expect(page.locator('#usage-picker option')).to_have_text(['10.10.10.7'])
@@ -3771,6 +3771,15 @@ class AccountView(unittest.TestCase):
         cell(page, 7).click()
         page.locator('#request').click()
         expect(page.locator('#purpose')).to_be_focused()
+        choices = page.locator('#action option:enabled')
+        assert choices.evaluate_all('opts => opts.map(o => o.value)') == ['ASSIGN', 'RESERVE']
+        expect(page.locator('#targets option')).to_have_count(1)
+        expect(page.locator('#targets option')).to_have_attribute('value', 'IDC')
+        page.keyboard.press('Escape')
+        cell(page, 3).click()
+        page.locator('#request').click()
+        expect(choices).to_have_count(1)
+        expect(choices).to_have_attribute('value', 'RELEASE')
 
     def test_managed_same_ip_in_another_vrf_replaces_owner_usage_and_candidates(self):
         from tests.portal_browser import address
