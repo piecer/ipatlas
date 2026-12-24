@@ -433,6 +433,83 @@ class AccountView(unittest.TestCase):
         expect(p.locator('#map button:enabled')).to_have_count(len(items))
         return p
 
+    def test_workspace_navigation_reflows_without_resetting_the_map(self):
+        from tests.portal_browser import address
+
+        p = self.open_map([address('core', 2)])
+        nav = p.locator('#views')
+        expect(nav).to_be_visible()
+        main = p.locator('#main')
+        self.assertLessEqual(nav.bounding_box()['x'] + nav.bounding_box()['width'], main.bounding_box()['x'])
+        first = nav.get_by_role('button', name='주소 탐색', exact=True)
+        expect(first).to_have_attribute('aria-pressed', 'true')
+        expect(first).to_have_css('background-color', 'rgb(21, 63, 69)')
+        expect(p.locator('#find button')).to_have_css('background-color', 'rgb(0, 111, 102)')
+        toggle = p.get_by_role('button', name='메뉴 접기', exact=True)
+        expect(toggle).to_have_attribute('aria-expanded', 'true')
+        queries = []
+        p.on('request', lambda r: queries.append(r.method) if '/api/v2/addresses' in r.url else None)
+        p.locator('#query').fill('10.10.10.45')
+        width = main.bounding_box()['width']
+        toggle.press('Enter')
+        self.assertGreater(main.bounding_box()['width'], width)
+        expect(first).to_be_visible()
+        self.assertIn('IP 할당 대시보드', nav.aria_snapshot())
+        expect(p.locator('#show-pools')).to_be_hidden()
+        expect(p.locator('#review')).to_be_visible()
+        expect(p.locator('#account-open')).to_be_visible()
+        p.get_by_role('button', name='메뉴 펼치기').press('Space')
+        expect(toggle).to_be_focused()
+        for w in (1440, 1280, 1200, 1199, 960, 760, 390, 320):
+            p.set_viewport_size({'width': w, 'height': 820})
+            expect(p.locator('#map button:visible')).to_have_count(64 if w < 760 else 256)
+            self.assertEqual(toggle.is_visible(), w >= 1200, w)
+            if w < 1200:
+                self.assertLessEqual(nav.bounding_box()['y'] + nav.bounding_box()['height'], main.bounding_box()['y'])
+            self.assertTrue(p.evaluate('''() => document.documentElement.scrollWidth <= innerWidth &&
+                [...document.querySelectorAll('#rail, #views, #map button, .bar, #main')].every(e =>
+                  !e.clientWidth || (e.id === 'views' && getComputedStyle(e).overflowX === 'auto' ||
+                  e.scrollWidth <= e.clientWidth + 1) && e.getBoundingClientRect().right <= innerWidth)'''), w)
+            for button in nav.locator('button:visible').all():
+                button.focus()
+                self.assertTrue(button.evaluate('''el => {
+                    const r = el.getBoundingClientRect(), strip = el.closest('nav').getBoundingClientRect();
+                    return el.scrollWidth <= el.clientWidth + 1 && r.left >= strip.left && r.right <= strip.right;
+                }'''), (w, button.inner_text()))
+        expect(p.locator('#query')).to_have_value('10.10.10.45')
+        expect(p.locator('#ip')).to_have_text('10.10.10.2')
+        self.assertEqual(queries, [])
+        # The compact layout is a single strip, not several rows pushing the map away.
+        self.assertLessEqual(nav.evaluate('e => e.clientHeight'), 54)
+        first.focus()
+        for button in nav.locator('button:visible').all()[1:]:
+            p.keyboard.press('Tab')
+            expect(button).to_be_focused()
+            self.assertTrue(button.evaluate('''el => {
+                const r = el.getBoundingClientRect();
+                return r.left >= 0 && r.right <= innerWidth;
+            }'''))
+        nav.get_by_role('button', name='요청 확인 · 승인').press('Enter')
+        expect(p.locator('#change')).to_be_visible()
+        p.keyboard.press('Escape')
+        expect(p.locator('#review')).to_be_focused()
+        self.assertTrue(p.locator('#review').evaluate('''el => {
+            const r = el.getBoundingClientRect();
+            return r.left >= 0 && r.right <= innerWidth && r.height >= 44;
+        }'''))
+
+    def test_navigation_at_fractional_zoom_boundary(self):
+        from tests.portal_browser import address
+
+        p = self.open_map([address('core', 2)])
+        # 1499 physical pixels at 125%: neither <= 1199 nor >= 1200 CSS pixels.
+        p.set_content('<iframe src="/" style="border:0;zoom:1.25;width:1199.2px;height:600px"></iframe>')
+        frame = p.frame_locator('iframe')
+        expect(frame.locator('#show-map')).to_be_visible()
+        expect(frame.locator('#rail-toggle')).to_be_hidden()
+        expect(frame.locator('#views')).to_have_css('overflow-x', 'auto')
+        expect(frame.locator('#account-open')).to_have_css('color', 'rgb(255, 255, 255)')
+
     def history_snapshot(self):
         from tests.portal_browser import address
 

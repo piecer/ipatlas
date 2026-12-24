@@ -8,6 +8,31 @@ import {renderFollowup} from './followup.js';
 import {aggregate, micros, timeKey, utc, validateEvidence} from './metrics.js';
 
 const $ = id => document.getElementById(id);
+// A layout preference only: keep the same controls, URL and any unsaved input.
+const railToggle = $('rail-toggle');
+railToggle.onclick = () => {
+  const compact = $('rail').classList.toggle('compact');
+  railToggle.setAttribute('aria-expanded', String(!compact));
+  railToggle.title = railToggle.ariaLabel = compact ? '메뉴 펼치기' : '메뉴 접기';
+};
+$('views').addEventListener('click', event => {
+  if (event.target.closest('button[aria-pressed]')) window.scrollTo(0, 0);
+});
+// Scroll only the local strip, including partly visible keyboard destinations.
+function revealView(nav, current = nav.querySelector('button[aria-pressed=true]:not([hidden])')) {
+  if (nav.scrollWidth <= nav.clientWidth) return;
+  if (!current) return;
+  const strip = nav.getBoundingClientRect(), item = current.getBoundingClientRect();
+  if (item.left < strip.left + 4) nav.scrollLeft += item.left - strip.left - 4;
+  else if (item.right > strip.right - 4) nav.scrollLeft += item.right - strip.right + 4;
+}
+const navSize = new ResizeObserver(entries => {
+  for (const {target} of entries) revealView(target, target.querySelector('button:focus') ?? undefined);
+});
+for (const nav of [$('views'), $('access-views')]) {
+  nav.addEventListener('focusin', event => revealView(nav, event.target));
+  navSize.observe(nav);
+}
 const reasons = {
   UNALLOCATED_SEEN: '미할당 관측 · 발생 당시 할당 이력과 출처를 확인하세요.',
   ASSIGNED_QUIET: '할당 후 최근 30일 미관측 · 예외와 실제 사용 여부를 확인하세요. 자동 회수 대상이 아닙니다.',
@@ -260,6 +285,7 @@ function showControls() {
   $('show-plan').setAttribute('aria-pressed', String(plan));
   $('show-followup').setAttribute('aria-pressed', String(followup));
   $('show-map').setAttribute('aria-pressed', String(!state.view));
+  revealView($('views'));
   document.querySelector('h1').textContent = dashboard ? 'IP 할당 대시보드' : followup ? '전환 후 점검' : plan ? '부서별 자원 계획' : '주소 탐색';
   if (state.view === 'pools') document.querySelector('h1').textContent = 'IP 자원 관리';
   document.title = document.querySelector('h1').textContent + ' · IPAtlas';
@@ -1031,11 +1057,12 @@ function connect(reset = false) {
     const manageAccount = identity?.setWritable(data.write_enabled);
     if (allowed('manage_access')) {
       document.querySelector('h1').textContent = '권한 관리';
+      document.title = '권한 관리 · IPAtlas';
       document.querySelector('.toolbar').hidden = true;
       $('message').textContent = '';
       $('access').textContent = data.write_enabled ? '정책 편집' : '읽기 전용';
       $('access-console').hidden = false;
-      unmountAccess = mountAccess($('access-console'), api, accountMode ? null : switchUser, manageAccount);
+      unmountAccess = mountAccess($('access-console'), api, accountMode ? null : switchUser, manageAccount, $('access-views'));
       return;
     }
     myAccess();

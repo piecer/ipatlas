@@ -6,7 +6,7 @@
 #pool-steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 #pool-steps section {
   min-width: 0; display: grid; grid-template-rows: auto 1fr auto auto; gap: 10px;
-  padding: 16px; border-radius: 12px; border: 1px solid var(--line); background: white;
+  padding: 16px; border-radius: 12px; border: 1px solid var(--line); background: white; box-shadow: var(--panel-shadow);
 }
 #pool-steps h3 { display: flex; align-items: center; gap: 9px; font-size: 16px; }
 #pool-steps h3 span {
@@ -32,7 +32,7 @@
 #pool-meta, #pool-log-info, #pools .pool-card p, #pool-result { font-size: 13px; color: var(--dim); }
 .pool-layout { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr) minmax(330px, 29%); align-items: start; }
 .pool-side, #pools .pool-card, #pool-edit { display: grid; gap: 12px; }
-#pools .pool-card { background: white; border-radius: 14px; padding: 18px; border: 1px solid var(--line); }
+#pools .pool-card { background: white; border-radius: 12px; padding: 18px; border: 1px solid var(--line); box-shadow: var(--panel-shadow); }
 #pools .pool-card h3 { font-size: 17px; letter-spacing: -.35px; }
 #pools .pool-card label { font-size: 13px; display: grid; gap: 4px; color: var(--dim); font-weight: 600; }
 #pools .pool-card :is(input,select) { width: 100%; min-height: 39px; }
@@ -41,7 +41,7 @@
 .pool-line { align-items: end; }
 .pool-line label { flex: 1 1 145px; }
 .pool-line button { flex: 1 0 auto; min-height: 39px; }
-#pools #pool-fit { border: none; color: white; background: linear-gradient(120deg,#102a43,#104856); }
+#pools #pool-fit { border: none; color: white; background: var(--hero); }
 #pools #pool-fit :is(p,label), #pool-result { color: #d4e8f0; }
 #pools #pool-fit button { color: #0f3742; border-color: #72dfc9; background: #82e9d3; }
 #pools #pool-fit button:hover { background: #b5ffed; }

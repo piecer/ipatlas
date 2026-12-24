@@ -15,31 +15,50 @@
 </head>
 <body>
   <a class="skip" href="#main">본문으로 이동</a>
-  <header>
-    <div class="wrap bar">
-      <strong class="brand"><svg width="27" height="27" viewBox="0 0 30 30" fill="currentColor" aria-hidden="true">
-        <rect width="13" height="13" rx="3"/><rect y="17" width="13" height="13" rx="3"/>
-        <rect x="17" y="17" width="13" height="13" rx="3"/><circle cx="23.5" cy="6.5" r="6.5" fill="#16a588"/>
-      </svg>IPAtlas</strong>
-      <h1>주소 탐색</h1>
+  <div class="console">
+    <aside id="rail" aria-label="IPAtlas 메뉴">
+      <div class="brand">
+        <strong><svg width="34" height="34" viewBox="0 0 30 30" fill="currentColor" aria-hidden="true">
+          <rect width="13" height="13" rx="3"/><rect y="17" width="13" height="13" rx="3"/>
+          <rect x="17" y="17" width="13" height="13" rx="3"/><circle cx="23.5" cy="6.5" r="6.5" fill="white"/>
+        </svg><span>IPAtlas</span></strong>
+        <button type="button" id="rail-toggle" aria-controls="rail-links" aria-expanded="true" aria-label="메뉴 접기" title="메뉴 접기">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M7 3v14m7-10-3 3 3 3"/></svg>
+        </button>
+      </div>
+      <div id="rail-links">
       <nav id="views" hidden aria-label="IP 자원 관리">
-        <button id="show-map" aria-pressed="true">
-          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 2h16v16H2zM2 8h16M8 2v16"/></svg>주소 탐색
+        <span class="nav-label">주소 관리</span>
+        <button id="show-map" aria-pressed="true" title="주소 탐색">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 2h16v16H2zM2 8h16M8 2v16"/></svg><span>주소 탐색</span>
         </button>
-        <button id="show-pools" aria-pressed="false" hidden>
-          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 2h8v5H6zM2 13h6v5H2zM12 13h6v5h-6zM10 7v3M5 13v-3h10v3"/></svg>IP 자원 관리
+        <button id="show-pools" aria-pressed="false" title="IP 자원 관리" hidden>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 2h8v5H6zM2 13h6v5H2zM12 13h6v5h-6zM10 7v3M5 13v-3h10v3"/></svg><span>IP 자원 관리</span>
         </button>
-        <button id="show-dashboard" aria-pressed="false" hidden>
-          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 2h6v9H2zM12 2h6v5h-6zM2 15h6v3H2zM12 11h6v7h-6z"/></svg>IP 할당 대시보드
+        <span class="nav-label">현황 및 분석</span>
+        <button id="show-dashboard" aria-pressed="false" title="IP 할당 대시보드" hidden>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 2h6v9H2zM12 2h6v5h-6zM2 15h6v3H2zM12 11h6v7h-6z"/></svg><span>IP 할당 대시보드</span>
         </button>
-        <button id="show-plan" aria-pressed="false">
-          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 2v16h16M6 14V9m5 5V4m5 10V7"/></svg>부서별 자원 계획
+        <button id="show-plan" aria-pressed="false" title="부서별 자원 계획">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 2v16h16M6 14V9m5 5V4m5 10V7"/></svg><span>부서별 자원 계획</span>
         </button>
-        <button id="show-followup" aria-pressed="false" hidden>
-          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 3h12v15H4zM7 1v4m6-4v4M7 11l2 2 4-5"/></svg>전환 후 점검
+        <button id="show-followup" aria-pressed="false" title="전환 후 점검" hidden>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 3h12v15H4zM7 1v4m6-4v4M7 11l2 2 4-5"/></svg><span>전환 후 점검</span>
+        </button>
+        <button id="review" hidden title="요청 확인 · 승인" aria-haspopup="dialog" aria-controls="change">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2 3 5v5c0 4 4 7 7 8 3-1 7-4 7-8V5zM7 10l2 2 4-4"/></svg><span>요청 확인 · 승인</span>
         </button>
       </nav>
-      <button id="review" hidden>요청 확인 · 승인</button>
+      <nav id="access-views" aria-label="권한 관리"></nav>
+      </div>
+      <svg class="atlas-mesh" viewBox="0 0 220 140" fill="none" aria-hidden="true">
+        <defs><path id="lattice" d="M-20 108 42 72 91 101 164 59 236 101M42 72V34l49 29 73-42 72 42M91 63v38m73-42V21M-20 70l62-36"/></defs>
+        <g stroke="currentColor"><use href="#lattice"/><use href="#lattice" y="12"/><use href="#lattice" y="24"/></g>
+        <g fill="currentColor"><circle cx="42" cy="34" r="3"/><circle cx="91" cy="101" r="3"/><circle cx="164" cy="21" r="3"/></g>
+      </svg>
+    </aside>
+    <header class="bar">
+      <h1>주소 탐색</h1>
       <div class="account">
         <!-- demo-account:start -->
         <span class="demo">합성 데이터</span><span id="access"></span>
@@ -55,9 +74,8 @@
         </label>
         <!-- demo-account:end -->
       </div>
-    </div>
-  </header>
-  <main id="main" class="wrap">
+    </header>
+  <main id="main" class="wrap" tabindex="-1">
     <noscript>주소를 조회하려면 JavaScript를 켜세요.</noscript>
     <!-- pilot-panel:start -->
     <section id="pilot-entry" class="panel" hidden aria-labelledby="pilot-heading">
@@ -68,6 +86,7 @@
     <details id="pilot-status" hidden></details>
     <!-- pilot-panel:end -->
     <section id="access-console" hidden aria-label="그룹 및 사용자 권한 관리"></section>
+    <div class="workspace-tools">
     <details id="my-access" hidden>
       <summary id="access-summary"></summary>
       <div class="head">
@@ -83,6 +102,7 @@
       <div id="access-rules"></div>
     </details>
     <section id="operations" hidden aria-label="감사 및 내보내기"></section>
+    </div>
     <div class="toolbar">
       <label>VRF <select id="vrf" aria-label="VRF" disabled></select></label>
       <label id="dash-scope" hidden>분석 범위 <select id="dash-range"></select></label>
@@ -406,6 +426,7 @@
       </aside>
     </div>
   </main>
+  </div>
   <dialog id="change" aria-labelledby="change-title">
     <div class="head"><h2 id="change-title"></h2><button id="close">닫기</button></div>
     <form id="draft" autocomplete="off" hidden>

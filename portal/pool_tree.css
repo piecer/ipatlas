@@ -12,8 +12,8 @@
 }
 .ptree h3 { font-size: 17px; letter-spacing: -.35px; }
 .ptree-hero {
-  border-radius: 14px; padding: 16px 20px; color: #d5e6f5; font-size: 13px;
-  background: radial-gradient(ellipse at top left, #205371, transparent 85%), #112e4a;
+  border-radius: 12px; padding: 16px 20px; color: #d5e6f5; font-size: 13px;
+  background: var(--hero);
 }
 .ptree-hero :is(small,dt) { color: #c7dfee; }
 .ptree-hero :is(h3,dd,b) { color: white; }
@@ -29,7 +29,7 @@
 
 .ptree-panel {
   min-width: 0; background: white; border: 1px solid var(--line); border-radius: 12px;
-  padding: 16px 18px; box-shadow: 0 3px 8px #19364e06;
+  padding: 16px 18px; box-shadow: var(--panel-shadow);
 }
 .ptree-panel > .ptree-head { margin-bottom: 10px; }
 .ptree-panel small { font-weight: 500; }

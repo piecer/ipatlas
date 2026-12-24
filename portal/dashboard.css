@@ -1,14 +1,4 @@
-/* Wrap navigation ahead of the account controls. */
-@media (max-width: 1450px) {
-  .bar:has(#show-dashboard:not([hidden])) #views { order: 3; width: 100%; }
-  .bar:has(#show-dashboard:not([hidden])) #views button { flex: auto; }
-}
 @media (max-width: 620px) {
-  #views:has(#show-dashboard:not([hidden])) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  #views:has(#show-dashboard:not([hidden])) button { font-size: 13px; padding-inline: 3px; white-space: normal; }
-  #views:has(#show-dashboard:not([hidden])) svg { display: none; }
-  #views:has(#show-dashboard:not([hidden])):has(#show-followup[hidden]):has(#show-pools[hidden]) #show-plan,
-  #views:has(#show-pools:not([hidden])) #show-followup { grid-column: 1 / -1; }
   #dash-scope { flex-wrap: wrap; }
 }
 #dashboard {
@@ -27,12 +17,12 @@
 #dashboard :is([data-tone=UNKNOWN],[data-tone=assignedUnknown]) { --tone: #8893a6; --cell: #e4e6ed; --label: #495470; }
 .dash-head { display: grid; grid-template-columns: minmax(400px, 1.15fr) 2fr; gap: 12px; }
 .dash-overview {
-  display: flex; align-items: center; gap: 22px; padding: 18px 22px; border-radius: 14px; color: white;
-  background: radial-gradient(ellipse at top left, #205371, transparent 85%), #112e4a;
+  display: flex; align-items: center; gap: 22px; padding: 18px 22px; border-radius: 12px; color: white;
+  background: var(--hero);
 }
 #dash-ring {
   width: 109px; aspect-ratio: 1; border-radius: 50%; flex: none; display: grid; place-content: center; text-align: center;
-  background: radial-gradient(closest-side, #193d59 81%, transparent 83%), conic-gradient(#54e5c5 var(--fill), #40657e 0);
+  background: radial-gradient(closest-side, #162b3c 81%, transparent 83%), conic-gradient(var(--mint) var(--fill), #385064 0);
 }
 #dash-ring strong { font-size: 22px; line-height: 1.2; letter-spacing: -.7px; }
 #dash-ring span, .dash-inventory h2 { font-size: 12px; color: #c0d8ed; }
@@ -45,12 +35,16 @@
 #dashboard :is(#dash-legend,#dash-team-key,#dash-colors) span { display: flex; gap: 5px; align-items: center; }
 #dashboard :is(#dash-legend,#dash-team-key,#dash-colors) span::before { content: ''; width: 9px; height: 9px; border-radius: 2px; background: var(--tone); }
 #dash-legend b { margin-left: auto; color: white; font-size: 13px; }
-#dash-signals { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 10px; }
+#dash-signals { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 10px; container: signals / inline-size; }
 #dash-signals button {
   position: relative; display: grid; align-content: center; justify-items: start; text-align: left; gap: 3px;
-  padding: 16px; border: 1px solid var(--line); border-radius: 13px; box-shadow: 0 3px 8px #19364e06;
+  padding: 16px; border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--panel-shadow);
 }
-#dash-signals button::after { content: '↗'; position: absolute; right: 14px; top: 12px; font-size: 16px; color: var(--dim); }
+#dash-signals button::after { content: '↗'; position: absolute; right: 12px; top: 10px; font-size: 16px; color: var(--dim); }
+@container signals (max-width: 660px) {
+  #dash-signals button::after { display: none; }
+  #dash-signals button { padding-inline: 11px; }
+}
 #dash-signals button span { display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 14px; }
 #dash-signals button span::before { content: ''; background: var(--tone); width: 5px; height: 13px; border-radius: 2px; }
 #dash-signals button strong { color: var(--label); font-size: 33px; letter-spacing: -1px; }
@@ -86,8 +80,8 @@
 .dash-detail { grid-column: 2; grid-row: 1; width: 100%; }
 #dash-selected { scroll-margin-top: 10px; }
 #dash-link-label { display: block; margin-top: 10px; font-size: 12px; }
-#dash-links { margin: 5px 0 12px; gap: 5px; }
-#dash-links button { flex: auto; font-size: 12px; padding: 5px 6px; background: var(--pale); border-color: var(--line); }
+#dash-links { margin: 5px 0 12px; gap: 5px; display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+#dash-links button { font-size: 12px; padding: 5px 6px; background: var(--pale); border-color: var(--line); }
 #dash-links b { color: var(--blue); }
 #dash-links button:hover { border-color: var(--blue); }
 #dash-verify {
@@ -396,8 +390,7 @@
 #dash-team-list button b { color: var(--blue); }
 .dash-footer { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 4px; }
 .dash-footer p { flex: 1 1 230px; }
-@media (max-width: 1130px) {
-  #dash-links { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+@media (max-width: 1130px), (min-width: 1200px) and (max-width: 1399px) {
   #dash-supply { order: 3; width: 100%; }
   .dash-head { grid-template-columns: 1fr 1.3fr; }
   #dash-signals { grid-template-columns: repeat(2,minmax(0,1fr)); }

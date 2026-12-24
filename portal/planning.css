@@ -1,12 +1,4 @@
-/* Workspace navigation shares the current account, permissions and VRF. */
-.bar:has(#views:not([hidden])) h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-#views { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
-#views button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; border: 0; background: transparent; color: #bfd5e8; padding: 9px 14px; }
-#views svg { stroke: currentColor; fill: none; stroke-width: 1.7; width: 18px; height: 18px; }
-#views button:hover { background: #214361; color: white; }
-#views button[aria-pressed=true] { background: #254867; color: white; }
-#views button[aria-pressed=true] svg { color: #60e2c5; }
-#views button:focus-visible { outline-color: #70ffe0; }
+/* Workspace navigation belongs to the shared shell in live.css. */
 #plan-basis { margin: 0; background: #dde7f0; }
 #plan-basis button { color: #38506a; padding: 7px 14px; }
 #plan-basis [aria-pressed=true] { background: var(--navy); color: white; }
@@ -32,7 +24,7 @@
   display: flex; gap: 8px; align-items: center; justify-content: space-between;
 }
 .plan-title, .plan-tools, .inventory-numbers { flex-wrap: wrap; }
-#planning .inventory-card { background: #14314e; color: white; border-color: #14314e; }
+#planning .inventory-card { background: var(--hero); color: white; border-color: var(--navy); }
 #plan-context, #plan-rates, #plan-allocation span { font-size: 13px; color: #d1e3f4; }
 #plan-total { font-size: 36px; font-weight: 650; letter-spacing: -.04em; line-height: 1.3; }
 .inventory-numbers { margin: 7px 0 13px; align-items: baseline; }
@@ -83,8 +75,8 @@
 #plan-table thead th:first-child { background: var(--pale); }
 #plan-table tbody tr { background: var(--row,white); }
 #plan-table tbody tr:hover { --row: #f1f6fa; }
-#plan-table tbody tr:has([aria-pressed=true]) { --row: #eaf4ff; }
-#plan-table tbody th:has([aria-pressed=true]) { box-shadow: inset 4px 0 var(--blue); }
+#plan-table tbody tr:has([aria-pressed=true]) { --row: #e5f6f2; }
+#plan-table tbody th:has([aria-pressed=true]) { box-shadow: inset 4px 0 var(--teal); }
 #plan-table tbody th { min-width: 118px; max-width: min(200px,40vw); padding-block: 4px; }
 #plan-table button { text-align: left; white-space: normal; overflow-wrap: anywhere; padding: 4px; border: 0; color: var(--blue); background: transparent; }
 #plan-table button:hover { text-decoration: underline; }
@@ -96,7 +88,7 @@
 .plan-pager { padding: 10px 20px; }
 #plan-page { margin-right: auto; }
 .plan-note { padding: 0 20px 16px; }
-#plan-detail { border-top: 3px solid var(--blue); }
+#plan-detail { border-top: 3px solid var(--teal); }
 #plan-detail .plan-legend { gap: 4px; }
 #plan-detail .plan-legend b { font-size: 16px; }
 .plan-amounts { display: flex; gap: 4px 12px; margin: 6px 0 12px; flex-wrap: wrap; }
@@ -151,13 +143,9 @@
 }
 @media(max-width: 480px) {
   #plan-reload { width: 100%; }
-  #views:has(#show-followup:not([hidden])) button { font-size: 13px; white-space: normal; word-break: keep-all; }
-  #views:has(#show-followup:not([hidden])) svg { display: none; }
 }
 @media(max-width: 920px) {
   #plan-summary { grid-template-columns: minmax(0,1fr); }
-  #views { order: 3; width: 100%; }
-  #views button { flex: auto; padding-inline: 6px; }
   #plan-basis { width: 100%; }
   #plan-basis button { flex: auto; padding-inline: 6px; }
   #plan-time { flex: 1; }
