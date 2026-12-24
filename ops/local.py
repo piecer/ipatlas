@@ -165,6 +165,7 @@ def check(config, browser):
         run(config, python, '-m', 'unittest', '-v', 'tests.followup_view')
         run(config, python, '-m', 'unittest', '-v', 'tests.pool_tree_view')
         run(config, python, '-m', 'tests.pools_browser')
+        run(config, python, '-m', 'tests.practice_browser')
         run(config, python, '-m', 'unittest', '-v', 'tests.login_view', 'tests.account_view')
         run(config, python, '-m', 'tests.accounts_browser')
         # Discovery can outlast the 300s seed window. Keep the live browser journeys
@@ -184,6 +185,8 @@ def check(config, browser):
 def demo_server(config, args):
     pilot = args.mode == 'pilot'
     flags = ['--pilot', args.subject] if pilot else (['--enable-writes'] if args.enable_writes else [])
+    if not pilot and args.practice:
+        flags.append('--practice')
     if not pilot and args.accounts:
         run(config, sys.executable, '-m', 'ops.local_accounts')
         flags.append('--local-accounts')
@@ -232,6 +235,8 @@ def main():
     demo.add_argument('--read-workers', type=int, choices=range(1, 9), default=1)
     demo.add_argument('--integrated', action='store_true', help='Run the four-VRF file-backed synthetic profile')
     demo.add_argument('--accounts', action='store_true', help='Interactive account login instead of the demo picker')
+    demo.add_argument('--practice', action='store_true',
+                      help='Guided single-browser verification with writes on disposable four-VRF data')
     pilot = sub.add_parser('pilot', help='S2 read-only core pilot with synthetic SSO')
     pilot.add_argument('--port', type=int, default=18767)
     pilot.add_argument('--subject', choices=('soc', 'security'), default='soc')
@@ -241,6 +246,11 @@ def main():
     sub.add_parser('check').add_argument('--browser', action='store_true')
     sub.add_parser('integrate', help='Verify the four-VRF synthetic profile').add_argument('--browser', action='store_true')
     args = parser.parse_args()
+    if args.mode == 'demo' and args.practice:
+        if args.accounts or args.read_workers != 1:
+            parser.error('practice cannot use account login or parallel readers')
+        # The integrated feed covers new allocations, not just the initial /24.
+        args.integrated = args.enable_writes = True
     if args.mode == 'demo' and (args.enable_writes or args.accounts) and args.read_workers != 1:
         parser.error('parallel readers are read-only and cannot use account login')
     if not __debug__ or os.environ.get('PYTHONOPTIMIZE'):

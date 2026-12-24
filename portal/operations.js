@@ -105,8 +105,9 @@ function mountExport(root, context) {
   const form = node('form'), label = node('label', '내보내기 사유');
   const reason = node('input', '', 'export-reason'), submit = button('CSV 요청', 'export-submit');
   reason.autocomplete = 'off';
-  reason.placeholder = '1~200자';
-  reason.required = true;
+  const fallback = context.practiceMode ? '기능 검증 · CSV 내보내기' : '';
+  reason.placeholder = fallback || '1~200자';
+  reason.required = !fallback;
   reason.maxLength = 200;
   form.noValidate = true;
   label.append(reason);
@@ -200,7 +201,7 @@ function mountExport(root, context) {
   form.addEventListener('submit', event => {
     event.preventDefault();
     if (busy || !enabled) return;
-    const value = reason.value.trim();
+    const value = reason.value.trim() || fallback;
     if (!value || [...value].length > 200) {
       error.textContent = '내보내기 사유를 1~200자로 입력하세요.';
       reason.focus();
@@ -346,7 +347,7 @@ function mountAudit(root, context, path) {
   older.addEventListener('click', () => { if (cursor !== null) load(cursor); }, {signal});
 }
 
-export function mountOperations(root, {session, state, api, download, stamp, jobs = {}}) {
+export function mountOperations(root, {session, state, api, download, stamp, jobs = {}, practiceMode = false}) {
   owners.get(root)?.();
   const owner = new AbortController();
   function cleanup() {
@@ -358,7 +359,7 @@ export function mountOperations(root, {session, state, api, download, stamp, job
   }
   owners.set(root, cleanup);
   root.replaceChildren();
-  const context = {session, state, api, download, stamp, jobs, signal: owner.signal};
+  const context = {session, state, api, download, stamp, jobs, practiceMode, signal: owner.signal};
   if (allowed(session, 'export', state.vrf)) mountExport(root, context);
   if (allowed(session, 'audit', state.vrf)) {
     if (!state.ip || allowed(session, 'audit', state.vrf, network(`${state.ip}/32`))) {

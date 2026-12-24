@@ -105,7 +105,9 @@ def export_worker(pool, stop, wake):
                 wake.wait(1)
 
 
-def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None):
+def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, practice=False):
+    if practice and (not writes or accounts is not None or pilot is not None or shared_cursors is not None):
+        raise ValueError('Practice requires the writable, single-process synthetic demo')
     if accounts is not None and (not isinstance(accounts, signin.Origin) or pilot is not None or shared_cursors is not None):
         raise ValueError('Account authentication cannot mix with pilot or demo readers')
     if accounts is None and os.environ.get('IPAM_DISPOSABLE') != 'yes':
@@ -138,6 +140,8 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None):
                 app.state.integrated, = db.execute("SELECT to_regclass('ipam_demo.mixed') IS NOT NULL").fetchone()
                 restricted, = db.execute("SELECT to_regclass('ipam_demo.read_pilot') IS NOT NULL").fetchone()
                 (app.state.cutover,), = db.execute("SELECT to_regclass('ipam_demo.cutover') IS NOT NULL").fetchall()
+                if practice and (not app.state.integrated or app.state.cutover or restricted):
+                    raise RuntimeError('Practice requires the integrated synthetic demo')
                 app.state.followup = None
                 if app.state.cutover:
                     app.state.followup = 'rehearsal'
@@ -245,9 +249,11 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None):
             if not hasattr(request.state, 'subject') or request.state.limited:
                 return FileResponse(PORTAL / 'login.html')
             return HTMLResponse(signin.portal(PORTAL, accounts.local))
-        if pilot or app.state.cutover:
+        if practice or pilot or app.state.cutover:
             html = (PORTAL / 'live.html').read_text(encoding='utf-8')
             mode = 'data-pilot="core"' if pilot else 'data-rehearsal="lab"'
+            if practice:
+                mode = 'data-practice="true"'
             return HTMLResponse(html.replace('<body>', f'<body {mode}>', 1))
         return FileResponse(PORTAL / 'live.html')
 
@@ -332,7 +338,9 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None):
     def edit_directory(request: Request):
         with authorized(request, 'manage_access', mutate=True) as (db, actor):
             payload = body(request, policy=True)
-            data = access.update(db, actor, payload, request.state.request_id, setup=accounts is not None)
+            # Practice uses the four seeded VRFs with live synthetic feeds.
+            setup = accounts is not None or (practice and payload.get('op') == 'create_department')
+            data = access.update(db, actor, payload, request.state.request_id, setup=setup)
             if accounts:
                 from auth.accounts import invalidate
                 invalidate(db, payload, request.state.request_id, actor)
@@ -488,18 +496,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=18766)
     parser.add_argument('--local-accounts', action='store_true', help='Private loopback account demo only')
+    parser.add_argument('--practice', action='store_true', help='For ops.local demo --practice only')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--enable-writes', action='store_true')
     mode.add_argument('--pilot', choices=('soc', 'security'))
     mode.add_argument('--read-workers', type=int, choices=range(1, 9), default=1)
     args = parser.parse_args()
+    if args.practice and (not args.enable_writes or args.local_accounts or args.read_workers != 1):
+        parser.error('practice requires a writable synthetic demo without accounts or parallel readers')
     if args.local_accounts and (args.pilot or args.read_workers != 1):
         parser.error('account login cannot use pilot or parallel demo workers')
     profile = signin.Origin(f'http://127.0.0.1:{args.port}', local=True) if args.local_accounts else None
     if args.read_workers > 1:
         from .readers import serve_forever
         return serve_forever(args.port, args.read_workers)
-    uvicorn.run(create_app(writes=args.enable_writes, pilot=args.pilot, accounts=profile), host='127.0.0.1', port=args.port,
+    uvicorn.run(create_app(writes=args.enable_writes, pilot=args.pilot, accounts=profile, practice=args.practice),
+                host='127.0.0.1', port=args.port,
                 access_log=False, proxy_headers=False, ws='none')
 
 
