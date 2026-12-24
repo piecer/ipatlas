@@ -1,13 +1,18 @@
 /* Extends live.css; the modal lives outside the header and access console. */
 .account-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; min-width: 0; max-width: 100%; }
 .account-tools [role=status]:empty { display: none; }
-.account-tools [role=status] { flex-basis: 100%; color: #ffdcaa; overflow-wrap: anywhere; }
-#account-open, #account-logout { color: white; border-color: #53708b; background: #203e5b; font-size: 13px; }
+.account-tools [role=status] { flex-basis: 100%; color: #854319; overflow-wrap: anywhere; }
+#account-open, #account-logout { color: #34465c; background: var(--pale); font-size: 13px; }
 #account-open { max-width: min(48vw, 16rem); text-overflow: ellipsis; overflow: hidden; }
-#account-open::before { content: ''; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: #54dbc0; }
-#account-logout { background: transparent; color: #deedf8; }
-:is(#account-open, #account-logout):enabled:hover { background: #285276; border-color: #9ebacf; }
-.account-tools button:focus-visible { outline-color: #54dbc0; }
+#account-open::before { content: ''; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: var(--teal); }
+#account-logout { background: transparent; }
+:is(#account-open, #account-logout):enabled:hover { background: #e6f6f2; border-color: var(--teal); }
+@media (width < 1200px) {
+  .console .account-tools [role=status] { color: #ffdcaa; }
+  .console :is(#account-open, #account-logout) { color: white; background: #20354c; border-color: #516881; }
+  .console #account-open::before { background: var(--mint); }
+  .console :is(#account-open, #account-logout):enabled:hover { background: #33506d; }
+}
 
 #account-dialog {
   border-top: 4px solid var(--teal); padding-top: 0; box-shadow: 0 18px 60px #0b1e3733;

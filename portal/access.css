@@ -8,7 +8,8 @@
 #access-console :is(#acl-reload, #acl-switch) { margin-left: auto; }
 #access-console #acl-status:not(:empty) { padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; color: #07564b; background: #dcf4ef; }
 #access-console #acl-status.acl-failed { background: #fff1ea; color: #923826; }
-#access-console #acl-search { width: 100%; margin-top: 12px; }
+#access-console #acl-search { width: 100%; scroll-margin-block: 20px; }
+#access-console .acl-tabs + #acl-search { margin-top: 12px; }
 #acl-setup { margin-bottom: 18px; padding: 14px 18px; border-left: 4px solid var(--teal); }
 #acl-setup summary { cursor: pointer; font-size: 17px; font-weight: 700; color: var(--navy); }
 #acl-setup summary small { display: inline-block; margin-left: 14px; font-weight: 500; }
@@ -35,7 +36,7 @@
 #access-console .acl-tabs { display: grid; grid-template-columns: 1fr 1.15fr 1.15fr; background: var(--pale); padding: 4px; border-radius: 10px; }
 #access-console .acl-tabs button { color: var(--dim); background: transparent; border: 1px solid transparent; padding-inline: 3px; font-size: 13px; word-break: keep-all; }
 #access-console .acl-tabs [aria-pressed=true] { color: var(--blue); background: white; border-color: var(--line); box-shadow: 0 1px 4px #12355514; }
-#access-console .acl-directory { position: relative; max-height: min(60vh, 640px); overflow: auto; margin-top: 10px; padding: 4px; }
+#access-console .acl-directory { position: relative; max-height: min(60vh, 640px); overflow: auto; margin-top: 10px; padding: 4px; scrollbar-width: thin; scrollbar-color: #9fb4c6 transparent; }
 #access-console ul { list-style: none; margin: 0; padding: 0; }
 #access-console ul ul { border-left: 1px solid var(--line); margin-left: 8px; padding-left: 7px; }
 #access-console li > button { display: grid; width: 100%; margin: 2px 0; text-align: left; padding: 7px 10px; border: 0; }
@@ -82,7 +83,7 @@
 #access-console .acl-pages { justify-content: center; margin-top: 12px; }
 #access-console #acl-audit { margin-top: 16px; }
 #access-console .acl-record { display: grid; gap: 12px; grid-template-columns: minmax(195px, 23%) 1fr 2fr; align-items: baseline; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
-#access-console .acl-create { width: 100%; color: var(--blue); margin-top: 10px; }
+#access-console .acl-create { width: 100%; color: var(--teal); border-color: #9dcfc5; margin-top: 10px; }
 #access-console .acl-danger { color: #a32332; border-color: #efc1c8; }
 #access-console .acl-danger:enabled:hover { background: #fff4f5; border-color: #a32332; }
 #access-console #acl-edit-group { margin-left: auto; }

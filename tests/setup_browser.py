@@ -96,7 +96,17 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
         expect(admin.locator('#acl-team-summary')).to_contain_text('전체 부서 1건')
     admin.locator('#acl-team-specific').check()
     expect(admin.locator('[data-effective-group]')).to_have_count(0)
-    admin.locator('#acl-users').click()
+    # With setup expanded, the directory is well below the mobile navigation.
+    size = admin.viewport_size
+    admin.set_viewport_size({'width': 640, 'height': 360})
+    expect(setup).to_have_js_property('open', True)
+    for tab, row in [('groups', 'group'), ('users', 'user')]:
+        admin.locator('#acl-' + tab).press('Enter')
+        expect(admin.locator('#acl-search')).to_be_in_viewport()
+        expect(admin.locator('#acl-search')).to_be_focused()
+        admin.keyboard.press('Tab')
+        expect(admin.locator(f'.acl-directory [data-{row}]').first).to_be_focused()
+    admin.set_viewport_size(size)
     for invalid in ['10.10.21.0/20', '10.10.32.0/25', '10.11.0.0/16']:
         admin.locator('#setup-cidr').fill(invalid)
         expect(admin.locator('#setup-handoff')).to_have_value('')

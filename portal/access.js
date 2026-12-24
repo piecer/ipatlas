@@ -110,7 +110,7 @@ function ruleRow(model, grant, inherited, directLabel = '직접 부여') {
     box('acl-source', el('b', {className: inherited ? 'acl-inherited' : ''}, inherited ? '상속' : directLabel), hint(identity(source))));
 }
 
-export function mountAccess(root, api, switchUser, manageAccount) {
+export function mountAccess(root, api, switchUser, manageAccount, navigation) {
   let model, groupId, subject, mode = 'groups';
   let logins, refreshPending = false;
   let retired = false, pending = false, sequence = 0;
@@ -122,7 +122,8 @@ export function mountAccess(root, api, switchUser, manageAccount) {
   const meta = hint('');
   const status = el('p', {id: 'acl-status', role: 'status'});
   const content = box('acl-content');
-  const heading = box('acl-row acl-heading', el('h2', {}, '접근 권한 관리'), meta, reload);
+  const sectionTitle = el('h2', {}, '접근 권한 관리');
+  const heading = box('acl-row acl-heading', sectionTitle, meta, reload);
   root.replaceChildren(heading, status, content);
 
   let dialog, draft;
@@ -150,6 +151,7 @@ export function mountAccess(root, api, switchUser, manageAccount) {
     const owner = ++sequence;
     restore.hidden = true;
     pending = reload.disabled = content.inert = true;
+    if (navigation) navigation.inert = true;
     status.className = '';
     status.textContent = payload ? '저장 중입니다.' : '권한 정보를 불러오고 있습니다.';
     if (dialog) {
@@ -167,6 +169,8 @@ export function mountAccess(root, api, switchUser, manageAccount) {
       else if (payload || code === 'UNAUTHENTICATED' || code === 'FORBIDDEN') draft = null;
       dismiss();
       content.replaceChildren();
+      navigation?.replaceChildren();
+      sectionTitle.textContent = '접근 권한 관리';
       meta.textContent = '';
       status.className = 'acl-failed';
       status.textContent = String(message).includes('새로고침') ? message : `${message} 새로고침으로 다시 확인하세요.`;
@@ -210,6 +214,7 @@ export function mountAccess(root, api, switchUser, manageAccount) {
       }
       sequence++;
       pending = reload.disabled = content.inert = false;
+      if (navigation) navigation.inert = false;
       dismiss();
       if (payload || !model.write_enabled) draft = null;
       restore.hidden = !draft;
@@ -471,13 +476,36 @@ export function mountAccess(root, api, switchUser, manageAccount) {
       () => ({id: grant.id}), () => `${identity(group)} 그룹에서 ${scope} · ${grantActions(grant)} 권한을 회수할까요?`);
   }
 
-  const groupTab = button('acl-groups', '그룹', () => { mode = 'groups'; browse(); });
-  const userTab = button('acl-users', '사용자', () => { mode = 'users'; browse(); });
-  const teamTab = button('acl-teams', '팀별 권한', () => openTeam());
+  function tab(key, label, path, selectTab) {
+    const control = button(`acl-${key}`, '', () => {
+      if (pending || retired) return;
+      selectTab();
+      if (!navigation) return;
+      // Move keyboard focus with the view without opening a soft keyboard on tap.
+      if (control.matches(':focus-visible')) search.focus({preventScroll: true});
+      search.scrollIntoView({block: 'nearest'});
+    });
+    control.title = label;
+    if (navigation) {
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('viewBox', '0 0 20 20');
+      svg.setAttribute('aria-hidden', 'true');
+      const shape = document.createElementNS(svg.namespaceURI, 'path');
+      shape.setAttribute('d', path);
+      svg.append(shape);
+      control.append(svg);
+    }
+    control.append(el('span', {}, label));
+    return control;
+  }
+  const groupTab = tab('groups', '그룹', 'M2 3h6v5H2zM12 12h6v5h-6zM5 8v6h7', () => { mode = 'groups'; browse(); });
+  const userTab = tab('users', '사용자', 'M10 3a3 3 0 1 1-.01 0M4 17v-1a6 5 0 0 1 12 0v1', () => { mode = 'users'; browse(); });
+  const teamTab = tab('teams', '팀별 권한', 'M3 17V3h9v14m0-10h5v10M1 17h18M6 7h3m-3 4h3', () => openTeam());
   const directory = box('acl-directory');
   const detail = box('panel acl-detail');
   const search = el('input', {id: 'acl-search', type: 'search', placeholder: '이름 또는 ID 검색', autocomplete: 'off'});
-  const sidebar = box('panel acl-sidebar', box('acl-tabs', groupTab, userTab, teamTab), search, directory);
+  const sidebar = box('panel acl-sidebar', search, directory);
+  if (!navigation) sidebar.prepend(box('acl-tabs', groupTab, userTab, teamTab));
   const noResults = hint('일치하는 항목이 없습니다.');
   const overview = el('section', {id: 'acl-login-overview', ariaLabel: '로그인 현황'});
 
@@ -625,6 +653,7 @@ export function mountAccess(root, api, switchUser, manageAccount) {
         el('strong', {}, `${op} · ${row.target}`), el('span', {}, `${row.actor} · ${row.reason}`)));
     }
     content.replaceChildren(box('acl-workspace', sidebar, detail), audit);
+    navigation?.replaceChildren(el('span', {className: 'nav-label'}, '접근 권한'), groupTab, userTab, teamTab);
     if (logins) {
       loginOverview();
       renderSetup();
@@ -635,12 +664,13 @@ export function mountAccess(root, api, switchUser, manageAccount) {
 
   function browse(filter = 'ALL', scope) {
     const groups = mode === 'groups';
+    sectionTitle.textContent = groups ? '그룹 관리' : mode === 'users' ? '사용자 관리' : '팀별 권한';
 
     for (const card of overview.querySelectorAll('button')) {
       card.setAttribute('aria-pressed', String(mode === 'users' && card.dataset.state === filter));
     }
-    groupTab.textContent = `그룹 ${model.groups.length}`;
-    userTab.textContent = `사용자 ${model.users.length}`;
+    groupTab.lastElementChild.textContent = `그룹 ${model.groups.length}`;
+    userTab.lastElementChild.textContent = `사용자 ${model.users.length}`;
     groupTab.setAttribute('aria-pressed', String(groups));
     userTab.setAttribute('aria-pressed', String(mode === 'users'));
     teamTab.setAttribute('aria-pressed', String(mode === 'teams'));
@@ -976,6 +1006,7 @@ export function mountAccess(root, api, switchUser, manageAccount) {
     retired = true;
     draft = null;
     dismiss();
+    navigation?.replaceChildren();
     root.replaceChildren();
   };
 }
