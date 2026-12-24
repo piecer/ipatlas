@@ -129,6 +129,15 @@ body[data-pilot] .account label { display: none; }
 @media (forced-colors: active) {
   #rail button[aria-pressed=true] { border-color: Highlight; text-decoration: underline; }
 }
+#practice-guide, #practice-help {
+  margin-top: 12px; padding: 10px 14px; color: #075d50; background: #e2f5ef;
+  border-left: 3px solid var(--teal); border-radius: 8px; font-size: 13px; overflow-wrap: anywhere;
+}
+#practice-guide { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+#practice-guide > div { flex: 1 1 320px; }
+#practice-guide button { white-space: normal; color: #075d50; border-color: #9ccac1; }
+#practice-guide p, #practice-help p { margin-top: 3px; color: #37575a; }
+#practice-help summary { cursor: pointer; font-weight: 600; }
 #pilot-entry { max-width: 540px; margin: 8vh auto 0; padding: 30px; }
 #pilot-entry h2 { font-size: 21px; }
 #pilot-entry p { color: var(--dim); margin: 10px 0 20px; }
@@ -302,6 +311,7 @@ dialog .attest { display: flex; color: var(--ink); gap: 10px; }
   color: #075d50; background: #e2f5ef; border-left: 3px solid var(--teal); border-radius: 4px;
 }
 #approval-time strong { font-size: 16px; }
+#practice-review, #practice-return { display: block; margin-top: 8px; white-space: normal; overflow-wrap: anywhere; }
 #approval-time span:empty { display: none; }
 #approval-time:is([data-state=soon], [data-state=blocked]) {
   color: #893609; background: #fff0d6; border-color: #b54c0a;

@@ -71,34 +71,57 @@ def check_directory_refresh(page, admin, apply):
         admin.locator('#acl-save').click()
         expect(admin.locator(f'[data-group="{name}"]')).to_be_visible()
 
+    def rename_manager(name):
+        admin.locator('#acl-users').click()
+        user = admin.locator('[data-user=manager]')
+        user.click()
+        admin.locator('#acl-edit-user').click()
+        admin.locator('#acl-name').fill(name)
+        admin.locator('#acl-reason').fill('표시 이름 수정')
+        admin.locator('#acl-save').click()
+        expect(user).to_contain_text(name)
+        admin.locator('#acl-groups').click()
+
     pending = []
 
     def hold(route):
         pending.append((route, route.fetch()))
         page.evaluate('window.heldDirectoryReply = true')
 
+    def hold_history(recheck=False):
+        page.evaluate('window.heldDirectoryReply = false')
+        page.route('**/api/v2/session' if recheck else '**/api/v2/pools?*before=*', hold, times=1)
+        older.click()
+        page.wait_for_function('() => window.heldDirectoryReply')
+        return pending.pop()
+
     # A history response, or its permission recheck, can finish after a newer
     # recommendation. Neither may reset the pool form or regress its revision.
     for recheck in (False, True):
         if recheck:
             edit_directory('before-check')
-        page.evaluate('window.heldDirectoryReply = false')
-        page.route('**/api/v2/session' if recheck else '**/api/v2/pools?*before=*', hold, times=1)
-        older.click()
-        page.wait_for_function('() => window.heldDirectoryReply')
-        edit_directory('late-recheck' if recheck else 'late-history')
+        route, reply = hold_history(recheck)
+        name = '신임 대역 담당자' if recheck else '주소 관리 담당자'
+        rename_manager(name)
         page.locator('#pool-demand').fill('250' if recheck else '125')
         page.locator('#pool-suggest').click()
         expect(adopt).to_be_visible()
-        route, reply = pending.pop()
+        expect(page.locator('#access-summary')).to_contain_text(f'{name} (manager)')
         route.fulfill(response=reply)
         expect(page.locator('#pool-error')).to_contain_text('이전 응답')
+        expect(page.locator('#access-summary')).to_contain_text(f'{name} (manager)')
+        expect(page.locator('#pool-team option')).to_have_count(teams + 1)
         expect(ticket).to_have_value('IP-KEEP')
         expect(older).to_be_visible()
     old = adopt.element_handle()
     teams = 0
+    # The next read has the current revision and must not need another recheck.
+    checks = []
+    page.on('request', checks.append)
     older.click()
     expect(page.locator('#pool-allocate')).to_be_disabled()
+    page.remove_listener('request', checks.append)
+    assert checks and not any(request.url.endswith('/api/v2/session') for request in checks)
     expect(adopt).to_have_count(0)
     old.evaluate('button => button.click()')
     expect(ticket).to_have_value('IP-KEEP')
@@ -123,8 +146,19 @@ def check_directory_refresh(page, admin, apply):
     expect(sibling.locator('#pool-cidr')).to_have_value(recommended)
     sibling.locator('#pool-action').select_option('POOL_HOLD')
     apply('예비 지정', sibling)
+    # The history read sees the hold, but a receipt advances the access
+    # revision before that response arrives. Only its policy evidence is useful.
+    route, reply = hold_history()
+    assert reply.ok
+    assert reply.json()['policy_version'] > int(page.locator('#pool-meta').inner_text().split('정책 v')[-1])
     edit_directory('new-policy')
-    older.click()
+    with page.expect_response('**/api/v2/session') as current:
+        page.locator('[data-pool-change]').first.click()
+    expect(page.locator('#diff')).to_contain_text('적용 완료')
+    assert int(reply.headers['x-access-revision']) < current.value.json()['revision']
+    page.locator('#close').click()
+    expect(ticket).to_have_value('IP-KEEP')
+    route.fulfill(response=reply)
     expect(page.locator('#message')).to_contain_text('대역 구성이 바뀌었습니다')
     old.evaluate('button => button.click()')
     expect(page.locator('#pools')).to_be_empty()
@@ -133,6 +167,7 @@ def check_directory_refresh(page, admin, apply):
     expect(page.locator('#pool-cidr')).to_have_value(recommended)
     apply('예비 해제', sibling)
     sibling.close()
+    edit_directory('after-unhold')
     page.locator('#pool-suggest').click()
     expect(page.locator('#message')).to_contain_text('대역 구성이 바뀌었습니다')
     expect(page.locator('#pools')).to_be_empty()

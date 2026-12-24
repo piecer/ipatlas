@@ -10,8 +10,8 @@ from api.live import create_app
 
 
 @contextmanager
-def serve(*, writes=False, pilot=None):
-    config = uvicorn.Config(create_app(writes=writes, pilot=pilot), access_log=False, proxy_headers=False,
+def serve(*, writes=False, pilot=None, practice=False):
+    config = uvicorn.Config(create_app(writes=writes, pilot=pilot, practice=practice), access_log=False, proxy_headers=False,
                             log_level='warning', ws='none', timeout_graceful_shutdown=10)
     server = uvicorn.Server(config)
     with socket.socket() as sock:

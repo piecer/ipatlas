@@ -78,6 +78,18 @@
   <main id="main" class="wrap" tabindex="-1">
     <noscript>주소를 조회하려면 JavaScript를 켜세요.</noscript>
     <!-- pilot-panel:start -->
+    <section id="practice-guide" aria-label="기능 검증" hidden>
+      <div><strong>기능 검증 · 합성 데이터</strong>
+        <p>티켓과 사유는 비워도 됩니다. 역할 전환 시 작성 중인 내용은 사라지며, 서버 종료 시 시험 DB가 삭제됩니다.</p>
+      </div>
+      <button id="practice-access" type="button">권한 관리자 · 부서와 그룹</button>
+      <button id="practice-pools" type="button">대역 관리자 · IP 자원 관리</button>
+    </section>
+    <button id="practice-recover" type="button" hidden>신청자로 돌아가 요청 다시 확인</button>
+    <details id="practice-help" hidden>
+      <summary>쓰기와 승인까지 시험하려면</summary>
+      <p>저장소에서 <code>python -m ops.local demo --practice --port 18768</code>을 실행한 뒤 http://127.0.0.1:18768/ 을 여세요. 현재 서버와 데이터는 바뀌지 않습니다.</p>
+    </details>
     <section id="pilot-entry" class="panel" hidden aria-labelledby="pilot-heading">
       <h2 id="pilot-heading">core 읽기 전용 시범 환경</h2>
       <p>조직도와 관측 자료를 연결한 합성 원장입니다. 시험 SSO는 서버가 지정한 사용자로만 연결됩니다. 운영 계정은 사용하지 않습니다.</p>
