@@ -422,7 +422,14 @@ async function api(channel, path, params, done, onError, payload, key) {
       }
       if (!confirmed || session !== previous) {
         if (publishing) reconnectAfterPublish = true;
-        else connect(true);
+        else if (practiceMode && ['map', 'blocks', 'pools'].includes(channel)) {
+          // Either the ledger or its companion rollup can invalidate a guided
+          // return. Refresh the grants without selecting a different target.
+          connect(true, () => {
+            $('query').value = '';
+            $('search-error').textContent = '권한 정책이 변경되어 자동 선택을 중단했습니다. VRF와 조회 권한을 확인한 뒤 다시 조회하세요.';
+          });
+        } else connect(true);
         return;
       }
       // A late permission check must not roll back a newer revision or name.

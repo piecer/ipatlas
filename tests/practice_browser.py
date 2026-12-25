@@ -226,6 +226,61 @@ def concurrent_return(browser, base):
     register('10.10.72.0/24', lambda: register('10.10.80.0/24'))
 
 
+def return_during_revocation(page, membership, writes, first):
+    # Delay consumption of the real session. The next ledger read will see
+    # the other administrator's edit, not the session's original grants.
+    expect(page.locator('#practice-return')).to_be_visible()
+    page.evaluate('''first => {
+      const fetch = window.fetch;
+      const gate = new Promise(resolve => { window.releaseSession = resolve; });
+      const other = new Promise(resolve => { window.releaseOther = resolve; });
+      delete document.body.dataset.sessionHeld;
+      window.fetch = async (...args) => {
+        const path = args[0].split('?')[0];
+        if (args[0].includes('vrf=lab') && path !== '/api/v2/' + first) await other;
+        const response = await fetch(...args);
+        if (path === '/api/v2/session' && !document.body.dataset.sessionHeld) {
+          const data = await response.json();
+          response.json = async () => { await gate; return data; };
+          document.body.dataset.sessionHeld = String(data.subject === 'manager' && data.vrfs.includes('lab'));
+        }
+        return response;
+      };
+      window.finishReturn = () => { window.fetch = fetch; window.releaseOther(); };
+    }''', first)
+    count = len(writes)
+    page.locator('#practice-return').click()
+    expect(page.locator('body')).to_have_attribute('data-session-held', 'true')
+    membership('manager', 'managers', 'analysts')
+    reads = []
+    page.on('request', reads.append)
+    try:
+        page.evaluate('window.releaseSession()')
+        expect(page.locator('#actor')).to_have_value('manager')
+        expect(page.locator('#access-summary')).to_contain_text('SOC 분석')
+        expect(page.locator('#vrf option')).to_have_count(1)
+        expect(page.locator('#vrf')).to_have_value('core')
+        page.evaluate('window.finishReturn()')
+        expect(page.locator('#message')).not_to_contain_text('불러오고 있습니다')
+        expect(page.locator('#ip')).to_have_text('')
+        expect(page.locator('#query')).to_have_value('')
+        expect(page.locator('#workspace')).to_be_hidden()
+        expect(page.locator('#pools')).to_be_hidden()
+        expect(page.locator('#request')).to_be_hidden()
+        expect(page.locator('#search-error')).to_contain_text('다시 조회하세요')
+        assert [urlsplit(r.url).path for r in reads if '/api/' in r.url] == ['/api/v2/' + first, '/api/v2/session']
+        assert 'vrf=lab' in reads[0].url
+        assert not urlsplit(page.url).query
+        page.locator('#query').fill('10.10.10.2')
+        page.locator('#query').press('Enter')
+        expect(page.locator('#ip')).to_have_text('10.10.10.2')
+        expect(page.locator('#search-error')).to_be_empty()
+        assert len(writes) == count
+    finally:
+        page.remove_listener('request', reads.append)
+        membership('manager', 'analysts', 'managers')
+
+
 def receipt_recovery(browser, base):
     page, admin = browser.new_page(), browser.new_page()
     for p in (page, admin):
@@ -385,6 +440,12 @@ def receipt_recovery(browser, base):
     finally:
         page.remove_listener('request', reads.append)
         membership('manager', 'analysts', 'managers')
+    for first in ('addresses', 'rollups'):
+        page.locator('#actor').select_option('approver')
+        page.locator('#review').click()
+        page.locator('#change-id').fill(key)
+        page.locator('#lookup').click()
+        return_during_revocation(page, membership, writes, first)
     # If the demo approver is a requester, they need a different approver too.
     membership('approver', 'approvers', 'managers')
     try:
@@ -415,6 +476,12 @@ def receipt_recovery(browser, base):
         expect(page.locator('#pool-edit')).to_be_hidden()
     finally:
         membership('manager', 'approvers', 'managers')
+    page.locator('#actor').select_option('approver')
+    expect(page.locator('#access-summary')).to_contain_text('(approver)')
+    page.locator('#vrf').select_option('lab')
+    page.locator('#show-pools').click()
+    page.locator('#pool-history button').filter(has_text='부서 배정').click()
+    return_during_revocation(page, membership, writes, 'pools')
     assert not errors
     page.close()
     admin.close()
