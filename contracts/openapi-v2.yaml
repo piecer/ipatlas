@@ -936,6 +936,11 @@ components:
           schema: {$ref: '#/components/schemas/Error'}
     ExportReceipt:
       description: 내보내기 상태와 만료 시각, 행 수 및 파일 해시
+      headers:
+        X-Export-Remaining-Ms:
+          required: true
+          description: DB 확인 시점부터 만료까지 남은 밀리초(내림). as_of는 생성 또는 신청 시각이다. 0이면 다운로드하지 않는다.
+          schema: {type: integer, minimum: 0, maximum: 900000}
       content:
         application/json:
           schema: {$ref: '#/components/schemas/ExportReceipt'}

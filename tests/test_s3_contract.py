@@ -133,6 +133,12 @@ class S3ContractTest(unittest.TestCase):
                 validate_request(EXPORTS, body | patch)
 
     def test_export_receipt(self):
+        for path, method, status in [(EXPORTS, 'post', '202'), (JOB, 'get', '200')]:
+            response = _resolve(SPEC['paths'][path][method]['responses'][status])
+            header = response.get('headers', {}).get('X-Export-Remaining-Ms')
+            self.assertIsNotNone(header)
+            self.assertTrue(header['required'])
+            self.assertEqual(header['schema'], {'type': 'integer', 'minimum': 0, 'maximum': 900000})
         receipt = dict(as_of=AT, job_id=ID, status="QUEUED", expires_at=LATER, row_count=None, sha256=None)
         for path, method, status in ((EXPORTS, "post", 202), (JOB, "get", 200)):
             validate(path, method, status, receipt)

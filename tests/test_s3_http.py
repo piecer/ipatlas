@@ -94,6 +94,45 @@ class S3HTTP(SeededHTTP):
         self.call('exports', body=payload, headers=headers, role=user, status=403)
         self.assertEqual(256, len(self.call('addresses', CORE, role=user)['items']))
 
+    def test_export_budget_on_delayed_replay_and_expiry(self):
+        import httpx
+        import psycopg
+
+        self.start()
+        header = 'X-Export-Remaining-Ms'
+        headers = {'Authorization': 'Bearer demo-manager'}
+        client = self.enterContext(httpx.Client(base_url=self.url + '/api/v2/', headers=headers, trust_env=False))
+        key = {'Idempotency-Key': str(uuid4())}
+
+        def submit():
+            response = client.post('exports', headers=key, json={**CORE, 'reason': '재시도 기한'})
+            self.assertEqual(response.status_code, 202)
+            return response
+
+        first = submit()
+        self.assertTrue(0 < int(first.headers.get(header, '-1')) <= 900000)
+        job = first.json()['job_id']
+        path = 'exports/' + job
+        self.ready(path)
+        with psycopg.connect(autocommit=True) as db:
+            db.execute('''UPDATE ipam.export_job SET requested_at=now()-interval '14 minutes',
+                        generated_at=now()-interval '838 seconds', expires_at=now()+interval '1 minute'
+                        WHERE job_id=%s''', (job,))
+            replay = submit()
+            checked = client.get(path)
+            self.assertEqual(replay.json(), checked.json())
+            self.assertEqual(checked.json()['status'], 'READY')
+            self.assertTrue(0 < int(checked.headers[header]) <= int(replay.headers[header]) <= 60000)
+            db.execute('UPDATE ipam.export_job SET expires_at=now() WHERE job_id=%s', (job,))
+            for response in (client.get(path), submit()):
+                self.assertEqual(response.headers[header], '0')
+                self.assertEqual(response.json()['status'], 'EXPIRED')
+            denied = client.post(path + '/download', json={})
+            self.assertEqual(denied.json()['code'], 'EXPORT_EXPIRED')
+            self.assertNotIn(header, denied.headers)
+            self.assertEqual(db.execute('''SELECT action FROM ipam.export_audit WHERE job_id=%s
+                                         AND action IN ('REQUESTED','DOWNLOADED')''', (job,)).fetchall(), [('REQUESTED',)])
+
     def test_export_and_download_audit(self):
         self.start()
         headers = {'Idempotency-Key': str(uuid4())}

@@ -152,6 +152,50 @@ def operations(manager, reviewer, release, restored):
     expect(manager.locator('body')).not_to_contain_text(re.compile(job_id + '|' + release))
 
 
+def delayed_export(page, client):
+    import psycopg
+
+    select(page, 'manager')
+    page.locator('#ops-export > summary').click()
+    page.locator('#export-reason').fill('늦은 영수증')
+    submit = page.locator('#export-submit')
+    requests = []
+
+    def lose(route):
+        response = route.fetch()
+        requests.append((response.json()['job_id'], route.request.headers['idempotency-key']))
+        route.abort()
+
+    page.route('**/api/v2/exports', lose, times=1)
+    submit.click()
+    expect(page.locator('#export-error')).not_to_be_empty()
+    job, key = requests[0]
+    path = 'exports/' + job
+    for _ in range(50):
+        if client.call(path, route='exports/{id}')['status'] == 'READY':
+            break
+        page.wait_for_timeout(100)
+    else:
+        raise AssertionError('export worker did not finish')
+    with psycopg.connect() as db:
+        db.execute('''UPDATE ipam.export_job SET requested_at=now()-interval '14 minutes',
+                    generated_at=now()-interval '838 seconds', expires_at=now()+interval '1 minute'
+                    WHERE job_id=%s''', (job,))
+    with page.expect_response('**/api/v2/exports') as replay:
+        submit.click()
+    assert replay.value.request.headers['idempotency-key'] == key and replay.value.json()['job_id'] == job
+    assert 0 < int(replay.value.headers['x-export-remaining-ms']) <= 60000
+    expect(page.locator('#export-download')).to_be_enabled()
+    page.evaluate('''() => {
+        const now = Date.now;
+        Date.now = () => now() + 61000;
+        document.dispatchEvent(new Event('visibilitychange'));
+        Date.now = now;
+    }''')
+    expect(page.locator('#export-download')).to_be_disabled()
+    expect(page.locator('#export-status')).to_contain_text('다시 확인')
+
+
 def main():
     if os.getenv('IPAM_DISPOSABLE') != 'yes' or not __debug__:
         raise SystemExit('requires disposable PG and assertions')
@@ -169,6 +213,7 @@ def main():
                 expect(page.locator('#ip')).to_have_text('10.10.10.2')
             release, restored = lifecycle(manager, reviewer, client)
             operations(manager, reviewer, release, restored)
+            delayed_export(manager, client)
             assert not errors, errors
             print('PASS S3 release, grace, compensation, rollups, download bytes and audit', browser.version)
         finally:
