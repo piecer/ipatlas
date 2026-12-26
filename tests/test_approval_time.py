@@ -30,7 +30,7 @@ class ApprovalTime(unittest.TestCase):
         result = self.client.request(method, path, headers=headers, json=payload)
         self.assertEqual(result.status_code, status)
         self.assertEqual(result.headers['cache-control'], 'no-store')
-        route = path.split('/')
+        route = path.split('?')[0].split('/')
         if len(route) > 1 and route[1] != 'preview':
             route[1] = '{id}'
         data = result.json()
@@ -67,6 +67,10 @@ class ApprovalTime(unittest.TestCase):
             expired, left = self.change(path, 200, role='approver')
             self.assertEqual(left, 0)
             self.assertEqual(expired['status'], 'PENDING')
+            mine, _ = self.change('changes?box=mine&vrf=core', 200)
+            review, _ = self.change('changes?box=review&vrf=core', 200, role='approver')
+            self.assertEqual({r['change_id']: r['status'] for r in mine['items']}[pending['change_id']], 'EXPIRED')
+            self.assertNotIn(pending['change_id'], [r['change_id'] for r in review['items']])
             self.assertEqual(datetime.fromisoformat(expired['as_of']), requested_at)
             self.assertEqual(datetime.fromisoformat(expired['expires_at']), expires_at)
             self.assertLess(datetime.fromisoformat(expired['as_of']), datetime.fromisoformat(expired['expires_at']))

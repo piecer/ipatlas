@@ -87,6 +87,10 @@ class LiveChanges(SeededHTTP):
             results = list(pool.map(approve, [request, other]))
         applied, = [r for r in results if r.get('status') == 'APPLIED']
         self.assertEqual(applied['audit_id'], approve(applied)['audit_id'])
+        mine = self.call('changes', {'vrf': 'core', 'box': 'mine'})
+        self.assertEqual({r['change_id']: r['status'] for r in mine['items']}[applied['change_id']], 'APPLIED')
+        review = self.call('changes', {'vrf': 'core', 'box': 'review'}, role='approver')
+        self.assertNotIn(applied['change_id'], [r['change_id'] for r in review['items']])
         assigned = self.call('addresses', params)['items'][0]
         self.assertEqual(('ASSIGNED', 'DEV', 1), (assigned['allocation'], assigned['department_code'],
                                                  assigned['address_version']))

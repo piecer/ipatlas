@@ -297,6 +297,24 @@ dialog fieldset { border: none; padding: 0; min-width: 0; }
 dialog label { display: grid; gap: 5px; margin: 12px 0; }
 dialog input, dialog textarea { width: 100%; }
 dialog .attest { display: flex; color: var(--ink); gap: 10px; }
+#inbox { margin: 0 0 14px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+.inbox-tools { display: flex; align-items: end; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.inbox-tools label { margin: 0; flex: 1 1 115px; min-width: 0; }
+.inbox-tools select { width: 100%; }
+.inbox-tools button[aria-pressed=true] { color: white; background: var(--teal); }
+#inbox-status:not(:empty) { margin-top: 10px; color: var(--blue); overflow-wrap: anywhere; }
+#inbox-items { display: grid; gap: 8px; padding: 0; margin: 0; list-style: none; grid-template-columns: minmax(0, 1fr); }
+#inbox-items:not(:empty) { margin-top: 10px; }
+#inbox-items button {
+  width: 100%; display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center;
+  padding: 10px 12px; white-space: normal; overflow-wrap: anywhere; text-align: left;
+}
+#inbox-items span { margin-left: auto; color: var(--teal); }
+#inbox-items [data-status=PENDING] span { color: #893609; }
+#inbox-items [data-status=EXPIRED] span { color: var(--dim); }
+#inbox-items :is(small, code) { width: 100%; font-weight: 400; color: var(--dim); }
+#inbox-items code { font-size: .8rem; }
+#inbox-next { width: 100%; margin-top: 10px; }
 #release-checks { width: 19px; height: 19px; min-height: 19px; flex: none; accent-color: var(--teal); }
 .release-step {
   clear: both; margin: 12px 0; padding: 10px 12px; overflow-wrap: anywhere;

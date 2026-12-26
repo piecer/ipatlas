@@ -21,7 +21,8 @@ MIGRATIONS = ('db/001_init.sql', 'commands/002_assign.sql', 'db/003_history.sql'
               'db/015_pools.sql',
               # Account login (016) and operator audit (017) are separate opt-ins.
               'db/018_evidence_replay.sql', 'db/019_bulk_replay.sql',
-              'db/020_mixed_replay.sql', 'db/021_bulk_mixed_replay.sql', 'db/022_inventory_replay.sql')
+              'db/020_mixed_replay.sql', 'db/021_bulk_mixed_replay.sql', 'db/022_inventory_replay.sql',
+              'db/023_change_inbox.sql')
 
 
 def docker(*args):

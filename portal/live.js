@@ -1,5 +1,6 @@
 // The server selects the authentication profile and enforces directory permissions.
 import {mountAccess} from './access.js';
+import {mountInbox} from './inbox.js';
 import {mountOperations} from './operations.js';
 import {mountPlanning} from './planning.js';
 import {mountDashboard} from './dashboard.js';
@@ -438,6 +439,14 @@ async function api(channel, path, params, done, onError, payload, key) {
         if (session.name !== confirmed.name) {
           session.name = confirmed.name;
           myAccess();
+        }
+        // Only a fresh list can replace a prior inbox snapshot. An unrelated
+        // read can also advance the directory while a detail is on screen.
+        if (inboxActive && !publishing && path !== 'changes') {
+          clearDiff();
+          $('change-id').value = '';
+          changeError('권한 정책이 변경됐습니다. 목록을 다시 조회하세요.');
+          if (channel === 'change') return;
         }
       }
     }
@@ -1498,6 +1507,7 @@ const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 let selected, preview, review, lastId = '', publishing = false;
 // Only the active practice handoff survives a failed role switch. No cached body or authorization.
 let practiceTransfer = null, guidedReview = false;
+let inbox, inboxActive = false;
 let approvalClock;
 
 function canHandoff() {
@@ -1568,7 +1578,9 @@ function trackApproval(result, timing, title, impact) {
       switchUser('approver');
     };
     notice.append(handoff);
-  } else if (own) notice.textContent = '본인 승인 불가 · 요청 ID를 복사해 다른 승인자에게 전달하세요.';
+  } else if (own) notice.textContent = !rehearsal && result.payload.ip ?
+    '본인 승인 불가 · 요청 확인 · 승인에서 내 신청을 다시 볼 수 있습니다. 다른 승인자는 같은 VRF의 승인 대기에서 검토하세요.' :
+    '본인 승인 불가 · 요청 ID를 복사해 다른 승인자에게 전달하세요.';
   left = Number(raw);
   approvalClock = {stop, update};
   document.addEventListener('visibilitychange', update);
@@ -1577,6 +1589,8 @@ function trackApproval(result, timing, title, impact) {
 
 function clearDiff() {
   cancel('change');
+  inboxActive = false;
+  inbox?.reset();
   stopApprovalClock();
   preview = review = null;
   $('diff').replaceChildren();
@@ -1592,6 +1606,9 @@ function dismissChange() {
   $('targets').replaceChildren();
   $('change').close();
   clearDiff();
+  inbox = null;
+  $('inbox').hidden = true;
+  $('inbox').replaceChildren();
   $('draft').reset();
   $('lookup-form').reset();
   $('editor').disabled = false;
@@ -1715,7 +1732,7 @@ function departmentOptions(row) {
   targets.replaceChildren(...[...new Set(codes.filter(Boolean))].sort().map(code => new Option(code, code)));
 }
 
-function openChange(isRequest) {
+function openChange(isRequest, withInbox = false) {
   dismissChange();
   $('draft').hidden = !isRequest;
   $('lookup-form').hidden = isRequest;
@@ -1747,10 +1764,23 @@ function openChange(isRequest) {
   } else {
     $('change-id').value = lastId;
     $('change-title').textContent = '요청 확인 · 승인';
+    if (withInbox && !pilotMode && !rehearsal) {
+      inbox = mountInbox($('inbox'), {session, vrf: state.vrf, api, node, stamp, actions, uuid, validIP, requireData,
+        begin() {
+          clearDiff();
+          inboxActive = true;
+          $('change-id').value = '';
+        },
+        select(row, vrf) {
+          $('change-id').value = row.change_id;
+          lookupChange(row, vrf);
+        },
+      });
+    }
   }
   $('change').showModal();
   const field = $(!isRequest ? 'change-id' : $('usage-guide').hidden ? 'action' : 'purpose');
-  (field.disabled ? $('close') : field).focus();
+  (inbox ? $('inbox-vrf') : field.disabled ? $('close') : field).focus();
 }
 
 function previewPool(payload) {
@@ -1855,7 +1885,7 @@ function changeError(error) {
 }
 
 $('request').onclick = () => openChange(true);
-$('review').onclick = () => openChange(false);
+$('review').onclick = () => openChange(false, true);
 function closeChange() {
   if (publishing) return;
   const resume = guidedReview;
@@ -1918,18 +1948,29 @@ function requestPreview(payload) {
 $('lookup-form').oninput = clearDiff;
 $('lookup-form').onsubmit = event => {
   event.preventDefault();
+  lookupChange();
+};
+
+function lookupChange(entry, vrf) {
   if (publishing) return;
   clearDiff();
+  inboxActive = Boolean(entry);
   const input = $('change-id').value.trim();
   if (!uuid.test(input)) return changeError('요청 ID 형식을 확인하세요.');
   const id = input.toLowerCase(); // The receipt always echoes a canonical UUID.
   $('diff').textContent = '요청을 확인하고 있습니다.';
   api('change', 'changes/' + id, null, (result, timing) => {
     requireData(result.change_id === id && result.status !== 'PREVIEW');
+    if (entry) {
+      requireData(entry.change_id === id && entry.requester === result.requester &&
+        entry.ip === result.payload.ip && entry.action === result.payload.action && vrf === result.payload.vrf &&
+        entry.expires_at === result.expires_at && (result.status === 'APPLIED' ||
+          (entry.status !== 'APPLIED' && entry.requested_at === result.as_of)));
+    }
     review = result;
     showChange(result, timing);
   }, changeError);
-};
+}
 
 async function publish(approve) {
   if (publishing || !session.write_enabled) return;
@@ -1945,7 +1986,7 @@ async function publish(approve) {
   $('diff').querySelector('.change-next')?.remove();
   $('usage-guide').hidden = true;
   $('submit-change').hidden = $('approve').hidden = true;
-  $('lookup').disabled = $('change-id').disabled = $('editor').disabled = $('close').disabled = true;
+  $('inbox').disabled = $('lookup').disabled = $('change-id').disabled = $('editor').disabled = $('close').disabled = true;
   $('change-error').textContent = '처리 중입니다. 창을 닫지 마세요.';
   let applied = false;
   try {
@@ -1995,7 +2036,7 @@ async function publish(approve) {
     publishing = false;
     if (session && selected && !$('editor').disabled && !$('draft').hidden) actionFields();
     // Account expiry retires the document before this request settles.
-    if (session) $('lookup').disabled = $('change-id').disabled = $('close').disabled = false;
+    if (session) $('inbox').disabled = $('lookup').disabled = $('change-id').disabled = $('close').disabled = false;
     if (session && reconnectAfterPublish) {
       reconnectAfterPublish = false;
       connect(true);

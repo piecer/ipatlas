@@ -24,7 +24,17 @@ import workflow
 from auth import demo_subject
 from auth.policy import resolve
 
-from . import access, audits, dashboard, exports, followup, inventory, pools, signin
+from . import (
+    access,
+    audits,
+    dashboard,
+    exports,
+    followup,
+    inbox,
+    inventory,
+    pools,
+    signin,
+)
 from . import pilot as pilot_api
 from .inputs import Cursors, Problem
 
@@ -259,7 +269,7 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
 
     @app.get('/{asset}')
     async def asset(asset: str):
-        assets = ('live.js', 'live.css', 'access.js', 'access.css', 'operations.js', 'operations.css',
+        assets = ('live.js', 'live.css', 'inbox.js', 'access.js', 'access.css', 'operations.js', 'operations.css',
                   'planning.js', 'planning.css', 'metrics.js', 'inspection.js', 'followup.js', 'followup.css',
                   'dashboard.js', 'dashboard.css', 'pools.js', 'pools.css', 'pool_tree.js', 'pool_tree.css')
         if accounts:
@@ -476,6 +486,12 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
         if result['status'] == 'PENDING':
             response.headers['X-Approval-Remaining-Ms'] = remaining_ms(db, result['expires_at'])
         return response
+
+    @app.get('/api/v2/changes')
+    def list_changes(request: Request):
+        if pilot or app.state.cutover:
+            raise Problem(404, 'NOT_FOUND')
+        return read(request, None, inbox.page, cursors)
 
     @app.post('/api/v2/changes')
     def submit(request: Request):

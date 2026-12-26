@@ -793,8 +793,13 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         previous, key = key, submit()
         assert previous != key
         approver.locator('#review').click()
-        approver.locator('#change-id').fill(key)
-        approver.locator('#lookup').click()
+        approver.locator('#inbox-vrf').select_option(vrf)
+        approver.locator('#inbox-review').click()
+        request = approver.locator('#inbox-items button').filter(has_text=ip)
+        expect(request).to_have_count(1)
+        expect(request).not_to_contain_text(previous)
+        with approver.expect_response(f'**/changes/{key}'):
+            request.click()
         expect(approver.locator('#diff')).to_contain_text(ip)
         expect(approver.locator('#approval-time')).to_contain_text('남은 시간')
         apply('coverage', interval(clock(), scope, 'OUTAGE'), preview_at=clock().isoformat())
