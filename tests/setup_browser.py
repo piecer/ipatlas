@@ -31,6 +31,13 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
     save()
     expect(setup).to_contain_text('본사 개발팀')
     expect(admin.locator('#acl-audit')).to_contain_text('부서 등록')
+    with admin.expect_response('**/api/v2/access/history*') as history:
+        admin.locator('#acl-history-open').click()
+    assert history.value.status == 200 and history.value.request.method == 'GET'
+    record = admin.locator('#acl-audit details').first
+    record.locator('summary').click()
+    expect(record).to_contain_text('본사 개발팀')
+    expect(record.locator('code')).to_have_text(history.value.json()['items'][0]['request_id'])
     admin.locator('#setup-vrf-add').click()
     admin.locator('#acl-id').fill('west-hq')
     admin.locator('#acl-reason').fill('중복 확인')

@@ -133,6 +133,11 @@ def recipient_conflicts(browser, base):
         else:
             editor.locator(f'[data-grant="{grant}"] button').click()
             editor.once('dialog', lambda dialog: dialog.accept())
+        impact = editor.get_by_role('region', name='권한 변화 미리보기')
+        expect(impact.get_by_role('status')).to_contain_text('활성 0명' if action == 'move' else '잃음 1명')
+        if action == 'revoke':
+            expect(impact.locator('li')).to_have_text('잃음 · lab · 10.10.0.0/16 · 전체 부서 · 조회·통계')
+            expect(impact.locator('summary')).to_contain_text('new-move')
         editor.locator('#acl-reason').fill('이전 구성원 기준')
         revision, count = counters()
         save('create_user', subject='new-' + action, name='담당자', groups=['child'], enabled=True)
@@ -146,8 +151,94 @@ def recipient_conflicts(browser, base):
         expect(editor.locator('#acl-dialog')).to_have_count(0)
         assert counters() == (revision + 1, count + 1)
     assert writes == [url, url]
+    editor.locator('[data-group=source]').click()
+    editor.locator('#acl-edit-group').click()
+    editor.locator('#acl-parent').select_option('dest')
+    expect(impact.get_by_role('status')).to_contain_text('새로 받음 2명')
+    expect(impact.locator('li')).to_have_text('새로 받음 · core · 10.10.0.0/16 · 전체 부서 · 조회·통계')
+    revision, count = counters()
+    editor.locator('#acl-reason').fill('상속 범위 확인')
+    editor.locator('#acl-save').click()
+    expect(editor.locator('#acl-status')).to_contain_text(f'그룹 수정 완료 · 버전 {revision + 1}')
+    assert counters() == (revision + 1, count + 1)
+    for user in ('new-move', 'new-revoke'):
+        result = other.request.get(base + '/api/v2/session', headers={'Authorization': f'Bearer demo-{user}'})
+        assert result.ok and sorted(result.json()['vrfs']) == ['core', 'lab']
+    editor.locator('#acl-history-open').click()
+    record = editor.locator('#acl-audit details').first
+    record.locator('summary').click()
+    expect(record.locator('.acl-delta')).to_have_text('상위 그룹변경 전최상위변경 후dest')
+    assert writes == [url] * 3 and counters() == (revision + 1, count + 1)
     editor.close()
     other.close()
+
+
+def history_journey(browser, base):
+    """A concurrent edit must not shift the second page or rewrite old group names."""
+    page = browser.new_page(viewport={'width': 320, 'height': 740})
+    changes = browser.new_context()
+    url = base + '/api/v2/access'
+    headers = {'Authorization': 'Bearer demo-access'}
+    revision = changes.request.get(url, headers=headers).json()['revision']
+    calls, errors = [], []
+    page.on('request', lambda r: calls.append(r.method) if r.url.startswith(url) else None)
+    page.on('pageerror', lambda e: errors.append(e.name))
+
+    def rename(i):
+        nonlocal revision
+        result = changes.request.post(url, headers=headers, data={
+            'op': 'update_group' if i else 'create_group', 'id': 'archive', 'name': '운영  21' if i == 22 else f'운영 {i}',
+            'parent_id': 'operations' if i else None, 'reason': '개편 <이력>', 'revision': revision})
+        assert result.ok
+        revision = result.json()['revision']
+        return result.headers['x-request-id']
+
+    try:
+        ids = [rename(i) for i in range(22)]
+        page.goto(base)
+        expect(page.locator('#ip')).to_have_text('10.10.10.2')
+        page.locator('#actor').select_option('access')
+        expect(page.locator('#acl-audit .acl-record')).to_have_count(20)
+        assert calls == ['GET']
+        page.locator('#acl-history-open').press('Enter')
+        records = page.locator('#acl-audit details')
+        expect(records).to_have_count(20)
+        page.locator('#acl-history-op').select_option('update_group')
+        page.locator('#acl-history-target').fill('archive')
+        page.locator('#acl-history-target').press('Enter')
+        expect(records).to_have_count(20)
+        assert records.locator('code').all_text_contents() == ids[:1:-1]
+        rename(22)
+        page.locator('#acl-history-next').press('Enter')
+        expect(records).to_have_count(1)
+        expect(page.locator('#acl-history-status')).to_contain_text('새로고침')
+        expect(page.locator('#acl-history-next')).to_be_hidden()
+        records.locator('summary').press('Enter')
+        expect(records.locator('code')).to_have_text(ids[1])
+        expect(records.locator('.acl-delta')).to_have_text(['이름변경 전운영 0변경 후운영 1',
+                                                          '상위 그룹변경 전최상위변경 후operations'])
+        expect(records).not_to_contain_text('운영 21')
+        expect(records).to_contain_text('개편 <이력>')
+        for w in (320, 768, 1366):
+            page.set_viewport_size({'width': w, 'height': 800})
+            assert page.locator('html, #acl-audit, #acl-audit details, .acl-delta').evaluate_all(
+                'els => els.every(e => e.scrollWidth <= e.clientWidth + 1)')
+        page.locator('#acl-history-reset').click()
+        expect(records.first.locator('summary')).to_contain_text(f'버전 {revision} ')
+        records.first.locator('summary').press('Enter')
+        # Text matchers normalize whitespace, but this is the entire saved change.
+        values = records.first.locator('.acl-delta span').all_inner_texts()
+        assert [value.splitlines()[-1] for value in values] == ['운영 21', '운영  21'], values
+        page.locator('#acl-history-target').fill('archive-other')
+        page.locator('#acl-history-load').click()
+        expect(page.locator('#acl-history-status')).to_contain_text('없습니다')
+        expect(records).to_have_count(0)
+        assert calls == ['GET'] * 6 and not errors, (calls, errors)
+        page.locator('#actor').select_option('manager')
+        expect(page.locator('#acl-audit')).to_have_count(0)
+    finally:
+        changes.close()
+        page.close()
 
 
 def policy_journey(admin, url, headers):
@@ -352,6 +443,7 @@ def main():
             draft_conflicts(browser, base)
             exercise(browser, base)
             recipient_conflicts(browser, base)
+            history_journey(browser, base)
             print('PASS access management and isolated sessions', browser.version)
         finally:
             browser.close()

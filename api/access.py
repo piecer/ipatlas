@@ -7,7 +7,7 @@ from psycopg.types.json import Jsonb
 
 from auth import ADMIN_GROUP, DATA_ACTIONS, IDENTIFIER, INVENTORY, Group, ancestors
 
-from .inputs import Problem, network
+from .inputs import Problem, check_keys, network
 from .inventory import utc
 
 FIELDS = {
@@ -54,6 +54,90 @@ def catalog(db, writes):
         if len(result[key]) > limit:
             raise Problem(409, 'POLICY_LIMIT')
     return result
+
+
+# The audit stores the object as it was at the time of the edit. Project only
+# its public fields, never a live join (IDs can be reused) or arbitrary JSONB.
+_SNAPSHOTS = {
+    'group': ('id', 'name', 'parent_id', 'protected'),
+    'user': ('subject', 'name', 'enabled', 'groups'),
+    'grant': ('id', 'group_id', 'vrf', 'cidr', 'department_code', 'actions'),
+    'department': ('code', 'name'),
+    'vrf': ('vrf', 'policy_version'),
+}
+
+
+def _snapshot(kind, target, stored):
+    if stored is None:
+        return None
+    fields = _SNAPSHOTS[kind]
+    _check(isinstance(stored, dict) and stored.keys() >= set(fields))
+    data = {field: stored[field] for field in fields}
+    key = data[fields[0]]
+    _check(str(key) == target)
+    if 'name' in data:
+        _text(data['name'], 60)
+    if kind == 'grant':
+        _check(type(key) is int and 1 <= key <= 2**53 - 1)
+        _identifier(data['group_id'])
+        _check(data['group_id'] != ADMIN_GROUP)
+        _check(isinstance(data['vrf'], str) and data['vrf'])
+        code = data['department_code']
+        _check(code is None or (isinstance(code, str) and code))
+        _check(isinstance(data['cidr'], str) and network(data['cidr']).subnet_of(IPv4Network(INVENTORY)))
+        _list(data['actions'], len(DATA_ACTIONS))
+        _check('read' in data['actions'] and set(data['actions']) <= DATA_ACTIONS)
+    elif kind == 'department':
+        _check(isinstance(key, str) and re.fullmatch('[A-Za-z][A-Za-z0-9_-]{0,31}', key))
+    else:
+        _identifier(key)
+        if kind == 'group':
+            _check(key != ADMIN_GROUP and data['protected'] is False)
+            if data['parent_id'] is not None:
+                _identifier(data['parent_id'])
+                _check(data['parent_id'] not in (key, ADMIN_GROUP))
+        elif kind == 'user':
+            _check(key != 'access' and type(data['enabled']) is bool)
+            _list(data['groups'], 8)
+            for group in data['groups']:
+                _identifier(group)
+                _check(group != ADMIN_GROUP)
+        else:
+            _check(type(data['policy_version']) is int and data['policy_version'] == 1)
+    return data
+
+
+def history(db, actor, params):
+    check_keys(params, (), ('before', 'op', 'target'))
+    before, op, target = params.get('before'), params.get('op'), params.get('target')
+    if before is not None:
+        _check(re.fullmatch('[1-9][0-9]{0,15}', before) and int(before) <= 2**53 - 1)
+    _check(op is None or op in FIELDS)
+    _check(target is None or re.fullmatch('[A-Za-z][A-Za-z0-9_-]{0,31}|[1-9][0-9]{0,18}', target))
+    at, = db.execute('SELECT clock_timestamp()').fetchone()
+    with db.cursor(row_factory=dict_row) as cur:
+        rows = cur.execute('''SELECT revision, actor, op, target, reason, at, request_id::text,
+                                     before_data, after_data FROM ipam.access_audit
+                              WHERE revision < %s AND (%s::text IS NULL OR op = %s)
+                                AND (%s::text IS NULL OR target = %s)
+                              ORDER BY revision DESC LIMIT 21''',
+                           (int(before) if before else actor.revision + 1, op, op, target, target)).fetchall()
+    items = rows[:20]
+    try:
+        for row in items:
+            _check(row['op'] in FIELDS and 1 <= row['revision'] <= actor.revision)
+            _text(row['reason'], 200)
+            verb, kind = row['op'].split('_', 1)
+            for side, exists in [('before', verb not in ('create', 'add')), ('after', verb not in ('delete', 'revoke'))]:
+                row[side] = _snapshot(kind, row['target'], row.pop(side + '_data'))
+                _check((row[side] is not None) == exists)
+            _check(row['before'] != row['after'])
+            row['at'] = utc(row['at'])
+    except Problem as exc:
+        # Invalid saved evidence is not a bad query. Do not return a partial page.
+        raise Problem(503, 'UNAVAILABLE') from exc
+    return {'revision': actor.revision, 'as_of': utc(at), 'items': items,
+            'next_before': items[-1]['revision'] if len(rows) > 20 else None}
 
 
 def login_status(db, data):

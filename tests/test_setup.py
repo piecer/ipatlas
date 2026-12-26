@@ -47,6 +47,9 @@ class Setup(unittest.TestCase):
         self.assertEqual(result['audit'][0]['target'], 'QA-7')
         duplicate = {**body, 'revision': result['revision'], 'name': '다른 팀'}
         self.assertEqual('ALREADY_EXISTS', admin.api('access', duplicate, 409)['code'])
+        history = admin.api('access/history?target=QA-7')
+        validate('/api/v2/access/history', 'get', 200, history)
+        self.assertEqual([{'code': 'QA-7', 'name': '본사 검증팀'}], [r['after'] for r in history['items']])
         with psycopg.connect() as db:
             self.assertEqual(db.execute('''SELECT name,valid_to FROM ipam.department_history
                 WHERE code='QA-7' AND valid_from <= clock_timestamp()''').fetchall(), [(body['name'], None)])
@@ -189,6 +192,9 @@ class Setup(unittest.TestCase):
         result = admin.api('access', payload)
         validate('/api/v2/access', 'post', 200, result)
         self.assertIn('west-hq', result['vrfs'])
+        history = admin.api('access/history?target=west-hq')
+        validate('/api/v2/access/history', 'get', 200, history)
+        self.assertEqual({'vrf': 'west-hq', 'policy_version': 1}, history['items'][0]['after'])
         self.assertEqual(result['revision'], initial['revision'] + 1)
         self.assertEqual(result['grants'], initial['grants'])
         self.assertEqual(admin.api('session')['vrfs'], [])

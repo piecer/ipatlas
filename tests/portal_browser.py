@@ -49,7 +49,8 @@ class Fixture:
     def __call__(self, route):
         request = route.request
         url = urlsplit(request.url)
-        if url.path in ("/", "/live.css", "/live.js", "/inbox.js", "/access.css", "/access.js", "/operations.css", "/operations.js",
+        if url.path in ("/", "/live.css", "/live.js", "/inbox.js", "/access.css", "/access.js", "/access_history.js",
+                        "/operations.css", "/operations.js",
                         "/planning.css", "/planning.js", "/metrics.js", "/inspection.js", "/followup.css", "/followup.js",
                         "/dashboard.js", "/dashboard.css", "/pools.js", "/pools.css", "/pool_tree.js", "/pool_tree.css"):
             asset = ASSETS / (url.path[1:] or "live.html")

@@ -28,6 +28,29 @@ def invalid_shapes(row):
 
 
 class AccessContractTest(unittest.TestCase):
+    def test_access_history_closed_snapshots_and_direction(self):
+        path = ACCESS + '/history'
+        self.assertIn(path, SPEC['paths'])
+        self.assertEqual({'before', 'op', 'target'}, {p['name'] for p in SPEC['paths'][path]['get']['parameters']})
+        group = GROUP | {'parent_id': None, 'protected': False}
+        row = {'revision': 2, 'actor': 'access', 'op': 'create_group', 'target': group['id'], 'reason': '신설',
+               'at': AT, 'request_id': 'aa2555a8-8775-4cd4-b118-92c8604b3f7b', 'before': None, 'after': group}
+        page = {'as_of': AT, 'revision': 2, 'items': [row], 'next_before': None}
+        validate(path, 'get', 200, page)
+        validate(path, 'get', 200, page | {'items': []})
+        department = row | {'op': 'create_department', 'target': 'QA', 'after': {'code': 'QA', 'name': '품질팀'}}
+        validate(path, 'get', 200, page | {'items': [department]})
+        with self.assertRaises(ValidationError):
+            validate(path, 'get', 200, page | {'items': [department | {'after': {'code': 'QA\n', 'name': '품질팀'}}]})
+        for bad in [*invalid_shapes(page), page | {'items': [row] * 21}, page | {'next_before': 0}]:
+            with self.assertRaises(ValidationError):
+                validate(path, 'get', 200, bad)
+        for bad in [*invalid_shapes(row), row | {'request_id': 'not-a-uuid'}, row | {'op': 'delete_group'},
+                    row | {'before': group}, row | {'after': None}, row | {'after': group | {'logins': []}},
+                    row | {'op': 'create_user'}, row | {'op': 'update_group'}]:
+            with self.subTest(row=bad), self.assertRaises(ValidationError):
+                validate(path, 'get', 200, page | {'items': [bad]})
+
     def test_optional_session_extensions_and_closed_rows(self):
         base = dict(as_of=AT, subject="alice", actions=["read"], vrfs=["core"], write_enabled=False)
         grant = GRANT | dict(group_name=GROUP["name"])

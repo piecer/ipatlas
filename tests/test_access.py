@@ -100,6 +100,9 @@ class AccessHTTP(SeededHTTP):
         for role in ('manager', 'viewer', 'soc', 'security', 'approver'):
             self.call('access', role=role, status=403, headers={'X-Group': 'access-admin'})
             self.call('access', role=role, body={}, status=403)
+            self.call('access/history', role=role, status=403)
+        self.call('access/history', role='auditor', status=403)
+        self.call('access/history', role=None, status=401)
         self.call('access', role=None, status=401)
         self.call('access', role='not-registered', status=401)
         self.call('access', role='access', args={'vrf': 'core'}, status=422)
@@ -107,7 +110,89 @@ class AccessHTTP(SeededHTTP):
             client = Client()
             client.url = url
             self.assertFalse(client.call('access', role='access')['write_enabled'])
+            client.call('access/history', role='access')
             client.call('access', role='access', body={}, status=403)
+
+    def test_history_boundaries_and_filters(self):
+        import psycopg
+
+        def history(**params):
+            return self.call('access/history', params, role='access')
+
+        for before in ('', '0', '01', '-2', '1.5', '9007199254740992', '1' * 127):
+            self.call('access/history', {'before': before}, role='access', status=422)
+        for bad in ({'actor': 'access'}, {'op': 'delete_user'}, {'target': '%'}, {'target': 'A' * 33},
+                    [('target', 'x'), ('target', 'x')]):
+            self.call('access/history', bad, role='access', status=422)
+        self.assertEqual([], history(before='1')['items'])
+        group = 'history-team'
+        self.group(group)
+        revisions = []
+        for i in range(21):
+            self.edit('update_group', id=group, name=f'조직 {i}', parent_id=None)
+            revisions.append(self.policy['revision'])
+            if i == 10:
+                self.group('history-team-2')
+        query = {'op': 'update_group', 'target': group}
+        first = history(**query)
+        self.assertEqual(revisions[:0:-1], [r['revision'] for r in first['items']])
+        self.assertEqual(revisions[1], first['next_before'])
+        self.edit('update_group', id=group, name='바뀐 이름', parent_id='operations')
+        second = history(**query, before=first['next_before'])
+        self.assertEqual(self.policy['revision'], second['revision'])
+        self.assertIsNone(second['next_before'])
+        self.assertEqual([revisions[0]], [r['revision'] for r in second['items']])
+        self.assertEqual([], history(target=group.upper())['items'])
+        self.assertEqual('create_group', history(target=group, before=revisions[0])['items'][0]['op'])
+        self.assertEqual('history-team-2', history(op='create_group')['items'][0]['target'])
+        with psycopg.connect() as db:
+            ids = db.execute('''SELECT request_id::text FROM ipam.access_audit
+                WHERE target=%s AND op='update_group' AND revision<=%s ORDER BY revision DESC''',
+                (group, revisions[-1])).fetchall()
+        self.assertEqual(ids, [(r['request_id'],) for r in first['items'] + second['items']])
+        latest = history(**query)['items'][0]
+        self.assertEqual(('조직 20', None), (latest['before']['name'], latest['before']['parent_id']))
+        self.assertEqual(('바뀐 이름', 'operations'), (latest['after']['name'], latest['after']['parent_id']))
+
+    def test_history_keeps_original_values_after_removal(self):
+        self.group('historic')
+        self.user('historic-user', ['historic'])
+        rule = self.grant('historic', ['read', 'history'], code='SEC')
+        self.edit('revoke_grant', id=rule)
+        self.user('historic-user', [], update=True, enabled=False)
+        self.edit('delete_group', id='historic')
+        result = self.call('access/history', role='access')
+        removed, updated, revoked, added, created, original = result['items'][:6]
+        self.assertEqual(original['after'], removed['before'])
+        self.assertIsNone(removed['after'])
+        self.assertEqual(created['after'], updated['before'])
+        self.assertEqual(['historic'], updated['before']['groups'])
+        self.assertEqual([], updated['after']['groups'])
+        self.assertFalse(updated['after']['enabled'])
+        self.assertEqual('SEC', revoked['before']['department_code'])
+        self.assertEqual(added['after'], revoked['before'])
+        self.assertEqual([revoked, added], self.call('access/history', {'target': str(rule)}, role='access')['items'])
+
+    def test_history_projects_only_saved_public_fields(self):
+        import psycopg
+
+        self.group('audit-fields')
+        revision = self.policy['revision']
+        with psycopg.connect(autocommit=True) as db:
+            (original,), = db.execute('SELECT after_data FROM ipam.access_audit WHERE revision=%s', (revision,)).fetchall()
+            try:
+                for patch in ({'unrelated': {'metadata': 1}}, {'name': {'bad': 'nested'}}, {'id': 'another'},
+                              {'name': '긴' * 61}, {'protected': True}, {'parent_id': 'BAD ID'}):
+                    db.execute('UPDATE ipam.access_audit SET after_data=%s WHERE revision=%s',
+                               (psycopg.types.json.Jsonb(original | patch), revision))
+                    if 'unrelated' in patch:
+                        page = self.call('access/history', role='access')
+                        self.assertEqual(original, page['items'][0]['after'])
+                    else:
+                        self.assertEqual('UNAVAILABLE', self.call('access/history', role='access', status=503)['code'])
+            finally:
+                db.execute('UPDATE ipam.access_audit SET after_data=%s WHERE revision=%s',
+                           (psycopg.types.json.Jsonb(original), revision))
 
     def test_group_move_revoke_and_deactivate(self):
         self.group('ac-team', 'observers')
@@ -231,6 +316,8 @@ class AccessHTTP(SeededHTTP):
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(run, [0, 1]))
         self.assertEqual(['POLICY_STALE'], [d['code'] for d in results if 'code' in d])
+        events = self.call('access/history', role='access')['items']
+        self.assertEqual([revision + 1], [r['revision'] for r in events if r['revision'] > revision])
         with psycopg.connect() as db:
             self.assertEqual((1,), db.execute("SELECT count(*) FROM ipam.access_group WHERE id IN ('race0','race1')").fetchone())
             self.assertEqual([(None, 'race')], db.execute("""SELECT before_data, after_data->>'name'
@@ -246,6 +333,7 @@ class AccessHTTP(SeededHTTP):
             current = self.call('access', role='access')
             for field in ('groups', 'audit', 'revision'):
                 self.assertEqual(current[field], self.policy[field])
+            self.assertEqual(events, self.call('access/history', role='access')['items'])
         finally:
             with psycopg.connect() as db:
                 db.execute('DROP TRIGGER block_access_audit ON ipam.access_audit; DROP FUNCTION ipam.block_access_audit()')
