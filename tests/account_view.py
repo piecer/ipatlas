@@ -3771,6 +3771,77 @@ class AccountView(unittest.TestCase):
         expect(p.locator('#dashboard')).to_be_visible()
         self.assertEqual(len(reads), 4)
 
+    def test_managed_map_counts_visible_ips_once_and_keeps_overlapping_reasons(self):
+        from tests.portal_browser import address, cell
+
+        # Sparse, unordered response: not every readable row belongs to a managed range.
+        rows: dict[int, dict] = {n: {**address('core', n), 'pool_managed': True} for n in (7, 4, 6, 8, 9, 10, 12, 15)}
+        rows[4].update(covered=False, coverage_reason='OUTAGE', future_reserved=True)
+        rows[8].update(allocation='BLOCKED', valid_from=NOW, release_hold={'release_id': CURRENT, 'eligible_at': NOW})
+        rows[9].update(allocation='RESERVED', valid_from=NOW)
+        rows[12].update(covered=False, coverage_reason='NO_SCOPE', activity='UNKNOWN', reason='COVERAGE_GAP')
+        rows[15].update(allocation='BLOCKED', valid_from=NOW)
+        flags = [{'ip': row['ip'], 'protected': i == 4, 'scheduled': i in (4, 6)}
+                 for i, row in reversed(rows.items()) if i != 10]
+        page = self.open_map([*rows.values(), address('core', 11)], flags=flags)
+        guide = page.get_by_role('group', name='IP 사용 등록', exact=True)
+        expect(guide).to_contain_text('관리 IP 8개', timeout=1200)
+        for text in ('미할당 5개', '검토 후보 1개', '보류 4개', 'IP별 중복 가능'):
+            expect(guide).to_contain_text(text)
+        expect(guide.locator('option')).to_have_text(['10.10.10.7'])
+        expect(guide).not_to_contain_text('10.10.10.11')
+        requests = []
+        page.on('request', lambda r: requests.append((r.method, urlsplit(r.url).path)) if '/api/v2/' in r.url else None)
+        for width in (320, 768, 1366):
+            page.set_viewport_size({'width': width, 'height': 800})
+            for reason, host in [('수집 불완전 2개', 12), ('필수 범위 미등록 1개', 12), ('최근 관측 1개', 4),
+                                 ('수집 장애 1개', 4), ('향후 예약 1개', 4), ('보호·의존성 1개', 4),
+                                 ('예정 구간 1개', 6), ('보호·예정 미확인 1개', 10), ('반납 유예 1개', 8),
+                                 ('예약 중 1개', 9), ('할당 제외 1개', 15), ('다음 후보 IP', 7)]:
+                guide.get_by_role('button', name=reason).press('Enter')
+                expect(cell(page, host)).to_be_focused()
+                expect(cell(page, host)).to_be_visible()
+                expect(page.locator('#ip')).to_have_text(rows[host]['ip'])
+                if host == 4:
+                    for detail in ('최근 30일 내 관측', '수집 장애', '보호 정책', '향후 예약'):
+                        expect(page.locator('#assignment-hold')).to_contain_text(detail)
+            expect(page.locator('#request')).to_be_enabled()
+            self.assertTrue(guide.evaluate('''g => document.documentElement.scrollWidth <= innerWidth &&
+                [g, ...g.querySelectorAll('button, label, select')].every(e => e.scrollWidth <= e.clientWidth + 1)'''))
+            cell(page, 7).press('Home')
+        # Trusted keyboard activity may touch the account, never the ledger.
+        self.assertFalse(set(requests) - {('POST', '/api/v2/auth/touch')})
+        expect(page.locator('#change')).to_be_hidden()
+
+    def test_managed_candidate_jump_follows_map_not_dropdown_and_retires_on_reload(self):
+        from tests.portal_browser import address, cell
+
+        items = [dict(address('core', i), pool_managed=True) for i in (221, 4, 31, 7)]
+        flags = [{'ip': row['ip'], 'protected': False, 'scheduled': False} for row in items]
+        page = self.open_map(items, flags=flags)
+        page.set_viewport_size({'width': 320, 'height': 780})
+        picker, jump = page.locator('#usage-picker'), page.locator('#usage-next')
+        picker.press('End')
+        expect(picker).to_have_value('10.10.10.221')
+        for n in (7, 31, 221, 7):
+            expect(jump).to_have_text(f'다음 후보 IP · 10.10.10.{n} →')
+            jump.press('Enter')
+            expect(cell(page, n)).to_be_focused()
+            expect(picker).to_have_value(f'10.10.10.{n}')
+        old_jump = jump.element_handle()
+        old_reason = page.locator('.usage-reasons button').element_handle()
+        flags.clear()
+        page.locator('#refresh').click()
+        guide = page.locator('.usage-picker')
+        expect(guide).to_contain_text('보호·예정 미확인 4개')
+        expect(guide).to_contain_text('보류 4개')
+        expect(jump).to_have_count(0)
+        expect(picker).to_have_count(0)
+        expect(page.locator('#request')).to_be_disabled()
+        for old in (old_jump, old_reason):
+            old.evaluate('el => el.click()')
+            expect(page.locator('#ip')).to_have_text('10.10.10.7')
+
     def test_managed_usage_guide_selects_only_reviewed_candidates_and_keeps_purpose(self):
         from tests.portal_browser import address, cell
 

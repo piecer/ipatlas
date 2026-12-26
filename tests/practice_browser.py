@@ -1,7 +1,7 @@
 """Single-tab practice on its own integrated ledger, including the ordinary-mode controls."""
 import os
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -137,7 +137,7 @@ def expired_handoff(page, writes):
     page.keyboard.press('Escape')
 
 
-def exercise(browser, base):
+def exercise(browser, base, config):
     page = browser.new_page(viewport={'width': 390, 'height': 780})
     errors, writes = [], []
     page.set_default_timeout(5000)
@@ -146,6 +146,8 @@ def exercise(browser, base):
     page.goto(base)
     expect(page.locator('#practice-guide')).to_contain_text('기능 검증')
     expect(page.locator('#ip')).to_have_text('10.10.10.2')
+    expect(page.locator('.usage-picker')).to_contain_text('미배정 구간은 먼저 부서에 배정')
+    expect(page.locator('.usage-picker')).not_to_contain_text('검토 후보')
     # Existing teams can skip directory setup from the initial manager view.
     page.locator('#vrf').select_option('lab')
     expect(page.locator('#practice-pools')).to_be_visible()
@@ -174,7 +176,30 @@ def exercise(browser, base):
     assert allocation['ticket'] != body['ticket'] and allocation['reason'] == '현장 네트워크'
     approve(page, writes, allocation)
     expect(page.locator('#pool-owner')).to_contain_text('현장지원팀')
-    page.locator('#pool-use').click()
+    # A protected address and a scheduled non-reservation both look FREE and QUIET.
+    local.run(config, 'psql', '-Xq', '-v', 'ON_ERROR_STOP=1', '-c', '''
+        INSERT INTO ipam.release_blocker SELECT id, 'VIP' FROM ipam.address
+        WHERE vrf='lab' AND ip='10.10.48.5';
+        INSERT INTO ipam.allocation(address_id,state,valid_from)
+        SELECT id, 'BLOCKED', now() + interval '1 day' FROM ipam.address
+        WHERE vrf='lab' AND ip='10.10.48.6';''')
+    before = len(writes)
+    with page.expect_response('**/api/v2/addresses?*') as current:
+        page.locator('#pool-use').click()
+    assert parse_qs(urlsplit(current.value.url).query).get('review') == ['true']
+    limits = {entry['ip']: entry for entry in current.value.json()['restrictions']}
+    assert limits['10.10.48.5']['protected'] and limits['10.10.48.6']['scheduled']
+    expect(page.locator('.usage-picker')).to_contain_text('보류 2개')
+    expect(page.locator('#usage-picker option')).to_have_count(252)
+    page.locator('#slice').select_option('1')
+    for host, reason in [(5, '보호 정책'), (6, '예정 구간')]:
+        ip = f'10.10.48.{host}'
+        expect(page.locator(f'#usage-picker option[value="{ip}"]')).to_have_count(0)
+        page.locator(f'#map button[data-ip="{ip}"]').click()
+        expect(page.locator('#assignment-hold')).to_contain_text(reason)
+        expect(page.locator('#request')).to_be_disabled()
+        expect(page.locator('#coverage-handoff')).to_have_count(0)
+    assert len(writes) == before
     page.locator('#usage-picker').select_option('10.10.48.7')
     page.get_by_role('button', name='IP 선택', exact=True).click()
     page.locator('#request').click()
@@ -211,7 +236,11 @@ def exercise(browser, base):
     page.locator('#practice-access').click()
     page.locator('#acl-users').click()
     page.locator('[data-user=field-reader]').click()
-    page.locator('#acl-switch').click()
+    with page.expect_response('**/api/v2/addresses?*') as restricted:
+        page.locator('#acl-switch').click()
+    assert 'review' not in parse_qs(urlsplit(restricted.value.url).query)
+    assert 'restrictions' not in restricted.value.json()
+    expect(page.locator('.usage-picker')).to_have_count(0)
     expect(page.locator('#ip')).to_have_text('10.10.48.7')
     expect(page.locator('#map button:enabled')).to_have_count(1)
     expect(page.locator('#request')).to_be_hidden()
@@ -530,7 +559,9 @@ def receipt_recovery(browser, base):
 
 def standard(browser, base):
     page = browser.new_page()
-    page.goto(base + '/?practice=true')
+    with page.expect_response('**/api/v2/addresses?*') as ordinary:
+        page.goto(base + '/?practice=true')
+    assert 'review' not in parse_qs(urlsplit(ordinary.value.url).query)
     expect(page.locator('#ip')).to_have_text('10.10.10.2')
     expect(page.locator('#practice-guide')).to_be_hidden()
     assert page.locator('#ticket').evaluate('el => el.required')
@@ -646,6 +677,49 @@ def stale_return(browser, base):
         page.close()
 
 
+def limited_map(browser, base):
+    # Last journey: give the existing reader request rights only over four IPs.
+    page = browser.new_page(viewport={'width': 320, 'height': 820})
+    try:
+        page.goto(base)
+        page.locator('#practice-access').click()
+        page.locator('#acl-teams').click()
+        page.locator('#acl-search').fill('FIELD')
+        page.locator('#acl-team-vrf').select_option('lab')
+        page.locator('#acl-team-specific').check()
+        page.locator('#acl-team-add-grant').click()
+        page.locator('#acl-grant-group').select_option('field-team')
+        page.locator('#acl-cidr').fill('10.10.48.4/30')
+        page.locator('#acl-actions [value=request]').check()
+        page.locator('#acl-save').click()
+        expect(page.locator('#acl-dialog')).to_have_count(0)
+        page.locator('#acl-users').click()
+        page.locator('[data-user=field-reader]').click()
+        writes = []
+        page.on('request', lambda r: writes.append(r.method) if r.method != 'GET' else None)
+        with page.expect_response('**/api/v2/addresses?*') as reply:
+            page.locator('#acl-switch').click()
+        query = parse_qs(urlsplit(reply.value.url).query)
+        assert query['review'] == ['true'] and query['cidr'] == ['10.10.48.0/24']
+        data = reply.value.json()
+        for key in ('items', 'restrictions'):
+            assert sorted(r['ip'] for r in data[key]) == [f'10.10.48.{n}' for n in range(4, 8)]
+        guide = page.locator('.usage-picker')
+        expect(guide).to_contain_text('관리 IP 4개 중 미할당 3개')
+        expect(guide).to_contain_text('검토 후보 1개')
+        expect(guide).to_contain_text('보류 2개')
+        expect(guide.locator('option')).to_have_text(['10.10.48.4'])
+        for reason, n in [('보호·의존성 1개', 5), ('예정 구간 1개', 6), ('다음 후보 IP · 10.10.48.4', 4)]:
+            guide.get_by_role('button', name=reason).press('Enter')
+            expect(page.locator(f'#map button[data-ip="10.10.48.{n}"]')).to_be_focused()
+        expect(page.locator('#request')).to_be_enabled()
+        expect(page.locator('#change')).to_be_hidden()
+        assert not writes
+        print('PASS practice: restricted /24 → 4 visible, 1 candidate, protected and scheduled IPs held')
+    finally:
+        page.close()
+
+
 def main():
     with local.private_engine(), local.private_postgres() as config:
         recovery._private_container(config)
@@ -660,11 +734,12 @@ def main():
                 with serve(writes=True) as base:
                     standard(browser, base)
                 with serve(writes=True, practice=True) as base:
-                    exercise(browser, base)
+                    exercise(browser, base, config)
                     concurrent_return(browser, base)
                     protected_return(browser, base)
                     stale_return(browser, base)
                     receipt_recovery(browser, base)
+                    limited_map(browser, base)
             finally:
                 browser.close()
     print('PASS practice: isolated single-tab management and standard profile separation')

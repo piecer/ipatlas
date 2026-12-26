@@ -235,12 +235,22 @@ body[data-pilot] .account label { display: none; }
   padding: 12px; font-size: 13px; line-height: 1.55; color: #134e46; background: #e8f7f3;
   border-radius: 9px; word-break: keep-all; overflow-wrap: anywhere;
 }
-.usage-picker { grid-column: 1/-1; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
+.usage-picker { grid-column: 1/-1; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
 .usage-picker strong, #usage-card strong { font-size: 15px; }
-.usage-picker label { flex-wrap: wrap; margin-left: auto; }
+.usage-picker label { flex-wrap: wrap; max-width: 100%; }
 .usage-picker select { min-width: 155px; font-variant-numeric: tabular-nums; }
-.usage-picker button { border-color: var(--teal); color: #006452; }
+.usage-picker button { border-color: var(--teal); color: #006452; white-space: normal; }
 .usage-picker small { flex-basis: 100%; }
+.usage-controls, .usage-reasons, .usage-states {
+  flex-basis: 100%; min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+}
+.usage-controls { margin-top: 3px; }
+#usage-next { font-variant-numeric: tabular-nums; }
+.usage-reasons, .usage-count { color: #88400c; }
+.usage-states { color: var(--dim); }
+.usage-reasons button, .usage-states button { padding: 4px 9px; min-height: 32px; color: inherit; border-radius: 16px; }
+.usage-reasons button { border-color: #e0ad70; background: #fff7eb; }
+.usage-states button { border-color: #bdcddd; }
 #usage-card { margin-bottom: 8px; background: var(--pale); color: var(--ink); }
 #usage-card:has(#assignment-hold) { color: #854319; background: #fff2db; }
 #usage-card p { margin-top: 3px; }

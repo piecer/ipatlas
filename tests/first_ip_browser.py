@@ -480,6 +480,10 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
     expect(manager.locator('#request')).to_be_disabled()
     expect(manager.locator('#details')).to_contain_text('필수 관측 범위')
     expect(manager.locator('#details')).to_contain_text('할당 보류')
+    picker = manager.get_by_role('group', name='IP 사용 등록', exact=True)
+    for text in ('관리 IP 256개 중 미할당 254개', '검토 후보 0개', '보류 254개', '필수 범위 미등록 254개', '할당 제외 2개'):
+        expect(picker).to_contain_text(text)
+    expect(picker.locator('#usage-next')).to_have_count(0)
     for width in (320, 1366):
         manager.set_viewport_size({'width': width, 'height': 900})
         assert manager.evaluate('document.documentElement.scrollWidth <= innerWidth')
@@ -716,9 +720,18 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         expect(manager.locator('#ip')).to_have_text(ip)
         expect(manager.locator('#request')).to_be_visible()
         expect(manager.locator('#request')).to_be_enabled()
-        picker = manager.get_by_role('group', name='IP 사용 등록', exact=True)
         expect(picker.locator('option')).to_have_count(253)
         expect(picker.locator(f'option[value="{seen}"]')).to_have_count(0)
+        expect(picker).to_contain_text('보류 1개')
+        for width in (320, 768, 1366):
+            manager.set_viewport_size({'width': width, 'height': 900})
+            picker.get_by_role('button', name='최근 관측 1개').press('Enter')
+            expect(manager.locator('#ip')).to_have_text(seen)
+            picker.get_by_role('button', name='다음 후보 IP · 10.10.32.5').press('Enter')
+            expect(manager.locator('#map [data-ip="10.10.32.5"]')).to_be_focused()
+            expect(picker.locator('select')).to_have_value('10.10.32.5')
+            expect(manager.locator('#change')).to_be_hidden()
+            assert manager.evaluate('document.documentElement.scrollWidth <= innerWidth')
         manager.locator('#show-pools').click()
         manager.get_by_role('button', name='IP 사용 등록', exact=True).press('Enter')
         expect(picker.locator('select')).to_be_focused()
@@ -853,6 +866,12 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         assert remaining_fault['gaps'] == partial['gaps'] != selected['before']['gaps']
         print('PASS HTTPS inspect-replay --faults: delayed event preserves outage, prefix repair leaves exact tail')
         refresh_coverage(256, 1)
+        for text in ('검토 후보 0개', '보류 254개', '수집 장애 254개', '최근 관측 1개'):
+            expect(picker).to_contain_text(text)
+        picker.get_by_role('button', name='최근 관측 1개').press('Enter')
+        expect(manager.locator('#ip')).to_have_text(seen)
+        expect(manager.locator('#assignment-hold')).to_contain_text('수집 장애')
+        print('PASS HTTPS managed map: no scope → candidates → overlapping outage and observation')
         select('10.10.32.3')
         expect(manager.locator('#history')).to_be_hidden()
         jump.press('Enter')
@@ -1071,10 +1090,10 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         expect(inspection.locator('#plan-live-time')).to_contain_text(f'수집 불완전 {len(members)}개 · 그중 관측 1개')
         expect(inspection.locator('tbody tr').first).to_contain_text('OUTAGE')
         department_handoff.locator('summary').press('Enter')
-        picker = department_handoff.get_by_role('combobox', name='점검할 IP')
-        if picker.locator('option').evaluate_all('opts => opts.map(o => o.value)') != ['', *expected]:
+        handoff_picker = department_handoff.get_by_role('combobox', name='점검할 IP')
+        if handoff_picker.locator('option').evaluate_all('opts => opts.map(o => o.value)') != ['', *expected]:
             raise AssertionError('Department handoff must match the displayed list')
-        picker.select_option(seen)
+        handoff_picker.select_option(seen)
         selected = department_handoff.get_by_role('textbox', name='운영자에게 전달할 IP 조회 조건')
         review_args = selected.input_value().split(' ')
         if review_args != ['--vrf', vrf, '--ip', seen, '--as-of', department_page['as_of']]:
@@ -1400,6 +1419,8 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
             manager.locator('#refresh').click()
         assert refreshed.value.ok
         expect(manager.locator('#release-review')).to_contain_text('반납 유예 중')
+        expect(picker).to_contain_text('반납 유예 1개')
+        expect(picker.locator(f'option[value="{ip}"]')).to_have_count(0)
         held = point(ip)
         assert held['allocation'] == 'BLOCKED' and held['release_hold']['release_id'] == release
         assert datetime.fromisoformat(held['release_hold']['eligible_at']) == released_at + timedelta(hours=24)
@@ -1711,6 +1732,8 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
             denied(reserved, 'NOT_FREE')
             manager.locator('#refresh').click()
             expect(manager.locator('#ip')).to_have_text(host)
+            expect(picker).to_contain_text('향후 예약' if future else '예약 중')
+            expect(picker.locator(f'option[value="{host}"]')).to_have_count(0)
             if future:
                 expect(manager.locator('#assignment-hold')).to_contain_text('향후 예약')
                 expect(manager.locator('#request')).to_be_disabled()
