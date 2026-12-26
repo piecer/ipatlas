@@ -184,6 +184,20 @@ def exercise(browser, base):
     approve(page, writes, assigned, lose_reply=True)
     expect(page.locator('#ip')).to_have_text('10.10.48.7')
     expect(page.locator('#details')).to_contain_text('검증용 단말')
+    before = len(writes)
+    page.locator('#review').click()
+    expect(page.locator('#inbox-vrf')).to_have_value('lab')
+    page.locator('#inbox-review').click()
+    expect(page.locator('#inbox-status')).to_contain_text('없습니다')
+    page.locator('#inbox-mine').click()
+    entry = page.locator('#inbox-items button').filter(has_text='10.10.48.7')
+    expect(entry).to_contain_text('적용 완료')
+    expect(page.locator('#inbox-items button')).to_have_count(1)  # No POOL_* history.
+    entry.click()
+    expect(page.locator('#diff')).to_contain_text('검증용 단말')
+    expect(page.locator('#approve')).to_be_hidden()
+    page.locator('#close').click()
+    assert len(writes) == before
     page.locator('#ops-export > summary').click()
     assert not page.locator('#export-reason').evaluate('el => el.required')
     with page.expect_response('**/api/v2/exports') as job:
@@ -347,6 +361,32 @@ def receipt_recovery(browser, base):
     expect(page.locator('#practice-review')).to_be_visible()
     expect(page.locator('#access-summary')).to_contain_text('새 대역 담당자 (manager)')
     assert page.locator('#receipt').inner_text() == key
+
+    # Revoke the reviewing role between a list snapshot and a fresh detail read.
+    reviewer = browser.new_page()
+    reviewer.on('pageerror', lambda e: errors.append(e.name))
+    reviewer.on('request', lambda r: writes.append(urlsplit(r.url).path) if r.method == 'POST' else None)
+    reviewer.goto(base)
+    reviewer.locator('#actor').select_option('approver')
+    expect(reviewer.locator('#ip')).to_have_text('10.10.10.2')
+    reviewer.locator('#review').click()
+    reviewer.locator('#inbox-vrf').select_option('lab')
+    reviewer.locator('#inbox-review').click()
+    row = reviewer.locator('#inbox-items button').filter(has_text=target)
+    expect(row).to_contain_text(key)
+    membership('approver', 'approvers', 'observers')
+    try:
+        with reviewer.expect_response('**/changes/' + key) as revoked:
+            row.click()
+        assert revoked.value.status == 403
+        expect(reviewer.locator('#review')).to_be_hidden()
+        expect(reviewer.locator('#inbox')).to_be_empty()
+        expect(reviewer.locator('#approval-time')).to_have_count(0)
+        expect(reviewer.locator('#change-id')).to_have_value('')
+        expect(reviewer.locator('#approve')).to_be_hidden()
+    finally:
+        membership('approver', 'observers', 'approvers')
+        reviewer.close()
 
     def recover():
         expect(page.locator('#practice-recover')).to_be_visible()

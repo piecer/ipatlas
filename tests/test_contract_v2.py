@@ -106,6 +106,23 @@ class ContractTest(unittest.TestCase):
             with self.subTest(patch=patch), self.assertRaises(ValidationError):
                 validate(path, "get", 200, body | patch)
 
+    def test_change_inbox(self):
+        self.assertIn('get', SPEC['paths'][CHANGES])
+        row = {'change_id': ID, 'requester': 'manager', 'action': 'ASSIGN', 'ip': '10.10.10.8',
+               'requested_at': AT, 'expires_at': '2026-12-15T23:15:00Z', 'status': 'PENDING'}
+        page = {'as_of': AT, 'vrf': 'core', 'box': 'mine', 'items': [row], 'next_cursor': None}
+        for status in ('PENDING', 'EXPIRED', 'APPLIED'):
+            validate(CHANGES, 'get', 200, page | {'items': [row | {'status': status}]})
+        validate(CHANGES, 'get', 200, page | {'box': 'review'})
+        for extra in ({'request_key': ID}, {'reason': '비공개'}, {'payload': {}}, {'action': 'DELEGATE'},
+                      {'action': 'POOL_ALLOCATE'}, {'ip': '10.0.0.999'}, {'status': 'PREVIEW'}):
+            with self.assertRaises(ValidationError):
+                validate(CHANGES, 'get', 200, page | {'items': [row | extra]})
+        for patch in ({'total': 3}, {'items': [row] * 21}, {'next_cursor': ''}, {'box': 'all'},
+                      {'box': 'review', 'items': [row | {'status': 'EXPIRED'}]}):
+            with self.assertRaises(ValidationError):
+                validate(CHANGES, 'get', 200, page | patch)
+
     def test_change_lifecycle(self):
         self.assertIn(PREVIEW, list(SPEC["paths"]))
         payload = dict(action="DELEGATE", vrf="core", cidr="10.10.10.0/24", department_code="NET",

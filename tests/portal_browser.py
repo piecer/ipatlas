@@ -49,7 +49,7 @@ class Fixture:
     def __call__(self, route):
         request = route.request
         url = urlsplit(request.url)
-        if url.path in ("/", "/live.css", "/live.js", "/access.css", "/access.js", "/operations.css", "/operations.js",
+        if url.path in ("/", "/live.css", "/live.js", "/inbox.js", "/access.css", "/access.js", "/operations.css", "/operations.js",
                         "/planning.css", "/planning.js", "/metrics.js", "/inspection.js", "/followup.css", "/followup.js",
                         "/dashboard.js", "/dashboard.css", "/pools.js", "/pools.css", "/pool_tree.js", "/pool_tree.css"):
             asset = ASSETS / (url.path[1:] or "live.html")
@@ -394,6 +394,82 @@ def check_changes(page, fixture, write_ip, delegation):
     expect(page.locator("#details")).to_contain_text("IPAtlas 브라우저 검증")
 
 
+def check_inbox(browser):
+    page = browser.new_page(viewport={'width': 320, 'height': 730})
+    page.set_default_timeout(4000)
+    errors, requests = [], []
+    page.on('pageerror', lambda e: errors.append(str(e)))
+    page.route('**/*', Fixture())
+    cursor = 'A' * 43
+    entries = [{'change_id': str(UUID(int=i)), 'requested_at': NOW, 'expires_at': '2026-12-15T23:15:00Z',
+                'status': 'PENDING', 'ip': f'10.10.10.{i}', 'action': 'ASSIGN', 'requester': 'a' * 32}
+               for i in range(21, 0, -1)]
+    stale = True
+
+    def reply(route):
+        nonlocal stale
+        requests.append(route.request.method)
+        params = dict(parse_qsl(urlsplit(route.request.url).query))
+        more = params.pop('cursor', None)
+        assert params == {'vrf': 'core', 'box': 'review'} and more in (None, cursor)
+        if stale and more:
+            stale = False
+            return route.fulfill(status=409, json={'as_of': NOW, 'code': 'CURSOR_STALE', 'request_id': 'fixture'})
+        route.fulfill(json={**params, 'as_of': NOW, 'items': entries[20:] if more else entries[:20],
+                            'next_cursor': None if more else cursor})
+
+    page.route('**/api/v2/changes?*', reply)
+    page.goto('http://127.0.0.1/')
+    page.locator('#review').click()
+    review = page.get_by_role('button', name='승인 대기', exact=True)
+    review.press('Enter')
+    buttons = page.locator('#inbox-items button')
+    expect(buttons).to_have_count(20)
+    assert '10.10.10.21' in page.locator('#inbox').aria_snapshot()
+    assert page.locator('#change, #inbox, #inbox-items button').evaluate_all(
+        'els => els.every(e => e.scrollWidth <= e.clientWidth + 1)')
+    page.locator('#inbox-next').click()
+    expect(page.locator('#inbox-status')).to_contain_text('처음부터')
+    expect(buttons).to_have_count(20)
+    page.locator('#inbox-next').click()
+    expect(buttons).to_have_count(1)
+    expect(buttons).to_contain_text(entries[-1]['change_id'])
+    expect(page.locator('#inbox-next')).to_be_hidden()
+    assert requests == ['GET'] * 4
+    # A same-ID reply for another address must not open the approval action.
+    last = entries[-1]
+    page.route('**/changes/' + last['change_id'], lambda r: r.fulfill(
+        headers={'X-Approval-Remaining-Ms': '900000'}, json={**last, 'as_of': NOW, 'affected_count': 1,
+            'diff_hash': 'b' * 64, 'payload': {'action': 'ASSIGN', 'vrf': 'core', 'ip': '10.10.10.91'}}))
+    buttons.click()
+    expect(page.locator('#change-error')).not_to_be_empty()
+    expect(page.locator('#approve')).to_be_hidden()
+    expect(page.locator('#receipt')).to_have_count(0)
+    # Retire the pending list before the body arrives, even for an aborted fetch.
+    page.evaluate('''() => {
+        const original = Response.prototype.json;
+        Response.prototype.json = async function() {
+            const data = await original.call(this);
+            if (!this.url.includes('/changes?')) return data;
+            Response.prototype.json = original;
+            document.body.dataset.list = 'held';
+            await new Promise(resolve => { window.finishList = resolve; });
+            document.body.dataset.list = 'done';
+            return data;
+        };
+    }''')
+    review.click()
+    expect(page.locator('body')).to_have_attribute('data-list', 'held')
+    page.locator('#inbox-vrf').select_option('lab')
+    page.evaluate('finishList()')
+    expect(page.locator('body')).to_have_attribute('data-list', 'done')
+    expect(buttons).to_have_count(0)
+    page.keyboard.press('Escape')
+    expect(page.locator('#inbox')).to_be_hidden()
+    assert not errors, errors
+    page.close()
+
+
 def check_approval_time(browser):
     page = browser.new_page(viewport={'width': 320, 'height': 800})
     page.set_default_timeout(4000)
@@ -631,6 +707,7 @@ def main():
                 check_changes(page, not base, args.write_ip, args.preview_delegation)
                 if not base:
                     check_approval_time(browser)
+                    check_inbox(browser)
             assert not errors, errors
             print("PASS", "real v2" if base else "route fixtures", "Chromium", browser.version)
         finally:

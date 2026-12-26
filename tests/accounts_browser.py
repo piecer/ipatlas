@@ -30,6 +30,7 @@ def first_login(page, username, temp):
 
 
 def approval(browser, admin, base, errors):
+    import psycopg
     from playwright.sync_api import expect
 
     auth = base + '/api/v2/auth/'
@@ -62,6 +63,7 @@ def approval(browser, admin, base, errors):
     preview(next(free))
     manager.locator('#submit-change').click()
     expect(manager.locator('#diff')).to_contain_text('본인 승인 불가')
+    expect(manager.locator('#approval-time')).to_contain_text('내 신청')
     key = manager.locator('#receipt').inner_text()
     manager.locator('#close').click()
     approver.locator('#review').click()
@@ -71,6 +73,79 @@ def approval(browser, admin, base, errors):
     result = response.value.json()
     assert result['status'] == 'APPLIED' and result['requester'] == 'manager'
     expect(approver.locator('#diff')).to_contain_text('적용 완료')
+    approver.locator('#close').click()
+
+    # A lost acknowledgement followed by a full reload must not require replay
+    # or copying an ID between the two independent browser contexts.
+    ip = next(free)
+    preview(ip)
+    lost, writes = [], []
+
+    def capture(request):
+        if request.method == 'POST' and '/api/v2/changes' in request.url:
+            writes.append(request.url)
+
+    def drop(route):
+        accepted = route.fetch()
+        assert accepted.status == 202
+        lost.append(accepted.json()['change_id'])
+        route.abort()
+
+    for page in (manager, approver):
+        page.on('request', capture)
+    manager.route('**/api/v2/changes', drop, times=1)
+    manager.locator('#submit-change').click()
+    expect(manager.locator('#change-error')).to_contain_text('재시도')
+    manager.reload()
+    ident, = lost
+    changes = base + '/api/v2/changes'
+    for page, label in ((manager, '내 신청'), (approver, '승인 대기')):
+        page.locator('#review').click()
+        page.locator('#change-id').fill('')
+        with page.expect_response('**/api/v2/changes?*') as inbox:
+            page.get_by_role('button', name=label, exact=True).click()
+        assert inbox.value.ok and inbox.value.request.method == 'GET'
+        assert '신청 사유' not in inbox.value.text() and 'IPAM-14' not in inbox.value.text()
+        expect(page.locator('#approve')).to_be_hidden()
+        target = page.locator('#inbox-items button').filter(has_text=ip)
+        expect(target).to_have_count(1)
+        if page is approver:
+            # A new directory revision invalidates the selected row even if
+            # the current operator's grants did not change.
+            url = base + '/api/v2/access'
+            revision = admin.request.get(url).json()['revision']
+            assert admin.request.post(url, headers=headers, data={
+                'op': 'create_group', 'id': 'inbox-test', 'parent_id': None,
+                'name': '다른 그룹', 'reason': '목록 재확인', 'revision': revision}).ok
+            target.click()
+            expect(page.locator('#change-error')).to_contain_text('목록을 다시 조회')
+            expect(page.locator('#inbox-items')).to_be_empty()
+            expect(page.locator('#receipt, #approval-time')).to_have_count(0)
+            expect(page.locator('#approve')).to_be_hidden()
+            page.locator('#inbox-review').click()
+            expect(target).to_have_count(1)
+        with page.expect_response(changes + '/' + ident):
+            target.press('Enter')
+        expect(page.locator('#receipt')).to_have_text(ident)
+        expect(page.locator('#diff')).to_contain_text('신청 사유')
+        assert ident not in page.url
+        if page is manager:
+            expect(page.locator('#approve')).to_be_hidden()
+            page.locator('#close').click()
+    assert writes == [changes]
+    approval_url = changes + '/' + ident + '/approve'
+    with approver.expect_response(approval_url) as applied:
+        approver.locator('#approve').click()
+    assert applied.value.json()['status'] == 'APPLIED' and writes == [changes, approval_url]
+    for page in (manager, approver):
+        page.remove_listener('request', capture)
+    with psycopg.connect() as db:
+        assert db.execute('''SELECT c.requester,c.approver,a.version,s.version,s.allocation
+            FROM ipam.change_request c JOIN ipam.audit a ON a.id=c.audit_id
+            JOIN ipam.outbox o ON o.audit_id=a.id JOIN ipam.current_address s ON s.id=a.address_id
+            WHERE c.change_id=%s AND s.vrf='core' AND s.ip=%s''', (ident, ip)).fetchall() == [
+                ('manager', 'approver', 1, 1, 'ASSIGNED')]
+    print('PASS account inbox: lost 202 → reload → my requests → separate reviewer → one audited approval')
 
     # Losing the session during an open draft must not resubmit, even once.
     preview(next(free))

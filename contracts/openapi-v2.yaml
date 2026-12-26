@@ -725,6 +725,27 @@ paths:
         '429': {$ref: '#/components/responses/RateLimited'}
         '503': {$ref: '#/components/responses/Unavailable'}
   /api/v2/changes:
+    get:
+      operationId: listAddressChanges
+      summary: VRF별 개별 IP 내 신청 또는 승인 대기 목록
+      description: 현재 권한으로 볼 수 있는 본인 신청 또는 타인의 기한 내 미적용 신청. 신청 시각과 ID 내림차순 20건. 다음 페이지는 첫 조회 시각을 상한으로 현재 상태와 권한을 다시 검사한다. 목록은 승인 권한을 대신하지 않는다.
+      parameters:
+        - {$ref: '#/components/parameters/vrf'}
+        - {name: box, in: query, required: true, schema: {type: string, enum: [mine, review]}}
+        - {name: cursor, in: query, schema: {type: string, minLength: 1, maxLength: 128}}
+      responses:
+        '200':
+          description: 상세 내용과 총수를 제외한 목록. next_cursor가 없으면 마지막 페이지.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ChangeInbox'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
     post:
       operationId: submitChange
       summary: 변경 신청 및 승인 대기
@@ -1594,6 +1615,32 @@ components:
         reason: {type: string}
         ticket: {type: string}
         department_code: {type: string}
+    ChangeInbox:
+      type: object
+      additionalProperties: false
+      required: [as_of, vrf, box, items, next_cursor]
+      properties:
+        as_of: {$ref: '#/components/schemas/UTC'}
+        vrf: {type: string, minLength: 1, maxLength: 128}
+        box: {type: string, enum: [mine, review]}
+        next_cursor: {type: [string, 'null'], pattern: '^[A-Za-z0-9_-]{43}$'}
+        items:
+          type: array
+          maxItems: 20
+          items:
+            type: object
+            additionalProperties: false
+            required: [change_id, requester, ip, action, requested_at, expires_at, status]
+            properties:
+              change_id: {type: string, format: uuid}
+              requester: {type: string, pattern: '^[a-z][a-z0-9_-]{0,31}$'}
+              ip: {type: string, format: ipv4}
+              action: {type: string, enum: [ASSIGN, RESERVE, RELEASE, FINALIZE, COMPENSATE]}
+              requested_at: {$ref: '#/components/schemas/UTC'}
+              expires_at: {$ref: '#/components/schemas/UTC'}
+              status: {type: string, enum: [PENDING, EXPIRED, APPLIED]}
+      if: {properties: {box: {const: review}}}
+      then: {properties: {items: {items: {properties: {status: {const: PENDING}}}}}}
     Change:
       type: object
       additionalProperties: false
