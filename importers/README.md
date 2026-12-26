@@ -1,5 +1,31 @@
 # 주소 이력과 소형 CSV 초기 이관
 
+## 합성 원장 읽기 전용 대조
+
+`python -m importers.reconcile`은 여러 CSV를 한 묶음으로 읽고, 지정한 시각과 대역 안에서 **입력에만 있는 주소와 원장에만 있는 주소를 양방향으로** 찾는다. 합성 자료 전용이다. 아래의 단일 파일 이관 도구와 달리 기존 DB 접속 정보나 `--apply`를 받지 않는다.
+
+저장소 루트에서 Python 3.11 이상과 `requirements-test.txt`의 의존성을 사용한다. 대조에는 로컬 Docker, `ops.local`에 고정된 PostgreSQL 17 이미지와 `psql`이 필요하다. 매번 외부 포트를 열지 않는 임시 DB에 기본 마이그레이션(026 포함)과 `ops.seed`의 합성 기준 원장을 준비한다. 그 뒤 별도 연결에서 `REPEATABLE READ, READ ONLY`로 한 번에 비교한다. 입력을 저장하거나 원장·감사·outbox·격리 테이블을 바꾸지 않는다.
+
+예를 들어 `one.csv`와 `two.csv`의 첫 줄을 각각 `vrf,ip,allocation,department_code`로 하고, 둘째 줄에 각각 `core,10.10.10.2,ASSIGNED,SEC`와 `lab,10.10.10.2,FREE,`를 넣는다. IP가 같아도 VRF가 다르므로 두 행 모두 `unchanged`다.
+
+```bash
+python -m importers.reconcile --manifest-only --as-of 2024-01-01T00:00:00Z \
+  --scope core=10.10.10.2/32 --scope lab=10.10.10.2/32 one.csv two.csv
+# 위 출력의 batch_sha256을 BATCH에 지정한 뒤 실행한다.
+python -m importers.reconcile --expect-batch "${BATCH:?}" --as-of 2024-01-01T00:00:00Z \
+  --scope core=10.10.10.2/32 --scope lab=10.10.10.2/32 one.csv two.csv
+```
+
+- 입력은 일반 파일 1~16개다. 각 파일에 동일한 4열 헤더와 데이터 1행 이상이 필요하다. UTF-8, 물리적 한 줄당 한 레코드(줄 끝 포함 512바이트 이하), 헤더 제외 **전체 합계 10,000행 이하**다. 한 파일이라도 구조가 잘못되면 전체를 거절한다. 시각은 UTC `YYYY-MM-DDTHH:MM:SS[.ffffff]Z`다.
+- `--scope VRF=CIDR`로 조회할 범위를 1~32개 지정한다. 같은 VRF 안에서는 겹치지 않는 정렬된 IPv4 `/16`~`/32`만 허용하며, VRF별 주소 수의 합은 최대 65,536개다. 선택한 VRF의 관리망 또는 당시 정책을 확인하지 못하거나 선택 범위가 관리망을 벗어나면 대조하지 않는다. CSV에서 조회 범위를 추론하지 않는다.
+- `--manifest-only`는 DB 없이 입력 구조와 범위 문법만 검사한다. `batch_sha256`은 **순서대로 읽은 파일별 원본 바이트의 해시·행 수·순번, 정렬한 범위, 정규화한 시각**을 묶은 값이다. 경로명은 포함하지 않는다. 중단 시 같은 순서로 모든 파일을 다시 주고 `--expect-batch`로 일치 여부를 확인한다. 불일치 시 DB 준비 전에 거절한다. 행 중간부터 재개하는 증분 커서가 아니며, 원장을 소급 정정하면 같은 입력도 다음 대조 결과가 달라질 수 있다.
+- `rows = accepted + quarantined`, `accepted = new + unchanged + changed`다. 판정 대상은 `(VRF, IP)`의 그 시각 할당 상태와 **개별 지정 부서**다. 상속 부서를 개별 지정으로 간주하지 않는다. `change_reasons`는 상태·부서·양쪽 변경 후보를 구분한다. 입력에 없는 시작일이나 목적, 관측 상태를 비교하지 않는다.
+- 파일 안팎의 같은 키는 잘못된 할당 행까지 포함해 모두 격리한다. 선택하지 않은 VRF·대역은 `OUT_OF_SCOPE`, 선택한 VRF의 관리망 밖은 `OUTSIDE_MANAGEMENT`다. 부서 이력 누락이나 불완전한 편입·폐기 이력을 신규나 `FREE`로 간주하지 않는다. 할당 칸의 `DELETE`는 삭제 요청으로 반영하지 않고 검토 대상으로 격리한다.
+- `ledger_rows`는 `unchanged + changed`에 입력이 없어 대조하지 못한 정상 키(`ledger_only`), 입력이 없고 이력이 불완전한 키(`ledger_incomplete`), 입력이 격리된 키(`ledger_quarantined`)를 더한 값이다. 모두 원장의 고유 키 기준이다. 누락만으로 삭제하거나 반납하지 않는다.
+- `issues`는 파일 순번·원본 줄 번호·사유, `ledger_examples`는 미입력 VRF·IP·사유를 각각 앞에서 32건까지 표시한다. 나머지는 `issues_more`, `ledger_more`로 집계한다. 종료 코드는 `0` 선택 범위 일치(`MATCH`) 또는 목록 생성 성공, `1` 차이·격리·미입력 확인 필요(`REVIEW`), `2` 입력·범위·배치 오류, `3` DB·대조 실패다. 일치는 운영 이관이나 반납 승인이 아니다.
+
+## 단일 파일 초기 이관
+
 합성 자료를 넣는 **폐기 가능한 PostgreSQL 16 이상 전용 DB**에서 실행한다. `PGHOST`, `PGUSER`, `PGDATABASE`로 접속 대상을 먼저 확인한다. `db/001_init.sql`, `commands/002_assign.sql` 적용 후 `psql -X -v ON_ERROR_STOP=1 -f db/003_history.sql`을 한 번 실행한다. Python 3.11 이상과 `requirements-test.txt`의 psycopg 3이 필요하다.
 
 ## 시점 원장
