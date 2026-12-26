@@ -1,6 +1,8 @@
+import runpy
 import subprocess
 import sys
 import unittest
+from copy import deepcopy
 from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import patch as mock_patch
@@ -168,14 +170,14 @@ class ContractTest(unittest.TestCase):
                 with self.subTest(patch=patch), self.assertRaises(ValidationError):
                     validate_request(path, reserve | patch)
 
-    def test_cli_validates_all_six_bound_examples(self):
+    def test_cli_validates_all_bound_examples_including_k01(self):
         result = subprocess.run([sys.executable, "-B", "-m", "contracts.check_v2"],
                                 cwd=Path(__file__).resolve().parents[1], check=True,
                                 capture_output=True, text=True, timeout=15)
         self.assertIn("PASS", result.stdout)
-        self.assertEqual(set(SPEC["components"]["examples"]), {
+        self.assertLessEqual({
             "normal", "unassigned", "out_of_scope", "history_incomplete", "conflict", "partial_block",
-        })
+        }, SPEC["components"]["examples"].keys())
         for name in SPEC["components"]["examples"]:
             self.assertIn(name, result.stdout)
 
@@ -185,4 +187,122 @@ class ContractTest(unittest.TestCase):
             check()
         case = SPEC["components"]["examples"]["partial_block"]["value"]
         with mock_patch.dict(case, {"hidden_count": 12}), self.assertRaises(ValidationError):
+            check()
+
+    def test_load_rejects_duplicate_yaml_keys_before_they_are_overwritten(self):
+        checker = Path(__file__).resolve().parents[1] / "contracts" / "check_v2.py"
+        for duplicate in ("components:\n  examples:\n    normal: {value: 1}\n    'normal': {value: 2}\n",
+                          "paths: {<<: {one: {}}, <<: {two: {}}}"):
+            with (self.subTest(duplicate=duplicate), mock_patch.object(Path, "read_text", return_value=duplicate),
+                  self.assertRaisesRegex(ValueError, "중복")):
+                runpy.run_path(str(checker))
+
+
+class ContractCheckTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock_patch.dict(SPEC, deepcopy(SPEC)))
+        self.paths = SPEC["paths"]
+        self.examples = SPEC["components"]["examples"]
+        self.addresses = self.paths[ADDRESSES]["get"]["responses"]
+        self.links = self.addresses["200"]["content"]["application/json"]["examples"]
+
+    def test_extra_example_uses_its_operation_schema(self):
+        media = self.paths["/api/v2/session"]["get"]["responses"]["200"]["content"]["application/json"]
+        media.setdefault("examples", {})["reader"] = {"$ref": "#/components/examples/reader"}
+        self.examples["reader"] = {"value": {"as_of": AT, "subject": "alice", "actions": ["read"],
+                                             "vrfs": ["core"], "write_enabled": False}}
+        self.assertCountEqual(check(), self.examples.keys())
+        self.examples["reader"] = self.examples["normal"]
+        with self.assertRaises(ValidationError):
+            check()
+
+    def test_renaming_a_required_example_does_not_preserve_k01(self):
+        self.examples["replacement"] = self.examples.pop("normal")
+        del self.links["normal"]
+        self.links["replacement"] = {"$ref": "#/components/examples/replacement"}
+        with self.assertRaises(ValueError):
+            check()
+
+    def test_required_example_cannot_move_to_another_compatible_operation(self):
+        self.paths["/api/v2/history"]["get"]["responses"]["404"] = self.addresses.pop("404")
+        with self.assertRaises(ValueError):
+            check()
+
+    def test_same_schema_example_refs_cannot_be_swapped(self):
+        self.links["normal"], self.links["unassigned"] = self.links["unassigned"], self.links["normal"]
+        with self.assertRaises(ValueError):
+            check()
+
+    def test_inline_copy_does_not_link_a_component(self):
+        self.links["normal"] = deepcopy(self.examples["normal"])
+        with self.assertRaises(ValueError):
+            check()
+
+    def test_disconnected_extra_example(self):
+        self.examples["unused"] = self.examples["normal"]
+        with self.assertRaises(ValueError):
+            check()
+
+    def test_example_cannot_be_linked_twice(self):
+        self.paths["/api/v2/history"]["get"]["responses"]["404"] = self.addresses["404"]
+        with self.assertRaises(ValueError):
+            check()
+
+    def test_missing_registered_operation_in_each_profile(self):
+        for path, method in (("/api/v2/access", "post"), ("/api/v2/auth/me", "get"), ("/api/v2/pilot/ticket", "post")):
+            with self.subTest(path=path), mock_patch.dict(self.paths[path]):
+                del self.paths[path][method]
+                with self.assertRaisesRegex(ValueError, path):
+                    check()
+
+    def test_empty_path_is_not_an_application_route(self):
+        self.paths['/api/v2/unregistered'] = {}
+        with self.assertRaisesRegex(ValueError, 'unregistered'):
+            check()
+
+    def test_unnamed_example_cannot_skip_schema_validation(self):
+        media = self.paths['/api/v2/session']['get']['responses']['200']['content']['application/json']
+        media['example'] = {'bad': True}
+        with self.assertRaises(ValueError):
+            check()
+
+    def test_method_and_literal_path_segments_are_significant(self):
+        with mock_patch.dict(self.paths[REVIEW]):
+            self.paths[REVIEW]["post"] = self.paths[REVIEW].pop("get")
+            with self.assertRaisesRegex(ValueError, "changes"):
+                check()
+        self.paths[REVIEW + "/confirm"] = self.paths.pop(APPROVE)
+        with self.assertRaisesRegex(ValueError, "confirm"):
+            check()
+
+    def test_new_operation_needs_registration_but_template_names_can_differ(self):
+        from api import live
+
+        create_app = live.create_app
+
+        def extended(**options):
+            app = create_app(**options)
+            app.get("/api/v2/extra/{item_id}")(lambda item_id: item_id)
+            return app
+
+        self.paths["/api/v2/extra/{id}"] = {"get": self.paths[REVIEW]["get"] | {"operationId": "getExtra"}}
+        with self.assertRaisesRegex(ValueError, "extra"):
+            check()
+        with mock_patch.object(live, "create_app", extended), mock_patch.object(live.ConnectionPool, "open") as opened:
+            self.assertCountEqual(check(), self.examples.keys())
+            opened.assert_not_called()
+
+    def test_pilot_registers_common_routes_even_when_not_authorized(self):
+        from api import live
+
+        create_app = live.create_app
+
+        def without_pilot_access(**options):
+            app = create_app(**options)
+            if options.get("pilot"):
+                app.routes[:] = [r for r in app.routes if r.path != "/api/v2/access"]
+            return app
+
+        with (mock_patch.object(live, "create_app", without_pilot_access),
+              self.assertRaisesRegex(ValueError, "pilot.*access")):
             check()

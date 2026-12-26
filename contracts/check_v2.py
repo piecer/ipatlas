@@ -1,13 +1,35 @@
-"""OpenAPI v2 계약의 JSON Schema 및 응답 예시 검사. 실행: python -m contracts.check_v2"""
+"""OpenAPI v2 계약의 경로 등록, JSON Schema 및 응답 예시 검사. 실행: python -m contracts.check_v2"""
+import re
+from collections import Counter
 from datetime import datetime
 from ipaddress import IPv4Network
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 from jsonschema import Draft202012Validator, FormatChecker, ValidationError
 
-SPEC = yaml.safe_load(Path(__file__).with_name("openapi-v2.yaml").read_text(encoding="utf-8"))
+
+class _UniqueLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        # SafeLoader는 병합 키(<<)를 펼치며 node.value를 변경한다.
+        keys = [key.value for key, _ in node.value]
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(keys) != len(set(keys)) or len(mapping) != len(node.value):
+            raise ValueError(f"중복 YAML 키가 있는 매핑: {node.start_mark}")
+        return mapping
+
+
+SPEC = yaml.load(Path(__file__).with_name("openapi-v2.yaml").read_text(encoding="utf-8"), Loader=_UniqueLoader)
 FORMATS = FormatChecker()
+K01 = {
+    "normal": ("get", "/api/v2/addresses", "200"),
+    "unassigned": ("get", "/api/v2/addresses", "200"),
+    "partial_block": ("get", "/api/v2/addresses", "200"),
+    "out_of_scope": ("get", "/api/v2/addresses", "404"),
+    "history_incomplete": ("get", "/api/v2/addresses", "409"),
+    "conflict": ("post", "/api/v2/changes", "409"),
+}
 
 
 @FORMATS.checks("date-time", raises=ValueError)
@@ -73,12 +95,44 @@ def validate(path: str, method: str, status: int, body) -> None:
     _validator(media["schema"]).validate(body)
 
 
+def _route(method, path):
+    return method, re.sub(r"\{[^{}:/]+\}", "{}", path)
+
+
+def _check_routes():
+    """프로필별 등록만 비교한다. 인가나 쓰기 허용 여부는 검사하지 않는다."""
+    from api import live, pilot, signin
+
+    for path, methods in SPEC["paths"].items():
+        if not methods:
+            raise ValueError(f"메서드가 없는 경로: {path}")
+
+    # 실제 환경을 바꾸지 않고 앱만 구성한다. DB를 여는 lifespan은 실행하지 않는다.
+    with patch.object(live, "os", environ={"IPAM_DISPOSABLE": "yes"}):
+        demo = live.create_app()
+        trial = live.create_app(pilot="soc")
+    account = live.create_app(accounts=signin.Origin("https://contract.invalid"))
+    for mode, app, excluded in (
+        ("demo", demo, (signin.PREFIX, pilot.PREFIX)),
+        ("account", account, (pilot.PREFIX,)),
+        ("pilot", trial, (signin.PREFIX,)),
+    ):
+        declared = Counter(_route(method, path) for path, methods in SPEC["paths"].items()
+                           if not path.startswith(excluded) for method in methods)
+        registered = Counter(_route(method.lower(), route.path) for route in app.routes
+                             if route.path.startswith("/api/v2/") for method in route.methods)
+        if declared != registered:
+            raise ValueError(f"{mode} 경로 불일치: 명세에만 {sorted((declared - registered).elements())}, "
+                             f"앱에만 {sorted((registered - declared).elements())}")
+
+
 def check() -> list[str]:
-    """각 스키마의 문법과 실제 경로·상태에 연결된 응답 예시를 검사한다."""
+    """앱 등록 경로와 각 스키마의 문법, 경로·상태에 연결된 응답 예시를 검사한다."""
     _check_refs(SPEC)
+    _check_routes()
     for schema in SPEC["components"]["schemas"].values():
         Draft202012Validator.check_schema(schema)
-    checked = []
+    checked = {}
     for path, routes in SPEC["paths"].items():
         for method, operation in routes.items():
             for parameter in operation.get("parameters", []):
@@ -89,14 +143,22 @@ def check() -> list[str]:
             for status, response in operation["responses"].items():
                 _, media = _response_media(response)
                 Draft202012Validator.check_schema(media["schema"])
+                if "example" in media:
+                    raise ValueError(f"응답 예시는 이름이 있는 컴포넌트로 연결하세요: {method} {path} {status}")
                 for name, example in media.get("examples", {}).items():
+                    if example != {"$ref": f"#/components/examples/{name}"}:
+                        raise ValueError(f"응답 예시 이름과 참조 불일치: {name}")
+                    if name in checked:
+                        raise ValueError(f"응답 예시 중복 연결: {name}")
                     validate(path, method, int(status), _resolve(example)["value"])
-                    checked.append(name)
-    if sorted(checked) != sorted(SPEC["components"]["examples"]) or len(checked) != 6:
-        raise ValueError("K01 응답 예시 6종을 각각 한 번씩 연결해야 합니다")
-    return checked
+                    checked[name] = (method, path, status)
+    if missing := K01.items() - checked.items():
+        raise ValueError(f"K01 필수 응답 예시 연결 누락: {sorted(missing)}")
+    if checked.keys() != SPEC["components"]["examples"].keys():
+        raise ValueError("모든 응답 예시를 각각 한 번씩 연결해야 합니다")
+    return list(checked)
 
 
 if __name__ == "__main__":
     examples = check()
-    print(f"PASS: OpenAPI 3.1, JSON Schema, 응답 예시 {len(examples)}건: {', '.join(examples)}")
+    print(f"PASS: OpenAPI 3.1, 경로 등록(인가 제외), JSON Schema, 응답 예시 {len(examples)}건: {', '.join(examples)}")
