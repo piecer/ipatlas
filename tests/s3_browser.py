@@ -1,8 +1,8 @@
 """Exercise the real S3 UI against a disposable, seeded HTTP service."""
-import os
 import csv
 import hashlib
 import io
+import os
 import re
 from collections import Counter
 
@@ -10,8 +10,7 @@ from playwright.sync_api import expect, sync_playwright
 
 from ops.http_test import serve
 from ops.simulation import tick
-from tests.test_live_read import Client, CORE
-
+from tests.test_live_read import CORE, Client
 
 TARGET = '10.10.10.3'
 
@@ -88,6 +87,84 @@ def lifecycle(manager, reviewer, client):
     return release, restored
 
 
+def recover_export(page, first):
+    import psycopg
+
+    # B uses the same map without A's activity filter. Browser reload discards
+    # both the old receipt and the in-memory idempotency key.
+    page.locator('#activity').select_option('')
+    with page.expect_response('**/addresses?*'):
+        page.locator('#filters button').first.click()
+    page.locator('#ops-export > summary').click()
+    page.locator('#export-reason').fill('두 번째 작업')
+    with page.expect_response('**/api/v2/exports') as created:
+        page.locator('#export-submit').click()
+    second = created.value.json()['job_id']
+    assert second != first
+    expect(page.locator('#export-download')).to_be_enabled(timeout=10000)
+    requests = []
+
+    def record(req):
+        if '/api/v2/exports' in req.url:
+            requests.append((req.method, req.url.split('/api/v2/')[1]))
+
+    page.on('request', record)
+    page.reload()
+    page.locator('#ops-export > summary').press('Enter')
+    expect(page.locator('#export-receipt')).to_be_empty()
+    with page.expect_response('**/api/v2/exports?*') as listed:
+        page.locator('#export-list').press('Enter')
+    assert listed.value.ok and [r['job_id'] for r in listed.value.json()['items'][:2]] == [second, first]
+    assert '두 번째 작업' not in listed.value.text() and 'S3 지점별 점검' not in listed.value.text()
+    expect(page.locator('#export-download')).to_be_disabled()
+    page.set_viewport_size({'width': 320, 'height': 740})
+    item = page.locator(f'#export-items button[data-job="{first}"]')
+    expect(item).to_be_visible()
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    with page.expect_response('**/api/v2/exports/' + first) as checked:
+        item.press('Enter')
+    assert checked.value.ok and checked.value.json()['status'] == 'READY'
+    expect(page.locator('#export-receipt')).to_contain_text('미관측')
+    expect(page.locator('#export-receipt')).to_contain_text(first)
+    expect(page.locator('#export-download')).to_be_enabled()
+    assert requests == [('GET', 'exports?vrf=core'), ('GET', 'exports/' + first)]
+    page.remove_listener('request', record)
+    with psycopg.connect() as db:
+        for job in (first, second):
+            assert db.execute('SELECT action FROM ipam.export_audit WHERE job_id=%s ORDER BY id', (job,)).fetchall() == [
+                ('REQUESTED',), ('READY',)]
+    page.set_viewport_size({'width': 1280, 'height': 800})
+    print('PASS CSV: A, B → browser reload → original A via two GETs, no resubmission or download')
+    return second
+
+
+def invalidate_export(page, first, second):
+    import psycopg
+
+    # B is READY, but the current authorized bytes no longer match its file.
+    page.locator(f'#export-items button[data-job="{second}"]').click()
+    expect(page.locator('#export-receipt')).to_contain_text(second)
+    save = page.locator('#export-download')
+    expect(save).to_be_enabled()
+    with psycopg.connect() as db:
+        changed = db.execute("""UPDATE ipam.allocation SET department_code='DEV' WHERE department_code='SEC'
+            AND address_id=(SELECT id FROM ipam.address WHERE vrf='core' AND ip='10.10.10.2')""")
+        assert changed.rowcount == 1
+        db.execute('UPDATE ipam.export_job SET expires_at=now() WHERE job_id=%s', (first,))
+    with page.expect_response(f'**/exports/{second}/download') as denied:
+        save.click()
+    assert denied.value.status == 409 and denied.value.json()['code'] == 'EXPORT_STALE'
+    expect(save).to_be_disabled()
+    with page.expect_response('**/api/v2/exports/' + first) as expired:
+        page.locator(f'#export-items button[data-job="{first}"]').click()
+    assert expired.value.json()['status'] == 'EXPIRED'
+    expect(page.locator('#export-check')).to_be_disabled()
+    expect(save).to_be_disabled()
+    with psycopg.connect() as db:
+        assert db.execute("SELECT action FROM ipam.export_audit WHERE job_id=%s AND action='DOWNLOADED'",
+                          (second,)).fetchall() == []
+
+
 def operations(manager, reviewer, release, restored):
     expect(reviewer.locator('#operations')).to_be_hidden()
     manager.locator('#activity').select_option('QUIET')
@@ -122,14 +199,17 @@ def operations(manager, reviewer, release, restored):
     job_id = created.value.json()['job_id']
     assert accepted == [(job_id, created.value.request.headers['idempotency-key'])], 'duplicate after toolbar refresh'
     expect(manager.locator('#export-download')).to_be_enabled(timeout=10000)
+    second = recover_export(manager, job_id)
     with manager.expect_download() as attachment:
         manager.locator('#export-download').click()
     assert attachment.value.suggested_filename == 'ipatlas-' + job_id + '.csv'
     raw = attachment.value.path().read_bytes()
     assert [row['ip'] for row in csv.DictReader(io.StringIO(raw.decode()))] == expected
     expect(manager.locator('#export-receipt')).to_contain_text(hashlib.sha256(raw).hexdigest())
+    invalidate_export(manager, job_id, second)
     select(manager, 'auditor')
     expect(manager.locator('#ops-export')).to_have_count(0)
+    expect(manager.locator('body')).not_to_contain_text(second)
     expect(manager.locator('#request')).to_be_hidden()
     manager.locator('#ops-audit > summary').click()
     records = manager.locator('#audit-items details')
@@ -196,6 +276,27 @@ def delayed_export(page, client):
     expect(page.locator('#export-status')).to_contain_text('다시 확인')
 
 
+def revision_reset(page, client):
+    # An open change dialog can accept a newer directory revision without
+    # reconnecting when the user's grants are unchanged. CSV jobs cannot.
+    page.locator('#export-reason').fill('정책 변경 전 파일')
+    with page.expect_response('**/api/v2/exports') as accepted:
+        page.locator('#export-submit').click()
+    job = accepted.value.json()['job_id']
+    expect(page.locator('#export-download')).to_be_enabled(timeout=10000)
+    page.locator('#review').click()
+    revision = client.call('access', role='access')['revision']
+    client.call('access', role='access', body={'op': 'create_group', 'revision': revision, 'id': 'csv-check',
+                                              'name': '다른 부서', 'parent_id': None, 'reason': '변경 후 재확인'})
+    with page.expect_response('**/api/v2/session'):
+        page.locator('#inbox-mine').click()
+    expect(page.locator('#inbox-items button').first).to_be_visible()
+    page.locator('#close').click()
+    expect(page.locator('#operations')).not_to_contain_text(job)
+    expect(page.locator('#export-download')).to_be_disabled()
+    client.call('exports/' + job + '/download', body={}, route='exports/{id}/download', status=409)
+
+
 def main():
     if os.getenv('IPAM_DISPOSABLE') != 'yes' or not __debug__:
         raise SystemExit('requires disposable PG and assertions')
@@ -214,6 +315,7 @@ def main():
             release, restored = lifecycle(manager, reviewer, client)
             operations(manager, reviewer, release, restored)
             delayed_export(manager, client)
+            revision_reset(manager, client)
             assert not errors, errors
             print('PASS S3 release, grace, compensation, rollups, download bytes and audit', browser.version)
         finally:

@@ -36,5 +36,9 @@
 }
 #operations .ops-list { max-height: min(52vh, 32rem); overflow-y: auto; }
 #operations .ops-list summary:focus-visible { outline-offset: 1px; }
+#export-items:not(:empty) { padding: 4px; }
+#export-items button { display: block; width: 100%; text-align: start; scroll-margin-block: 4px; }
+#export-items button + button { margin-top: 6px; }
+#export-items small { display: block; font-weight: 400; }
 #operations dl { grid-template-columns: minmax(0, 6em) minmax(0, 1fr); margin-top: 10px; }
 #operations dd { text-align: start; }

@@ -43,6 +43,37 @@ def approval(browser, admin, base, errors):
         page.goto(base)
         first_login(page, name, temp)
         expect(page.locator('#review')).to_be_visible()
+    # Recover an accepted CSV after losing the response and the in-tab key.
+    # Account cookies, not the demo role picker, must isolate the list.
+    exports = base + '/api/v2/exports'
+    accepted = []
+
+    def lose_csv(route):
+        response = route.fetch()
+        assert response.status == 202
+        accepted.append(response.json()['job_id'])
+        route.abort()
+
+    manager.locator('#ops-export > summary').click()
+    manager.locator('#export-reason').fill('접수 확인')
+    manager.route(exports, lose_csv, times=1)
+    manager.locator('#export-submit').click()
+    expect(manager.locator('#export-error')).not_to_be_empty()
+    manager.reload()
+    manager.locator('#ops-export > summary').click()
+    with manager.expect_response(exports + '?*') as listed:
+        manager.locator('#export-list').click()
+    assert [r['job_id'] for r in listed.value.json()['items']] == accepted
+    with manager.expect_response(exports + '/' + accepted[0]) as selected:
+        manager.locator('#export-items button').click()
+    assert selected.value.request.method == 'GET' and selected.value.ok
+    expect(manager.locator('#export-download')).to_be_enabled(timeout=10000)
+    assert approver.request.get(exports, params={'vrf': 'core'}).status == 403
+    assert admin.request.get(exports, params={'vrf': 'core'}).status == 403
+    with psycopg.connect() as db:
+        assert db.execute("SELECT job_id::text FROM ipam.export_job WHERE owner='manager'").fetchall() == [(accepted[0],)]
+    manager.locator('#ops-export > summary').click()
+    print('PASS account CSV: lost 202 → reload → one job, no access for approver or directory admin')
     # The HTTP account demo has synthetic gaps, not an operator DB.
     manager.locator('#map button[data-gap]').first.click()
     expect(manager.locator('#evidence')).to_contain_text('수집 점검')

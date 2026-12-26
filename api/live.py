@@ -431,6 +431,12 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
             '0' if result['status'] == 'EXPIRED' else remaining_ms(db, result['expires_at']))
         return response
 
+    @app.get('/api/v2/exports')
+    def list_exports(request: Request):
+        if pilot or app.state.cutover:
+            raise Problem(404, 'NOT_FOUND')
+        return read(request, 'export', exports.page, cursors)
+
     @app.post('/api/v2/exports')
     def submit_export(request: Request):
         with authorized(request, 'export', mutate=True) as (db, actor):

@@ -7,9 +7,9 @@ from psycopg.rows import dict_row
 
 from auth import policy
 from importers.ledger import IDENTIFIER
-from . import inventory
-from .inputs import AddressQuery, Problem
 
+from . import inventory
+from .inputs import AddressQuery, Problem, check_keys
 
 _FILTERS = ('department_code', 'allocation', 'activity')
 _COLUMNS = ('vrf', 'ip', 'allocation', 'department_code', 'activity')
@@ -30,6 +30,10 @@ def _uuid(value):
     return parsed
 
 
+def _valid_department(code):
+    return code in (None, '-') or IDENTIFIER.fullmatch(code) is not None
+
+
 def _query(payload):
     if (type(payload) is not dict or not {'vrf', 'cidr', 'reason'} <= payload.keys() <=
             {'vrf', 'cidr', 'reason', *_FILTERS} or not all(type(v) is str for v in payload.values())):
@@ -39,8 +43,7 @@ def _query(payload):
     if not 1 <= len(reason) <= 200 or not reason.isprintable() or reason != reason.strip():
         raise Problem()
     q = AddressQuery.parse(params)
-    if (q.network.prefixlen < 24 or not IDENTIFIER.fullmatch(q.vrf) or
-            (q.department_code not in (None, '-') and not IDENTIFIER.fullmatch(q.department_code))):
+    if q.network.prefixlen < 24 or not IDENTIFIER.fullmatch(q.vrf) or not _valid_department(q.department_code):
         raise Problem()
     return q
 
@@ -110,6 +113,46 @@ def submit(db, actor, payload, key: str, request_id: str) -> dict:
             raise Problem(503, 'WRITE_FAILED')
         _audit(db, job['job_id'], 'REQUESTED', request_id)
     return _receipt(job)
+
+
+def page(db, actor, params, cursors):
+    """List request metadata only. A READY row is not authority to release a file."""
+    check_keys(params, ('vrf',), ('cursor',))
+    vrf, token = params['vrf'], params.get('cursor')
+    if not IDENTIFIER.fullmatch(vrf):
+        raise Problem()
+    if actor is None or 'export' not in actor.actions:
+        raise Problem(403, 'FORBIDDEN')
+    binding = ('exports', actor.subject)
+    at, = db.execute('SELECT clock_timestamp()').fetchone()
+    ceiling, (before, key) = cursors.resume(token, binding, vrf, actor.revision) if token else (at, (None, None))
+    parts = inventory.scope(actor, vrf, action='export')
+    # A partial overlap suffices, just as for generation. Keep range and
+    # department together; more than one matching part still means one job.
+    rows = db.execute('''
+        SELECT job_id, requested_at, expires_at, status, cidr::text, department_code, allocation, activity
+        FROM ipam.export_job j
+        WHERE owner=%(owner)s AND vrf=%(vrf)s AND policy_revision=%(revision)s
+          AND requested_at <= %(ceiling)s
+          AND (%(before)s::timestamptz IS NULL OR (requested_at,job_id) < (%(before)s,%(key)s::uuid))
+          AND EXISTS (
+              SELECT FROM unnest(%(nets)s::cidr[], %(departments)s::jsonb[]) AS n(net, codes)
+              WHERE j.cidr && n.net AND (j.department_code IS NULL OR n.codes IS NULL
+                    OR (j.department_code <> '-' AND n.codes ? j.department_code)))
+        ORDER BY requested_at DESC, job_id DESC LIMIT 11
+    ''', {**inventory.parameters(parts), 'owner': actor.subject, 'vrf': vrf, 'revision': actor.revision,
+          'ceiling': ceiling, 'before': before, 'key': key}).fetchall()
+    items = []
+    for job, start, end, state, cidr, code, allocation, activity in rows[:10]:
+        if not _valid_department(code):
+            raise Problem(503, 'UNAVAILABLE')
+        items.append({'job_id': str(job), 'requested_at': inventory.utc(start), 'expires_at': inventory.utc(end),
+                      'status': 'EXPIRED' if end <= at else state, 'cidr': cidr, 'department_code': code,
+                      'allocation': allocation, 'activity': activity})
+    cursor = None
+    if len(rows) > 10:
+        cursor = cursors.issue(binding, vrf, actor.revision, ceiling, (rows[9][1], rows[9][0]))
+    return {'vrf': vrf, 'as_of': inventory.utc(at), 'items': items, 'next_cursor': cursor}
 
 
 def _owned(db, actor, job_id):

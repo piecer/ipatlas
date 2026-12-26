@@ -843,6 +843,36 @@ paths:
         '429': {$ref: '#/components/responses/RateLimited'}
         '503': {$ref: '#/components/responses/Unavailable'}
   /api/v2/exports:
+    get:
+      operationId: listExports
+      summary: 현재 VRF에서 본인이 신청한 CSV 내보내기 작업 조회
+      description: |
+        현재 권한 디렉터리 버전과 일치하고 해당 VRF의 export 권한 범위에 속하는 본인 작업만 반환한다.
+        시범(pilot)·전환(cutover) 모드에서는 사용할 수 없다. vrf 누락·형식 오류, 미등록·중복 쿼리 키는 422다.
+        다음 페이지는 같은 vrf와 직전 next_cursor로 조회한다. 작업 선택 시 GET /api/v2/exports/{id}로
+        상태와 남은 시간을 다시 확인한다. 다운로드 시 서버가 권한·만료·내용을 재검증한다.
+      parameters:
+        - {name: vrf, in: query, required: true, schema: {$ref: '#/components/schemas/ExportIdentifier'}}
+        - {name: cursor, in: query, description: 불투명한 다음 페이지 토큰, schema: {$ref: '#/components/schemas/ExportCursor'}}
+      responses:
+        '200':
+          description: 모든 상태를 requested_at, job_id 내림차순으로 최대 10건 반환한다. 만료는 DB 시각 기준이며 마지막 페이지의 next_cursor는 null이다.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ExportPage'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: 유효하지 않은 커서. 커서 없이 처음부터 다시 조회한다.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties: {code: {const: CURSOR_STALE}}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
     post:
       operationId: requestExport
       summary: 주소 대역과 필터를 지정해 CSV 내보내기 신청
@@ -1695,6 +1725,37 @@ components:
         requester: {type: string}
         expires_at: {$ref: '#/components/schemas/NullableUTC'}
         audit_id: {type: [integer, 'null']}
+    ExportIdentifier:
+      type: string
+      pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$'
+      not: {pattern: '\n'}
+    ExportCursor: {type: string, maxLength: 43, pattern: '^[A-Za-z0-9_-]{43}$'}
+    ExportPage:
+      type: object
+      additionalProperties: false
+      required: [as_of, vrf, items, next_cursor]
+      properties:
+        as_of: {$ref: '#/components/schemas/UTC'}
+        vrf: {$ref: '#/components/schemas/ExportIdentifier'}
+        items: {type: array, maxItems: 10, items: {$ref: '#/components/schemas/ExportItem'}}
+        next_cursor:
+          anyOf: [{$ref: '#/components/schemas/ExportCursor'}, {type: 'null'}]
+    ExportItem:
+      type: object
+      additionalProperties: false
+      required: [job_id, status, requested_at, expires_at, cidr, department_code, allocation, activity]
+      properties:
+        job_id: {type: string, format: uuid, maxLength: 36, pattern: '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'}
+        status: {enum: [QUEUED, READY, FAILED, EXPIRED]}
+        requested_at: {$ref: '#/components/schemas/UTC'}
+        expires_at: {$ref: '#/components/schemas/UTC'}
+        cidr: {type: string, format: ipv4-cidr, pattern: '/(2[4-9]|3[0-2])$'}
+        department_code:
+          anyOf: [{$ref: '#/components/schemas/ExportIdentifier'}, {enum: ['-', null]}]
+        allocation:
+          anyOf: [{$ref: '#/components/schemas/Allocation'}, {type: 'null'}]
+        activity:
+          anyOf: [{$ref: '#/components/schemas/Activity'}, {type: 'null'}]
     ExportRequest:
       type: object
       additionalProperties: false
