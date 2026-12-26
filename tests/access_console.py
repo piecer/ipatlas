@@ -725,6 +725,45 @@ def review_conflicts(page):
             assert '이전 초안' in page.locator('#acl-status').inner_text()
     assert restored == ['sibling'], restored
 
+    for operation in ('revoke', 'move', 'rename'):
+        restored = []
+        for change in ('join', 'leave', 'disable', 'subtree', 'sibling', 'new parent grant'):
+            page.reload()
+            data = snapshot()
+            data['users'].append({'subject': 'lee', 'name': '이담당', 'enabled': True, 'groups': ['lab']})
+            reply(page, data)
+            page.locator('[data-group=ops]').click()
+            if operation == 'revoke':
+                page.locator('[data-grant="2"] button').click()
+                submit(page, data, 'revoke_grant', confirm=True, id=2)
+            else:
+                page.locator('#acl-edit-group').click()
+                parent = 'lab' if operation == 'move' else 'net'
+                page.locator('#acl-parent').select_option(parent)
+                page.locator('#acl-name').fill('운영 본부')
+                submit(page, data, 'update_group', id='ops', name='운영 본부', parent_id=parent)
+            if change == 'join':
+                data['users'][-1]['groups'] = ['east']
+            elif change == 'leave':
+                data['users'][1]['groups'] = ['lab']
+            elif change == 'disable':
+                data['users'][1]['enabled'] = False
+            elif change == 'subtree':
+                data['groups'][3]['parent_id'] = 'net'
+            elif change == 'sibling':
+                data['groups'].append({'id': 'west', 'name': '서부', 'parent_id': 'net', 'protected': False})
+            else:
+                data['grants'].append({**data['grants'][0], 'id': 3, 'group_id': 'lab'})
+            conflict()
+            if page.locator('dialog[open]').count():
+                restored.append(change)
+                assert page.locator('#acl-reason').input_value() == '조직 개편'
+            else:
+                assert '이전 초안' in page.locator('#acl-status').inner_text()
+        expected = {'move': ['sibling'], 'revoke': ['sibling', 'new parent grant'],
+                    'rename': ['join', 'leave', 'disable', 'subtree', 'sibling', 'new parent grant']}
+        assert restored == expected[operation], (operation, restored)
+
 
 def inspect_setup(page):
     page.evaluate('''async () => {

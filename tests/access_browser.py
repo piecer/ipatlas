@@ -2,6 +2,7 @@
 import os
 from uuid import uuid4
 
+import psycopg
 from playwright.sync_api import expect, sync_playwright
 
 from ops.http_test import serve
@@ -93,6 +94,60 @@ def draft_conflicts(browser, base):
     expect(editor.locator('#access-console')).to_be_empty()
     for page in [editor, manager]:
         page.close()
+
+
+def recipient_conflicts(browser, base):
+    """A second administrator changes an existing child's membership mid-edit."""
+    editor = browser.new_page()
+    other = browser.new_context()
+    url = base + '/api/v2/access'
+    headers = {'Authorization': 'Bearer demo-access'}
+    writes = []
+    editor.on('request', lambda r: writes.append(r.url) if r.method == 'POST' else None)
+
+    def save(op, **fields):
+        revision = other.request.get(url, headers=headers).json()['revision']
+        result = other.request.post(url, headers=headers, data={**fields, 'op': op,
+                                    'revision': revision, 'reason': '두 번째 관리자'})
+        assert result.ok, result.status
+        return result.json()
+
+    def counters():
+        with psycopg.connect() as db:
+            return db.execute('SELECT revision,(SELECT count(*) FROM ipam.access_audit) FROM ipam.access_state').fetchone()
+
+    for group, parent in [('source', None), ('dest', None), ('child', 'source')]:
+        save('create_group', id=group, parent_id=parent, name=group)
+    for group, vrf in [('dest', 'core'), ('source', 'lab')]:
+        data = save('add_grant', group_id=group, vrf=vrf, cidr='10.10.0.0/16',
+                    department_code=None, actions=['read'])
+    grant, = [g['id'] for g in data['grants'] if g['group_id'] == 'source']
+    editor.goto(base)
+    expect(editor.locator('#ip')).to_have_text('10.10.10.2')
+    editor.locator('#actor').select_option('access')
+    for action in ('move', 'revoke'):
+        editor.locator('[data-group=source]').click()
+        if action == 'move':
+            editor.locator('#acl-edit-group').click()
+            editor.locator('#acl-parent').select_option('dest')
+        else:
+            editor.locator(f'[data-grant="{grant}"] button').click()
+            editor.once('dialog', lambda dialog: dialog.accept())
+        editor.locator('#acl-reason').fill('이전 구성원 기준')
+        revision, count = counters()
+        save('create_user', subject='new-' + action, name='담당자', groups=['child'], enabled=True)
+        with editor.expect_response(lambda r: r.url == url and r.request.method == 'POST') as stale:
+            editor.locator('#acl-save').click()
+        assert stale.value.status == 409 and stale.value.json()['code'] == 'POLICY_STALE'
+        expect(editor.locator('#acl-status')).to_contain_text('POLICY_STALE')
+        editor.locator('#acl-reload').click()
+        editor.locator('#acl-restore').click()
+        expect(editor.locator('#acl-status')).to_contain_text('이전 초안')
+        expect(editor.locator('#acl-dialog')).to_have_count(0)
+        assert counters() == (revision + 1, count + 1)
+    assert writes == [url, url]
+    editor.close()
+    other.close()
 
 
 def policy_journey(admin, url, headers):
@@ -296,6 +351,7 @@ def main():
         try:
             draft_conflicts(browser, base)
             exercise(browser, base)
+            recipient_conflicts(browser, base)
             print('PASS access management and isolated sessions', browser.version)
         finally:
             browser.close()

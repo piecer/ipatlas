@@ -245,9 +245,11 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     if (p.op.endsWith('_group')) ids.push(p.id);
     const sources = new Set(ids.flatMap(id => model.paths.get(id) ?? []));
     let recipients = [];
-    if (p.op === 'add_grant') {
-      // Ancestors supply rules, but only the target and its descendants receive the grant.
-      const receives = id => model.paths.get(id).includes(p.group_id);
+    const moving = p.op === 'update_group' && target?.parent_id !== p.parent_id;
+    const affected = moving ? p.id : p.op === 'revoke_grant' ? target?.group_id : p.group_id;
+    if (affected) {
+      // Both ancestry paths supply rules; only the edited subtree inherits the change.
+      const receives = id => model.paths.get(id).includes(affected);
       for (const group of model.groups) if (receives(group.id)) sources.add(group.id);
       recipients = model.users.filter(u => u.groups.some(receives)).map(u => [u.subject, u.groups, u.enabled]);
     }
@@ -266,7 +268,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     if (draftContext(p) !== original ||
         (draft.team?.vrf && !model.vrfs.includes(draft.team.vrf)) ||
         (p.op === 'add_grant' && (!model.vrfs.includes(p.vrf) || (p.department_code && !model.departments.has(p.department_code))))) {
-      status.textContent = `대상 또는 상속 권한이 변경되어 자동 복원할 수 없습니다. 이전 초안: ${JSON.stringify(p)}`;
+      status.textContent = `대상·하위 그룹·영향 사용자 또는 상속 권한이 변경되어 복원할 수 없습니다. 이전 초안: ${JSON.stringify(p)}`;
       return;
     }
     const field = id => dialog.querySelector('#acl-' + id);
