@@ -80,6 +80,7 @@ const rehearsal = document.body.dataset.rehearsal === 'lab';
 const accountMode = document.body.dataset.accounts === 'true';
 const demoMode = !accountMode && !pilotMode && !rehearsal;
 const practiceMode = demoMode && document.body.dataset.practice === 'true';
+const reviewMap = accountMode || practiceMode;
 let pilot, identity;
 const credentials = () => accountMode ? identity.headers() :
   pilotMode ? pilot.headers() : {Authorization: 'Bearer demo-' + actor};
@@ -137,40 +138,49 @@ function permits(action, row) {
     (!row || g.department_code === null || g.department_code === row.department_code));
 }
 
-// A per-address override can belong to a department other than the owner
-// of the containing network. A masked manager needs an unrestricted grant.
-function canRequest(row) {
-  if (row?.pool_managed && (!row.managing_department_code || (row.allocation === 'BLOCKED' && !row.release_hold))) return false;
-  if (rehearsal && (!session?.write_enabled || row?.allocation !== 'FREE' ||
-      row.activity !== 'QUIET' || row.future_reserved)) return false;
+// The current owner and an override can require different grants. Boundary
+// addresses belong to the authorized map but have no editor action.
+function inRequestScope(row) {
+  if (row?.pool_managed && !row.managing_department_code) return false;
   return row && !state.as_of && permits('request', row) &&
     permits('request', {ip: row.ip, department_code: row.managing_department_code});
+}
+
+function canRequest(row) {
+  if (row?.pool_managed && row.allocation === 'BLOCKED' && !row.release_hold) return false;
+  if (rehearsal && (!session?.write_enabled || row?.allocation !== 'FREE' ||
+      row.activity !== 'QUIET' || row.future_reserved)) return false;
+  return inRequestScope(row);
 }
 
 // Never disable the whole editor when a delegation or return may need review.
 function assignmentHold(row) {
   if (row.pool_managed !== true || row.allocation !== 'FREE') return '';
-  // Demo maps carry evidence too, but only account maps request restriction flags.
-  return evidenceHold(row) || (accountMode ? restrictionHold(row) : '');
+  return [...usageHolds(row).values()].join(' ');
 }
 
-function restrictionHold(row) {
-  if (!row.flags) return '보호 정보 미확인. 권한과 조회 범위를 확인하세요.';
-  const issues = [];
-  if (row.flags.protected) issues.push('보호 정책이나 의존 자산이 남아 있습니다.');
-  if (row.flags.scheduled && !row.future_reserved) issues.push('예정 구간이 있습니다. 일정을 확인하세요.');
-  return issues.join(' ');
-}
-
-function evidenceHold(row) {
-  if (row.activity === 'SEEN') return '최근 30일 내 관측 기록이 있습니다. 실제 사용 여부를 확인하세요.';
-  if (!row.covered || row.activity !== 'QUIET') {
-    if (row.coverage_reason === 'NO_SCOPE') return '필수 관측 범위가 없습니다. 운영자에게 범위 등록을 요청하세요.';
-    if (row.coverage_reason === 'STALE') return '관측 자료가 오래됐습니다. 최근 수집 시각을 확인하세요.';
-    if (row.coverage_reason === 'INVALID') return '관측 자료가 유효하지 않습니다. 수집 오류를 확인하세요.';
-    return '관측 자료가 불완전합니다. 수집 공백을 확인하세요.';
+// Keep positive evidence even during an outage. Missing per-IP review data
+// is not a negative finding; the ordinary demo has no review contract.
+function usageHolds(row) {
+  const issues = new Map();
+  if (row.activity === 'SEEN') issues.set('최근 관측', '최근 30일 내 관측 기록이 있습니다. 실제 사용 여부를 확인하세요.');
+  if (!row.covered || row.activity === 'UNKNOWN') {
+    issues.set('수집 불완전', coverageHold(row.coverage_reason));
   }
-  return row.future_reserved ? '향후 예약이 있습니다. 예약 일정을 확인하세요.' : '';
+  if (row.future_reserved) issues.set('향후 예약', '향후 예약이 있습니다. 예약 일정을 확인하세요.');
+  if (!reviewMap) return issues;
+  if (!row.flags) issues.set('보호·예정 미확인', '보호 정보 미확인. 예정 구간도 확인할 수 없습니다. 권한과 조회 범위를 확인하세요.');
+  if (row.flags?.protected) issues.set('보호·의존성', '보호 정책이나 의존 자산이 남아 있습니다.');
+  if (row.flags?.scheduled && !row.future_reserved) issues.set('예정 구간', '예정 구간이 있습니다. 일정을 확인하세요.');
+  return issues;
+}
+
+function coverageHold(code) {
+  if (code === 'NO_SCOPE') return '필수 관측 범위가 없습니다. 운영자에게 범위 등록을 요청하세요.';
+  if (code === 'STALE') return '관측 자료가 오래됐습니다. 최근 수집 시각을 확인하세요.';
+  if (code === 'INVALID') return '관측 자료가 유효하지 않습니다. 수집 오류를 확인하세요.';
+  const {label, advice} = coverageCheck(code);
+  return '관측 자료가 불완전합니다. ' + (label ? `${label}: ${advice}` : '수집 공백을 확인하세요.');
 }
 
 function initialBlock(vrf, current) {
@@ -540,7 +550,7 @@ const department = (name, code) => !code ? '미지정' : name ? `${name} · ${co
 // Evaluate only the selected, authorized address, using its own ledger snapshot.
 function releaseReview(row) {
   if (row.pool_managed !== true || row.allocation === 'FREE') return null;
-  const blocked = [evidenceHold(row), accountMode && restrictionHold(row)].filter(Boolean).join(' ');
+  const blocked = [...usageHolds(row).values()].join(' ');
   if (!row.release_hold) {
     return {blocked, title: blocked ? '반납 보류' : '반납 검토',
       note: blocked || '실제 사용 여부와 의존성을 확인하세요. 승인 후 최소 24시간은 재사용할 수 없습니다.'};
@@ -758,7 +768,11 @@ function select(ip, focus = false, push = true) {
   const release = permitted && releaseReview(row);
   usageCard(row, permitted, hold);
   const picker = $('usage-picker');
-  if (picker && row && [...picker.options].some(option => option.value === row.ip)) picker.value = row.ip;
+  if (picker && row) {
+    const ips = Array.from(picker.options, option => option.value);
+    if (ips.includes(row.ip)) picker.value = row.ip;
+    $('usage-next').textContent = `다음 후보 IP · ${nextIP(ips)} →`;
+  }
   $('evidence').replaceChildren(...(row ? evidence(row, hold, release) : []));
   if (row?.timelinePoint) {
     $('evidence').prepend(node('p', `변경 시점 · ${exactStamp(row.mapAt)} 기준으로 다시 조회한 원장입니다.`, 'point-caption'));
@@ -804,9 +818,42 @@ function openPoolView() {
   $('show-pools').click();
 }
 
+function usageGroups(managed) {
+  const candidates = [], reasons = new Map(), occupied = new Map();
+  let free = 0, noScope = 0;
+  function add(groups, key, row) {
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(row);
+  }
+  for (const row of managed) {
+    if (row.allocation !== 'FREE') {
+      const status = row.release_hold ? '반납 유예' : row.allocation === 'RESERVED' ? '예약 중' : allocation[row.allocation];
+      add(occupied, status, row);
+      continue;
+    }
+    free++;
+    const issues = usageHolds(row);
+    if (!issues.size) candidates.push(row);
+    for (const reason of issues.keys()) add(reasons, reason, row);
+    if (!row.covered) {
+      const {label} = coverageCheck(row.coverage_reason);
+      if (label) add(reasons, label, row);
+      if (row.coverage_reason === 'NO_SCOPE') noScope++;
+    }
+  }
+  return {candidates, free, noScope, reasons, occupied};
+}
+
+function usageJump(label, matches) {
+  const button = node('button', label);
+  button.setAttribute('aria-controls', 'map details');
+  button.onclick = () => { if (button.isConnected) selectNext(matches); };
+  return button;
+}
+
 function usagePicker() {
   if (state.as_of || !permits('request') || pilotMode || rehearsal) return [];
-  const managed = rows.filter(row => row.pool_managed === true && canRequest(row));
+  const managed = rows.filter(row => row.pool_managed === true && inRequestScope(row));
   if (!managed.length && !session.pool_vrfs?.includes(state.vrf)) return [];
   const group = node('div', '', 'usage-picker');
   group.tabIndex = -1;
@@ -815,15 +862,18 @@ function usagePicker() {
   if (!managed.length) {
     const pools = node('button', 'IP 자원 관리로 이동');
     pools.onclick = () => { if (pools.isConnected) openPoolView(); };
-    group.append(node('strong', '관리 대역을 추가하거나 부서에 배정하려면'), pools);
+    group.append(node('strong', '조회 결과에 신청 대상 관리 IP가 없습니다.'), pools,
+      node('small', '미배정 구간은 먼저 부서에 배정하세요. 이미 배정했다면 조회 범위와 필터를 확인하세요.'));
     return [group];
   }
-  // These are review candidates within this map, not a promise of availability.
-  const free = managed.filter(row => row.allocation === 'FREE');
-  const candidates = free.filter(row => !assignmentHold(row));
-  group.append(node('strong', session.write_enabled ? 'IP 사용 등록' : 'IP 사용 등록 · 미리보기만'));
+  // Only FREE rows split into candidates and holds. Tags may overlap.
+  const {candidates, free, noScope, reasons, occupied} = usageGroups(managed);
+  group.append(node('strong', session.write_enabled ? 'IP 사용 등록' : 'IP 사용 등록 · 미리보기만'),
+    node('span', `조회한 관리 IP ${managed.length}개 중 미할당 ${free}개`),
+    node('b', `검토 후보 ${candidates.length}개`), node('b', `보류 ${free - candidates.length}개`, 'usage-count'));
   if (candidates.length) {
-    const label = node('label', `검토 후보 ${candidates.length}개`), picker = node('select');
+    const controls = node('div', '', 'usage-controls');
+    const label = node('label', '검토 후보'), picker = node('select');
     picker.id = 'usage-picker';
     picker.autocomplete = 'off';
     for (const row of candidates) picker.add(new Option(row.ip, row.ip));
@@ -838,12 +888,24 @@ function usagePicker() {
       $('details').scrollIntoView({block: 'start'});
     };
     label.append(picker);
-    group.append(label, go, node('small', '현재 조회한 미할당·미관측 IP 중에서 고르세요. 승인 전까지 사용이 확정되지 않습니다.'));
+    const next = usageJump('다음 후보 IP', candidates);
+    next.id = 'usage-next';
+    controls.append(label, go, next);
+    group.append(controls, node('small', 'IP를 선택해 용도를 입력하세요. 다른 담당자가 승인해야 사용이 확정됩니다.'));
   } else {
-    const advice = free.length && free.every(row => row.coverage_reason === 'NO_SCOPE') ?
+    const advice = free && noScope === free ?
       '필수 관측 범위가 없습니다. 운영자에게 범위 등록과 수집 이력 확인을 요청하세요.' :
-      '지도에서 IP를 골라 할당·예약 상태와 관측 근거를 확인하세요.';
+      free ? '보류 사유를 눌러 해당 IP의 근거를 확인하세요.' : '미할당 IP가 있는 다른 구간이나 필터를 확인하세요.';
     group.append(node('small', `현재 조회 결과에 등록 후보가 없습니다. ${advice}`));
+  }
+  if (!reviewMap) group.append(node('small', '일반 데모 · 보호·예정 미확인. 미리보기에서 다시 확인하세요.'));
+  for (const [title, groups, style] of [['보류 사유 (IP별 중복 가능)', reasons, 'usage-reasons'],
+                                        ['그 밖의 관리 IP', occupied, 'usage-states']]) {
+    if (!groups.size) continue;
+    const tags = node('div', '', style);
+    tags.append(node('span', title));
+    for (const [name, matches] of groups) tags.append(usageJump(`${name} ${matches.length}개 →`, matches));
+    group.append(tags);
   }
   return [group];
 }
@@ -1032,7 +1094,7 @@ function load({registration = null, appliedPool = null, appliedIp = null, rechec
   $('message').textContent = '주소를 불러오고 있습니다.';
   const {vrf, cidr, ip, department_code, allocation, activity, as_of} = state;
   const query = present({vrf, cidr, department_code, allocation, activity, as_of, limit: 500});
-  if (accountMode && !as_of && permits('request')) query.review = 'true';
+  if (reviewMap && !as_of && permits('request')) query.review = 'true';
   if (timelinePoint || focusUsage) {
     $('message').tabIndex = -1;
     $('message').focus();
@@ -1469,9 +1531,12 @@ $('history').onsubmit = event => {
   api('history', 'history', query, data => showHistory(data, query),
     error => { $('timeline').textContent = error; });
 };
+function nextIP(ips) {
+  return ips.find(ip => octet(ip) > octet(state.ip)) || ips[0];
+}
 function selectNext(candidates) {
-  const next = candidates.find(r => octet(r.ip) > octet(state.ip)) || candidates[0];
-  if (next) select(next.ip, true);
+  const next = nextIP(candidates.map(row => row.ip));
+  if (next) select(next, true);
 }
 $('next').onclick = () => selectNext(rows.filter(flagged));
 $('to-detail').onclick = () => $('details').focus();

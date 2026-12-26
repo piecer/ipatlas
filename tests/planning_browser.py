@@ -3,6 +3,7 @@ import argparse
 import os
 import re
 from collections import Counter
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
@@ -11,6 +12,10 @@ from playwright.sync_api import expect, sync_playwright
 def query(response):
     assert response.ok
     return dict(parse_qsl(urlsplit(response.url).query))
+
+
+def kst(data):
+    return datetime.fromisoformat(data['as_of']).astimezone(timezone(timedelta(hours=9))).strftime('%Y-%m-%d %H:%M:%S KST')
 
 
 def check_overview(page, base):
@@ -147,16 +152,40 @@ def check_inspect(page):
     assert query(blocks.value)['department_code'] == 'DEV'
     expect(page.locator('#plan-reason')).to_have_value('assignedQuiet')
     addresses = page.locator('#plan-addresses')
+    rule = page.locator('#review-rule')
     expect(addresses.locator('button').first).to_be_visible()
-    page.locator('#plan-block').select_option('10.10.10.0/24')
+    with page.expect_response('**/addresses?*') as initial:
+        page.locator('#plan-block').select_option('10.10.10.0/24')
     target = addresses.get_by_role('button', name='10.10.10.3', exact=True)
     expect(target).to_be_visible()
-    expect(page.locator('#plan-live-time')).to_contain_text('현재 원장')
-    target.click()
+    for text in ('사용 부서 담당자', '실제 사용 여부', '관리 부서 담당자', '보호·의존성'):
+        expect(rule).to_contain_text(text)
+    reload = page.get_by_role('button', name='원장만 새로고침')
+    with page.expect_response('**/addresses?*') as refreshed:
+        reload.press('Enter')
+    assert query(refreshed.value) == query(initial.value) == {
+        'vrf': 'core', 'cidr': '10.10.10.0/24', 'department_code': 'DEV',
+        'allocation': 'ASSIGNED', 'activity': 'QUIET', 'review': 'true'}
+    snapshot = blocks.value.json()
+    expect(page.locator('#plan-snapshot')).to_contain_text(f"집계 기준 {kst(snapshot)} · 세대 {snapshot['generation']}")
+    expect(page.locator('#plan-live-time')).to_contain_text(f'현재 원장 판단 기준 {kst(refreshed.value.json())}')
+    expect(addresses).to_have_accessible_description(re.compile('사용 부서 담당자.*관리 부서 담당자.*현재 원장 판단 기준'))
+    for width in (1366, 768, 320):
+        page.set_viewport_size({'width': width, 'height': 820})
+        for el in (page.locator('#plan-inspection'), rule, addresses):
+            assert el.evaluate('e => e.scrollWidth <= e.clientWidth'), width
+        reload.press('Tab')
+        expect(addresses).to_be_focused()
+        page.keyboard.press('Tab')
+        expect(target).to_be_focused()
+    with page.expect_response('**/addresses?*') as detail:
+        page.keyboard.press('Enter')
+    assert query(detail.value)['cidr'] == '10.10.10.3/32' and 'as_of' not in query(detail.value)
     expect(page.locator('#planning')).to_be_empty()
     expect(page.locator('#ip')).to_have_text('10.10.10.3')
     expect(page.locator('#map button:enabled')).to_have_count(1)
     expect(page.locator('#evidence')).to_contain_text('미관측')
+    page.set_viewport_size({'width': 1366, 'height': 900})
     page.go_back()
     expect(page.locator('#planning')).to_be_visible()
     page.locator('[data-basis=managing]').click()
@@ -177,10 +206,44 @@ def check_inspect(page):
     expect(addresses.locator('button')).to_have_text([r['ip'] for state in ('SEEN', 'UNKNOWN')
                                                      for r in gaps if r['activity'] == state])
     expect(page.locator('#plan-live-time')).to_contain_text(f'부서 주소 {len(members)}개 · 수집 불완전 {len(gaps)}개')
-    page.locator('#plan-reason').select_option('freeSeen')
+    with page.expect_response('**/addresses?*') as seen:
+        page.locator('#plan-reason').select_option('freeSeen')
     expect(addresses.locator('button')).to_have_text(['10.10.10.4'])
+    expect(page.locator('#plan-live-time')).to_contain_text(f'현재 원장 판단 기준 {kst(seen.value.json())}')
+    for text in ('네트워크 담당자', '관측 시각·출처', '이전 할당', '관리 부서 담당자', '사용처', '배정을 보류'):
+        expect(rule).to_contain_text(text)
+    expect(page.locator('#plan-handoff')).to_be_empty()
+    # A returned row outside the public department, or evidence after the DB read, cannot drive advice.
+    for masked in (False, True):
+        pending = []
+        page.route('**/addresses?*', pending.append, times=1)
+        with page.expect_request('**/addresses?*'):
+            reload.press('Enter')
+        expect(page.locator('#plan-live-time')).to_contain_text('확인하고 있습니다')
+        expect(rule).to_be_empty()
+        expect(addresses).to_be_empty()
+        route, = pending
+        response = route.fetch()
+        assert response.ok
+        data = response.json()
+        row, = data['items']
+        if masked:
+            row.update(managing_department_code=None, managing_department_name=None)
+            data['restrictions'] = []
+        else:
+            tick = datetime.fromisoformat(data['as_of']) + timedelta(microseconds=1)
+            row['last_seen'] = tick.isoformat().replace('+00:00', 'Z')
+        route.fulfill(response=response, json=data)
+        if masked:
+            expect(addresses).to_contain_text('현재 조건에 맞는 주소가 없습니다')
+        else:
+            expect(page.locator('#plan-live-time')).to_contain_text('응답을 확인하지 못했습니다')
+        expect(rule).to_be_empty()
+        expect(addresses.locator('button')).to_have_count(0)
+    print('PASS planning: scoped review, live clock, keyboard /32, pending, inconsistent and masked rows')
     page.locator('#plan-reason').select_option('assignedUnknown')
     expect(addresses).to_contain_text('수집')
+    expect(rule).not_to_contain_text('네트워크 담당자')
     page.keyboard.press('Escape')
     expect(page.locator('#inspect-plan')).to_be_focused()
     expect(addresses).to_have_count(0)
@@ -238,6 +301,7 @@ def check_scope(page):
     assert 'review' not in query(live.value)
     expect(page.locator('#plan-addresses button')).to_have_text(['10.10.10.2'])
     expect(page.locator('#plan-addresses')).to_contain_text('보호 정보 미확인')
+    expect(page.locator('#plan-addresses')).to_contain_text('일정 미확인')
     with page.expect_response('**/addresses?*') as scoped:
         page.locator('#plan-reason').select_option('coverage')
     assert query(scoped.value) == {'vrf': 'core', 'cidr': '10.10.10.0/24'}
