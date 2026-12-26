@@ -1579,6 +1579,18 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
                 both['coverage_reason'] != point(neighbour)['coverage_reason'] or both['coverage_reason'] != 'DELAYED'):
             raise AssertionError('Expected both faults with the newer delay selected')
 
+        def compare_replacement(host_status):
+            comparison = invoke('inspect-replacement', '--vrf', vrf, '--old-scope', scope, '--new-scope', extra,
+                                '--as-of', basis, status=2)
+            assert comparison['overlap'] == {'relation': 'NARROWER', 'cidr': neighbour + '/32',
+                                             'old_only_count': 255, 'shared_count': 1, 'new_only_count': 0}
+            assert comparison['old']['covered'] and comparison['as_of'] == host_status['as_of']
+            assert {'operation': 'scope-status', **comparison['new']} == host_status
+            expected = ['CIDR_CHANGED'] if host_status['covered'] else ['CIDR_CHANGED', 'NEW_INCOMPLETE']
+            assert comparison['review_reasons'] == expected
+
+        compare_replacement(both)
+
         def marked_ips():
             return set(manager.locator('#map [data-gap]').evaluate_all('cells => cells.map(b => b.dataset.ip)'))
 
@@ -1606,6 +1618,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         if (outstanding['faults'] != [dict(outage, gaps=[left, right])] or outstanding['faults_more'] or
                 outstanding['coverage_reason'] != 'OUTAGE' or outstanding['as_of'] != both['as_of']):
             raise AssertionError('Only the middle of the original outage was repaired')
+        compare_replacement(outstanding)
         before_outage = refresh_coverage(1, 0)
         marked_before = check_file_impact(partial_file, marked_before)
         # A second outage on the /24 affects every IP, but recovering it cannot clear the /32.
@@ -1681,6 +1694,8 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         if (cleared['as_of'] != both['as_of'] or not cleared['covered'] or cleared['faults'] != [] or
                 cleared['faults_more'] or cleared['fault'] is not None or cleared['gaps'] != []):
             raise AssertionError('Full recovery must clear both faults at the same instant')
+        compare_replacement(cleared)
+        print('PASS HTTPS inspect-replacement: /32 faults and gaps cleared; /24 mismatch still requires review')
         recovered = invoke('address-coverage', *live_args, '--gaps')
         if (recovered['as_of'] != exact['as_of'] or not recovered['covered'] or
                 [(s['scope_id'], s['gaps'], s['gaps_more']) for s in recovered['scopes']] !=

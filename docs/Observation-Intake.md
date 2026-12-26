@@ -332,6 +332,25 @@ python -m ops.observations scope-status --scope branch-32 --faults --gaps
 
 `--gaps`를 함께 쓰면 각 항목에 해당 장애보다 **더 늦게 완료된** 정상 구간만 뺀 `gaps`와 `gaps_more`가 붙는다. 장애별로 최대 32개 구간이며, 맨 위 `gaps`는 여전히 대표 원인 하나에 대한 설명이다. 서로 겹칠 수 있으므로 구간 길이를 더하지 않는다. 예를 들어 기존 장애의 중간에 지연 보고가 추가되고 그 부분만 복구됐다면 지연 보고는 목록에서 사라져도 기존 장애의 앞뒤 두 구간은 남는다.
 
+### 필수 원천 교체 전 비교
+
+`inspect-replacement`는 같은 VRF에 **이미 등록된 서로 다른 필수 범위 두 개**를 비교한다. 등록 전 표본 검사에는 `inspect-source`를 쓴다. 비교만 하려고 새 범위를 등록하지 않는다. 등록 즉시 필수 요건이 추가되며 이 명령은 어느 쪽도 중단·교체·승인하지 않는다.
+
+아래는 `west-hq`의 기존 `branch-32`와 후보 `host-9`를 비교하는 합성 예다. 두 대역 전체에 대한 조회 승인을 먼저 확인한다.
+
+```sh
+python -m ops.observations inspect-replacement --vrf west-hq \
+  --old-scope branch-32 --new-scope host-9 --as-of 2025-11-02T14:30:00.123456+09:00
+```
+
+1. `overlap`에서 신규 대역이 기존과 동일한지(`SAME`), 더 좁은지(`NARROWER`), 더 넓은지(`WIDER`), 겹치지 않는지(`DISJOINT`) 확인한다. `cidr`은 교집합이며 겹치지 않으면 `null`이다. `shared_count`, `old_only_count`, `new_only_count`는 **현재 원장에 있는** 공통·기존 전용·신규 전용 IP 수다. `/24`의 256개 주소 중 `/32` 하나만 새 범위에 들어가면 각각 1·255·0이다. 수집이 복구돼도 이 차이는 남는다.
+2. `old`와 `new`는 각각 같은 시각의 `scope-status --faults --gaps` 결과에서 `operation`만 뺀 값이다. 한 읽기 전용 스냅샷에서 `window_start`부터 `as_of`까지 720시간을 독립적으로 판정한다. `--as-of`를 생략하면 첫 판정의 DB 시각을 양쪽에 쓴다. 과거 시각을 주면 **현재 DB에 들어 있는 근거**로 그때를 다시 판정하므로 나중에 받은 복구 보고가 반영될 수 있다. 실제 교체 시각이나 당시 DB 복원이 아니다.
+3. `covered`, `coverage_reason`, `last_complete_end`와 [미복구 장애별 공백](#같은-범위에서-장애가-겹쳤다면)을 대조한다. 각 범위별 장애 32건, 장애별 구간 32개까지이며 `faults_more`, `gaps_more`를 확인한다. 서로 겹치는 구간을 더하거나 신규 원천의 완료 보고를 기존 원천의 복구로 쓰지 않는다.
+
+`REVIEW`(종료 2)는 `review_reasons`에 해당하는 항목을 모두 표시한다. 대역 차이(`CIDR_CHANGED`), 공통 원장 주소 없음(`NO_SHARED_ADDRESS`), 증거 종류·지연 허용치 차이(`EVIDENCE_TYPE_CHANGED`, `FRESHNESS_CHANGED`), 기존·신규 수집 미충족(`OLD_INCOMPLETE`, `NEW_INCOMPLETE`) 순이다. `ALIGNED`(종료 0)는 이 차이와 공백이 없다는 뜻이다. 원천 ID 자체가 달라도 가능하며 **교체나 할당을 허용한다는 뜻이 아니다.** 다른 필수 범위와 사용 이력은 별도로 확인한다.
+
+중복 인자·동일 범위 ID·잘못된 식별자나 시각은 `INVALID_INPUT`이다. 미등록·등록 감사 누락·필수가 아닌 범위·다른 VRF·관리망 밖 범위·유효하지 않은 원천 ID는 `UNKNOWN_SCOPE`다. 실패 시 종료 1로 한쪽 결과도 출력하지 않는다. 필수 인자 누락 등 구문 오류는 JSON 없이 종료 2다. 티켓·파일은 필요 없으며 범위, 관측, 감사, 집계는 바뀌지 않는다.
+
 ### 한 범위가 정상인데 특정 IP에서 수집 공백이 보인다면
 
 운영자는 주소 탐색에서 확인한 VRF와 IPv4 주소 하나를 지정한다. CIDR 대신 원장에 등록된 주소를 입력한다.
@@ -468,7 +487,7 @@ python -m ops.observations address-coverage --vrf west-hq --ip 10.10.32.4 --as-o
 python -m ops.observations scope-status --scope branch-32 --gaps --as-of 2026-12-18T00:00:00.000001+09:00
 ```
 
-- `--as-of`는 `scope-status`, `address-coverage`, `block-coverage`에서 한 번만 지정한다. 날짜와 시각은 `T`로 연결하고 초와 시간대(`Z` 또는 `±HH:MM`)를 포함한다. 소수 초는 최대 6자리다. 형식 오류·중복 지정·DB 트랜잭션 시작 이후의 미래 시각·720시간을 빼면 UTC 1년 이전이 되는 값은 `INVALID_INPUT`으로 종료 1이며 현재 시각으로 대체하지 않는다. 옵션에 값이 없는 등 명령 구문 오류는 종료 2이며 JSON이 없다.
+- `--as-of`는 `scope-status`, `address-coverage`, `block-coverage`, `inspect-replacement`에서 한 번만 지정한다. 날짜와 시각은 `T`로 연결하고 초와 시간대(`Z` 또는 `±HH:MM`)를 포함한다. 소수 초는 최대 6자리다. 형식 오류·중복 지정·DB 트랜잭션 시작 이후의 미래 시각·720시간을 빼면 UTC 1년 이전이 되는 값은 `INVALID_INPUT`으로 종료 1이며 현재 시각으로 대체하지 않는다. 옵션에 값이 없는 등 명령 구문 오류는 종료 2이며 JSON이 없다.
 - 출력 형식과 판정별 종료 코드는 기본 조회와 같다. `as_of`와 `window_start`는 UTC다. `--gaps`는 선택 시각까지의 공백만 반환하지만 `fault`와 `last_complete_end`는 원본 보고 시각을 유지하므로 선택 시각보다 늦을 수 있다.
 - **현재 DB에서 확인할 수 있는 근거로 과거를 다시 계산한다.** 당시 DB의 복원이나 과거 승인 재현이 아니다. 현재 등록된 필수 범위를 적용하며 그 뒤 반입된 복구 보고도 반영한다. 명령마다 읽기 전용 스냅샷이 다르므로 중간에 반입이 있었다면 같은 시각으로 다시 대조한다. 원장 공백의 주소 상태나 관측 유무를 증명하지 않는다. 지금의 보류 여부는 `--as-of` 없이 다시 확인한다.
 
@@ -581,12 +600,13 @@ python -m ops.observations verify-rollup --vrf west-hq --cidr 10.10.32.0/24 --ex
 
 **기존 운영 역할도 업그레이드 전에 확인한다.** 설치·등록·반입·발행 트랜잭션은 전용 프로필 행을 `FOR SHARE`로 다시 확인하고 커밋까지 잠근다. PostgreSQL 행 잠금을 위해 위 조회 권한 외에 `ipam.login_profile`의 `UPDATE (version)` 열 권한이 필요하다. 016에서 `version`은 1로 고정된다. `local_only` 변경 권한이나 테이블 전체 수정 권한은 주지 않는다.
 
-`status`, `verify-rollup`, `batch-status`, `scope-status`, `address-coverage`, `block-coverage`, `inspect-source`, `inspect-events`, `inspect-coverage`, `inspect-replay`는 행 잠금용 수정 권한이 필요 없다. 수집 상태 조회와 **등록 후** 파일 검사 역할에는 프로필 조회 외에 등록 이력(`observation_audit.operation`, `scope_id`)과 `observation_scope` 조회가 필요하다.
+`status`, `verify-rollup`, `batch-status`, `scope-status`, `address-coverage`, `block-coverage`, `inspect-source`, `inspect-events`, `inspect-coverage`, `inspect-replay`, `inspect-replacement`는 행 잠금용 수정 권한이 필요 없다. 수집 상태 조회와 **등록 후** 파일 검사 역할에는 프로필 조회 외에 등록 이력(`observation_audit.operation`, `scope_id`)과 `observation_scope` 조회가 필요하다.
 
 - `verify-rollup`은 프로필과 017 설치 확인 외에 `rollup_head(generation,as_of)`, `rollup(generation,vrf,block,members,managing_department_code,using_department_code,department_code,allocation,activity)` 조회 및 [지도 조회 함수와 그 원장·관측 이력 접근 권한](Account-Login.md#기존-원장-갱신)이 필요하다. 발행 권한이나 outbox·감사 행 조회 권한은 필요 없다. 지정 대역 전체를 대조할 권한이 있는 DB 역할만 사용한다. 기본 출력에는 개별 IP 목록이 없지만 작은 대역의 건수로 개별 상태 차이를 알 수 있다. `--details`는 추가 DB 권한 없이 IP를 표시하므로 결과 공유 범위도 확인한다. 두 방식 모두 부서명·코드 값과 비트맵은 출력하지 않는다.
 - `batch-status`는 프로필 외에 `observation_audit(id,at,actor,ticket,operation,scope_id,sha256,accepted,duplicates,quarantined)` 조회가 필요하다. 명령은 `actor=session_user`로 제한한다. 역할 전환(`SET ROLE`)은 로그인 역할을 바꾸지 않는다. 이 조건은 직접 SQL에 대한 접근 제어가 아니다. 감사 열 조회가 승인된 담당자만 사용하며 공용 로그인 계정을 사용하지 않는다.
 - **등록 전** `inspect-source`는 프로필 외에 `pool_leaf(vrf,cidr,state)`, `observation_scope(scope_id,vrf,network,mandatory)` 및 파일 종류에 따른 아래 대조용 조회 권한을 사용한다. 감사 테이블 설치 여부는 확인하지만 감사 행은 읽지 않는다. 해당 `/24` 전체를 확인할 권한이 있는 담당자가 실행한다. 진단 상한은 `address`의 `vrf`, `ip` 중 한 열이라도 조회할 수 없거나 현재 역할에 `address` 또는 `observation_scope`의 행 수준 보안이 적용되면 `NOT_CHECKED`다. 구간 표본의 상한 계산에 이벤트 조회 권한은 필요 없다. 표본 대조 자체에 필요한 권한이 없으면 기존대로 검사에 실패한다.
 - `scope-status`는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality` 열 조회만 추가한다. `address-coverage`와 `block-coverage`는 여기에 `address`의 `vrf`, `ip` 열 조회를 추가한다. 세 명령 모두 기본적으로 관측 이벤트·격리 내역·티켓을 읽지 않는다.
+- `inspect-replacement`는 `scope-status`와 `address(vrf,ip)` 조회 권한을 사용한다. 현재 역할에 `address`, `observation_scope`, `observation_audit`, `coverage_interval` 중 하나라도 행 수준 보안이 적용되면 일부 주소나 장애가 누락될 수 있어 `OPERATION_FAILED`로 중단한다. 원문 사유, 이벤트, 감사 티켓 조회 권한은 필요 없다.
 - 수집 상태 조회 중 `block-coverage --activity`에만 `address(id)`, `observation_event(address_id,observed_at)`, `last_observation(address_id,seen_at)`, `observation_legacy(address_id,seen_at)` 조회를 추가한다. 이벤트 ID나 관측 원문은 필요 없다. 조회 권한이 없으면 일부 집계로 대신하지 않고 `OPERATION_FAILED`로 종료 1이다.
 - 이벤트 검사는 `address(id,vrf,ip)`와 `observation_event(source,event_id,address_id,observed_at,scope_id,evidence_type)` 조회 권한을 추가한다. `--activity-at`에는 `last_observation`과 `observation_legacy`의 `address_id`, `seen_at` 열 조회도 필요하다. 이벤트 검사 중 `--activity-cidr`에만 `observation_scope(mandatory,freshness_seconds)`와 `coverage_interval(scope_id,start_at,end_at,completed_at,quality)` 조회 권한이 추가로 필요하다. 격리 테이블과 구간 사유는 읽지 않는다.
 - 구간 검사(`--preview-at` 포함)는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality`, `reason` 조회 권한을 추가한다. `--impact-cidr`에는 `address(vrf,ip)` 조회도 필요하다. 구간 검사 중 `--activity`에만 `address(id)`, `observation_event(address_id,observed_at)`, `last_observation(address_id,seen_at)`, `observation_legacy(address_id,seen_at)` 조회를 추가한다. 이벤트 ID와 격리 내역은 읽지 않는다. 직접 SQL에 대한 접근 제어와 감사 기록 보존은 별도로 관리한다.
@@ -651,7 +671,7 @@ python -m ops.observations verify-rollup --vrf west-hq --cidr 10.10.32.0/24 --ex
 
 ### B03 · 과거 시점 수집 판정 대조 계획
 
-1. `address-coverage`, `scope-status`, `block-coverage`에만 `--as-of`를 허용한다. 기존 현재 시각 조회의 결과 형식·종료 코드와 읽기 전용 권한을 유지한다. 시각은 시간대를 포함하고 최대 마이크로초까지 보존한다.
+1. `address-coverage`, `scope-status`, `block-coverage`, `inspect-replacement`에서 `--as-of`를 허용한다. 기존 현재 시각 조회의 결과 형식·종료 코드와 읽기 전용 권한을 유지한다. 시각은 시간대를 포함하고 최대 마이크로초까지 보존한다.
 2. 같은 기준 시각으로 720시간 창과 `--gaps`를 계산한다. 격리 DB에서 주소의 여러 필수 범위, 장애와 지연 허용치 양 끝, 잘못된 시각·미래 거부를 `ipam.evidence_at`과 대조한다.
 3. HTTPS 포털의 이력에서 과거 지도로 이동한 시각을 그대로 사용한다. 복구 전후에 동일한 시각의 주소·범위 판정과 남은 장애 구간이 현재 원장에 반영된 근거와 일치하는지 확인한다.
 

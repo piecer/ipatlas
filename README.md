@@ -45,6 +45,8 @@ IPAtlas는 관리 부서·사용 부서·할당 이력과 관측 근거를 구�
 
 계정 포털의 주소 지도에서 **수집 불완전 → 다음 IP**로 점검할 주소를 찾는다. 관측 기록이 있어도 수집 공백이 남을 수 있다. 운영자는 `address-coverage --vrf VRF명 --ip IPv4주소`로 해당 주소의 필수 수집 범위를 확인한다. `scope-status --scope 범위ID --gaps`는 한 범위의 최근 30일 판정과 현재 보류 원인에서 복구되지 않은 시간 구간을 보여 준다. 같은 범위에서 장애가 겹치면 `--faults`를 추가해 [미복구 장애별로 남은 구간](docs/Observation-Intake.md#같은-범위에서-장애가-겹쳤다면)을 확인한다.
 
+이미 등록된 필수 원천을 비교할 때는 `inspect-replacement --vrf VRF명 --old-scope 기존ID --new-scope 신규ID`로 [두 범위의 공통 주소와 미복구 구간](docs/Observation-Intake.md#필수-원천-교체-전-비교)을 확인한다. 읽기 전용이며 새 원천이 정상이어도 기존 원천의 공백은 해소되지 않는다.
+
 대역 조회 승인을 받은 운영자는 `block-coverage --vrf VRF명 --cidr 대역 --impact`로 [단독 복구 효과와 중첩 장애](docs/Observation-Intake.md#어떤-범위를-먼저-복구할지-정하려면)를 확인한다. 필요한 조회에 따라 다음 옵션을 붙인다.
 
 - `--repair-budget 2` · [최대 두 범위로 가장 많은 IP의 수집 보류를 풀 수 있는 조합](docs/Observation-Intake.md#복구할-수-있는-범위-수가-제한된-경우)
