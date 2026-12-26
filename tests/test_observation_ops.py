@@ -2059,6 +2059,11 @@ class Intake(unittest.TestCase):
                 expected = {'operation': 'inspect-source', 'kind': kind, 'scope_id': scope, 'vrf': vrf,
                             'source': 'branch-flow', 'evidence_type': 'FLOW_SRC', 'cidr': '10.10.32.0/24',
                             'freshness_seconds': 90, 'overlaps_mandatory': False, 'sha256': sha256(raw).hexdigest(),
+                            'diagnostic_limits': {'status': 'WITHIN_LIMIT', 'scope_limit': 32, 'address_count': 1,
+                                'max_scopes_per_ip': 1, 'blocks': [
+                                    {'cidr': '10.10.32.0/24', 'address_count': 1, 'scope_count': 1,
+                                     'max_scopes_per_ip': 1, 'over_limit_ip_count': 0,
+                                     'status': 'WITHIN_LIMIT', 'suggested_prefix': None}]},
                             'rows': len(rows), 'would_duplicate': 1}
                 if kind == 'events':
                     expected.update(would_accept=1, would_quarantine=3, issues={
@@ -2077,9 +2082,170 @@ class Intake(unittest.TestCase):
                 path = Path(directory, kind + '.jsonl')
                 self.assertEqual(invoke('inspect-source', *options, '--kind', kind, str(path), status=1), 'SCOPE_EXISTS')
                 after = invoke('inspect-' + kind, '--scope', scope, str(path), status=2)
-                extra = {'operation', 'kind', 'freshness_seconds', 'overlaps_mandatory'}
+                extra = {'operation', 'kind', 'freshness_seconds', 'overlaps_mandatory', 'diagnostic_limits'}
                 self.assertEqual(after, {'operation': 'inspect-' + kind,
                                          **{k: v for k, v in report.items() if k not in extra}})
+
+    def test_inspect_source_separates_point_and_block_limits_before_registration(self):
+        import psycopg
+
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as directory:
+            path = Path(directory, 'sample.jsonl')
+            for stacked in (False, True):
+                vrf = 'limit-point' if stacked else 'limit-block'
+                scope, proposed = vrf + '-new', '10.10.32.4/32'
+                self.coverage_target(db, vrf)
+                # In the dispersed case no existing mandatory scope in this VRF covers .4.
+                db.execute('''INSERT INTO ipam.address(vrf,ip,pool_root)
+                    SELECT %s,'10.10.32.0'::inet+n,'10.10.32.0/24' FROM generate_series(5,36) n''', (vrf,))
+                db.execute('''INSERT INTO ipam.observation_scope(scope_id,source,vrf,network,mandatory) VALUES
+                    (%s,'hidden-source',%s,'10.10.32.200/32',true), (%s,'optional',%s,'10.10.32.0/24',false),
+                    (%s,'another-vrf','other','10.10.32.0/24',true)''',
+                    (vrf + '-hole', vrf, vrf + '-optional', vrf, vrf + '-peer'))
+                (at,), = db.execute('SELECT clock_timestamp()').fetchall()
+                path.write_text(json.dumps(interval(at, scope)), encoding='utf-8')
+                options = scope_options(scope, vrf=vrf, cidr=proposed)
+                for count, first, last in [(31, 5, 34), (32, 35, 35), (33, 36, 36)]:
+                    db.execute('''INSERT INTO ipam.observation_scope(scope_id,source,vrf,network)
+                        SELECT %s || n,'hidden-source',%s, CASE WHEN %s THEN '10.10.32.4/32'::cidr
+                            ELSE ('10.10.32.0'::inet+n)::cidr END FROM generate_series(%s::int,%s::int) n''',
+                               (vrf + '-private-', vrf, stacked, first, last))
+                    warning = stacked or count > 32
+                    report = invoke('inspect-source', *options, '--kind', 'coverage', str(path), status=2 if warning else 0)
+                    self.assertIn('diagnostic_limits', report)
+                    self.assertEqual(report['overlaps_mandatory'], stacked)
+                    self.assertNotIn('private-', json.dumps(report))
+                    self.assertNotIn('hidden-source', json.dumps(report))
+                    limits = report['diagnostic_limits']
+                    self.assertEqual(limits['status'], 'REVIEW' if count > 32 else 'WITHIN_LIMIT')
+                    self.assertEqual(limits['address_count'], 1)
+                    self.assertEqual(limits['max_scopes_per_ip'], count if stacked else 1)
+                    block, = limits['blocks']
+                    self.assertEqual(block['address_count'], 33)
+                    self.assertEqual(block['scope_count'], count)
+                    self.assertEqual(block['max_scopes_per_ip'], count if stacked else 1)
+                    self.assertEqual(block['over_limit_ip_count'], int(stacked and count > 32))
+                    if count <= 32:
+                        self.assertEqual(block['status'], 'WITHIN_LIMIT')
+                        self.assertIsNone(block['suggested_prefix'])
+                    elif stacked:
+                        self.assertEqual(block['status'], 'ADDRESS_LIMIT_EXCEEDED')
+                        self.assertIsNone(block['suggested_prefix'])
+                    else:
+                        self.assertEqual(block['status'], 'NARROW_BLOCK')
+                        self.assertEqual(block['suggested_prefix'], 27)
+
+                # The check is advisory. Only registration changes the existing diagnostics.
+                db.execute('''INSERT INTO ipam.observation_audit(ticket,operation,scope_id)
+                    SELECT 'TEST','register',scope_id FROM ipam.observation_scope WHERE vrf=%s''', (vrf,))
+                command = ('block-coverage', '--vrf', vrf, '--cidr')
+                self.assertEqual(len(invoke(*command, '10.10.32.0/24', status=2)['scopes']), 32)
+                invoke(*registration(scope, vrf=vrf, cidr=proposed))
+                self.assertEqual(invoke(*command, '10.10.32.0/24', status=1), 'TOO_MANY_SCOPES')
+                if stacked:
+                    self.assertEqual(invoke('address-coverage', '--vrf', vrf, '--ip', '10.10.32.4', status=1),
+                                     'TOO_MANY_SCOPES')
+                    self.assertEqual(invoke(*command, proposed, status=1), 'TOO_MANY_SCOPES')
+                else:
+                    self.assertEqual(invoke(*command, '10.10.32.0/26', status=1), 'TOO_MANY_SCOPES')
+                    for first, size in [(0, 28), (32, 5)]:
+                        subset = invoke(*command, f'10.10.32.{first}/27', status=2)
+                        self.assertEqual(len(subset['scopes']), size)
+
+    def test_inspect_source_counts_siblings_ancestors_and_empty_inventory_per_block(self):
+        import psycopg
+
+        vrf, scope = 'sparse-limits', 'sparse-proposal'
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as directory:
+            db.execute('INSERT INTO ipam.vrf VALUES (%s)', (vrf,))
+            db.execute("INSERT INTO ipam.pool VALUES (%s,'10.10.32.0/22','test')", (vrf,))
+            db.execute('''INSERT INTO ipam.pool_leaf VALUES
+                (%s,'10.10.32.0/22','10.10.32.0/22','DELEGATED','HQ-ENG')''', (vrf,))
+            db.execute('''INSERT INTO ipam.address(vrf,ip,pool_root)
+                SELECT %s,'10.10.32.0'::inet+n,'10.10.32.0/22' FROM unnest(ARRAY[0,255,256,257,1023]) n''', (vrf,))
+            db.execute('''INSERT INTO ipam.observation_scope(scope_id,source,vrf,network)
+                SELECT 'sparse-wide-'||n,'feed',%s,'10.0.0.0/8' FROM generate_series(1,30) n''', (vrf,))
+            db.execute('''INSERT INTO ipam.observation_scope(scope_id,source,vrf,network) VALUES
+                ('sparse-gap','feed',%s,'10.10.32.1/32'), ('sparse-left','feed',%s,'10.10.33.0/32'),
+                ('sparse-right','feed',%s,'10.10.33.1/32'), ('sparse-tail','feed',%s,'10.10.35.254/31'),
+                ('sparse-end','feed',%s,'10.10.35.255/32')''', (vrf,) * 5)
+            path = Path(directory, 'sample.jsonl')
+            (at,), = db.execute('SELECT clock_timestamp()').fetchall()
+            path.write_text(json.dumps(interval(at, scope)), encoding='utf-8')
+
+            def inspect(cidr):
+                result = invoke('inspect-source', *scope_options(scope, vrf=vrf, cidr=cidr),
+                                '--kind', 'coverage', str(path), status=2)
+                return result['diagnostic_limits']
+
+            limits = inspect('10.10.32.0/22')
+            self.assertEqual((limits['status'], limits['address_count'], limits['max_scopes_per_ip']), ('REVIEW', 5, 33))
+            self.assertEqual([(b['cidr'], b['address_count'], b['scope_count'], b['max_scopes_per_ip'],
+                               b['status'], b['suggested_prefix']) for b in limits['blocks']], [
+                ('10.10.32.0/24', 2, 31, 31, 'WITHIN_LIMIT', None),
+                ('10.10.33.0/24', 2, 33, 32, 'NARROW_BLOCK', 32),
+                ('10.10.34.0/24', 0, 0, None, 'EMPTY_BLOCK', None),
+                ('10.10.35.0/24', 1, 33, 33, 'ADDRESS_LIMIT_EXCEEDED', None)])
+            # Not even the proposed scope consumes a slot when it covers only a hole.
+            hole = inspect('10.10.32.1/32')
+            self.assertEqual((hole['status'], hole['address_count'], hole['max_scopes_per_ip']), ('REVIEW', 0, None))
+            self.assertEqual(hole['blocks'][0]['scope_count'], 30)
+            # An overloaded neighbour must not inflate the proposed range's own peak.
+            db.execute("INSERT INTO ipam.address(vrf,ip,pool_root) VALUES (%s,'10.10.35.254','10.10.32.0/22')", (vrf,))
+            db.execute('''INSERT INTO ipam.observation_scope(scope_id,source,vrf,network)
+                VALUES ('sparse-extra','feed',%s,'10.10.35.255/32')''', (vrf,))
+            sibling = inspect('10.10.35.254/32')
+            self.assertEqual((sibling['status'], sibling['address_count'], sibling['max_scopes_per_ip']), ('REVIEW', 1, 32))
+            self.assertEqual(sibling['blocks'][0]['max_scopes_per_ip'], 33)
+            self.assertEqual(sibling['blocks'][0]['status'], 'ADDRESS_LIMIT_EXCEEDED')
+
+    def test_inspect_source_warns_for_an_empty_proposal_even_without_overlap(self):
+        import psycopg
+
+        vrf, scope = 'empty-proposal', 'empty-host'
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as directory:
+            self.coverage_target(db, vrf)  # Only .4 is in the ledger.
+            path = Path(directory, 'sample.jsonl')
+            (at,), = db.execute('SELECT clock_timestamp()').fetchall()
+            path.write_text(json.dumps(interval(at, scope)), encoding='utf-8')
+            options = scope_options(scope, vrf=vrf, cidr='10.10.32.5/32')
+            result = invoke('inspect-source', *options, '--kind', 'coverage', str(path), status=2)
+            self.assertFalse(result['overlaps_mandatory'])
+            self.assertEqual((result['would_accept'], result['would_quarantine']), (1, 0))
+            limits = result['diagnostic_limits']
+            self.assertEqual((limits['status'], limits['address_count'], limits['max_scopes_per_ip']), ('REVIEW', 0, None))
+            block, = limits['blocks']
+            self.assertEqual((block['status'], block['address_count'], block['scope_count']), ('WITHIN_LIMIT', 1, 0))
+
+    def test_inspect_source_limits_use_set_queries_for_a_full_inventory(self):
+        from ipaddress import IPv4Network
+
+        import psycopg
+
+        from ops import observations
+
+        calls = []
+
+        class CountingCursor(psycopg.Cursor):
+            def execute(self, query, *args, **kwargs):
+                calls.append(query)
+                return super().execute(query, *args, **kwargs)
+
+        vrf = 'dense-limits'
+        with psycopg.connect(cursor_factory=CountingCursor) as db, db.transaction(force_rollback=True):
+            db.execute('INSERT INTO ipam.vrf VALUES (%s)', (vrf,))
+            db.execute('''INSERT INTO ipam.address(vrf,ip)
+                SELECT %s,'10.10.0.0'::inet+n FROM generate_series(0,65535) n''', (vrf,))
+            db.execute('''INSERT INTO ipam.observation_scope(scope_id,source,vrf,network)
+                SELECT 'dense-'||n,'feed',%s,('10.10.0.0'::inet+n*256)::cidr FROM generate_series(0,255) n''', (vrf,))
+            calls.clear()
+            limits = observations._diagnostic_limits(db, vrf, IPv4Network('10.10.0.0/16'))
+            self.assertLessEqual(len(calls), 3)
+            self.assertEqual((limits['status'], limits['address_count'], limits['max_scopes_per_ip']),
+                             ('WITHIN_LIMIT', 65536, 2))
+            self.assertEqual(limits['blocks'], [
+                {'cidr': f'10.10.{n}.0/24', 'address_count': 256, 'scope_count': 2, 'max_scopes_per_ip': 2,
+                 'over_limit_ip_count': 0, 'status': 'WITHIN_LIMIT', 'suggested_prefix': None} for n in range(256)])
 
     def test_inspect_source_flags_only_mandatory_intersections_and_preserves_key_ownership(self):
         import psycopg
@@ -2119,6 +2285,8 @@ class Intake(unittest.TestCase):
 
     def test_inspect_source_reads_one_snapshot_even_when_the_scope_is_registered_mid_check(self):
         from argparse import Namespace
+        from contextlib import redirect_stdout
+        from io import StringIO
         from unittest.mock import patch
 
         import psycopg
@@ -2145,12 +2313,36 @@ class Intake(unittest.TestCase):
             sample = invoke('inspect-source', *scope_options(scope, vrf=vrf), '--kind', 'coverage', str(path))
             self.assertEqual(sample['quality_counts'], {'OUTAGE': 1})
             self.assertNotIn('covered', sample)
+            # The old coverage-only role can still check the sample, not the address ledger.
+            unchecked = {**sample, 'diagnostic_limits': {'status': 'NOT_CHECKED', 'scope_limit': 32}}
+            output = StringIO()
+            argv = ['observations', 'inspect-source', *scope_options(scope, vrf=vrf), '--kind', 'coverage', str(path)]
+            with psycopg.connect() as reader, patch.object(sys, 'argv', argv), redirect_stdout(output), \
+                    patch.object(psycopg, 'connect', return_value=reader):
+                reader.execute('SET LOCAL ROLE sample_reader')
+                self.assertEqual(observations.main(), 2)
+            self.assertEqual(json.loads(output.getvalue()), unchecked)
             with db.transaction():
                 db.execute('SET LOCAL ROLE sample_reader')
                 result = observations._execute(db, args)
-                self.assertEqual(result, sample)
+                self.assertEqual(result, unchecked)
                 self.assertEqual(db.execute('SHOW transaction_read_only').fetchone(), ('on',))
                 self.assertEqual(db.execute('SHOW transaction_isolation').fetchone(), ('repeatable read',))
+            db.execute('GRANT SELECT(ip) ON ipam.address TO sample_reader')
+            with db.transaction():
+                db.execute('SET LOCAL ROLE sample_reader')
+                self.assertEqual(observations._execute(db, args), unchecked)
+            db.execute('GRANT SELECT(vrf) ON ipam.address TO sample_reader')
+            with db.transaction():
+                db.execute('SET LOCAL ROLE sample_reader')
+                self.assertEqual(observations._execute(db, args), sample)
+            for statement in ('ALTER TABLE ipam.address ENABLE ROW LEVEL SECURITY',
+                              'ALTER TABLE ipam.observation_scope ENABLE ROW LEVEL SECURITY'):
+                with db.transaction(force_rollback=True):
+                    db.execute(statement)
+                    db.execute('SET LOCAL ROLE sample_reader')
+                    self.assertEqual(observations._diagnostic_limits(db, vrf, observations.IPv4Network(args.cidr)),
+                                     unchecked['diagnostic_limits'])
             args.kind = 'events'
             path.write_text(json.dumps(dict(event(at, 'registered-mid-check'), vrf=vrf)), encoding='utf-8')
             with self.assertRaises(psycopg.errors.InsufficientPrivilege), db.transaction():
@@ -2172,6 +2364,7 @@ class Intake(unittest.TestCase):
                 read.assert_called_once_with(path)
                 self.assertEqual((result['would_accept'], result['would_duplicate']), (1, 0))
                 self.assertFalse(result['overlaps_mandatory'])
+                self.assertEqual(result['diagnostic_limits'], sample['diagnostic_limits'])
             self.assertEqual(invoke('inspect-source', *scope_options(scope, vrf=vrf), '--kind', 'events',
                                     str(path), status=1), 'SCOPE_EXISTS')
             self.assertEqual(invoke('inspect-events', '--scope', scope, str(path))['would_duplicate'], 1)
