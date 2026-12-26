@@ -8,6 +8,7 @@ from playwright.sync_api import sync_playwright
 
 PORTAL = Path(__file__).resolve().parents[1] / 'portal'
 JOB = '551bd860-3ade-4a61-b734-470e3f10026a'
+OTHER = '151bd860-3ade-4a61-b734-470e3f10026a'
 NOW = '2026-01-02T03:04:05Z'
 LATER = '2026-01-02T03:19:05Z'
 MAP = dict(vrf='core', ip='10.10.10.2', cidr='10.10.10.0/24', group_by='', as_of='',
@@ -40,7 +41,7 @@ def serve(route):
     path = urlsplit(route.request.url).path
     if path == '/':
         route.fulfill(body=HTML, content_type='text/html; charset=utf-8')
-    elif path in ('/live.css', '/operations.css', '/operations.js') and (PORTAL / path[1:]).is_file():
+    elif path in ('/live.css', '/operations.css', '/operations.js', '/metrics.js') and (PORTAL / path[1:]).is_file():
         route.fulfill(path=PORTAL / path[1:])
     else:
         route.abort()
@@ -119,6 +120,245 @@ def narrow(page):
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     assert page.locator('#operations, #operations details[open], #operations dd').evaluate_all(
         'els => els.every(el => el.scrollWidth <= el.clientWidth + 1)')
+
+
+ITEM = {'job_id': JOB, 'status': 'READY', 'requested_at': NOW, 'expires_at': LATER, 'cidr': '10.10.11.0/24',
+        'department_code': 'NET', 'allocation': 'RESERVED', 'activity': 'QUIET'}
+QUEUED = dict(ITEM, job_id=OTHER, department_code=None, allocation=None, activity=None, cidr='10.10.11.3/32', status='QUEUED')
+LIST = {'as_of': NOW, 'vrf': 'core', 'next_cursor': None, 'items': [ITEM, QUEUED]}
+
+
+def check_recovery(page):
+    grant = {'vrf': 'core', 'cidr': ITEM['cidr'], 'actions': ['export'], 'department_code': None}
+    before, downloads = page.evaluate('[calls.length, downloads.length]')
+    mount(page, dict(EXPORT, grants=[grant]))  # Current map is outside the export grant.
+    page.locator('#ops-export > summary').press('Enter')
+    first = page.locator('#export-list')
+    assert first.count() and first.inner_text() == '내 CSV 작업', '내 CSV 작업 버튼 없음'
+    assert page.locator('#export-submit').is_disabled() and page.evaluate('calls.length') == before
+    first.press('Enter')
+    cursor = 'a_-' + 'x' * 40
+    assert first.is_disabled()
+    reply(page, dict(LIST, next_cursor=cursor), remaining=None)
+    rows = page.locator('#export-items button[data-job]')
+    assert rows.evaluate_all('els => els.map(el => el.dataset.job)') == [JOB, OTHER]
+    assert rows.first.evaluate('el => el === document.activeElement')
+    for label in ('준비 완료', NOW, LATER, ITEM['cidr'], 'NET', '예약', '미관측'):
+        assert label in rows.first.inner_text(), label
+    assert '대기' in rows.last.inner_text()
+    narrow(page)
+    save, info = page.locator('#export-download'), page.locator('#export-receipt')
+    assert save.is_disabled() and not info.text_content()
+    page.keyboard.press('Enter')
+    assert first.is_disabled() and rows.last.is_disabled() and save.is_disabled()
+    reply(page, receipt('READY'))
+    assert save.is_enabled() and MAP['cidr'] not in info.inner_text()
+    assert info.evaluate('el => el === document.activeElement')
+    for label in (JOB, 'NET', ITEM['cidr'], '예약', '미관측'):
+        assert label in info.inner_text(), label
+    rows.last.click()
+    assert save.is_disabled() and not info.text_content()
+    page.evaluate('calls.at(-1).fail("상태 조회 실패", "NOT_FOUND")')
+    assert save.is_disabled() and not info.text_content() and '상태 조회 실패' in page.locator('#export-error').inner_text()
+    older = page.locator('#export-next')
+    older.click()
+    reply(page, dict(LIST, items=[]), remaining=None)
+    assert not rows.count() and older.is_disabled() and '없습니다' in page.locator('#export-list-status').inner_text()
+    assert page.evaluate('n => calls.slice(n).map(({channel,path,params,payload,key}) => '
+                         '[channel,path,params,payload,key])', before) == [
+        ['ops-export-list', 'exports', {'vrf': 'core'}, None, None],
+        ['ops-export', 'exports/' + JOB, None, None, None],
+        ['ops-export', 'exports/' + OTHER, None, None, None],
+        ['ops-export-list', 'exports', {'vrf': 'core', 'cursor': cursor}, None, None]]
+    assert page.evaluate('downloads.length') == downloads
+    assert page.evaluate('localStorage.length + sessionStorage.length') == 0
+    first.click()
+    reply(page, dict(LIST, next_cursor=cursor), remaining=None)
+    older.click()
+    page.evaluate('calls.at(-1).fail("조회 실패", "CURSOR_STALE")')
+    assert older.is_disabled() and first.is_enabled() and not rows.count()
+    assert '내 CSV 작업' in page.locator('#export-error').inner_text()
+    assert first.evaluate('el => document.activeElement === el')
+
+
+def check_export_list_contract(page):
+    grant = {'vrf': 'core', 'cidr': ITEM['cidr'], 'actions': ['export'], 'department_code': None}
+    mount(page, dict(EXPORT, grants=[grant]))
+    page.locator('#ops-export > summary').click()
+    load, error = page.locator('#export-list'), page.locator('#export-error')
+    rows = page.locator('#export-items button')
+    items = [dict(ITEM, job_id=str(UUID(int=i)), department_code='N' * 64 if i > 1 else '-')
+             for i in range(10, 0, -1)]
+    bad_items = [ITEM | change for change in (
+        {'reason': '비공개'}, {'job_id': JOB.upper()}, {'job_id': '../invalid'}, {'status': 'toString'},
+        {'requested_at': '2026-02-30T00:00:00Z'}, {'expires_at': NOW}, {'department_code': '.'},
+        {'department_code': 'X' * 65}, {'allocation': 'SEEN'}, {'activity': ['QUIET']},
+        {'cidr': '10.10.11.1/24'}, {'cidr': '10.10.10.0/23'}, {'cidr': MAP['cidr']})]
+    bad_items.append({k: v for k, v in ITEM.items() if k != 'activity'})
+    for bad in [dict(LIST, vrf='lab'), dict(LIST, as_of='2026-01-02Z'), dict(LIST, extra=1),
+                dict(LIST, next_cursor='a' * 42), dict(LIST, next_cursor='/' * 43),
+                dict(LIST, items=[ITEM, *items]), dict(LIST, items=[ITEM, ITEM]),
+                dict(LIST, items=[QUEUED, ITEM]), *[dict(LIST, items=[row]) for row in bad_items]]:
+        load.click()
+        reply(page, bad, remaining=None)
+        assert error.inner_text() and not rows.count() and load.is_enabled(), bad
+    load.click()
+    reply(page, dict(LIST, items=items, next_cursor='p' * 43), remaining=None)
+    assert rows.count() == 10 and not error.inner_text()
+    assert rows.evaluate_all('els => els.every(el => el.scrollWidth <= el.clientWidth + 1)')
+    narrow(page)
+    older = page.locator('#export-next')
+    older.press('Enter')
+    reply(page, LIST, remaining=None)  # Both job IDs sort ahead of the last row at the same instant.
+    assert error.inner_text() and not rows.count() and older.is_enabled()
+    older.click()
+    reply(page, dict(LIST, items=[
+        dict(ITEM, job_id=OTHER, status='FAILED', requested_at='2026-01-02T03:04:04.999999Z', expires_at='2026-01-02T03:19:04Z'),
+        dict(ITEM, status='EXPIRED', requested_at='2026-01-02T03:04:04.999998Z', expires_at=NOW)]), remaining=None)
+    assert '실패' in rows.first.inner_text() and '만료' in rows.last.inner_text() and older.is_disabled()
+    load.click()
+    page.evaluate('calls.at(-1).fail("목록 연결 실패")')
+    assert '목록 연결 실패' in error.inner_text() and not rows.count()
+    load.click()
+    reply(page, LIST, remaining=None)
+    for bad in (receipt('READY', job_id=OTHER), receipt('READY', expires_at='2026-01-02T03:14:05Z')):
+        rows.first.click()
+        reply(page, bad, remaining='1000')
+        assert error.inner_text() and not page.locator('#export-receipt').text_content()
+        assert page.locator('#export-download').is_disabled()
+    rows.first.click()
+    reply(page, receipt('READY'))
+    page.locator('#export-check').click()
+    page.evaluate('calls.at(-1).fail("상태 확인 실패")')
+    reply(page, receipt('READY'))  # Already settled: never re-enable an unconfirmed file.
+    assert page.locator('#export-download').is_disabled() and '상태 확인 실패' in error.inner_text()
+
+
+def check_recovery_limits(page):
+    load, rows = page.locator('#export-list'), page.locator('#export-items button')
+    save, refresh = page.locator('#export-download'), page.locator('#export-check')
+
+    def open_jobs(reset=True):
+        mount(page, reset=reset)
+        page.locator('#ops-export > summary').click()
+        load.click()
+        reply(page, LIST, remaining=None)
+
+    open_jobs()
+    rows.first.click()
+    page.clock.run_for(250)
+    reply(page, receipt('READY'), remaining='1000')
+    assert save.is_enabled()
+    rows.last.click()
+    reply(page, receipt('READY', job_id=OTHER))
+    open_jobs(reset=False)
+    rows.first.click()
+    reply(page, receipt('READY'), remaining=None)
+    assert save.is_disabled() and refresh.is_enabled()
+    refresh.click()
+    reply(page, receipt('READY'))
+    page.clock.run_for(749)
+    assert save.is_enabled()
+    page.clock.run_for(1)
+    assert save.is_disabled(), 'A/B/A 기한 연장'
+
+    for code in ('EXPORT_STALE', 'EXPORT_EXPIRED'):
+        open_jobs()
+        rows.first.click()
+        reply(page, receipt('READY'))
+        save.click()
+        assert rows.last.is_disabled() and load.is_disabled()
+        page.evaluate('code => downloads.at(-1).reject({code})', code)
+        rows.last.click()
+        reply(page, receipt('READY', job_id=OTHER))
+        assert save.is_enabled()
+        rows.first.click()
+        reply(page, receipt('READY'))  # A later status read may still say READY.
+        assert save.is_disabled() and refresh.is_disabled(), code
+
+    open_jobs()
+    rows.last.click()
+    queued = receipt(job_id=OTHER)
+    reply(page, queued)
+    for index in range(10):
+        if index == 4:
+            rows.first.click()
+            reply(page, receipt('READY'))
+            rows.last.click()
+            reply(page, queued)
+        count = page.evaluate('calls.length')
+        page.clock.run_for(1000)
+        assert page.evaluate('calls.length') == count + 1 and load.is_disabled()
+        reply(page, queued)
+    page.clock.run_for(5000)
+    assert page.evaluate('calls.length') == count + 1 and refresh.is_enabled(), 'A/B/A 자동 확인 한도 초과'
+
+    # A DB clock observed while paging can retire a selected job even if
+    # the current page no longer includes that job and local timers lag.
+    open_jobs()
+    rows.first.click()
+    reply(page, receipt('READY'))
+    load.click()
+    reply(page, dict(LIST, as_of=LATER, items=[]), remaining=None)
+    assert save.is_disabled() and refresh.is_disabled() and page.evaluate('jobs.budgets.size') == 0
+
+
+def check_recovery_owner(page):
+    owner = dict(EXPORT, subject='manager', revision=7)
+    mount(page, owner)
+    summary = page.locator('#ops-export > summary')
+    load, rows = page.locator('#export-list'), page.locator('#export-items button')
+    submit, reason = page.locator('#export-submit'), page.locator('#export-reason')
+    info, save = page.locator('#export-receipt'), page.locator('#export-download')
+    summary.click()
+    reason.fill('응답 유실')
+    submit.click()
+    key = page.evaluate('calls.at(-1).key')
+    assert load.is_disabled()
+    page.evaluate('calls.at(-1).fail("요청 실패")')
+    load.click()
+    assert submit.is_disabled()
+    reply(page, LIST, remaining=None)
+    rows.last.click()
+    assert submit.is_disabled() and not info.text_content()
+    reply(page, receipt('READY', job_id=OTHER))
+    assert save.is_enabled() and reason.input_value() == '응답 유실'
+    submit.click()
+    assert page.evaluate('calls.at(-1).key') == key and rows.first.is_disabled()
+    page.evaluate('calls.at(-1).fail("요청 실패")')
+    rows.first.click()
+    mount(page, owner, reset=False)
+    summary.click()
+    load.click()
+    reply(page, receipt('READY'), -2)  # Late selection must not consume pending or finish the list request.
+    assert not info.text_content() and load.is_disabled() and page.evaluate('jobs.pending.key') == key
+    reply(page, LIST, remaining=None)
+    rows.first.click()
+    reply(page, receipt('READY'))
+    assert save.is_enabled()
+    load.click()
+    mount(page, dict(owner, revision=8), reset=False)
+    reply(page, LIST, remaining=None)
+    assert not rows.count() and not info.text_content() and save.is_disabled(), '정책 변경 후 이전 작업 노출'
+    assert not page.evaluate('jobs.pending')
+    summary.click()
+    load.click()
+    reply(page, LIST, remaining=None)
+    rows.first.click()
+    reply(page, receipt('READY'))
+    mount(page, dict(owner, revision=8, subject='another'), reset=False)
+    assert not info.text_content() and save.is_disabled(), '사용자 변경 후 이전 작업 노출'
+    mount(page, dict(EXPORT, write_enabled=False))
+    summary.click()
+    load.click()
+    reply(page, LIST, remaining=None)
+    rows.last.click()
+    reply(page, receipt('READY', job_id=OTHER))
+    assert OTHER in info.inner_text() and save.is_disabled() and submit.is_disabled()
+    mount(page, EXPORT, dict(MAP, as_of=NOW), reset=False)
+    assert save.is_disabled() and submit.is_disabled(), '과거 지도에서 반출 허용'
+    mount(page, EXPORT, dict(MAP, vrf='lab'), reset=False)
+    assert not info.text_content() and not rows.count(), '다른 VRF 작업 노출'
 
 
 def check_audit(page):
@@ -320,21 +560,23 @@ def check_remaining(page):
     reply(page, receipt('EXPIRED'), remaining='0')
     assert save.is_disabled() and refresh.is_disabled()
 
-    for value in (None, '0', '1e4', '-1', '100, 100', '900001', '899000'):
+    # Each new submission has its own job ID and remaining-time budget.
+    for i, value in enumerate((None, '0', '1e4', '-1', '100, 100', '900001', '899000'), 1):
+        job = dict(ready, job_id=str(UUID(int=i)))
         reason.fill('기한 미확인')
         submit.click()
-        reply(page, ready, remaining=value)
+        reply(page, job, remaining=value)
         assert save.is_disabled() and refresh.is_enabled(), value
-        assert JOB in page.locator('#export-receipt').inner_text()
+        assert job['job_id'] in page.locator('#export-receipt').inner_text()
     refresh.click()
     page.clock.run_for(500)
-    reply(page, ready, remaining='500')
+    reply(page, job, remaining='500')
     assert save.is_disabled()
 
-    for event in ('visibility', 'click'):
+    for i, event in enumerate(('visibility', 'click'), 10):
         reason.fill('절전 후 복귀')
         submit.click()
-        reply(page, ready, remaining='60000')
+        reply(page, dict(ready, job_id=str(UUID(int=i))), remaining='60000')
         assert save.is_enabled()
         count = page.evaluate('downloads.length')
         page.clock.set_system_time(page.evaluate('new Date(Date.now() + 61000).toISOString()'))
@@ -388,7 +630,7 @@ def check_combined(page):
     assert '만료' in page.locator('#export-receipt').inner_text()
     page.locator('#export-reason').fill('범위 확인')
     page.locator('#export-submit').click()
-    reply(page, receipt('READY'))
+    reply(page, receipt('READY', job_id=OTHER))
     page.locator('#export-download').click()
     page.evaluate('downloads.at(-1).reject({code:"EXPORT_STALE"})')
     assert page.locator('#export-download').is_disabled()
@@ -421,6 +663,10 @@ def main():
         check_audit(page)
         check_retry_isolation(page)
         check_combined(page)
+        check_recovery(page)
+        check_export_list_contract(page)
+        check_recovery_limits(page)
+        check_recovery_owner(page)
         page.evaluate('dispose()')
         assert not page.locator('#operations > *').count()
         assert not errors, errors

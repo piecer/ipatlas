@@ -436,6 +436,10 @@ async function api(channel, path, params, done, onError, payload, key) {
       // A late permission check must not roll back a newer revision or name.
       if (confirmed.revision > session.revision) {
         session.revision = confirmed.revision;
+        // A draft can survive unrelated edits, but export receipts and
+        // continuations are bound to the exact directory revision.
+        jobs = {};
+        if (unmountOperations) showOperations();
         if (session.name !== confirmed.name) {
           session.name = confirmed.name;
           myAccess();
@@ -507,7 +511,12 @@ async function download(jobId, signal) {
 function clearOperations() {
   unmountOperations?.();
   unmountOperations = null;
-  for (const channel of ['ops-export', 'ops-audit', 'ops-export-audit']) cancel(channel);
+  for (const channel of ['ops-export', 'ops-export-list', 'ops-audit', 'ops-export-audit']) cancel(channel);
+}
+
+function showOperations() {
+  clearOperations();
+  unmountOperations = mountOperations($('operations'), {session, state: {...state}, api, download, stamp, jobs, practiceMode});
 }
 
 function validateRow(row, vrf) {
@@ -764,8 +773,7 @@ function select(ip, focus = false, push = true) {
   else if (release) $('request').setAttribute('aria-describedby', 'release-review');
   else $('request').removeAttribute('aria-describedby');
   if (!pilotMode && (allowed('audit') || (allowed('export') && !unmountOperations))) {
-    clearOperations();
-    unmountOperations = mountOperations($('operations'), {session, state: {...state}, api, download, stamp, jobs, practiceMode});
+    showOperations();
   }
 }
 

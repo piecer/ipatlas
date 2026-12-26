@@ -1,12 +1,13 @@
-// The parent owns authentication and transport. Only the current receipt and
-// unresolved submission identity survive selection changes, never credentials.
+import {micros, timeKey, utc} from './metrics.js';
+
+// The parent owns authentication and transport. Retain only the current receipt,
+// per-job limits and unresolved submission identity, never credentials or pages.
 const owners = new WeakMap();
 const allocation = {ASSIGNED: '할당', RESERVED: '예약', BLOCKED: '할당 제외', FREE: '미할당'};
 const activity = {SEEN: '관측', QUIET: '미관측', UNKNOWN: '판정 불가'};
 const statusNames = {QUEUED: '처리 대기', READY: '준비 완료', FAILED: '생성 실패', EXPIRED: '만료'};
 const text = value => typeof value === 'string';
 const integer = value => Number.isSafeInteger(value) && value >= 0;
-const utc = value => text(value) && value.endsWith('Z') && Number.isFinite(Date.parse(value));
 const uuid = value => text(value) && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value);
 const known = (names, value) => text(value) && Object.hasOwn(names, value);
 const validIP = value => text(value) && value.split('.').length === 4 &&
@@ -77,6 +78,39 @@ function target({vrf, cidr, department_code, allocation: kind, activity: seen}) 
     .filter(Boolean).join(' · ');
 }
 
+const exact = (row, keys) => row !== null && typeof row === 'object' && !Array.isArray(row) &&
+  Object.keys(row).length === keys.length && keys.every(key => Object.hasOwn(row, key));
+const jobOrder = row => timeKey(row.requested_at) + row.job_id;
+
+function validExport(row, session, vrf, asOf) {
+  if (!exact(row, ['job_id', 'status', 'requested_at', 'expires_at', 'cidr', 'department_code', 'allocation', 'activity'])) return false;
+  const {job_id, requested_at, expires_at, department_code: code, status} = row;
+  const range = network(row.cidr);
+  return uuid(job_id) && job_id === job_id.toLowerCase() && known(statusNames, status) &&
+    utc(requested_at) && utc(expires_at) && timeKey(requested_at) <= timeKey(asOf) &&
+    micros(expires_at) - micros(requested_at) <= 900000000n &&
+    (status === 'EXPIRED' || timeKey(expires_at) > timeKey(asOf)) &&
+    (code === null || code === '-' || (text(code) && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/.test(code))) &&
+    (row.allocation === null || known(allocation, row.allocation)) &&
+    (row.activity === null || known(activity, row.activity)) &&
+    range?.bits >= 24 && allowed(session, 'export', vrf, range, code);
+}
+
+function validExportPage(data, session, vrf, before, boundary) {
+  if (!exact(data, ['as_of', 'vrf', 'items', 'next_cursor']) || data.vrf !== vrf || !utc(data.as_of) ||
+      !Array.isArray(data.items) || data.items.length > 10) return false;
+  const next = data.next_cursor;
+  if (next !== null && (!text(next) || !/^[A-Za-z0-9_-]{43}$/.test(next) || next === before || !data.items.length)) return false;
+  const ids = new Set();
+  let previous = before === null ? null : boundary;
+  for (const row of data.items) {
+    if (!validExport(row, session, vrf, data.as_of) || ids.has(row.job_id) || (previous && jobOrder(row) >= previous)) return false;
+    ids.add(row.job_id);
+    previous = jobOrder(row);
+  }
+  return true;
+}
+
 // A server budget is relative to this request, not the original job's as_of.
 // Count suspension as well as elapsed monotonic time, including body delivery.
 function remaining(clock) {
@@ -87,9 +121,11 @@ function remaining(clock) {
   return clock.left;
 }
 
-function receipt(data, previous, scope, clock, raw) {
+function receipt(data, previous, scope, clock, raw, budgetFor) {
   if (!uuid(data?.job_id) || (previous && previous.job_id !== data.job_id) ||
       !known(statusNames, data.status) || !utc(data.as_of) || !utc(data.expires_at) ||
+      (previous?.requested_at && (timeKey(data.as_of) < timeKey(previous.requested_at) ||
+        (data.status !== 'EXPIRED' && timeKey(data.expires_at) !== timeKey(previous.expires_at)))) ||
       !(data.status === 'READY' ? integer(data.row_count) && data.row_count <= 256 &&
         text(data.sha256) && /^[a-f\d]{64}$/.test(data.sha256) : data.row_count === null && data.sha256 === null)) return null;
   const {job_id, status, as_of, expires_at, row_count, sha256} = data;
@@ -97,23 +133,23 @@ function receipt(data, previous, scope, clock, raw) {
   const knownTime = text(raw) && /^(0|[1-9]\d{0,5})$/.test(raw) && Number(raw) <= duration && duration <= 900000;
   // Retain the earlier bound even through a bad poll, but require a fresh
   // valid header to enable downloads again. Never restart a consumed budget.
-  let bound = previous?.clock;
+  const budget = budgetFor(job_id, expires_at);
+  if (status === 'EXPIRED') budget.closed = 'EXPIRED';
   if (knownTime) {
     clock.left = Number(raw);
     remaining(clock);
-    if (bound) clock.left = Math.min(clock.left, remaining(bound));
-    bound = clock;
+    if (budget.clock) clock.left = Math.min(clock.left, remaining(budget.clock));
+    budget.clock = clock;
   }
-  return {job_id, status, as_of, expires_at, row_count, sha256, clock: bound, knownTime,
-    scope, polls: previous?.polls ?? 0};
+  return {job_id, status, as_of, expires_at, row_count, sha256, budget, knownTime, scope};
 }
 
 function mountExport(root, context) {
   const {state, session, signal, jobs, download, stamp} = context;
   const {vrf, cidr, as_of, group_by, department_code, allocation: kind, activity: seen} = state;
   const range = network(cidr);
-  const enabled = session.write_enabled === true && !as_of && !group_by && range?.bits >= 24 &&
-    allowed(session, 'export', vrf, range, department_code);
+  const writable = session.write_enabled === true && !as_of && !group_by && range?.bits >= 24;
+  const enabled = writable && allowed(session, 'export', vrf, range, department_code);
   const scope = {vrf, cidr};
   if (department_code) scope.department_code = department_code;
   if (kind) scope.allocation = kind;
@@ -137,12 +173,37 @@ function mountExport(root, context) {
   const refresh = button('상태 다시 확인', 'export-check'), save = button('CSV 다운로드', 'export-download');
   controls.className = 'ops-actions';
   controls.append(refresh, save);
+  const pager = node('div'), list = node('div', '', 'export-items');
+  const first = button('내 CSV 작업', 'export-list'), older = button('이전 작업', 'export-next');
+  const listStatus = feedback('status', 'export-list-status');
+  pager.className = 'ops-actions';
+  list.className = 'ops-list';
+  pager.append(first, older);
+  info.tabIndex = listStatus.tabIndex = message.tabIndex = -1;
   const hint = session.write_enabled !== true ? '읽기 전용입니다.' : '권한이 있는 현재 /24~32 주소 지도에서 요청하세요.';
   section.append(node('p', enabled ? `요청 범위 · ${target(scope)} · 조회 가능한 주소만 포함` : hint),
-    form, message, error, info, controls);
+    form, message, error, info, controls, pager, listStatus, list);
 
-  let busy = false, pollTimer, expiryTimer;
-  const ready = job => enabled && job?.status === 'READY' && !job.stale && job.knownTime && remaining(job.clock) > 0;
+  let busy = false, pollTimer, expiryTimer, cursor = null, boundary;
+  // A → B → A, a remount, and a retry after a lost POST share the same limits.
+  const budgets = jobs.budgets ??= new Map();
+  function budgetFor(id, expires) {
+    if (!budgets.has(id)) budgets.set(id, {polls: 0, end: timeKey(expires)});
+    return budgets.get(id);
+  }
+  // Discard old limits only with DB evidence. A suspended tab may still
+  // display a receipt that has moved off the current page.
+  function retireExpired(instant) {
+    const at = timeKey(instant);
+    for (const [id, budget] of budgets) {
+      if (budget.end <= at) {
+        budget.closed = 'EXPIRED';
+        budgets.delete(id);
+      }
+    }
+  }
+  const ready = job => writable && job?.scope.vrf === vrf && job.status === 'READY' &&
+    !job.budget.closed && job.knownTime && remaining(job.budget.clock) > 0;
   function stop() {
     clearTimeout(pollTimer);
     clearTimeout(expiryTimer);
@@ -156,73 +217,135 @@ function mountExport(root, context) {
     stop();
     const job = jobs.current;
     reason.disabled = submit.disabled = busy || !enabled;
+    first.disabled = busy;
+    older.disabled = busy || cursor === null;
+    for (const row of list.children) row.disabled = busy;
     controls.hidden = !job;
     save.disabled = busy || !ready(job);
-    refresh.disabled = busy || !job || job.stale || job.status === 'EXPIRED';
+    refresh.disabled = busy || !job || Boolean(job.budget.closed);
     info.replaceChildren();
     message.textContent = notice;
     if (!job) {
       section.firstElementChild.textContent = 'CSV 내보내기';
-      if (!notice && jobs.pending) message.textContent = '접수 여부를 확인하지 못했습니다. 같은 조건과 사유로 다시 요청하세요.';
+      if (!notice && jobs.pending) message.textContent = '접수 여부를 확인하지 못했습니다. 내 CSV 작업에서 먼저 확인하세요.';
       return;
     }
-    const {status} = job;
-    const left = job.knownTime ? remaining(job.clock) : 0;
+    const {budget} = job;
+    const status = budget.closed ?? job.status;
+    const left = job.knownTime ? remaining(budget.clock) : 0;
     const timed = status === 'QUEUED' || status === 'READY';
-    const summary = job.stale ? '원장 변경 · 재신청 필요' :
+    const summary = status === 'STALE' ? '원장 변경 · 재신청 필요' :
       timed && !left ? '다운로드 기한을 다시 확인하세요.' :
-      statusNames[status] + (job.row_count === null ? '' : ` · ${job.row_count}행`);
+      statusNames[status] + (status === 'READY' ? ` · ${job.row_count}행` : '');
     section.firstElementChild.textContent = `CSV 내보내기 · ${summary}`;
-    info.append(node('strong', `최근 작업 · ${summary}`), node('p', target(job.scope)),
+    info.append(node('strong', `선택한 작업 · ${summary}`), node('p', target(job.scope)),
       node('p', `작업 ID · ${job.job_id}`), node('p', `만료 · ${stamp(job.expires_at)}`));
-    if (job.sha256) info.append(node('p', `SHA-256 · ${job.sha256}`));
-    if (busy || job.stale) return;
+    if (status === 'READY') info.append(node('p', `SHA-256 · ${job.sha256}`));
+    if (busy) return;
     if (timed && !left) {
       save.disabled = true;
       message.textContent = summary;
       return;
     }
-    if (status === 'QUEUED' && job.polls < 10) {
+    if (status === 'QUEUED' && budget.polls < 10) {
       pollTimer = setTimeout(() => {
         if (signal.aborted) return;
-        if (!remaining(job.clock)) return render();
-        job.polls++;
+        if (!remaining(budget.clock)) return render();
+        budget.polls++;
         check();
       }, 1000);
     }
-    if (!notice) message.textContent = status === 'QUEUED' && job.polls >= 10 ?
+    if (!notice) message.textContent = status === 'QUEUED' && budget.polls >= 10 ?
       '자동 확인을 마쳤습니다. 상태를 다시 확인하세요.' : summary;
     if (timed) expiryTimer = setTimeout(() => render(), Math.ceil(left));
   }
 
+  function entry({job_id, requested_at, status, expires_at, ...filters}) {
+    const original = {vrf, ...filters};
+    if (status === 'EXPIRED' && budgets.has(job_id)) budgets.get(job_id).closed = 'EXPIRED';
+    const row = button(`${statusNames[status]} · ${target(original)}`);
+    row.dataset.job = job_id;
+    row.append(node('small', `요청 ${stamp(requested_at)} · 만료 ${stamp(expires_at)}`),
+      node('small', `상태 확인 · ${job_id}`));
+    row.addEventListener('click', () => {
+      if (busy || signal.aborted || row.parentNode !== list) return;
+      delete jobs.current;
+      if (status === 'EXPIRED') budgetFor(job_id, expires_at).closed = 'EXPIRED';
+      run({job_id, requested_at, expires_at, scope: original});
+    });
+    return row;
+  }
+
+  function load(before) {
+    if (busy || signal.aborted) return;
+    busy = true;
+    error.textContent = '';
+    list.replaceChildren();
+    listStatus.textContent = '작업 목록 조회 중…';
+    listStatus.focus();
+    render();
+    const query = before === null ? {vrf} : {vrf, cursor: before};
+    function fail(message, code) {
+      busy = false;
+      cursor = code === 'CURSOR_STALE' ? null : before;
+      listStatus.textContent = '';
+      error.textContent = code === 'CURSOR_STALE' ? '목록이 만료됐습니다. 내 CSV 작업을 눌러 처음부터 확인하세요.' : message;
+      render();
+      if (document.activeElement === listStatus) (cursor === null ? first : older).focus();
+    }
+    request(context, 'ops-export-list', 'exports', query, data => {
+      if (!validExportPage(data, session, vrf, before, boundary)) return fail('작업 목록의 범위나 내용을 확인할 수 없습니다.');
+      retireExpired(data.as_of);
+      cursor = data.next_cursor;
+      boundary = cursor && jobOrder(data.items.at(-1));
+      list.replaceChildren(...data.items.map(entry));
+      listStatus.textContent = `${vrf} · ${stamp(data.as_of)} 기준 · ` +
+        (data.items.length ? `이 페이지 ${data.items.length}건` : '작업이 없습니다.');
+      busy = false;
+      render();
+      if (document.activeElement === listStatus) (list.firstElementChild ?? first).focus();
+    }, fail);
+  }
+  first.addEventListener('click', () => load(null), {signal});
+  older.addEventListener('click', () => { if (cursor !== null) load(cursor); }, {signal});
+
   function run(previous, payload, key) {
+    const selecting = Boolean(previous?.requested_at);
     busy = true;
     error.textContent = '';
     render(previous ? '상태 확인 중…' : '요청 중…');
+    if (selecting) message.focus();
     function fail(message, code) {
       busy = false;
-      if (previous && code === 'EXPORT_EXPIRED') previous.status = 'EXPIRED';
-      if (previous) previous.polls = 10;
+      if (previous && (code === 'EXPORT_EXPIRED' || code === 'EXPORT_STALE')) {
+        budgetFor(previous.job_id, previous.expires_at).closed = code === 'EXPORT_EXPIRED' ? 'EXPIRED' : 'STALE';
+      }
+      if (previous && !selecting) {
+        previous.knownTime = false;
+        previous.budget.polls = 10;
+      }
       error.textContent = message;
       render();
     }
     const clock = {now: performance.now(), wall: Date.now()};
     request(context, 'ops-export', previous ? `exports/${previous.job_id}` : 'exports', null, (data, raw) => {
-      const result = receipt(data, previous, previous?.scope ?? scope, clock, raw);
+      const result = receipt(data, previous, previous?.scope ?? scope, clock, raw, budgetFor);
       if (!result) return fail('작업 응답을 확인할 수 없습니다. 다시 시도하세요.');
       if (!previous) {
+        retireExpired(result.as_of);
         delete jobs.pending;
         reason.value = '';
       }
       jobs.current = result;
       busy = false;
       render();
+      if (selecting && document.activeElement === message) info.focus();
     }, fail, payload, key);
   }
 
   function check() {
     if (busy || signal.aborted || !jobs.current) return;
-    if (jobs.current.status === 'EXPIRED' || jobs.current.stale) return render();
+    if (jobs.current.budget.closed) return render();
     run(jobs.current);
   }
   refresh.addEventListener('click', check, {signal});
@@ -257,9 +380,9 @@ function mountExport(root, context) {
       try { link.click(); } finally { URL.revokeObjectURL(link.href); }
     } catch (err) {
       if (signal.aborted || jobs.current !== job) return;
-      if (err?.code === 'EXPORT_EXPIRED' || err?.status === 410) job.status = 'EXPIRED';
+      if (err?.code === 'EXPORT_EXPIRED' || err?.status === 410) job.budget.closed = 'EXPIRED';
       if (err?.code === 'EXPORT_STALE') {
-        job.stale = true;
+        job.budget.closed = 'STALE';
         error.textContent = '원장이나 관측 결과가 변경됐습니다. 현재 범위를 확인하고 CSV를 다시 요청하세요.';
       } else error.textContent = '다운로드하지 못했습니다. 작업 상태를 다시 확인하세요.';
     } finally {
@@ -387,6 +510,17 @@ export function mountOperations(root, {session, state, api, download, stamp, job
   }
   owners.set(root, cleanup);
   root.replaceChildren();
+  if (jobs.subject !== session?.subject || jobs.revision !== session?.revision) {
+    delete jobs.current;
+    delete jobs.pending;
+    delete jobs.budgets;
+    jobs.subject = session?.subject;
+    jobs.revision = session?.revision;
+  }
+  const scope = jobs.current?.scope;
+  if (scope && (scope.vrf !== state.vrf || !allowed(session, 'export', scope.vrf, network(scope.cidr), scope.department_code))) {
+    delete jobs.current;
+  }
   const context = {session, state, api, download, stamp, jobs, practiceMode, signal: owner.signal};
   if (allowed(session, 'export', state.vrf)) mountExport(root, context);
   if (allowed(session, 'audit', state.vrf)) {

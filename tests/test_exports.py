@@ -1,9 +1,10 @@
 """Transactional export checks on the disposable, synthetic inventory only."""
 import csv
-from datetime import datetime, timedelta
 import hashlib
 import io
+import os
 import unittest
+from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 from tests.test_live_read import CORE, LIVE
@@ -11,6 +12,41 @@ from tests.test_live_read import CORE, LIVE
 
 def uid():
     return str(uuid4())
+
+
+@unittest.skipUnless(os.getenv('IPATLAS_TEST_DOCKER') == 'yes', 'requires private PostgreSQL')
+class ExportUpgrade(unittest.TestCase):
+    def test_owner_index_preserves_jobs_and_audit(self):
+        import psycopg
+
+        from api import exports
+        from auth.policy import resolve
+        from ops import local, recovery
+        from ops.seed import seed
+
+        end = local.MIGRATIONS.index('db/023_change_inbox.sql') + 1
+        self.assertEqual(('db/024_export_jobs.sql',), local.MIGRATIONS[end:end + 1])
+        with local.private_engine(), local.private_postgres() as config:
+            recovery._private_container(config)
+            local.install(config, local.MIGRATIONS[:end])
+            os.environ.update(config)
+            with psycopg.connect() as db:
+                seed(db)
+                actor = resolve(db, 'manager')
+                data = {**CORE, 'reason': '갱신 전 신청'}
+                key = uid()
+                first = exports.submit(db, actor, data, key, uid())['job_id']
+                self.assertTrue(exports.run_one(db))
+                exports.submit(db, actor, data, uid(), uid())
+                jobs = db.execute('SELECT * FROM ipam.export_job ORDER BY job_id').fetchall()
+                audit = db.execute('SELECT * FROM ipam.export_audit ORDER BY id').fetchall()
+            local.install(config, local.MIGRATIONS[end:end + 1])
+            with psycopg.connect() as db:
+                self.assertEqual((True,), db.execute("SELECT to_regclass('ipam.export_jobs_by_owner') IS NOT NULL").fetchone())
+                actor = resolve(db, 'manager')
+                self.assertEqual(first, exports.submit(db, actor, data, key, uid())['job_id'])
+                self.assertEqual(jobs, db.execute('SELECT * FROM ipam.export_job ORDER BY job_id').fetchall())
+                self.assertEqual(audit, db.execute('SELECT * FROM ipam.export_audit ORDER BY id').fetchall())
 
 
 @unittest.skipUnless(LIVE, 'requires isolated seeded PostgreSQL')
@@ -50,6 +86,77 @@ class Exports(unittest.TestCase):
     def events(self, job):
         return [r[0] for r in self.db.execute('SELECT action FROM ipam.export_audit WHERE job_id=%s ORDER BY id',
                                               (job,))]
+
+    def test_my_exports_are_scoped_before_paging_and_never_replayed(self):
+        from api.inputs import Cursors
+        from auth.policy import resolve
+
+        db, actor, cursors = self.db, self.actor, Cursors()
+        query = {'vrf': 'core'}
+        jobs = []
+        for _ in range(11):
+            jobs.append(self.submit(department_code='SEC', allocation='ASSIGNED', activity='SEEN'))
+            self.assertTrue(self.api.run_one(db))
+        db.execute("UPDATE ipam.export_job SET requested_at=now(),expires_at=now()+interval '15 minutes' WHERE owner='ex-one'")
+        jobs.sort(reverse=True)
+        # The newer requests are either for another owner or outside the same
+        # export grant. Neither a wider read grant nor a neighboring CIDR helps.
+        db.execute('''INSERT INTO ipam.access_grant(group_id,vrf,cidr,department_code,actions)
+                      VALUES ('ex-scope','core','10.10.10.128/25','DEV',ARRAY['read','export'])''')
+        actor = self.actor = resolve(db, actor.subject)
+        for _ in range(11):
+            self.submit(cidr='10.10.10.2/32', department_code='DEV')
+            self.assertTrue(self.api.run_one(db))
+        self.submit(department_code='-')
+        other = resolve(db, 'ex-two')
+        self.api.submit(db, other, self.payload, uid(), uid())
+        newest = self.submit()
+        first = self.api.page(db, actor, query, cursors)
+        self.assertEqual({'vrf', 'as_of', 'items', 'next_cursor'}, first.keys())
+        self.assertEqual([newest, *jobs[:9]], [row['job_id'] for row in first['items']])
+        self.assertEqual('QUEUED', first['items'][0]['status'])
+        row = first['items'][1]
+        self.assertEqual({'job_id', 'requested_at', 'expires_at', 'status', 'cidr', 'department_code',
+                          'allocation', 'activity'}, row.keys())
+        self.assertEqual(('READY', CORE['cidr'], 'SEC', 'ASSIGNED', 'SEEN'),
+                         tuple(row[k] for k in ('status', 'cidr', 'department_code', 'allocation', 'activity')))
+        token = first['next_cursor']
+        self.assertRegex(token, r'^[A-Za-z0-9_-]{43}$')
+        more = {**query, 'cursor': token}
+        self.submit()
+        db.execute('UPDATE ipam.export_job SET expires_at=clock_timestamp() WHERE job_id=%s', (jobs[-1],))
+        last = self.api.page(db, actor, more, cursors)
+        self.assertIsNone(last['next_cursor'])
+        self.assertEqual([(jobs[-2], 'READY'), (jobs[-1], 'EXPIRED')],
+                         [(r['job_id'], r['status']) for r in last['items']])
+        self.assertEqual(['REQUESTED', 'READY'], self.events(jobs[-1]))
+        self.assertEqual(['REQUESTED'], self.events(newest))
+        self.denied('CURSOR_STALE', self.api.page, other, more, cursors)
+        self.denied('CURSOR_STALE', self.api.page, actor, {**more, 'vrf': 'lab'}, cursors)
+        self.denied('NOT_FOUND', self.api.page, actor, {'vrf': 'lab'}, cursors)
+        self.denied('FORBIDDEN', self.api.page, resolve(db, 'ex-reader'), query, cursors)
+        db.execute('UPDATE ipam.access_state SET revision=revision+1')
+        current = resolve(db, actor.subject)
+        self.denied('CURSOR_STALE', self.api.page, current, more, cursors)
+        self.assertEqual([], self.api.page(db, current, query, cursors)['items'])
+
+    def test_export_page_unrestricted_department_and_invalid_stored_filter(self):
+        from api.inputs import Cursors
+        from auth.policy import resolve
+
+        db, cursors = self.db, Cursors()
+        db.execute("UPDATE ipam.access_grant SET department_code=NULL WHERE group_id='ex-scope'")
+        self.actor = resolve(db, 'ex-one')
+        job = self.submit(cidr='10.10.10.2/32', department_code='-')
+        query = {'vrf': 'core'}
+        db.execute("UPDATE ipam.export_job SET status='FAILED' WHERE job_id=%s", (job,))
+        page = self.api.page(db, self.actor, query, cursors)
+        self.assertIsNone(page['next_cursor'])
+        row, = page['items']
+        self.assertEqual((job, '-', 'FAILED'), (row['job_id'], row['department_code'], row['status']))
+        # The SQL length constraint alone is weaker than the public grammar.
+        db.execute('UPDATE ipam.export_job SET department_code=%s WHERE job_id=%s', ('SEC\n', job))
+        self.denied('UNAVAILABLE', self.api.page, self.actor, query, cursors)
 
     def test_closed_payload_and_identifiers(self):
         for change in ({'as_of': '2020-01-01T00:00:00Z'}, {'limit': '2'}, {'cursor': 'x'},

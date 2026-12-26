@@ -19,6 +19,9 @@ ID = "19bf7aca-88aa-4825-b06e-b7f0a90c5454"
 IP = "10.10.10.2"
 CHANGES = "/api/v2/changes"
 EXPORTS = "/api/v2/exports"
+CURSOR = "aB0_-" + "x" * 38
+BAD_CURSORS = ("", CURSOR[:-1], CURSOR + "x", CURSOR + "\n", CURSOR[:-1] + "=", 1)
+BAD_IDENTIFIERS = ("", "_core", "a/b", "core\n", "a" * 65)
 JOB = EXPORTS + "/{id}"
 DOWNLOAD = JOB + "/download"
 AUDIT = "/api/v2/audit"
@@ -91,15 +94,15 @@ class S3ContractTest(unittest.TestCase):
             with self.subTest(hold=bad), self.assertRaises(ValidationError):
                 validate(path, "get", 200, page | dict(items=[blocked | dict(release_hold=bad)]))
 
-    def assert_operation(self, path, method, status):
+    def assert_operation(self, path, method, status, *, errors=ERRORS):
         self.assertIn(path, list(SPEC["paths"]))
-        self.assertEqual(set(SPEC["paths"][path]), {method})
+        self.assertEqual(set(SPEC["paths"][path]), {"get", "post"} if path == EXPORTS else {method})
         op = SPEC["paths"][path][method]
         self.assertEqual(op.get("security", SPEC["security"]), [{"bearerAuth": []}, {"sessionCookie": []}])
-        self.assertEqual(set(op["responses"]), {str(status), *map(str, ERRORS)})
+        self.assertEqual(set(op["responses"]), {str(status), *map(str, errors)})
         if method == "post":
             self.assertTrue(op["requestBody"]["required"])
-        for code, name in ERRORS.items():
+        for code, name in errors.items():
             error = dict(as_of=AT, request_id=ID, code=name)
             validate(path, method, code, error)
             with self.subTest(path=path, status=code), self.assertRaises(ValidationError):
@@ -117,6 +120,58 @@ class S3ContractTest(unittest.TestCase):
                 validator = _validator(params[name]["schema"])
                 validator.validate(ID)
                 self.assertFalse(validator.is_valid("bad"))
+
+    def test_export_list_query(self):
+        params = self.assert_operation(EXPORTS, "get", 200, errors=ERRORS | {409: "CURSOR_STALE"})
+        op = SPEC["paths"][EXPORTS]["get"]
+        self.assertNotIn("requestBody", op)
+        self.assertEqual(len(op["parameters"]), 2)
+        self.assertEqual(set(params), {"vrf", "cursor"})
+        for name, param in params.items():
+            self.assertEqual(param["in"], "query")
+            self.assertEqual(param.get("required", False), name == "vrf")
+        vrf = _validator(params["vrf"]["schema"])
+        vrf.validate("0")
+        vrf.validate("A_.:-" + "b" * 59)
+        for bad in (None, "-", *BAD_IDENTIFIERS):
+            self.assertFalse(vrf.is_valid(bad), bad)
+        cursor = _validator(params["cursor"]["schema"])
+        cursor.validate(CURSOR)
+        for bad in (None, *BAD_CURSORS):
+            self.assertFalse(cursor.is_valid(bad), bad)
+        for status, code in ((409, "INVALID_INPUT"), (422, "CURSOR_STALE")):
+            with self.assertRaises(ValidationError):
+                validate(EXPORTS, "get", status, {"as_of": AT, "request_id": ID, "code": code})
+
+    def test_export_list_page(self):
+        self.assertIn("get", SPEC["paths"][EXPORTS])
+        response = _resolve(SPEC["paths"][EXPORTS]["get"]["responses"]["200"])
+        self.assertNotIn("x-export-remaining-ms", {key.lower() for key in response.get("headers", {})})
+        row = {"job_id": ID, "status": "QUEUED", "requested_at": AT, "expires_at": "2026-12-15T23:15:00.123456Z",
+               "cidr": "10.10.10.0/24", "department_code": None, "allocation": None, "activity": None}
+        page = {"as_of": AT, "vrf": "core", "items": [row], "next_cursor": None}
+        validate(EXPORTS, "get", 200, page | {"items": []})
+        validate(EXPORTS, "get", 200, page | {"items": [row] * 10, "next_cursor": CURSOR})
+        for status in ("READY", "FAILED", "EXPIRED"):
+            filtered = row | {"status": status, "cidr": IP + "/32", "department_code": "SEC",
+                              "allocation": "ASSIGNED", "activity": "SEEN"}
+            validate(EXPORTS, "get", 200, page | {"items": [filtered]})
+        validate(EXPORTS, "get", 200, page | {"items": [row | {"department_code": "-"}]})
+        for bad in (*invalid_shapes(page), page | {"items": [row] * 11}, page | {"as_of": "2026-01-01"},
+                    *(page | {"vrf": v} for v in (None, "-", *BAD_IDENTIFIERS)),
+                    *(page | {"next_cursor": v} for v in BAD_CURSORS)):
+            with self.subTest(page=bad), self.assertRaises(ValidationError):
+                validate(EXPORTS, "get", 200, bad)
+        for bad in invalid_shapes(row):
+            with self.subTest(row=bad), self.assertRaises(ValidationError):
+                validate(EXPORTS, "get", 200, page | {"items": [bad]})
+        for patch in ({"job_id": ID.upper()}, {"job_id": ID.replace("-", "")}, {"status": "DONE"},
+                      {"requested_at": "2026-01-01T00:00:00+00:00"}, {"expires_at": None},
+                      {"cidr": "10.10.10.0/23"}, {"cidr": IP + "/24"}, {"cidr": "::/32"},
+                      {"allocation": "SEEN"}, {"activity": "FREE"}, *({"department_code": v} for v in BAD_IDENTIFIERS),
+                      {"reason": "확인"}, {"request_key": ID}, {"content": "csv"}, {"owner": "alice"}, {"sha256": "a" * 64}):
+            with self.subTest(patch=patch), self.assertRaises(ValidationError):
+                validate(EXPORTS, "get", 200, page | {"items": [row | patch]})
 
     def test_export_request_scope_and_filters(self):
         body = dict(vrf="core", cidr="10.10.10.0/24", reason="점")

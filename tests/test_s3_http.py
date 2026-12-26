@@ -55,6 +55,29 @@ class S3HTTP(SeededHTTP):
         self.call('exports', body=dict(CORE, reason='불가'), headers={'Idempotency-Key': str(uuid4())}, status=403)
         self.call('exports/' + str(uuid4()) + '/download', body={}, route='exports/{id}/download', status=403)
 
+    def test_my_exports_recover_original_filters_and_recheck_status(self):
+        self.start()
+        query = {'vrf': 'core'}
+        for params in ({}, {'vrf': 'bad vrf'}, {**query, 'limit': 1}, {**query, 'owner': 'manager'},
+                       {**query, 'cursor': ''}, [('vrf', 'core'), ('vrf', 'core')]):
+            self.call('exports', params, status=422)
+        self.call('exports', query, role=None, status=401)
+        self.call('exports', query, role='auditor', status=403)
+        self.call('exports', {'vrf': 'missing'}, status=404)
+        self.assertEqual('CURSOR_STALE', self.call('exports', {**query, 'cursor': 'x' * 43}, status=409)['code'])
+        keys = []
+        for activity in ('QUIET', 'SEEN'):
+            job = self.call('exports', body={**CORE, 'activity': activity, 'reason': '내보내기 복구'},
+                            headers={'Idempotency-Key': str(uuid4())}, status=202)
+            keys.append(job['job_id'])
+            self.ready('exports/' + job['job_id'])
+        rows = self.call('exports', query)['items']
+        self.assertEqual([(keys[1], 'SEEN'), (keys[0], 'QUIET')], [(r['job_id'], r['activity']) for r in rows[:2]])
+        self.assertFalse(set(keys) & {r['job_id'] for r in self.call('exports', {'vrf': 'lab'})['items']})
+        for row in rows[:2]:
+            detail = self.call('exports/' + row['job_id'], route='exports/{id}')
+            self.assertEqual(('READY', row['expires_at']), (detail['status'], detail['expires_at']))
+
     def ready(self, path, role='manager'):
         deadline = monotonic() + 8
         while True:
@@ -88,8 +111,11 @@ class S3HTTP(SeededHTTP):
         job = self.call('exports', body=payload, headers=headers, role=user, status=202)
         path = 'exports/' + job['job_id']
         self.assertEqual(1, self.ready(path, user)['row_count'])
+        self.assertEqual([job['job_id']], [r['job_id'] for r in self.call('exports', {'vrf': 'core'}, role=user)['items']])
+        self.assertNotIn(job['job_id'], [r['job_id'] for r in self.call('exports', {'vrf': 'core'})['items']])
         self.call(path, route='exports/{id}', status=404)
         edit('revoke_grant', id=grant['id'])
+        self.call('exports', {'vrf': 'core'}, role=user, status=403)
         self.call(path + '/download', route='exports/{id}/download', role=user, status=403, body={})
         self.call('exports', body=payload, headers=headers, role=user, status=403)
         self.assertEqual(256, len(self.call('addresses', CORE, role=user)['items']))
