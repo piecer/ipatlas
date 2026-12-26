@@ -44,7 +44,8 @@ def _invalid(row, counts):
     return None
 
 
-def _read(source: BinaryIO):
+def _read_rows(source: BinaryIO, limit=MAX_ROWS):
+    """Frame one file before applying duplicate rules to the whole batch."""
     digest = hashlib.sha256()
     rows = []
     line_no = 0
@@ -52,7 +53,7 @@ def _read(source: BinaryIO):
         line_no += 1
         if len(raw) > MAX_LINE_BYTES:
             raise ValueError("LINE_LIMIT")
-        if line_no > MAX_ROWS + 1:
+        if line_no > limit + 1:
             raise ValueError("ROW_LIMIT")
         digest.update(raw)
         try:
@@ -73,6 +74,11 @@ def _read(source: BinaryIO):
         rows.append(row)
     if not rows:
         raise ValueError("EMPTY_INPUT" if line_no else "INVALID_HEADER")
+    return digest.hexdigest(), rows
+
+
+def _read(source: BinaryIO):
+    digest, rows = _read_rows(source)
     counts = Counter((row["vrf"], row["ip"]) for row in rows)
     candidates = {}
     quarantine = []
@@ -82,7 +88,7 @@ def _read(source: BinaryIO):
             quarantine.append({"line": row["line_no"], "reason": reason})
         else:
             candidates[row["line_no"]] = row
-    return digest.hexdigest(), len(rows), candidates, quarantine
+    return digest, len(rows), candidates, quarantine
 
 
 _INPUT = """

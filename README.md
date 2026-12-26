@@ -119,6 +119,8 @@ python -m ops.local integrate --browser
 
 `check`는 기본 프로필의 회귀·계약·경합 시험이다. `integrate`는 별도 폐기용 DB에 CSV·JSONL을 반입하고 장애 중 승인 차단, 복구·재승인, 역할별 전수 대조, 1·10·50명 단기 혼합 조회와 논리 복원을 검증한다. `--browser`를 추가하면 각각 실제 Chromium 화면도 확인한다. [구현 범위·제한](docs/Implementation.md) · [포털 안내](portal/live.md) · [OpenAPI v2](contracts/openapi-v2.yaml) · [CSV](importers/README.md) · [관측](connectors/README.md) · [집계](projections/README.md) · [부하 시험](benchmark/v2.md)
 
+[여러 CSV 읽기 전용 대조](importers/README.md#합성-원장-읽기-전용-대조)는 합성 원장에서 지정한 시점·대역의 신규·변경 후보, 중복·격리, 입력에 없는 기존 주소를 구분한다. 운영 DB에 연결하거나 변경을 반영하지 않는다.
+
 ## 전환 후 점검 · 24시간과 7일
 
 `python -m ops.local demo --integrated` 실행 후 [전환 후 점검](http://127.0.0.1:18766/?vrf=lab&view=followup)을 연다. `lab`의 `10.10.10.128/28`을 대상으로 전환 시점부터 24시간·7일 후까지의 부서별 할당과 관측 상태, 문의와 오판 사례를 비교하고 현재 주소 지도로 이동할 수 있다. **합성 이력을 재구성한 예시**로 실운영 인수 결과가 아니다. [시점과 미수집 표시 기준](docs/Post-Cutover.md)
