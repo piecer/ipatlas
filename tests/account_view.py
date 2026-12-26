@@ -7,6 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 from playwright.sync_api import expect, sync_playwright
 
 PORTAL = Path(__file__).resolve().parents[1] / 'portal'
+ORIGIN = 'https://atlas.invalid'
 NOW = '2026-12-17T16:00:00.000000Z'
 OK = {'ok': True, 'as_of': NOW}
 CURRENT = '0bfcff44-0000-4000-9000-000000000001'
@@ -390,8 +391,7 @@ class AccountView(unittest.TestCase):
         self.assertNotEqual(button.evaluate(bg), original)
         self.assertIn('내 계정', button.aria_snapshot())
 
-    def open_map(self, items, *, flags=None, requester=True, map_time=lambda: NOW,
-                 origin='https://atlas.invalid', account=True, lab_items=None):
+    def live_page(self, origin=ORIGIN, account=True):
         from api.signin import portal
 
         p = self.browser.new_page(offline=True, service_workers='block')
@@ -401,19 +401,26 @@ class AccountView(unittest.TestCase):
         p.on('pageerror', lambda error: errors.append(error.name))
         p.set_default_timeout(2000)
         if account:
-            p.route(origin + '/', lambda r: r.fulfill(content_type='text/html; charset=utf-8', body=portal(PORTAL, False)))
+            p.route(lambda url: url.split('?')[0] == origin + '/',
+                    lambda r: r.fulfill(content_type='text/html; charset=utf-8', body=portal(PORTAL, False)))
         else:
             p.route(origin + '/', lambda r: r.fulfill(path=PORTAL / 'live.html'))
         p.route(origin + '/*.{css,js}', lambda r: r.fulfill(path=PORTAL / r.request.url.rsplit('/', 1)[-1]))
         p.route(origin + '/api/v2/auth/{me,touch}', lambda r: r.fulfill(json={
             'as_of': NOW, 'subject': 'operator', 'name': '담당자', 'admin': False, 'must_change': False,
             'csrf_token': '0' * 64, 'idle_at': '2026-12-17T17:00:00Z', 'expires_at': '2026-12-18T09:00:00Z'}))
+        return p
+
+    def open_map(self, items, *, flags=None, requester=True, map_time=lambda: NOW,
+                 origin=ORIGIN, account=True, lab_items=None):
+        p = self.live_page(origin, account)
         actions = ['read', 'history'] + (['request'] if requester else [])
         maps = {'core': items}
         if lab_items is not None:
             maps['lab'] = lab_items
         p.route(origin + '/api/v2/session', lambda r: r.fulfill(json={
             'as_of': NOW, 'subject': 'operator' if account else 'manager', 'name': '담당자', 'actions': actions, 'vrfs': list(maps),
+            'vrf_scopes': {vrf: '10.10.0.0/16' for vrf in maps},
             'write_enabled': True, 'groups': [], 'grants': [{'vrf': vrf, 'cidr': '10.10.0.0/16',
                 'department_code': None, 'actions': actions, 'group_name': '운영팀', 'group_id': 'ops'} for vrf in maps]}))
 
@@ -432,6 +439,358 @@ class AccountView(unittest.TestCase):
         p.goto(origin + '/')
         expect(p.locator('#map button:enabled')).to_have_count(len(items))
         return p
+
+    def scoped_page(self, **scopes):
+        p = self.live_page()
+        actions = ['read', 'history', 'request']
+        session = {'as_of': NOW, 'subject': 'operator', 'name': '담당자', 'revision': 7, 'actions': actions,
+                   'write_enabled': True, 'vrfs': list(scopes), 'vrf_scopes': scopes, 'groups': [],
+                   'grants': [{'vrf': vrf, 'cidr': scope, 'department_code': None, 'actions': actions,
+                               'group_name': '운영팀', 'group_id': 'ops'} for vrf, scope in scopes.items()]}
+        p.route('**/api/v2/session', lambda r: r.fulfill(json=session))
+        return p, session
+
+    def test_session_requires_exact_canonical_vrf_scopes_before_any_reads(self):
+        scope = '172.20.0.0/16'
+        p, session = self.scoped_page(core=scope)
+        session['pool_vrfs'] = ['core']
+        reads = []
+        p.on('request', lambda r: reads.append(r.url) if '/api/v2/' in r.url and '/auth/' not in r.url
+             and not r.url.endswith('/session') else None)
+        del session['vrf_scopes']
+        p.goto(ORIGIN + '/?view=pools&vrf=core')
+        expect(p.locator('#message')).to_contain_text('관리 범위')
+        for bad in (None, [], {}, {'lab': scope}, {'core': scope, 'lab': scope}, {'core': [scope]},
+                    {'core': '172.20.1.0/16'}, {'core': '172.20.0.0/17'}, {'core': '172.020.0.0/16'},
+                    {'core': '256.20.0.0/16'}, {'core': scope + '\n'}, {'core': '10.10.0.0/16'}):
+            with self.subTest(scope=bad):
+                session['vrf_scopes'] = bad
+                with p.expect_response('**/api/v2/session'):
+                    p.locator('#refresh').click()
+                expect(p.locator('#message')).to_contain_text('관리 범위')
+                expect(p.locator('#vrf')).to_be_disabled()
+                expect(p.locator('#views')).to_be_hidden()
+                expect(p.locator('#pools')).to_be_empty()
+                self.assertEqual(reads, [])
+
+    def test_pool_link_and_editor_bind_the_selected_vrf_and_protect_legacy_blocks(self):
+        from tests.pool_tree_view import leaf
+
+        scope, target = '172.20.0.0/16', '172.20.32.0/20'
+        p, session = self.scoped_page(core='10.10.0.0/16', lab=scope)
+        session['pool_vrfs'] = ['core', 'lab']
+        ledger = {'as_of': NOW, 'vrf': 'lab', 'scope': scope, 'policy_version': 3, 'departments': [],
+                  'pools': [], 'legacy': [leaf('172.20.32.0/24', 'LEGACY', 1)], 'history': []}
+        p.route('**/api/v2/pools?vrf=lab', lambda r: r.fulfill(json=ledger))
+        writes = []
+        p.on('request', lambda r: writes.append(r.url) if '/changes' in r.url else None)
+        link = ORIGIN + '/?view=pools&vrf=lab&register='
+        p.goto(link + target)
+        field = p.locator('#pool-cidr')
+        expect(field).to_have_value(target)
+        expect(field).to_have_attribute('placeholder', '172.20.32.0/24')
+        expect(p.locator('#pool-form-help')).to_contain_text('172.20.32.0/24')
+        expect(p.locator('#pool-meta')).to_contain_text('lab · ' + scope)
+        expect(p.locator('#pool-impact')).to_contain_text('기존 원장 256개 보호')
+        for bad in ('10.10.32.0/20', '172.21.0.0/16', '172.20.33.0/20', '172.20.32.0/25'):
+            field.fill(bad)
+            expect(p.locator('#pool-preview')).to_be_disabled()
+        field.fill(target)
+        p.locator('#pool-name').fill('연구망')
+        p.locator('#pool-ticket').fill('LAB-1')
+        p.locator('#pool-reason').fill('연구망 등록')
+        self.assertEqual(writes, [])
+        p.route('**/changes/preview', lambda r: r.fulfill(json={'as_of': NOW, 'status': 'PREVIEW',
+                'payload': r.request.post_data_json, 'requester': 'operator', 'affected_count': 4096, 'diff_hash': 'abc'}))
+        with p.expect_request('**/changes/preview') as request:
+            p.locator('#pool-preview').click()
+        self.assertEqual(request.value.post_data_json, {'vrf': 'lab', 'cidr': target, 'action': 'POOL_REGISTER',
+                         'policy_version': 3, 'name': '연구망', 'ticket': 'LAB-1', 'reason': '연구망 등록'})
+        expect(p.locator('#submit-change')).to_be_visible()
+        p.goto(link + '10.10.32.0/20')
+        expect(p.locator('#message')).to_contain_text('등록 링크')
+        expect(p.locator('#pools')).to_be_empty()
+        self.assertEqual(writes, [ORIGIN + '/api/v2/changes/preview'])
+
+    def test_pool_ledger_rejects_other_scope_even_if_the_snapshot_itself_is_consistent(self):
+        from tests.pool_tree_view import leaf, pool
+
+        scope, block = '172.20.0.0/16', '172.20.255.0/24'
+        p, session = self.scoped_page(core=scope)
+        session['pool_vrfs'] = ['core']
+        ledger = {'as_of': NOW, 'vrf': 'core', 'scope': scope, 'policy_version': 3, 'departments': [],
+                  'pools': [], 'legacy': [], 'history': []}
+        response = dict(ledger, scope='10.10.0.0/16')
+        p.route('**/api/v2/pools?*', lambda r: r.fulfill(json=response))
+        p.goto(ORIGIN + '/?view=pools&vrf=core')
+        expect(p.locator('#message')).to_contain_text('대역 원장 응답을 확인할 수 없습니다')
+        expect(p.locator('#pools')).to_be_empty()
+        other = '172.21.0.0/24'
+        for fault in ({'scope': None}, {'scope': [scope]}, {'vrf': 'lab'},
+                      {'legacy': [leaf(other, 'LEGACY')]}, {'pools': [pool(other, '다른 망', [leaf(other, 'FREE')])]}):
+            with self.subTest(fault=fault):
+                response = ledger | fault
+                with p.expect_response('**/api/v2/pools?*'):
+                    p.locator('#refresh').click()
+                expect(p.locator('#message')).to_contain_text('대역 원장 응답을 확인할 수 없습니다')
+                expect(p.locator('#pools')).to_be_empty()
+        response = dict(ledger, pools=[pool(block, '경계', [leaf(block, 'FREE')])])
+        p.locator('#refresh').click()
+        expect(p.locator('#pool-cidr')).to_have_value(block)
+        expect(p.locator('#pool-tree')).to_contain_text(block)
+
+    def test_pool_bookmark_never_selects_another_vrf_or_combines_partial_grants(self):
+        scope = '172.20.0.0/16'
+        p, session = self.scoped_page(core=scope)
+        session['pool_vrfs'] = ['core']
+        reads = []
+        p.on('request', lambda r: reads.append(r.url) if '/pools?' in r.url else None)
+        p.goto(ORIGIN + '/?view=pools&vrf=gone')
+        expect(p.locator('#message')).to_contain_text('VRF')
+        expect(p.locator('#pools')).to_be_empty()
+        self.assertEqual(reads, [])
+        rule = session['grants'][0]
+        session['grants'] = [dict(rule, actions=['read']), dict(rule, cidr='172.20.0.0/32'),
+                             dict(rule, department_code='IDC')]
+        p.goto(ORIGIN + '/?view=pools&vrf=core')
+        expect(p.locator('#message')).to_contain_text('VRF')
+        expect(p.locator('#show-pools')).to_be_hidden()
+        expect(p.locator('#pools')).to_be_empty()
+        self.assertEqual(reads, [])
+
+    def test_pool_history_and_suggestion_cannot_reuse_a_different_scope(self):
+        from tests.pool_tree_view import leaf, pool
+
+        scope, block = '172.20.0.0/16', '172.20.0.0/24'
+        p, session = self.scoped_page(core=scope)
+        session['pool_vrfs'] = ['core']
+        ledger = {'as_of': NOW, 'vrf': 'core', 'scope': scope, 'policy_version': 3,
+                  'departments': [{'name': '개발팀', 'code': 'DEV'}], 'legacy': [],
+                  'pools': [pool(block, '연구망', [leaf(block, 'FREE')])], 'history': [], 'next_before': OTHER}
+        p.route('**/api/v2/pools?vrf=core', lambda r: r.fulfill(json=ledger))
+        p.route('**/api/v2/pools?vrf=core&*', lambda r: r.fulfill(json=dict(
+            ledger, scope='10.10.0.0/16', demand=10, recommendation={'root': block, 'cidr': '172.20.0.0/28', 'usable': 14})))
+        p.goto(ORIGIN + '/?view=pools&vrf=core')
+        p.locator('#pool-demand').fill('10')
+        p.locator('#pool-suggest').click()
+        expect(p.locator('#message')).to_contain_text('대역 원장 응답')
+        expect(p.locator('#pools')).to_be_empty()
+        session['actions'] = session['grants'][0]['actions'] = ['read', 'approve']
+        p.locator('#refresh').click()
+        p.locator('#pool-older').click()
+        expect(p.locator('#message')).to_contain_text('대역 원장 응답')
+        expect(p.locator('#pools')).to_be_empty()
+
+    def pool_ledger_race(self, fault, *, stale=False, suggest=False, hold=None):
+        from tests.pool_tree_view import leaf, pool
+
+        scope, block = '172.20.0.0/16', '172.20.0.0/24'
+        p, session = self.scoped_page(core=scope)
+        session['pool_vrfs'] = ['core']
+        ledger = {'as_of': NOW, 'vrf': 'core', 'scope': scope, 'policy_version': 3, 'departments': [],
+                  'pools': [pool(block, '연구망', [leaf(block, 'FREE')])], 'legacy': [], 'history': [], 'next_before': OTHER}
+        writes = []
+
+        def change(route):
+            result = {'as_of': NOW, 'requester': 'operator', 'payload': route.request.post_data_json,
+                      'affected_count': 256, 'diff_hash': 'abc', 'status': 'PREVIEW'}
+            if route.request.url.endswith('/changes'):
+                writes.append(result['payload'])
+                result.update(status='PENDING', change_id=CURRENT, expires_at='2026-12-17T16:15:00Z')
+            route.fulfill(json=result, headers={'X-Approval-Remaining-Ms': '890000'})
+
+        p.route('**/api/v2/changes{,/preview}', change)
+        p.route('**/api/v2/pools?vrf=core', lambda r: r.fulfill(json=ledger))
+        p.route('**/api/v2/pools?vrf=core&*', lambda r: r.fulfill(
+            json=dict(ledger, demand=10, recommendation=None) | fault,
+            headers={'X-Access-Revision': '6' if stale else '7'}))
+        p.goto(ORIGIN + '/?view=pools&vrf=core')
+        p.locator('#pool-action').select_option('POOL_HOLD')
+        p.locator('#pool-ticket').fill('NET-42')
+        p.locator('#pool-reason').fill('연구망 예비 지정')
+        # Hold parsed bodies, so even an aborted fetch can deliver a late completion.
+        p.evaluate('''hold => {
+            const read = Response.prototype.json;
+            Response.prototype.json = async function() {
+                const body = await read.call(this);
+                const key = this.url.includes('/pools?vrf=core&') ? 'releaseLedger' :
+                    hold && this.url.endsWith(hold) ? 'releaseChange' : null;
+                if (!key) return body;
+                return new Promise(resolve => { window[key] = () => resolve(body); });
+            };
+        }''', hold)
+        if suggest:
+            p.locator('#pool-demand').fill('10')
+            p.locator('#pool-suggest').click()
+        else:
+            p.locator('#pool-older').click()
+        p.wait_for_function('typeof window.releaseLedger === "function"')
+        p.locator('#pool-preview').click()
+        if hold == '/changes/preview':
+            p.wait_for_function('typeof window.releaseChange === "function"')
+            expect(p.locator('#diff')).to_contain_text('영향을 확인')
+        else:
+            expect(p.locator('#submit-change')).to_be_visible()
+        return p, writes
+
+    def test_pool_ledger_stale_reads_check_vrf_and_scope_before_preserving_drafts(self):
+        for fault, suggest in [({'vrf': 'lab'}, False), ({'scope': '10.10.0.0/16', 'pools': []}, True), ({}, False)]:
+            with self.subTest(fault=fault):
+                p, writes = self.pool_ledger_race(fault, stale=True, suggest=suggest)
+                p.evaluate('releaseLedger()')
+                if fault:
+                    expect(p.locator('#pools')).to_be_empty()
+                    expect(p.locator('#message')).to_contain_text('대역 원장 응답')
+                    expect(p.locator('#change')).to_be_hidden()
+                else:
+                    expect(p.locator('#pool-error')).to_contain_text('이전 응답')
+                    expect(p.locator('#pool-ticket')).to_have_value('NET-42')
+                    expect(p.locator('#submit-change')).to_be_visible()
+                self.assertEqual(writes, [])
+
+    def test_pool_ledger_retirement_cancels_ready_and_pending_previews(self):
+        for fault, hold in [({'vrf': 'lab'}, None), ({'policy_version': 4}, '/changes/preview')]:
+            with self.subTest(fault=fault):
+                p, writes = self.pool_ledger_race(fault, hold=hold)
+                p.evaluate('releaseLedger()')
+                expect(p.locator('#pools')).to_be_empty()
+                if hold:
+                    p.evaluate('releaseChange()')
+                # The shared submit control must lose its payload, not just disappear.
+                p.locator('#submit-change').evaluate('button => button.click()')
+                expect(p.locator('#change')).to_be_hidden()
+                expect(p.locator('#diff')).to_be_empty()
+                expect(p.locator('#submit-change')).to_have_js_property('hidden', True)
+                self.assertEqual(writes, [])
+
+    def test_pool_ledger_retirement_preserves_publish_and_receipt(self):
+        p, writes = self.pool_ledger_race({'policy_version': 4}, stale=True, hold='/changes')
+        p.locator('#submit-change').click()
+        p.wait_for_function('typeof window.releaseChange === "function"')
+        p.evaluate('releaseLedger()')
+        expect(p.locator('#message')).to_contain_text('대역 구성이 바뀌었습니다')
+        expect(p.locator('#pools')).to_be_empty()
+        expect(p.locator('#change')).to_be_visible()
+        expect(p.locator('#close')).to_be_disabled()
+        # The automatic reload after acceptance can itself reject its new ledger.
+        p.route('**/api/v2/pools?vrf=core', lambda r: r.fulfill(json={'as_of': NOW, 'vrf': 'lab'}))
+        p.evaluate('releaseChange()')
+        expect(p.locator('#message')).to_contain_text('대역 원장 응답')
+        expect(p.locator('#receipt')).to_have_text(CURRENT)
+        expect(p.locator('#approval-time')).to_be_visible()
+        expect(p.locator('#close')).to_be_enabled()
+        self.assertEqual([body['ticket'] for body in writes], ['NET-42'])
+
+    def test_pool_ledger_retirement_preserves_unrelated_lookup(self):
+        path = '/changes/' + OTHER
+        p, writes = self.pool_ledger_race({'policy_version': 4}, hold=path)
+        p.locator('#close').click()
+        p.route('**/api/v2' + path, lambda r: r.fulfill(json={
+            'as_of': NOW, 'requester': 'operator', 'status': 'APPLIED', 'change_id': OTHER, 'audit_id': 1,
+            'affected_count': 1, 'diff_hash': 'abc', 'payload': {'action': 'ASSIGN', 'vrf': 'core', 'ip': '172.20.2.8',
+                'policy_version': 3, 'address_version': 1, 'ticket': 'IP-7', 'reason': '서버', 'department_code': 'DEV'}}))
+        p.locator('#review').click()
+        p.locator('#change-id').fill(OTHER)
+        p.locator('#lookup').click()
+        p.wait_for_function('typeof window.releaseChange === "function"')
+        p.evaluate('releaseLedger()')
+        expect(p.locator('#pools')).to_be_empty()
+        p.evaluate('releaseChange()')
+        expect(p.locator('#receipt')).to_be_visible()
+        expect(p.locator('#receipt')).to_have_text(OTHER)
+        expect(p.locator('#diff')).to_contain_text('172.20.2.8')
+        self.assertEqual(writes, [])
+
+    def test_pool_switch_discards_delayed_recommendations_and_detached_controls(self):
+        from tests.pool_tree_view import leaf, pool
+
+        scopes = {'core': '0.0.0.0/16', 'lab': '172.20.0.0/16', 'edge': '255.255.0.0/16'}
+        p, session = self.scoped_page(**scopes)
+        session['pool_vrfs'] = list(scopes)
+        calls = []
+
+        def read(route):
+            query = parse_qs(urlsplit(route.request.url).query)
+            vrf = query['vrf'][0]
+            calls.append(vrf)
+            root = '172.20.254.0/23'
+            data = {'as_of': NOW, 'policy_version': 3, 'vrf': vrf, 'scope': scopes[vrf], 'history': [],
+                    'legacy': [], 'pools': [], 'departments': [{'name': '개발팀', 'code': 'DEV'}]}
+            if vrf == 'lab':
+                data['pools'] = [pool(root, '연구망', [leaf(root, 'FREE')])]
+            if 'demand' in query:
+                data.update(demand=500, recommendation={'root': root, 'cidr': root, 'usable': 510})
+            route.fulfill(json=data)
+
+        p.route('**/api/v2/pools?*', read)
+        p.goto(ORIGIN + '/?view=pools&vrf=lab')
+        p.locator('#pool-suggest').click()
+        expect(p.locator('#pool-adopt')).to_be_visible()
+        old = p.locator('#pool-fit').element_handle()
+        p.evaluate('''() => {
+            const read = Response.prototype.json;
+            Response.prototype.json = async function() {
+                const data = await read.call(this);
+                if (!this.url.includes('demand=')) return data;
+                Response.prototype.json = read;
+                return new Promise(resolve => { window.releasePool = () => resolve(data); });
+            };
+        }''')
+        p.locator('#pool-suggest').click()
+        p.wait_for_function('typeof window.releasePool === "function"')
+        for vrf in ('core', 'edge'):
+            p.locator('#vrf').select_option(vrf)
+            expect(p.locator('#pool-cidr')).to_have_value(scopes[vrf])
+            expect(p.locator('#pool-preview')).to_be_enabled()
+        p.evaluate('releasePool()')
+        old.evaluate('form => form.dispatchEvent(new Event("submit", {cancelable: true}))')
+        expect(p.locator('#pool-meta')).to_contain_text('edge · 255.255.0.0/16')
+        expect(p.locator('#pool-adopt')).to_have_count(0)
+        self.assertEqual(calls, ['lab', 'lab', 'lab', 'core', 'edge'])
+
+    def test_department_suggestions_require_matching_scope_and_unrestricted_request(self):
+        from tests.portal_browser import address
+
+        scope, block = '172.20.0.0/16', '172.20.8.0/24'
+        p, session = self.scoped_page(core=scope)
+        session['pool_vrfs'] = ['core']
+        rows = [dict(address('core', i), ip=f'172.20.8.{i}', matched_prefix=block) for i in (2, 6, 7)]
+        p.route('**/api/v2/addresses?*', lambda r: r.fulfill(json={
+            'as_of': NOW, 'vrf': 'core', 'items': rows, 'next_cursor': None, 'restrictions': []}))
+        page = {'as_of': NOW, 'vrf': 'core', 'scope': scope, 'departments': [{'code': 'DEV', 'name': '개발팀'}]}
+        p.route('**/api/v2/pools?*', lambda r: r.fulfill(json=page))
+        reads = []
+        p.on('request', lambda r: reads.append(r.url) if '/pools?' in r.url else None)
+        p.goto(ORIGIN + '/?vrf=core&cidr=' + block)
+        p.locator('[data-ip="172.20.8.6"]').click()
+        p.locator('#request').click()
+        options = p.locator('#targets option')
+        expect(options).to_have_attribute('value', 'DEV')
+        p.locator('#close').click()
+        page['scope'] = '10.10.0.0/16'
+        with p.expect_response('**/api/v2/pools?*'):
+            p.locator('#request').click()
+        expect(options).to_have_count(0)
+        p.locator('#close').click()
+        # Whole-VRF approval is not a whole-VRF request grant. An effective
+        # department alone also cannot authorize an override's managing owner.
+        session['actions'] = ['read', 'approve', 'request']
+        rule = session['grants'][0]
+        rule['actions'] = ['read', 'approve']
+        session['grants'] += [dict(rule, actions=['read', 'request'], department_code=department, cidr=row['ip'] + '/32')
+                              for row, department in zip(rows, ['SEC', 'IDC'])]
+        p.locator('#refresh').click()
+        p.locator('[data-ip="172.20.8.6"]').click()
+        p.locator('#request').click()
+        expect(options).to_have_attribute('value', 'IDC')
+        p.locator('#close').click()
+        for i in (2, 7):
+            p.locator(f'[data-ip="172.20.8.{i}"]').click()
+            expect(p.locator('#request')).to_be_hidden()
+        self.assertEqual(reads, [ORIGIN + '/api/v2/pools?vrf=core'] * 2)
+        p.goto(ORIGIN + '/?view=pools&vrf=core&register=' + block)
+        expect(p.locator('#message')).to_contain_text('등록 링크')
+        self.assertEqual(len(reads), 2)
 
     def test_workspace_navigation_reflows_without_resetting_the_map(self):
         from tests.portal_browser import address
@@ -792,7 +1151,7 @@ class AccountView(unittest.TestCase):
             # Refresh the session for the same address, retaining read but losing history.
             page.route('**/api/v2/session', lambda r: r.fulfill(json={
                 'as_of': NOW, 'subject': 'operator', 'name': '담당자', 'revision': 9, 'actions': ['read'],
-                'vrfs': ['core'], 'write_enabled': False, 'groups': [], 'grants': [{
+                'vrfs': ['core'], 'vrf_scopes': {'core': '10.10.0.0/16'}, 'write_enabled': False, 'groups': [], 'grants': [{
                     'vrf': 'core', 'cidr': '10.10.0.0/16', 'department_code': None,
                     'actions': ['read'], 'group_name': '운영팀', 'group_id': 'ops'}]}))
             with page.expect_response('**/addresses?*'):
@@ -843,6 +1202,45 @@ class AccountView(unittest.TestCase):
         link.evaluate('e => e.click()')
         self.assertNotIn('as_of', parse_qs(urlsplit(p.url).query))
         expect(p.locator('#ip')).to_have_text(data['ip'])
+
+    def test_operator_handoffs_use_the_vrf_scope_without_widening_a_history_grant(self):
+        from tests.portal_browser import address
+
+        scope, block, ip = '172.20.0.0/16', '172.20.32.0/24', '172.20.32.112'
+        p, session = self.scoped_page(lab=scope)
+        rule = session['grants'][0]
+        session['actions'] = ['read', 'history']
+        session['grants'] = [dict(rule, actions=['read']), dict(rule, actions=['read', 'history'], cidr=ip + '/32'),
+                             dict(rule, actions=['read', 'history'], department_code='IDC')]
+        items = [dict(address('lab', i), ip=f'172.20.32.{i}', matched_prefix=block, department_code='IDC',
+                      department='운영팀') for i in range(256)]
+        group = {'key': block, 'allocation': 'FREE', 'activity': 'UNKNOWN', 'count': 1}
+        report = {'as_of': NOW, 'vrf': 'lab', 'generation': 9, 'lag_seconds': 0, 'total': 1}
+        p.route('**/api/v2/addresses?*', lambda r: r.fulfill(json={'vrf': 'lab', 'as_of': NOW, 'next_cursor': None,
+                'items': [items[112]] if 'activity=' in r.request.url else items}))
+        p.route('**/api/v2/dashboard?*', lambda r: r.fulfill(json=dict(report, cidr=scope, blocks=[group],
+                departments=[dict(group, key='IDC')], department_names=[], spans=[])))
+        p.route('**/api/v2/rollups?*', lambda r: r.fulfill(json=dict(report, group_by='block', groups=[group])))
+        p.route('**/api/v2/dashboard/verification?*', lambda r: r.fulfill(json={
+            'vrf': 'lab', 'cidr': ip + '/32', 'as_of': NOW, 'generation': 9, 'matched_count': 1,
+            'difference_count': 0, 'history_incomplete_count': 0, 'details': []}))
+        p.goto(ORIGIN + '/?vrf=lab&cidr=' + block + '&ip=' + ip)
+        expect(p.locator('#ip')).to_have_text(ip)
+        expect(p.locator('#coverage-handoff textarea')).to_have_value(f'--vrf lab --ip {ip} --as-of {NOW}')
+        p.locator('#show-dashboard').click()
+        expect(p.locator('#dash-range')).to_have_value(scope)
+        expect(p.locator('#dashboard #coverage-handoff textarea')).to_have_value(f'--vrf lab --cidr {block} --as-of {NOW}')
+        with p.expect_request('**/api/v2/dashboard/verification?*') as check:
+            p.get_by_role('button', name='발행 시점 대조').click()
+        self.assertEqual(parse_qs(urlsplit(check.value.url).query),
+                         {'vrf': ['lab'], 'cidr': [ip + '/32'], 'generation': ['9']})
+        expect(p.locator('#verify-handoff textarea')).to_have_value(f'--vrf lab --cidr {ip}/32 --expect-generation 9')
+        p.locator('[data-team="IDC"]').click()
+        p.locator('#plan-reason').select_option('coverage')
+        panel = p.locator('#plan-coverage-handoff')
+        panel.locator('summary').click()
+        panel.locator('select').select_option(ip)
+        expect(panel.locator('textarea')).to_have_value(f'--vrf lab --ip {ip} --as-of {NOW}')
 
     def test_coverage_handoff_copies_only_the_selected_snapshot_on_demand(self):
         from tests.portal_browser import address, cell
@@ -956,7 +1354,7 @@ class AccountView(unittest.TestCase):
         expect(panel.get_by_role('status')).to_contain_text('직접 복사')
         p.route('**/api/v2/session', lambda r: r.fulfill(json={
             'as_of': NOW, 'subject': 'operator', 'name': '담당자', 'revision': 9, 'actions': [], 'vrfs': [],
-            'write_enabled': False, 'groups': [], 'grants': []}))
+            'vrf_scopes': {}, 'write_enabled': False, 'groups': [], 'grants': []}))
         p.locator('#refresh').click()
         expect(p.locator('#message')).to_contain_text('조회 권한이 없습니다')
         expect(panel).to_have_count(0)
@@ -3045,7 +3443,7 @@ class AccountView(unittest.TestCase):
                   for cidr in ('10.10.0.0/16', left, right)]
         p.route('**/api/v2/session', lambda r: r.fulfill(json={
             'as_of': NOW, 'subject': 'operator', 'name': '담당자', 'revision': 9, 'actions': ['read', 'history'],
-            'vrfs': ['core'], 'write_enabled': False, 'groups': [], 'grants': grants}))
+            'vrfs': ['core'], 'vrf_scopes': {'core': '10.10.0.0/16'}, 'write_enabled': False, 'groups': [], 'grants': grants}))
         p.locator('#refresh').click()
         panel = p.locator('#dash-verify')
         select = panel.locator('select')
@@ -3116,7 +3514,8 @@ class AccountView(unittest.TestCase):
                  'actions': ['read', 'history'], 'group_name': '운영팀', 'group_id': 'ops'}
         read = dict(grant, actions=['read'])
         session = {'as_of': NOW, 'subject': 'operator', 'name': '담당자', 'actions': grant['actions'],
-                   'vrfs': ['core'], 'write_enabled': False, 'groups': [], 'grants': [read, dict(grant, cidr=right),
+                   'vrfs': ['core'], 'vrf_scopes': {'core': '10.10.0.0/16'},
+                   'write_enabled': False, 'groups': [], 'grants': [read, dict(grant, cidr=right),
                        dict(grant, cidr='10.10.10.5/32'), dict(grant, cidr=left), dict(grant, department_code='SEC')]}
         p.route('**/api/v2/session', lambda r: r.fulfill(json=session))
         p.locator('#refresh').click()
@@ -3739,7 +4138,7 @@ class AccountView(unittest.TestCase):
         expect(p.locator('#plan-addresses button')).to_have_text(['10.10.10.112'])
         p.route('**/api/v2/session', lambda r: r.fulfill(json={
             'as_of': at, 'subject': 'operator', 'name': '담당자', 'revision': 9, 'actions': [], 'vrfs': [],
-            'write_enabled': False, 'groups': [], 'grants': []}))
+            'vrf_scopes': {}, 'write_enabled': False, 'groups': [], 'grants': []}))
         p.route('**/api/v2/addresses?*', lambda r: r.fulfill(
             status=403, headers={'X-Access-Revision': '9'}, json={'code': 'FORBIDDEN'}), times=1)
         p.locator('#plan-reload').click()
@@ -4183,7 +4582,7 @@ class AccountView(unittest.TestCase):
         expect(p.locator('#action')).to_be_disabled()
         p.route('**/api/v2/session', lambda r: r.fulfill(json={
             'as_of': NOW, 'subject': 'operator', 'name': '담당자', 'revision': 9, 'actions': [], 'vrfs': [],
-            'write_enabled': False, 'groups': [], 'grants': []}))
+            'vrf_scopes': {}, 'write_enabled': False, 'groups': [], 'grants': []}))
         send.click()
         expect(p.locator('#message')).to_contain_text('조회 권한이 없습니다')
         expect(p.locator('#change')).to_be_hidden()
@@ -4453,6 +4852,309 @@ class AccountView(unittest.TestCase):
         expect(p.locator('#message')).to_contain_text('응답을 확인하지 못했습니다')
         expect(p.locator('#release-review')).to_have_count(0)
         expect(p.locator('#request')).to_be_hidden()
+
+    def test_block_overview_switches_scopes_and_discards_delayed_and_foreign_blocks(self):
+        from tests.integrated_portal import hold_rollup
+        from tests.portal_browser import address
+
+        scopes = {'core': '10.10.0.0/16', 'lab': '172.20.0.0/16'}
+        blocks = {'core': '10.10.10.0/24', 'lab': '172.20.255.0/24'}
+        p, session = self.scoped_page(**scopes)
+        session['integrated'] = True
+        queries = []
+
+        def read(route):
+            url = urlsplit(route.request.url)
+            params = parse_qs(url.query)
+            vrf, cidr = params['vrf'][0], params['cidr'][0]
+            if url.path.endswith('rollups'):
+                queries.append(params)
+                group = {'key': blocks[vrf], 'allocation': 'FREE', 'activity': 'UNKNOWN', 'count': 1}
+                return route.fulfill(json={'vrf': vrf, 'as_of': NOW, 'generation': 7, 'lag_seconds': 0,
+                                           'group_by': 'block', 'total': 1, 'groups': [group]})
+            row = dict(address(vrf, 112), ip=blocks[vrf][:-4] + '112', matched_prefix=blocks[vrf])
+            route.fulfill(json={'vrf': vrf, 'as_of': NOW, 'next_cursor': None, 'restrictions': [],
+                                'items': [row] if cidr == blocks[vrf] else []})
+
+        p.route('**/api/v2/{addresses,rollups}?*', read)
+        p.goto(ORIGIN + '/?vrf=lab&cidr=' + blocks['lab'])
+        expect(p.locator('#scope')).to_have_text(blocks['lab'])
+        self.assertEqual(queries, [{'vrf': ['lab'], 'cidr': [scopes['lab']], 'group_by': ['block']}])
+        expect(p.locator('#block')).to_have_value(blocks['lab'])
+        expect(p.locator('#coverage-handoff textarea')).to_have_value(f'--vrf lab --ip 172.20.255.112 --as-of {NOW}')
+        hold_rollup(p, p.locator('#refresh').click)
+        p.locator('#vrf').select_option('core')
+        expect(p.locator('#stats-title')).to_contain_text('core · ' + scopes['core'])
+        p.locator('#rollups button').click()
+        expect(p.locator('#block')).to_have_value(blocks['core'])
+        expect(p.locator('#ip')).to_have_text('10.10.10.112')
+        p.evaluate('release({generation: 999})')
+        expect(p.locator('#block-info')).to_contain_text('세대 7')
+        expect(p.locator('#block option')).to_have_text(['10.10.10.0/24 · 관리 1개'])
+        expect(p.locator('#coverage-handoff textarea')).to_have_value(f'--vrf core --ip 10.10.10.112 --as-of {NOW}')
+        p.locator('#vrf').select_option('lab')
+        expect(p.locator('#stats-title')).to_contain_text('lab · ' + scopes['lab'])
+        p.locator('#rollups button').click()
+        expect(p.locator('#block')).to_have_value(blocks['lab'])
+        blocks['lab'] = blocks['core']
+        p.locator('#up').click()
+        expect(p.locator('#message')).to_contain_text('응답을 확인하지 못했습니다')
+        expect(p.locator('#rollups tbody')).to_be_empty()
+        self.assertEqual(queries, [{'vrf': [v], 'cidr': [scopes[v]], 'group_by': ['block']}
+                                   for v in ('lab', 'lab', 'core', 'core', 'lab', 'lab', 'lab')])
+
+    def test_out_of_scope_search_and_url_do_not_read_the_demo_network(self):
+        from tests.portal_browser import address
+
+        scope, block = '172.20.0.0/16', '172.20.0.0/24'
+        p, session = self.scoped_page(core=scope)
+        session['grants'][0].update(cidr='172.20.0.0/32', department_code='IDC')
+        row = dict(address('core', 0), ip='172.20.0.0', matched_prefix=block)
+        reads = []
+        p.on('request', lambda r: reads.append(parse_qs(urlsplit(r.url).query)) if '/addresses?' in r.url or
+             '/rollups?' in r.url else None)
+        p.route('**/api/v2/addresses?*', lambda r: r.fulfill(json={'vrf': 'core', 'as_of': NOW, 'next_cursor': None,
+                'restrictions': [], 'items': [row]}))
+        p.goto(ORIGIN + '/')
+        expect(p.locator('#scope')).to_have_text(block)
+        expect(p.locator('#map button:enabled')).to_have_count(1)
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(reads[0]['cidr'], [block])
+        for target in ('10.10.10.2', '10.10.0.0/16', '172.21.0.0/24', '172.19.255.255/32'):
+            p.locator('#query').fill(target)
+            p.locator('#query').press('Enter')
+            expect(p.locator('#search-error')).to_contain_text(scope)
+            self.assertEqual(len(reads), 1)
+        for query in ('cidr=10.10.10.0/24', 'cidr=172.20.0.1/24', 'ip=10.10.10.2'):
+            p.goto(ORIGIN + '/?vrf=core&' + query)
+            expect(p.locator('#search-error')).to_contain_text(scope)
+            expect(p.locator('#workspace')).to_be_hidden()
+            expect(p.locator('#request')).to_be_hidden()
+            self.assertEqual(len(reads), 1)
+
+    def test_rejected_search_retires_pending_find(self):
+        from tests.portal_browser import address
+
+        row = address('core', 3)
+        for target, notice in [('10.11.10.2', '10.10.0.0/16'), ('10.11.0.0/16', '10.10.0.0/16'),
+                               ('10.10.10.3/24', '정렬된 CIDR'), ('bad', 'IPv4'), ('', None)]:
+            with self.subTest(target=target):
+                p = self.open_map([address('core', 2), row])
+                original = p.url
+                reads = []
+                p.on('request', lambda r, *, log=reads: log.append(r.url)
+                     if '/addresses?' in r.url or '/rollups?' in r.url else None)
+                find = ORIGIN + '/api/v2/addresses?vrf=core&ip=' + row['ip']
+                p.route(find, lambda r: r.fulfill(json={'vrf': 'core', 'as_of': NOW, 'items': [row], 'next_cursor': None}))
+                # Hold a valid body after receipt so abort alone cannot suppress the callback.
+                p.evaluate('''() => {
+                    const read = Response.prototype.json;
+                    Response.prototype.json = async function() {
+                        const data = await read.call(this);
+                        if (!this.url.includes('/addresses?')) return data;
+                        Response.prototype.json = read;
+                        return new Promise(resolve => { window.releaseFind = () => resolve(data); });
+                    };
+                }''')
+                query = p.locator('#query')
+                query.fill(row['ip'])
+                query.press('Enter')
+                p.wait_for_function('typeof window.releaseFind === "function"')
+                query.fill(target)
+                p.locator('#find button').click()
+                error = p.locator('#search-error')
+                if notice:
+                    expect(error).to_contain_text(notice)
+                else:
+                    self.assertTrue(query.evaluate('el => el.validity.valueMissing'))
+                before = error.inner_text()
+                p.evaluate('releaseFind()')
+                self.assertEqual(error.inner_text(), before)
+                self.assertEqual(p.url, original)
+                self.assertEqual(reads, [find])
+                expect(query).to_have_value(target)
+                expect(p.locator('#message')).to_be_empty()
+                expect(p.locator('#workspace')).to_be_hidden()
+                query.fill(row['ip'])
+                query.press('Enter')
+                expect(p.locator('#ip')).to_have_text(row['ip'])
+                expect(error).to_be_empty()
+
+    def test_explicit_vrf_loss_does_not_retarget_address_or_rollup(self):
+        from tests.portal_browser import address
+
+        scope, block = '10.10.0.0/16', '10.10.10.0/24'
+        p, session = self.scoped_page(core=scope, lab=scope)
+        reads = []
+
+        def read(route):
+            params = parse_qs(urlsplit(route.request.url).query)
+            reads.append(params)
+            vrf = params['vrf'][0]
+            route.fulfill(json={'vrf': vrf, 'as_of': NOW, 'items': [address(vrf, 2)],
+                                'restrictions': [], 'next_cursor': None})
+
+        p.route('**/api/v2/{addresses,rollups}?*', read)
+        p.goto(ORIGIN + '/?vrf=core&ip=10.10.10.2')
+        expect(p.locator('#ip')).to_have_text('10.10.10.2')
+        self.assertEqual(reads[0]['vrf'], ['core'])
+        bookmark = p.url
+        session.update(vrfs=['lab'], vrf_scopes={'lab': scope}, grants=session['grants'][1:], revision=8)
+        for target in (None, 'vrf=core&ip=10.10.10.2', 'vrf=core&cidr=' + block, 'vrf=core&cidr=' + scope,
+                       'vrf=&cidr=' + block, 'vrf=lab&vrf=core&cidr=' + block):
+            with self.subTest(target=target):
+                reads.clear()
+                if target is None:
+                    p.locator('#refresh').click()
+                else:
+                    bookmark = ORIGIN + '/?' + target
+                    p.goto(bookmark)
+                expect(p.locator('#vrf option')).to_have_text(['lab'])
+                self.assertEqual(reads, [])
+                self.assertEqual(p.url, bookmark)
+                expect(p.locator('#search-error')).to_contain_text('VRF')
+                expect(p.locator('#workspace')).to_be_hidden()
+                expect(p.locator('#request')).to_be_hidden()
+                expect(p.locator('#query')).to_have_value('')
+                p.locator('#query').fill(block)
+                p.locator('#find button').click()
+                expect(p.locator('#ip')).to_have_text('10.10.10.2')
+                self.assertEqual([q['vrf'] for q in reads], [['lab']])
+                expect(p.locator('#search-error')).to_be_empty()
+                if target is None:
+                    p.go_back()
+                    expect(p.locator('#search-error')).to_contain_text('VRF')
+                    self.assertEqual(p.url, bookmark)
+                    self.assertEqual(len(reads), 1)
+                    p.go_forward()
+                    expect(p.locator('#ip')).to_have_text('10.10.10.2')
+                    expect(p.locator('#search-error')).to_be_empty()
+        p.goto(ORIGIN + '/')
+        expect(p.locator('#vrf-name')).to_have_text('VRF · lab')
+        expect(p.locator('#ip')).to_have_text('10.10.10.2')
+
+    def test_policy_reconnect_preserves_lost_vrf_address_and_rollup_links(self):
+        from tests.portal_browser import address
+
+        scope, block = '10.10.0.0/16', '10.10.10.0/24'
+        for endpoint, target in [('addresses', 'ip=10.10.10.2'), ('rollups', 'cidr=' + scope)]:
+            with self.subTest(endpoint=endpoint):
+                p, session = self.scoped_page(core=scope, lab=scope)
+                reads = []
+
+                def read(route, *, reads=reads, session=session):
+                    url = urlsplit(route.request.url)
+                    vrf = parse_qs(url.query)['vrf'][0]
+                    reads.append((url.path, vrf, route.request.frame.url))
+                    if len(reads) == 1:
+                        session.update(vrfs=['lab'], vrf_scopes={'lab': scope}, grants=session['grants'][1:], revision=8)
+                        return route.fulfill(status=403, headers={'X-Access-Revision': '8'}, json={'code': 'FORBIDDEN'})
+                    route.fulfill(json={'vrf': vrf, 'as_of': NOW, 'items': [address(vrf, 2)],
+                                        'restrictions': [], 'next_cursor': None})
+
+                p.route('**/api/v2/{addresses,rollups}?*', read)
+                p.goto(ORIGIN + '/?vrf=core&' + target)
+                expect(p.locator('#vrf option')).to_have_text(['lab'])
+                self.assertEqual(reads[0][:2], ('/api/v2/' + endpoint, 'core'))
+                self.assertEqual(p.url, reads[0][2])
+                expect(p.locator('#search-error')).to_contain_text('링크의 VRF')
+                expect(p.locator('#query')).to_have_value('')
+                expect(p.locator('#workspace')).to_be_hidden()
+                expect(p.locator('#stats')).to_be_hidden()
+                self.assertEqual(len(reads), 1)
+                p.locator('#query').fill(block)
+                p.locator('#find button').click()
+                expect(p.locator('#ip')).to_have_text('10.10.10.2')
+                expect(p.locator('#vrf-name')).to_have_text('VRF · lab')
+                expect(p.locator('#search-error')).to_be_empty()
+                self.assertEqual([r[:2] for r in reads[1:]], [('/api/v2/addresses', 'lab')])
+
+    def test_policy_reconnect_keeps_publish_warning_after_session_and_map(self):
+        from tests.portal_browser import address
+
+        scope = '10.10.0.0/16'
+        for remaining in ('core', 'lab'):
+            with self.subTest(remaining=remaining):
+                p, session = self.scoped_page(core=scope, lab=scope)
+                reads, writes = [], []
+
+                def read(route, *, reads=reads):
+                    vrf = parse_qs(urlsplit(route.request.url).query)['vrf'][0]
+                    reads.append(vrf)
+                    row = dict(address(vrf, 8), pool_managed=True)
+                    flags = [{'ip': row['ip'], 'protected': False, 'scheduled': False}]
+                    route.fulfill(json={'vrf': vrf, 'as_of': NOW, 'items': [row], 'restrictions': flags,
+                                        'next_cursor': None})
+
+                def submit(route, *, writes=writes):
+                    writes.append(route.request.method)
+                    route.fulfill(status=403, headers={'X-Access-Revision': '8'}, json={'code': 'FORBIDDEN'})
+
+                p.route('**/api/v2/addresses?*', read)
+                p.route('**/changes/preview', lambda r: r.fulfill(json={
+                    'as_of': NOW, 'payload': r.request.post_data_json, 'requester': 'operator', 'status': 'PREVIEW',
+                    'affected_count': 1, 'expires_at': None, 'diff_hash': 'a' * 64}))
+                p.route('**/api/v2/changes', submit)
+                p.goto(ORIGIN + '/?vrf=core&ip=10.10.10.8')
+                p.locator('#request').click()
+                for field, value in [('purpose', '점검'), ('reason', '교체'), ('ticket', 'NOC-94')]:
+                    p.locator('#' + field).fill(value)
+                p.locator('#preview').click()
+                expect(p.locator('#submit-change')).to_be_visible()
+                bookmark = p.url
+                session.update(vrfs=[remaining], vrf_scopes={remaining: scope}, revision=8,
+                               grants=[g for g in session['grants'] if g['vrf'] == remaining])
+                p.locator('#submit-change').click()
+                expect(p.locator('#vrf option')).to_have_text([remaining])
+                expect(p.locator('#change')).to_be_hidden()
+                expect(p.locator('#ticket')).to_have_value('')
+                expect(p.locator('#diff')).to_be_empty()
+                notice = p.locator('#publish-notice')
+                if remaining == 'core':
+                    expect(p.locator('#ip')).to_have_text('10.10.10.8')
+                    self.assertEqual(reads, ['core', 'core'])
+                else:
+                    expect(p.locator('#search-error')).to_contain_text('링크의 VRF')
+                    expect(p.locator('#workspace')).to_be_hidden()
+                    self.assertEqual(reads, ['core'])
+                self.assertEqual(p.url, bookmark)
+                self.assertEqual(writes, ['POST'])
+                self.assertIn('변경 내역을 다시 확인하세요.', notice.inner_text())
+                expect(notice).to_be_visible()
+                p.set_viewport_size({'width': 320, 'height': 740})
+                self.assertTrue(p.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+                if remaining == 'core':
+                    with p.expect_response('**/api/v2/addresses?*'):
+                        p.locator('#refresh').click()
+                    expect(p.locator('#ip')).to_have_text('10.10.10.8')
+                    expect(notice).to_be_visible()
+                    notice.get_by_role('button', name='안내 확인').press('Enter')
+                    expect(notice).to_be_hidden()
+                    with p.expect_response('**/api/v2/addresses?*'):
+                        p.locator('#refresh').click()
+                    expect(p.locator('#ip')).to_have_text('10.10.10.8')
+                    expect(notice).to_be_hidden()
+                else:
+                    p.route('**/api/v2/session', lambda r: r.fulfill(status=401, json={'code': 'UNAUTHENTICATED'}))
+                    p.route(ORIGIN + '/', lambda r: r.fulfill(content_type='text/html; charset=utf-8',
+                                                             body='<main>로그인</main>'))
+                    p.locator('#refresh').click()
+                    expect(p.locator('main')).to_have_text('로그인')
+                    expect(notice).to_have_count(0)
+                self.assertEqual(writes, ['POST'])
+
+    def test_role_switch_starts_without_the_previous_vrf_bookmark(self):
+        from tests.portal_browser import address
+
+        p = self.open_map([address('core', 2)], account=False, lab_items=[address('lab', 3)])
+        p.route('**/api/v2/session', lambda r: r.fulfill(json={
+            'as_of': NOW, 'subject': 'viewer', 'name': '조회자', 'actions': ['read'], 'vrfs': ['lab'],
+            'vrf_scopes': {'lab': '10.10.0.0/16'}, 'write_enabled': False}), times=1)
+        for actor, vrf, ip in [('viewer', 'lab', '10.10.10.3'), ('manager', 'core', '10.10.10.2')]:
+            p.locator('#actor').select_option(actor)
+            expect(p.locator('#vrf-name')).to_have_text('VRF · ' + vrf)
+            expect(p.locator('#ip')).to_have_text(ip)
+            expect(p.locator('#search-error')).to_be_empty()
 
     def test_unpublished_rollup(self):
         from tests.portal_browser import address

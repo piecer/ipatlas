@@ -9,6 +9,8 @@ from threading import Barrier
 from time import monotonic, sleep
 from uuid import UUID, uuid4
 
+from tests.vrf_fixture import insert_vrf
+
 
 @dataclass(frozen=True)
 class Actor:
@@ -68,7 +70,7 @@ class WorkflowTests(unittest.TestCase):
             "ticket": "CHG-2",
         }
         run = self.db.execute
-        run("INSERT INTO ipam.vrf(vrf) VALUES (%s)", (self.vrf,))
+        insert_vrf(self.db, self.vrf, '192.0.0.0/16')
         for code in (self.source, self.target, self.child):
             run("INSERT INTO ipam.department(code, name) VALUES (%s, %s)", (code, code))
             run("""INSERT INTO ipam.department_history(code, name, valid_from)

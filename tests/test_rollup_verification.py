@@ -25,6 +25,24 @@ def enroll(db, hosts):
 
 @unittest.skipUnless(DOCKER, 'requires private PostgreSQL')
 class RollupVerification(unittest.TestCase):
+    def test_management_network_limits_the_selected_vrf_before_comparing_a_generation(self):
+        db = setup_database(self)
+        invoke('install')
+        db.execute("INSERT INTO ipam.vrf(vrf,management_cidr) VALUES ('east-hq','172.20.0.0/16')")
+        db.execute("INSERT INTO ipam.policy_history(vrf,version,valid_from) VALUES ('east-hq',1,now()-interval '1 day')")
+        db.execute('''WITH added AS (
+            INSERT INTO ipam.address(vrf,ip) VALUES ('east-hq','172.20.0.0') RETURNING id)
+            INSERT INTO ipam.address_lifecycle(address_id,valid_from) SELECT id,now()-interval '1 day' FROM added''')
+        east = ('verify-rollup', '--vrf', 'east-hq', '--cidr')
+        self.assertEqual(invoke(*east, BLOCK, status=1), 'INVALID_INPUT')
+        self.assertEqual(invoke(*east, '172.20.0.0/32', status=2)['status'], 'UNPUBLISHED')
+        generation = invoke('publish', '--ticket', 'T')['generation']
+        for cidr in ('172.20.0.0/24', '172.20.0.0/32'):
+            report = invoke(*east, cidr, '--expect-generation', str(generation))
+            self.assertEqual((report['status'], report['comparison']['matched_count']), ('MATCH', 1))
+            self.assertEqual(invoke(*COMMAND[:-1], cidr, status=1), 'INVALID_INPUT')
+        self.assertEqual(invoke(*east, '172.21.0.0/32', status=1), 'INVALID_INPUT')
+
     def test_replacement_rechecks_the_published_instant_after_late_replay(self):
         from projections.worker import refresh
         from tests.test_observation_ops import historical_pair, intake, interval
@@ -191,7 +209,7 @@ class RollupVerification(unittest.TestCase):
             SELECT id,'ASSIGNED','private-use',now()-interval '1 day' FROM ipam.address WHERE ip='10.10.32.0' ''')
         db.execute('''INSERT INTO ipam.last_observation SELECT id,'private-feed',now() FROM ipam.address
             WHERE ip='10.10.32.0' ''')
-        db.execute("INSERT INTO ipam.vrf VALUES ('other')")
+        db.execute("INSERT INTO ipam.vrf(vrf,management_cidr) VALUES ('other','10.10.0.0/16')")
         db.execute("INSERT INTO ipam.address(vrf,ip) VALUES ('other','10.10.32.0'), ('west-hq','10.10.33.0')")
         invoke('publish', '--bulk', '--ticket', 'T')
         self.assertEqual(invoke(*COMMAND)['comparison']['matched_count'], 5)
@@ -268,6 +286,7 @@ class RollupVerification(unittest.TestCase):
             GRANT USAGE ON SCHEMA ipam TO verifier;
             GRANT SELECT(version,local_only) ON ipam.login_profile TO verifier;
             GRANT SELECT(subject,must_change) ON ipam.login_user TO verifier;
+            GRANT SELECT(vrf,management_cidr) ON ipam.vrf TO verifier;
             GRANT SELECT ON ipam.rollup_head, ipam.address, ipam.address_lifecycle, ipam.allocation,
                 ipam.prefix, ipam.policy_history, ipam.department_history, ipam.observation_scope,
                 ipam.coverage_interval, ipam.last_observation, ipam.observation_legacy, ipam.observation_event TO verifier''')

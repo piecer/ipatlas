@@ -15,7 +15,7 @@ psql -X -v ON_ERROR_STOP=1 -f db/001_init.sql -f commands/002_assign.sql \
   -f db/012_bounded_reads.sql -f db/013_bulk.sql -f db/014_regions.sql -f db/015_pools.sql \
   -f db/018_evidence_replay.sql -f db/019_bulk_replay.sql \
   -f db/020_mixed_replay.sql -f db/021_bulk_mixed_replay.sql -f db/022_inventory_replay.sql \
-  -f db/023_change_inbox.sql -f db/024_export_jobs.sql
+  -f db/023_change_inbox.sql -f db/024_export_jobs.sql -f db/026_vrf_networks.sql
 ```
 
 3. 접속 대상과 백업을 확인하고 `python -m ops.accounts install`로 016 계정 스키마를 한 번 설치한다. 이어서 관리 터미널에서 `python -m ops.accounts bootstrap`을 실행하고 처음 사용할 관리자 비밀번호를 두 번 입력한다. 계정 ID는 기존 권한 원장의 보호된 `access`다. 관리자 비밀번호는 실행 인수나 환경 변수로 전달할 수 없다. 설치·최초 설정 재실행은 거부된다.
@@ -32,7 +32,7 @@ python -m ops.accounts serve --origin https://atlas.example.internal:8443 \
 
 ### 기존 원장 갱신
 
-015까지 설치한 원장은 아래 네 명령을 순서대로 실행한다. **019까지 적용했다면 두 번째부터, 022까지는 세 번째부터, 023까지는 마지막 명령만** 실행한다. 018·019는 주소 판정과 대량 집계에서 완료 구간을 재사용한다. 020은 부분 복구 판정과 `ipam.evidence_at`, 021은 `ipam.refresh_rollup_bulk`, 022는 `ipam.inventory_at`을 갱신한다. 023은 개별 IP 신청 목록용 인덱스 두 개를, 024는 본인 CSV 작업 조회용 인덱스 하나를 추가한다. **계정(016)·관측 감사(017) 설치와 독립적**이다. 신규 설치 명령에 이미 포함된 경우에는 다시 실행하지 않는다.
+015까지 설치한 원장은 아래 다섯 명령을 순서대로 실행한다. **019까지 적용했다면 두 번째부터, 022까지는 세 번째부터, 023까지는 네 번째부터, 024까지는 마지막 명령만** 실행한다. 018·019는 주소 판정과 대량 집계에서 완료 구간을 재사용한다. 020은 부분 복구 판정과 `ipam.evidence_at`, 021은 `ipam.refresh_rollup_bulk`, 022는 `ipam.inventory_at`을 갱신한다. 023은 개별 IP 신청 목록용 인덱스 두 개를, 024는 본인 CSV 작업 조회용 인덱스 하나를 추가한다. 026은 VRF별 관리망을 저장한다. **계정(016)·관측 감사(017) 설치와 독립적**이다. 신규 설치 명령에 이미 포함된 경우에는 다시 실행하지 않는다.
 
 대상 DB와 백업을 확인하고 반입·발행을 중지한 뒤 변경 시간에 기존 함수 소유자 권한으로 실행한다. 각 파일을 실행하는 역할에는 기존 함수를 교체할 때도 `ipam` 스키마의 `CREATE` 권한이 필요하다. 023은 `ipam.change_request` 소유자 권한으로 신청·승인 쓰기를 중지한 상태에서 실행한다. 024는 CSV 신청·처리·다운로드를 중지한 상태에서 `ipam.export_job` 소유자 권한으로 실행한다. 각 파일은 별도 트랜잭션이다. 실패 시 원인을 해결하고 실패한 파일부터 재개한다. 예를 들어 021에서 실패했다면 020의 자료형과 함수는 이미 생성됐으므로 021부터 재개한다. 기존 초기 설치 SQL이나 계정·감사 설치 명령을 다시 실행하지 않는다.
 
@@ -41,13 +41,22 @@ psql -X -v ON_ERROR_STOP=1 -f db/018_evidence_replay.sql -f db/019_bulk_replay.s
 psql -X -v ON_ERROR_STOP=1 -f db/020_mixed_replay.sql -f db/021_bulk_mixed_replay.sql -f db/022_inventory_replay.sql
 psql -X -v ON_ERROR_STOP=1 -f db/023_change_inbox.sql
 psql -X -v ON_ERROR_STOP=1 -f db/024_export_jobs.sql
+psql -X -v ON_ERROR_STOP=1 -f db/026_vrf_networks.sql
 ```
+
+026은 웹·작업자를 중지하고 `ipam.vrf` 소유자로 적용한다. 기존 VRF에만 종전 관리망 `10.10.0.0/16`을 기록하고 기본값을 제거한다. 원장 주소·규칙·감사 행은 바꾸지 않는다. 새 VRF에는 정렬된 IPv4 `/16`이 필수이며 등록 후 바꿀 수 없다. 과거 VRF 등록 이력에는 `scope`를 소급해서 표시하지 않는다. 적용 전 그룹 규칙과 관리 대역이 종전 관리망 안에 있는지 대조한다. 관리망과 맞지 않는 권한은 임의로 확대하거나 보정하지 않는다.
+
+웹·권한 판정·CSV 작업자에는 `ipam.vrf(vrf,management_cidr)` 조회 권한, VRF 등록 역할에는 두 열의 `INSERT` 권한이 필요하다. 관리자 목록은 권한 규칙이 없는 VRF도 포함해야 한다. DB 역할에 `ipam.vrf` 행 수준 보안이 적용되면 일부만 목록으로 제공하지 않고 `503 UNAVAILABLE`로 중단한다. 일반 사용자 세션은 여전히 해당 사용자의 권한으로 제한된다.
+
+포털과 API를 같은 버전으로 교체한다. 관리망 정보가 없거나 다른 원장 응답이 오면 기존 화면으로 계속 신청하지 말고 설치 상태와 역할을 확인한 뒤 다시 로그인한다. 주소 링크의 VRF에 더는 접근할 수 없으면 다른 VRF의 같은 IP로 이동하지 않는다. 조회할 VRF를 확인하고 주소를 다시 입력한다.
+
+신청·승인 도중 권한이 바뀌어 화면이 다시 연결되면 먼저 처리 내역을 확인한다. 재연결은 신청을 재전송하지 않는다. 결과 확인 안내는 같은 화면에서 검색하거나 권한을 다시 확인해도 남는다. **안내 확인**은 안내만 닫으며, 신청·승인 여부를 바꾸지 않는다. 안내는 브라우저에 저장하지 않으며 사용자 전환·세션 종료·페이지를 새로 열 때 사라진다.
 
 기존 함수의 소유자와 실행 권한은 유지된다. 새 보조 함수는 호출자 권한으로 실행되며 테이블 권한을 부여하지 않는다. 기본 실행 권한을 제한한 DB에서는 해당 역할의 `EXECUTE`를 확인한다. 수집 판정 CLI는 `ipam.replay_faults`, 대량 발행은 여기에 `ipam.scope_issue`, 주소 판정은 두 함수와 `ipam.address_activity`, 지도와 기본 발행은 세 함수와 `ipam.require_evidence_reader`가 필요하다. 지도에서는 기존 `ipam.evidence_at` 실행 권한도 계속 확인한다. 보조 함수의 인수는 내부 계산용이며 직접 호출 결과를 승인 근거로 사용하지 않는다.
 
 관측 이력과 기존 집계 세대는 다시 쓰지 않는다. 갱신 전후에 같은 기준 시각과 같은 권한으로 주소별 `covered`, `activity`, `coverage_reason` 및 발행 세대를 대조한다. 운영 DB에는 검증용 합성 데이터를 넣지 않는다.
 
-025는 위 절차에 포함하지 않는다. [필수 원천 교체 모의 승인](Observation-Intake.md#필수-원천-교체-모의-승인)은 016·017과 024까지 적용한 격리 전용 DB에서만 검증한 선택 기능이다. 사용할 경우 판정·지도·승인·발행 역할에 교체 이력의 `old_scope`, `effective_at` 조회와 `ipam.scope_window`, `ipam.scope_assessment` 실행 권한도 필요하다. 웹 계정에는 교체 이력 쓰기 권한을 부여하지 않는다.
+025·027은 기본 설치에 포함하지 않는다. [필수 원천 교체 모의 승인](Observation-Intake.md#필수-원천-교체-모의-승인)은 격리 전용 DB에서만 검증한 선택 기능이다. 이미 025가 있는 시험 원장은 026에 이어 027을 적용한 뒤에만 신청·승인을 재개한다. 판정·지도·승인·발행 역할에는 교체 이력의 `old_scope`, `effective_at` 조회와 `ipam.scope_window`, `ipam.scope_assessment` 실행 권한도 필요하다. 웹 계정에는 교체 이력 쓰기 권한을 부여하지 않는다.
 
 ## 사용자·세션 관리
 

@@ -40,6 +40,13 @@ class AccessContractTest(unittest.TestCase):
         validate(path, 'get', 200, page | {'items': []})
         department = row | {'op': 'create_department', 'target': 'QA', 'after': {'code': 'QA', 'name': '품질팀'}}
         validate(path, 'get', 200, page | {'items': [department]})
+        grant = GRANT | {"id": 1, "vrf": "west", "cidr": "172.20.8.0/24"}
+        for op, side in (("add_grant", "after"), ("revoke_grant", "before")):
+            event = row | {"op": op, "target": "1", "after": None} | {side: grant}
+            validate(path, "get", 200, page | {"items": [event]})
+            for change in ({"scope": "172.20.0.0/16"}, {"cidr": "172.20.0.0/15"}, {"cidr": "172.20.8.1/24"}):
+                with self.subTest(op=op, change=change), self.assertRaises(ValidationError):
+                    validate(path, "get", 200, page | {"items": [event | {side: grant | change}]})
         with self.assertRaises(ValidationError):
             validate(path, 'get', 200, page | {'items': [department | {'after': {'code': 'QA\n', 'name': '품질팀'}}]})
         for bad in [*invalid_shapes(page), page | {'items': [row] * 21}, page | {'next_before': 0}]:
@@ -54,13 +61,13 @@ class AccessContractTest(unittest.TestCase):
     def test_optional_session_extensions_and_closed_rows(self):
         base = dict(as_of=AT, subject="alice", actions=["read"], vrfs=["core"], write_enabled=False)
         grant = GRANT | dict(group_name=GROUP["name"])
-        extra = dict(revision=1, name="사용자", groups=[GROUP], grants=[grant])
+        extra = dict(revision=1, name="사용자", groups=[GROUP], grants=[grant], vrf_scopes={"core": "10.10.0.0/16"})
         validate(SESSION, "get", 200, base)
         for key, value in extra.items():
             validate(SESSION, "get", 200, base | {key: value})
         validate(SESSION, "get", 200, base | extra | dict(integrated=True, actions=grant["actions"]))
-        validate(SESSION, "get", 200, base | extra | dict(actions=[], vrfs=[], groups=[], grants=[]))
-        validate(SESSION, "get", 200, base | dict(subject="access", actions=["manage_access"], vrfs=[],
+        validate(SESSION, "get", 200, base | extra | dict(actions=[], vrfs=[], vrf_scopes={}, groups=[], grants=[]))
+        validate(SESSION, "get", 200, base | dict(subject="access", actions=["manage_access"], vrfs=[], vrf_scopes={},
                  groups=[dict(id="access-admin", name="관리자")], grants=[]))
         for key, row in (("groups", GROUP), ("grants", grant)):
             for bad in invalid_shapes(row):
@@ -71,6 +78,26 @@ class AccessContractTest(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValidationError):
                 validate(SESSION, "get", 200, base | extra | change)
 
+    def test_scope_map_matches_exactly_the_listed_vrfs(self):
+        state = {"as_of": AT, "revision": 1, "write_enabled": True, "groups": [], "users": [],
+                 "grants": [], "departments": [], "audit": []}
+        session = {"as_of": AT, "subject": "alice", "actions": ["read"], "write_enabled": False}
+        scope = "172.20.0.0/16"
+        full = {f"net-{i}": scope for i in range(128)}
+        overflow = full | {"extra": scope}
+        for path, method, base in ((ACCESS, "get", state), (ACCESS, "post", state), (SESSION, "get", session)):
+            for scopes in ({}, {"core": "10.10.0.0/16", "west-hq": scope}, full):
+                validate(path, method, 200, base | {"vrfs": sorted(scopes), "vrf_scopes": scopes})
+            for vrfs, scopes in (([], {"hidden": scope}), (["core"], {}), (["core"], {"hidden": scope}),
+                                 (["core"], {"core": scope, "hidden": scope}), (["core", "core"], {"core": scope}),
+                                 ([""], {"": scope}), (list(overflow), overflow)):
+                with self.subTest(path=path, method=method, vrfs=vrfs), self.assertRaises(ValidationError):
+                    validate(path, method, 200, base | {"vrfs": vrfs, "vrf_scopes": scopes})
+            for bad in (None, [scope], {"core": None}, {"core": {"scope": scope}}, {"core": "172.20.0.0/24"},
+                        {"core": "172.20.0.1/16"}, {"core": "::/16"}):
+                with self.subTest(path=path, method=method, scopes=bad), self.assertRaises(ValidationError):
+                    validate(path, method, 200, base | {"vrfs": ["core"], "vrf_scopes": bad})
+
     def test_access_responses_are_closed_for_both_methods(self):
         self.assertIn(ACCESS, list(SPEC["paths"]))
         self.assertEqual(set(SPEC["paths"][ACCESS]), {"get", "post"})
@@ -78,8 +105,9 @@ class AccessContractTest(unittest.TestCase):
         user = dict(subject="alice", name="사용자", enabled=True, groups=[GROUP["id"]])
         grant = GRANT | dict(id=1)
         audit = dict(revision=2, actor="access", op="add_grant", reason="업무", at=AT, target="1")
-        state = dict(as_of=AT, revision=2, write_enabled=True, groups=[group], users=[user], grants=[grant],
-                     vrfs=["core"], departments=[dict(code="SEC", name="보안팀")], audit=[audit])
+        rows = dict(groups=[group], users=[user], grants=[grant], vrfs=["core"],
+                    departments=[dict(code="SEC", name="보안팀")], audit=[audit])
+        state = dict(as_of=AT, revision=2, write_enabled=True, vrf_scopes={"core": "10.10.0.0/16"}, **rows)
         for method in ("get", "post"):
             validate(ACCESS, method, 200, state)
             validate(ACCESS, method, 200, state | dict(users=[user | dict(groups=[])], grants=[], audit=[]))
@@ -87,7 +115,7 @@ class AccessContractTest(unittest.TestCase):
                 with self.subTest(method=method, keys=list(bad)), self.assertRaises(ValidationError):
                     validate(ACCESS, method, 200, bad)
             for key in ("groups", "users", "grants", "departments", "audit"):
-                for bad in invalid_shapes(state[key][0]):
+                for bad in invalid_shapes(rows[key][0]):
                     with self.subTest(method=method, key=key, bad=bad), self.assertRaises(ValidationError):
                         validate(ACCESS, method, 200, state | {key: [bad]})
 
@@ -106,7 +134,7 @@ class AccessContractTest(unittest.TestCase):
         for key, limit in (("groups", 64), ("users", 128), ("grants", 128), ("audit", 20),
                            ("vrfs", 128), ("departments", 256)):
             with self.subTest(key=key), self.assertRaises(ValidationError):
-                validate(ACCESS, "get", 200, state | {key: state[key] * (limit + 1)})
+                validate(ACCESS, "get", 200, state | {key: rows[key] * (limit + 1)})
 
     def test_access_errors_and_existing_backpressure_responses(self):
         self.assertIn(ACCESS, list(SPEC["paths"]))
@@ -129,7 +157,8 @@ class AccessContractTest(unittest.TestCase):
         common = dict(revision=1, reason="조직 개편")
         group = GROUP | dict(parent_id=None)
         user = dict(subject="user_1", name="사용자", enabled=True, groups=[GROUP["id"]])
-        cases = {"create_vrf": {"vrf": "west-hq"}, "create_department": {"code": "HQ-ENG", "name": "개발팀"},
+        cases = {"create_vrf": {"vrf": "west-hq", "scope": "172.20.0.0/16"},
+                 "create_department": {"code": "HQ-ENG", "name": "개발팀"},
                  "create_group": group, "update_group": group | dict(parent_id="ops"),
                  "delete_group": dict(id=GROUP["id"]), "create_user": user,
                  "update_user": user | dict(enabled=False, groups=[]), "add_grant": GRANT,
@@ -146,6 +175,34 @@ class AccessContractTest(unittest.TestCase):
                     validate_request(ACCESS, body | {key: next(r[key] for r in cases.values() if key in r)})
         with self.assertRaises(ValidationError):
             validate_request(ACCESS, common | dict(op="delete_user", subject="alice"))
+
+    def test_create_vrf_scope_required_except_in_legacy_history(self):
+        body = {"op": "create_vrf", "revision": 1, "reason": "신규 망", "vrf": "west-hq"}
+        legacy = {"vrf": body["vrf"], "policy_version": 1}
+        event = {"op": body["op"], "revision": 2, "reason": body["reason"], "target": body["vrf"], "actor": "access",
+                 "at": AT, "request_id": "aa2555a8-8775-4cd4-b118-92c8604b3f7b", "before": None, "after": legacy}
+        page = {"as_of": AT, "revision": 2, "items": [event], "next_before": None}
+        path = ACCESS + "/history"
+
+        def check_history(after):
+            validate(path, "get", 200, page | {"items": [event | {"after": after}]})
+
+        validate(path, "get", 200, page)
+        with self.assertRaises(ValidationError):
+            validate_request(ACCESS, body)
+        for scope in ("10.10.0.0/16", "172.20.0.0/16", "8.8.0.0/16", "0.0.0.0/16", "255.255.0.0/16"):
+            validate_request(ACCESS, body | {"scope": scope})
+            check_history(legacy | {"scope": scope})
+        for scope in (None, 16, "::/16", "172.20.0.0/15", "172.20.0.0/17", "172.20.1.0/16", "172.20.0.1/16",
+                      "172.020.0.0/16", "256.20.0.0/16", "172.20.0.0/255.255.0.0", "172.20.0.0/16\n"):
+            with self.subTest(scope=scope), self.assertRaises(ValidationError):
+                validate_request(ACCESS, body | {"scope": scope})
+            with self.subTest(history=scope), self.assertRaises(ValidationError):
+                check_history(legacy | {"scope": scope})
+        for after in (legacy | {"token": "private"}, legacy | {"scope": "8.8.0.0/16", "policy_version": 2},
+                      {"vrf": "west-hq", "scope": "8.8.0.0/16"}):
+            with self.subTest(after=after), self.assertRaises(ValidationError):
+                check_history(after)
 
     def test_access_mutation_limits_and_protected_principals(self):
         common = dict(revision=1, reason="가" * 200)
@@ -173,11 +230,29 @@ class AccessContractTest(unittest.TestCase):
             with self.subTest(id=bad_id), self.assertRaises(ValidationError):
                 validate_request(ACCESS, common | dict(op="revoke_grant", id=bad_id))
 
+    def test_response_grants_belong_to_their_own_vrf_scope(self):
+        scopes = {"core": "10.10.0.0/16", "west": "172.20.0.0/16"}
+        base = {"as_of": AT, "revision": 2, "write_enabled": True, "vrfs": list(scopes), "vrf_scopes": scopes}
+        state = base | {"groups": [GROUP | {"parent_id": None, "protected": False}], "users": [], "audit": [],
+                        "departments": [{"code": "SEC", "name": "보안팀"}]}
+        session = base | {"subject": "alice", "actions": GRANT["actions"], "groups": [GROUP]}
+        for path, method, body in ((ACCESS, "get", state), (ACCESS, "post", state), (SESSION, "get", session)):
+            core = GRANT | ({"id": 1} if path == ACCESS else {"group_name": GROUP["name"]})
+            west = GRANT | ({"id": 2} if path == ACCESS else {"group_name": GROUP["name"]})
+            west = west | {"vrf": "west", "cidr": "172.20.255.255/32", "department_code": "SEC"}
+            validate(path, method, 200, body | {"grants": [core, west]})
+            for change in ({"vrf": "hidden"}, {"vrf": "core"}, {"cidr": "10.10.0.0/16"},
+                           {"cidr": "172.21.0.0/32"}, {"scope": scopes["west"]}):
+                with self.subTest(path=path, method=method, change=change), self.assertRaises(ValidationError):
+                    validate(path, method, 200, body | {"grants": [core, west | change]})
+
     def test_grant_scope_and_read_required_in_any_order(self):
         body = GRANT | dict(op="add_grant", revision=2, reason="조회")
-        for cidr in ("10.10.0.0/16", "10.10.128.0/17", "10.10.255.255/32"):
+        for cidr in ("10.10.0.0/16", "10.10.128.0/17", "10.10.255.255/32", "10.11.0.0/16",
+                     "172.20.128.0/17", "8.8.8.8/32"):
             validate_request(ACCESS, body | dict(cidr=cidr, department_code="SEC", actions=["read"]))
-        for cidr in ("10.10.0.0/15", "10.10.0.1/24", "10.10.0.0/33", "10.11.0.0/16", "10.10.0.256/32", "::/32"):
+        for cidr in ("10.10.0.0/15", "10.10.0.1/24", "10.10.0.0/33", "10.10.0.256/32", "::/32",
+                     "172.20.0.0/016", "172.020.0.0/16", "172.20.0.0/255.255.0.0", "8.8.8.8/32\n"):
             with self.subTest(cidr=cidr), self.assertRaises(ValidationError):
                 validate_request(ACCESS, body | dict(cidr=cidr))
         for actions in ([], ["approve"], ["read", "read"], ["read", "manage_access"], ["read", "stats"], ["read", 1]):

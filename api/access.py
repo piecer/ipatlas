@@ -5,13 +5,13 @@ from ipaddress import IPv4Network
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from auth import ADMIN_GROUP, DATA_ACTIONS, IDENTIFIER, INVENTORY, Group, ancestors
+from auth import ADMIN_GROUP, DATA_ACTIONS, IDENTIFIER, Group, ancestors
 
 from .inputs import Problem, check_keys, network
 from .inventory import utc
 
 FIELDS = {
-    'create_vrf': {'vrf'}, 'create_department': {'code', 'name'},
+    'create_vrf': {'vrf', 'scope'}, 'create_department': {'code', 'name'},
     'create_group': {'id', 'name', 'parent_id'}, 'update_group': {'id', 'name', 'parent_id'},
     'delete_group': {'id'},
     'create_user': {'subject', 'name', 'enabled', 'groups'},
@@ -22,8 +22,12 @@ FIELDS = {
 
 
 def session(actor, writes, integrated, timestamp):
+    scopes = {v: cidr for v, cidr in actor.vrf_scopes if v in actor.vrfs}
+    if scopes.keys() != set(actor.vrfs) or any(
+            not IPv4Network(g.cidr).subnet_of(IPv4Network(scopes[g.vrf])) for g in actor.grants):
+        raise Problem(503, 'UNAVAILABLE')
     info = dict(as_of=timestamp, subject=actor.subject, name=actor.name, revision=actor.revision,
-                actions=sorted(actor.actions), vrfs=list(actor.vrfs), write_enabled=writes,
+                actions=sorted(actor.actions), vrfs=list(actor.vrfs), vrf_scopes=scopes, write_enabled=writes,
                 groups=[dict(id=g.id, name=g.name) for g in actor.groups],
                 grants=[dict(group_id=g.group_id, group_name=g.group_name, vrf=g.vrf, cidr=g.cidr,
                              department_code=g.department_code, actions=sorted(g.actions)) for g in actor.grants])
@@ -44,7 +48,19 @@ def catalog(db, writes):
                FROM ipam.access_user u ORDER BY subject LIMIT 129''').fetchall()
         result['grants'] = cur.execute('''SELECT id,group_id,vrf,cidr::text,department_code,actions
                                        FROM ipam.access_grant ORDER BY id LIMIT 129''').fetchall()
-        result['vrfs'] = [v['vrf'] for v in cur.execute('SELECT vrf FROM ipam.vrf ORDER BY vrf LIMIT 129')]
+        # Grants cannot reveal a missing ungranted VRF. Keep the visibility check
+        # in the same statement, even when the role sees no rows at all.
+        rows = cur.execute('''SELECT visibility.filtered, v.vrf, v.management_cidr
+                              FROM (SELECT row_security_active('ipam.vrf') AS filtered) visibility
+                              LEFT JOIN ipam.vrf v ON NOT visibility.filtered
+                              ORDER BY v.vrf LIMIT 129''').fetchall()
+        if rows[0]['filtered']:
+            raise Problem(503, 'UNAVAILABLE')
+        scopes = {r['vrf']: r['management_cidr'] for r in rows if r['vrf'] is not None}
+        if any(not isinstance(s, IPv4Network) or s.prefixlen != 16 for s in scopes.values()):
+            raise Problem(503, 'UNAVAILABLE')
+        result['vrfs'] = list(scopes)
+        result['vrf_scopes'] = {v: str(net) for v, net in scopes.items()}
         result['departments'] = cur.execute('SELECT code,name FROM ipam.department ORDER BY code LIMIT 257').fetchall()
         result['audit'] = cur.execute('''SELECT revision,actor,op,reason,at,target
                                       FROM ipam.access_audit ORDER BY revision DESC LIMIT 20''').fetchall()
@@ -53,6 +69,9 @@ def catalog(db, writes):
     for key, limit in [('groups', 64), ('users', 128), ('grants', 128), ('vrfs', 128), ('departments', 256)]:
         if len(result[key]) > limit:
             raise Problem(409, 'POLICY_LIMIT')
+    if any(g['vrf'] not in scopes or not IPv4Network(g['cidr']).subnet_of(scopes[g['vrf']])
+           for g in result['grants']):
+        raise Problem(503, 'UNAVAILABLE')
     return result
 
 
@@ -84,7 +103,8 @@ def _snapshot(kind, target, stored):
         _check(isinstance(data['vrf'], str) and data['vrf'])
         code = data['department_code']
         _check(code is None or (isinstance(code, str) and code))
-        _check(isinstance(data['cidr'], str) and network(data['cidr']).subnet_of(IPv4Network(INVENTORY)))
+        _check(isinstance(data['cidr'], str))
+        network(data['cidr'])
         _list(data['actions'], len(DATA_ACTIONS))
         _check('read' in data['actions'] and set(data['actions']) <= DATA_ACTIONS)
     elif kind == 'department':
@@ -104,6 +124,10 @@ def _snapshot(kind, target, stored):
                 _check(group != ADMIN_GROUP)
         else:
             _check(type(data['policy_version']) is int and data['policy_version'] == 1)
+            # Older receipts have no scope. Never invent a historical value.
+            if 'scope' in stored:
+                _check(type(stored['scope']) is str)
+                data['scope'] = str(network(stored['scope'], 16))
     return data
 
 
@@ -252,7 +276,7 @@ def _grant(db, data, op, p):
             raise Problem(403, 'PROTECTED_GROUP')
         _check(_lookup(data['groups'], 'id', group) and vrf in data['vrfs'])
         _check(code is None or _lookup(data['departments'], 'code', code))
-        _check(type(p['cidr']) is str and network(p['cidr']).subnet_of(IPv4Network(INVENTORY)))
+        _check(type(p['cidr']) is str and network(p['cidr']).subnet_of(IPv4Network(data['vrf_scopes'][vrf])))
         _list(p['actions'], len(DATA_ACTIONS))
         _check('read' in p['actions'] and set(p['actions']) <= DATA_ACTIONS)
         if len(data['grants']) >= 128:
@@ -284,20 +308,28 @@ def _register(db, data, payload):
 
     vrf = payload['vrf']
     _identifier(vrf)
+    _check(type(payload['scope']) is str)
+    scope = network(payload['scope'], 16)
     if len(data['vrfs']) >= 128:
         raise Problem(409, 'POLICY_LIMIT')
-    if not db.execute('INSERT INTO ipam.vrf(vrf) VALUES (%s) ON CONFLICT DO NOTHING RETURNING vrf', (vrf,)).fetchone():
+    saved = db.execute('''INSERT INTO ipam.vrf(vrf,management_cidr) VALUES (%s,%s)
+                          ON CONFLICT DO NOTHING RETURNING vrf,management_cidr''', (vrf, scope)).fetchone()
+    if not saved:
         raise Problem(409, 'ALREADY_EXISTS')
+    if saved != (vrf, scope):
+        raise Problem(503, 'WRITE_FAILED')
     history = db.execute('''INSERT INTO ipam.policy_history(vrf,version,valid_from)
                             VALUES (%s,1,clock_timestamp()) RETURNING version''', (vrf,)).fetchone()
     if history != (1,):
         raise Problem(503, 'WRITE_FAILED')
-    return vrf, {'vrf': vrf, 'policy_version': 1}
+    return vrf, {'vrf': vrf, 'policy_version': 1, 'scope': str(scope)}
 
 
 def update(db, actor, payload, request_id, *, setup=False):
     """Called after exclusive resolution. Any failed write, including audit, aborts the edit."""
     op = payload.get('op')
+    if op == 'create_vrf' and not setup:
+        raise Problem(403, 'FORBIDDEN')
     _check(type(op) is str and op in FIELDS and payload.keys() == FIELDS[op] | {'op', 'revision', 'reason'})
     _text(payload['reason'], 200)
     _check(type(payload['revision']) is int and 1 <= payload['revision'] <= 2**53 - 1)

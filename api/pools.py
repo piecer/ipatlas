@@ -2,8 +2,7 @@
 import re
 from uuid import UUID
 
-from auth import INVENTORY
-from workflow._plan import stamp
+from workflow._plan import ChangeError, authorize, stamp, validate
 from workflow.pools import LIMIT, legacy, permitted
 
 from .inputs import Problem, check_keys, network
@@ -24,6 +23,12 @@ def _history(db, actor, vrf, at, before):
             (requested_at,change_id) < (SELECT requested_at,change_id FROM visible WHERE change_id=%(before)s::uuid)
         ORDER BY requested_at DESC,change_id DESC LIMIT 21
     ''', filters).fetchall()
+    # The history payload is JSON, not constrained by the pool/leaf foreign keys.
+    for *_, payload in rows:
+        try:
+            authorize(actor, 'read', payload, validate(payload))
+        except ChangeError as exc:
+            raise Problem(409, 'HISTORY_INCOMPLETE') from exc
     items = [{'change_id': str(key), 'requested_at': stamp(start), 'expires_at': stamp(end), 'approved_at': stamp(approved),
               'requester': author, 'approver': reviewer, 'audit_id': audit, 'payload': payload,
               'status': 'APPLIED' if approved else ('EXPIRED' if end <= at else 'PENDING')}
@@ -49,7 +54,8 @@ def _counts(db, vrf, at, nets):
 def report(db, actor, params):
     check_keys(params, ('vrf',), ('demand', 'root', 'before'))
     vrf = params['vrf']
-    if not eligible(actor, vrf):
+    scope = actor.management_scope(vrf)
+    if scope is None or not eligible(actor, vrf):
         raise Problem(404, 'NOT_FOUND')
     before = params.get('before')
     if before:
@@ -66,6 +72,8 @@ def report(db, actor, params):
     selected = network(params['root'], 24) if 'root' in params else None
     if selected and not demand:
         raise Problem()
+    if selected and not selected.subnet_of(scope):
+        raise Problem(404, 'NOT_FOUND')
     policy = db.execute('''SELECT transaction_timestamp(),version FROM ipam.policy_history
                            WHERE vrf=%s AND tstzrange(valid_from,valid_to,'[)') @> transaction_timestamp()''',
                         (vrf,)).fetchone()
@@ -75,7 +83,9 @@ def report(db, actor, params):
     departments = db.execute('''SELECT code,name FROM ipam.department_history
                                 WHERE tstzrange(valid_from,valid_to,'[)') @> %s ORDER BY code LIMIT 257''', (at,)).fetchall()
     roots: dict = {cidr: {'cidr': str(cidr), 'name': name, 'leaves': []} for cidr, name in db.execute(
-        'SELECT cidr,name FROM ipam.pool WHERE vrf=%s ORDER BY cidr', (vrf,))}
+        'SELECT cidr,name FROM ipam.pool WHERE vrf=%s ORDER BY cidr LIMIT 257', (vrf,))}
+    if any(not root.subnet_of(scope) for root in roots):
+        raise Problem(409, 'HISTORY_INCOMPLETE')
     if selected and selected not in roots:
         raise Problem(404, 'NOT_FOUND')
     rows = db.execute('''SELECT root,cidr,state,department_code FROM ipam.pool_leaf WHERE vrf=%s
@@ -85,7 +95,7 @@ def report(db, actor, params):
     recorded = {n for _, n, state, _ in rows if state == 'LEGACY'}
     outside = sorted(legacy(db, vrf, at) - recorded)
     # Never report capacity from a partition contradicted by a new protected /24.
-    if any(b.subnet_of(r) for b in outside for r in roots):
+    if any(not b.subnet_of(scope) or any(b.subnet_of(r) for r in roots) for b in outside):
         raise Problem(409, 'HISTORY_INCOMPLETE')
     counts = _counts(db, vrf, at, outside + [n for _, n, _, _ in rows])
 
@@ -115,7 +125,7 @@ def report(db, actor, params):
             if len(rows) + match.prefixlen - source.prefixlen <= LIMIT:
                 recommendation = {'cidr': str(match), 'root': str(parent), 'usable': usable(match)}
     history, cursor = _history(db, actor, vrf, at, before)
-    return {'vrf': vrf, 'scope': INVENTORY, 'as_of': stamp(at), 'policy_version': version,
+    return {'vrf': vrf, 'scope': str(scope), 'as_of': stamp(at), 'policy_version': version,
             'departments': [{'code': code, 'name': name} for code, name in departments],
             'pools': list(roots.values()), 'legacy': [leaf(b, 'LEGACY', None) for b in outside],
             'demand': demand, 'recommendation': recommendation, 'history': history, 'next_before': cursor}

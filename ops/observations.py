@@ -19,7 +19,7 @@ import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row, tuple_row
 
-from auth import IDENTIFIER, INVENTORY
+from auth import IDENTIFIER, management_scope
 from observation import _time
 from ops import accounts
 from projections.worker import refresh
@@ -52,15 +52,26 @@ def _check_profile(db):
         raise Refused('PROFILE_REQUIRED')
 
 
+def _managed_target(db, vrf, net, *, missing):
+    if not IDENTIFIER.fullmatch(vrf):
+        raise Refused('INVALID_INPUT')
+    managed = management_scope(db, vrf)
+    if managed is None:
+        raise Refused(missing)
+    if not net.subnet_of(managed):
+        raise Refused('INVALID_INPUT')
+    return managed
+
+
 def _registration_network(db, args, *, lock):
     try:
         net = IPv4Network(args.cidr)
     except ValueError as exc:
         raise Refused('INVALID_INPUT') from exc
-    if (not LABEL.fullmatch(args.scope) or not IDENTIFIER.fullmatch(args.vrf) or not LABEL.fullmatch(args.source)
-            or str(net) != args.cidr or not net.subnet_of(IPv4Network(INVENTORY))
-            or not 0 <= args.freshness_seconds <= 300):
+    if (not LABEL.fullmatch(args.scope) or not LABEL.fullmatch(args.source)
+            or str(net) != args.cidr or not 0 <= args.freshness_seconds <= 300):
         raise Refused('INVALID_INPUT')
+    _managed_target(db, args.vrf, net, missing='NOT_DELEGATED')
     # Approval locks observation_scope in SHARE mode before changing pool leaves.
     # Take the conflicting lock *before* taking the delegation snapshot.
     if lock:
@@ -112,13 +123,12 @@ def _status(db):
 def _verify_rollup(db, args):
     from projections.verification import compare_block
 
-    if not IDENTIFIER.fullmatch(args.vrf):
-        raise Refused('INVALID_INPUT')
     net = _block_network(args.cidr)
     expected = args.expect_generation
     if expected is not None and (len(expected) != 1 or not re.fullmatch(r'[1-9][0-9]{0,18}', expected[0])
                                  or int(expected[0]) > 9223372036854775807):
         raise Refused('INVALID_INPUT')
+    _managed_target(db, args.vrf, net, missing='INVALID_INPUT')
     db.execute("SET LOCAL TIME ZONE 'UTC'")
     # Re-evaluate the published instant, not the current clock. A later commit
     # can correct historical evidence without adding an outbox entry.
@@ -452,11 +462,13 @@ def _address_coverage(db, vrf, ip, *, gaps=False, as_of=None):
         host = IPv4Address(ip)
     except ValueError as exc:
         raise Refused('INVALID_INPUT') from exc
-    if not IDENTIFIER.fullmatch(vrf) or str(host) != ip or host not in IPv4Network(INVENTORY):
+    if str(host) != ip:
         raise Refused('INVALID_INPUT')
+    net = IPv4Network(host)
+    managed = _managed_target(db, vrf, net, missing='UNKNOWN_ADDRESS')
     if not db.execute('SELECT 1 FROM ipam.address WHERE vrf=%s AND ip=%s', (vrf, host)).fetchone():
         raise Refused('UNKNOWN_ADDRESS')
-    ids, at = _matching_scopes(db, vrf, IPv4Network(host), [host], as_of)
+    ids, at = _matching_scopes(db, vrf, managed, net, [host], as_of)
     summary, details = _coverage(db, ids, vrf=vrf, gaps=gaps, as_of=at)
     return {'operation': 'address-coverage', 'ip': ip, **summary, 'scopes': details}
 
@@ -573,7 +585,7 @@ def _block_network(cidr):
         net = IPv4Network(cidr)
     except ValueError as exc:
         raise Refused('INVALID_INPUT') from exc
-    if str(net) != cidr or net.prefixlen < 24 or not net.subnet_of(IPv4Network(INVENTORY)):
+    if str(net) != cidr or net.prefixlen < 24:
         raise Refused('INVALID_INPUT')
     return net
 
@@ -591,7 +603,7 @@ def _block_checks(db, vrf, ids, at, *, gaps=False, checked_scope=None):
     return checked_scope, sorted([checked_scope, *peers], key=lambda s: s['scope_id'])
 
 
-def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assume_recovered=None,
+def _block_coverage(db, vrf, net, *, managed=None, gaps=False, as_of=None, impact=False, assume_recovered=None,
                     repair_budget=None, repair_target=None, checked_scope=None, activity=False):
     """Classify each required scope once, then group adjacent hosts with the same requirements."""
     if assume_recovered is not None and (
@@ -599,12 +611,11 @@ def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assu
             or any(not LABEL.fullmatch(key) for key in assume_recovered)
             or len(set(assume_recovered)) != len(assume_recovered)):
         raise Refused('INVALID_INPUT')
-    net = _block_network(cidr)
-    if not IDENTIFIER.fullmatch(vrf):
-        raise Refused('INVALID_INPUT')
+    if managed is None:  # File previews already checked the registered VRF and block together.
+        managed = _managed_target(db, vrf, net, missing='EMPTY_BLOCK')
     hosts = [ip for ip, in db.execute('''SELECT ip FROM ipam.address
         WHERE vrf=%s AND ip BETWEEN %s AND %s ORDER BY ip''', (vrf, net.network_address, net.broadcast_address))]
-    ids, at = _matching_scopes(db, vrf, net, hosts, as_of)
+    ids, at = _matching_scopes(db, vrf, managed, net, hosts, as_of)
     basis, details = _block_checks(db, vrf, ids, at, gaps=gaps, checked_scope=checked_scope)
     networks = [(IPv4Network(s['cidr']), s) for s in details]
     ranges = []
@@ -629,7 +640,7 @@ def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assu
             ranges.append({'first_ip': str(ip), 'last_ip': str(ip), 'status': status, 'scope_ids': keys})
         previous = ip
     incomplete = len(incomplete_hosts)
-    report = {'operation': 'block-coverage', 'vrf': vrf, 'cidr': cidr, 'as_of': basis['as_of'],
+    report = {'operation': 'block-coverage', 'vrf': vrf, 'cidr': str(net), 'as_of': basis['as_of'],
               'window_start': basis['window_start'], 'covered': incomplete == 0, 'address_count': len(hosts),
               'not_in_inventory_count': net.num_addresses - len(hosts), 'incomplete_count': incomplete,
               'no_scope_count': no_scope, 'scopes': details, 'ranges': ranges}
@@ -665,18 +676,19 @@ def _required_filter(policy):
     return sql.SQL('AND NOT isempty(ipam.scope_window(scope_id,%s))' if policy else '')
 
 
-def _matching_scopes(db, vrf, net, hosts, as_of):
+def _matching_scopes(db, vrf, managed, net, hosts, as_of):
     if not hosts:
         raise Refused('EMPTY_BLOCK')
     # Freeze membership and assessment at one instant, including T+720h. Neither a
     # retired requirement nor a scope over an inventory hole counts toward the cap.
     at, policy = db.execute('''SELECT coalesce(%s::timestamptz,statement_timestamp()),
         to_regclass('ipam.scope_replacement') IS NOT NULL''', (as_of,)).fetchone()
-    query = sql.SQL('''SELECT CASE WHEN octet_length(scope_id)<=64 AND octet_length(source)<=64
+    # Reject an invalid ancestor through _scope_ids; filtering it out could falsely report full coverage.
+    query = sql.SQL('''SELECT CASE WHEN network <<= %s AND octet_length(scope_id)<=64 AND octet_length(source)<=64
                                         THEN scope_id END
         FROM ipam.observation_scope WHERE vrf=%s AND mandatory AND network::inet && %s::inet
           AND network::inet >>= ANY(%s::inet[]) {} LIMIT %s''').format(_required_filter(policy))
-    params = (vrf, net, hosts) + ((at,) if policy else ()) + (MAX_ADDRESS_SCOPES + 1,)
+    params = (managed, vrf, net, hosts) + ((at,) if policy else ()) + (MAX_ADDRESS_SCOPES + 1,)
     return _scope_ids(db.execute(query, params).fetchall()), at
 
 
@@ -878,11 +890,14 @@ def _inspect_replacement(db, args):
         raise Refused('INVALID_INPUT')
     at = _coverage_time(db, args.as_of)
     _require_replacement_visibility(db)
+    managed = management_scope(db, args.vrf)
+    if managed is None:
+        raise Refused('UNKNOWN_SCOPE')
     # Validate both targets before reading history, including older manually installed rows.
     scopes = db.execute('''SELECT scope_id, source FROM ipam.observation_scope
         JOIN ipam.observation_audit USING (scope_id)
         WHERE scope_id=ANY(%s::text[]) AND vrf=%s AND mandatory AND operation='register'
-          AND network <<= %s::cidr AND octet_length(source)<=64''', (pair, args.vrf, INVENTORY)).fetchall()
+          AND network <<= %s::cidr AND octet_length(source)<=64''', (pair, args.vrf, managed)).fetchall()
     if len(scopes) != 2 or any(not LABEL.fullmatch(source) for _, source in scopes):
         _require_replacement_visibility(db)
         raise Refused('UNKNOWN_SCOPE')
@@ -917,7 +932,10 @@ def _record_replacement(db, args):
     if not IDENTIFIER.fullmatch(args.vrf) or args.old_scope == args.new_scope or not all(
             LABEL.fullmatch(value) for value in (args.old_scope, args.new_scope, args.ticket)):
         raise Refused('INVALID_INPUT')
-    if not db.execute("SELECT to_regclass('ipam.scope_replacement') IS NOT NULL").fetchone()[0]:
+    # A 025-only trigger still assumes the former fixed network. Do not
+    # accept a request or approval in the middle of the optional upgrade.
+    if not db.execute("""SELECT to_regclass('ipam.scope_replacement') IS NOT NULL
+            AND to_regprocedure('ipam.validate_managed_replacement()') IS NOT NULL""").fetchone()[0]:
         raise Refused('REPLACEMENT_NOT_INSTALLED')
     db.execute("SET LOCAL TIME ZONE 'UTC'")
     db.execute("SET LOCAL statement_timeout='10s'")
@@ -948,30 +966,30 @@ def _record_replacement(db, args):
             'requested_at' if requesting else 'effective_at': row[1].isoformat()}
 
 
-def _preview_coverage(db, raw, scope, at, *, impact_cidr=None, faults=False, activity=False):
+def _preview_coverage(db, raw, scope, at, managed, *, net=None, faults=False, activity=False):
     from connectors.preview import inspect_coverage_candidates
 
     counts, candidates = inspect_coverage_candidates(db, raw, scope_id=scope, faults=faults)
-    if impact_cidr is not None and not _block_network(impact_cidr).overlaps(IPv4Network(counts['cidr'])):
+    if net is not None and not net.overlaps(IPv4Network(counts['cidr'])):
         raise Refused('OUT_OF_SCOPE')
     if counts['would_quarantine']:
         # A new rejection can create an INVALID interval at the writer's receipt time.
         return {**counts, 'coverage_preview': None}
 
-    if impact_cidr is None or faults:
+    if net is None or faults:
         before = _scope_status(db, scope, at, faults=faults)
-        if impact_cidr is not None:
-            block = _block_coverage(db, counts['vrf'], impact_cidr, as_of=at, checked_scope=before)
+        if net is not None:
+            block = _block_coverage(db, counts['vrf'], net, managed=managed, as_of=at, checked_scope=before)
     else:
         # Classify all committed scopes once, then overlay the file on its own scope only.
-        block = _block_coverage(db, counts['vrf'], impact_cidr, gaps=True, as_of=at)
+        block = _block_coverage(db, counts['vrf'], net, managed=managed, gaps=True, as_of=at)
         detail = next((s for s in block['scopes'] if s['scope_id'] == scope), None)
         if detail is None:
             raise Refused('SCOPE_INACTIVE' if _retired(db, scope, at) else 'OUT_OF_SCOPE')
         before = {'vrf': block['vrf'], 'as_of': block['as_of'], 'window_start': block['window_start'], **detail}
     after = _scope_status(db, scope, at, faults=faults, proposal=(scope, candidates)) if candidates else before
     preview = {'before': before, 'after': after}
-    if impact_cidr is not None:
+    if net is not None:
         preview['block'] = _file_impact(block, before, after)
         if activity:
             preview['block']['activity'] = _file_activity(db, counts['vrf'], preview['block'], at)
@@ -984,10 +1002,10 @@ def _retired(db, scope, at):
     return db.execute('SELECT isempty(ipam.scope_window(%s,%s))', (scope, at)).fetchone()[0]
 
 
-def _activity_block(db, vrf, net, scope, at, *, faults=False):
+def _activity_block(db, vrf, managed, net, scope, at, *, faults=False):
     hosts = dict(db.execute('''SELECT ip,id FROM ipam.address
         WHERE vrf=%s AND ip BETWEEN %s AND %s''', (vrf, net.network_address, net.broadcast_address)))
-    scopes, at = _matching_scopes(db, vrf, net, list(hosts), at)
+    scopes, at = _matching_scopes(db, vrf, managed, net, list(hosts), at)
     # Both callers have checked registration and containment. The old source
     # still provides positive observations even after its last obligation.
     if scope not in scopes and not _retired(db, scope, at):
@@ -1007,19 +1025,18 @@ def _incomplete_ids(hosts, details):
     return missing
 
 
-def _preview_event_block(db, raw, scope, at, cidr):
+def _preview_event_block(db, raw, scope, at, managed, net):
     from connectors.preview import inspect_event_candidates, project_activity
 
     if at is None:
         raise Refused('INVALID_INPUT')
-    net = _block_network(cidr)
     counts, accepted = inspect_event_candidates(db, raw, scope_id=scope)
     if not net.subnet_of(IPv4Network(counts['cidr'])):
         raise Refused('OUT_OF_SCOPE')
     if counts['would_quarantine']:
         return {**counts, 'activity_preview': None}
 
-    hosts, details = _activity_block(db, counts['vrf'], net, scope, at)
+    hosts, details = _activity_block(db, counts['vrf'], managed, net, scope, at)
     incomplete = _incomplete_ids(hosts, details)
     ids = set(hosts.values())
     activity, before, after = project_activity(db, accepted, at, block_ids=ids)
@@ -1028,18 +1045,25 @@ def _preview_event_block(db, raw, scope, at, cidr):
         return _activity_totals(len(ids), len(incomplete), len(seen), len(seen & incomplete))
 
     gained = after - before
-    activity['block'] = {'cidr': cidr, 'address_count': len(ids), 'not_in_inventory_count': net.num_addresses - len(ids),
+    activity['block'] = {'cidr': str(net), 'address_count': len(ids), 'not_in_inventory_count': net.num_addresses - len(ids),
                          'incomplete_count': len(incomplete), 'before': states(before), 'after': states(after),
                          'newly_seen_count': len(gained), 'from_quiet_count': len(gained - incomplete),
                          'from_unknown_count': len(gained & incomplete)}
     return {**counts, 'activity_preview': activity}
 
 
-def _require_registration(db, scope):
-    # A legacy or manually inserted scope has no operator registration receipt.
-    if not db.execute('''SELECT 1 FROM ipam.observation_audit
-            WHERE operation='register' AND scope_id=%s''', (scope,)).fetchone():
+def _require_registration(db, scope, net=None):
+    # Neither a file nor a receipt alone establishes the managed network.
+    row = db.execute('''SELECT vrf,network FROM ipam.observation_scope JOIN ipam.observation_audit USING (scope_id)
+            WHERE operation='register' AND scope_id=%s''', (scope,)).fetchone()
+    if not row or not IDENTIFIER.fullmatch(row[0]):
         raise Refused('UNKNOWN_SCOPE')
+    managed = management_scope(db, row[0])
+    if managed is None or not row[1].subnet_of(managed):
+        raise Refused('UNKNOWN_SCOPE')
+    if net is not None and not net.subnet_of(managed):
+        raise Refused('INVALID_INPUT')
+    return managed
 
 
 def _inspect_replay(db, args):
@@ -1050,7 +1074,7 @@ def _inspect_replay(db, args):
     if at is None or not LABEL.fullmatch(scope) or args.events == args.coverage:
         raise Refused('INVALID_INPUT')
     net = _block_network(args.cidr)
-    _require_registration(db, scope)
+    managed = _require_registration(db, scope, net)
     events = _batch(args.events)
     coverage = _batch(args.coverage)
     faults = getattr(args, 'faults', False)
@@ -1067,7 +1091,7 @@ def _inspect_replay(db, args):
     if event_counts['would_quarantine'] or interval_counts['would_quarantine']:
         return result  # Either writer can record an INVALID interval on rejection.
 
-    hosts, details = _activity_block(db, event_counts['vrf'], net, scope, at, faults=faults)
+    hosts, details = _activity_block(db, event_counts['vrf'], managed, net, scope, at, faults=faults)
     ids = set(hosts.values())
     # Receipts cover both entire files. Only the selected block needs a history probe.
     local = [row for row in accepted if row[0] in ids]
@@ -1106,26 +1130,26 @@ def _ingest(db, args):
     expected = None if args.operation in INSPECTIONS else args.expect_sha256
     if expected is not None and not re.fullmatch(r'[0-9a-f]{64}', expected):
         raise Refused('INVALID_INPUT')
-    _require_registration(db, args.scope)
+    cidr = getattr(args, 'activity_cidr', None) if args.operation == 'inspect-events' else getattr(args, 'impact_cidr', None)
+    net = _block_network(cidr) if cidr is not None else None
+    managed = _require_registration(db, args.scope, net)
     raw = _batch(args.path)
     # Hash the bytes actually processed, never reopen a path to audit a different file.
     digest = sha256(raw).hexdigest()
     if expected is not None and digest != expected:
         raise Refused('FILE_CHANGED')
     if args.operation == 'inspect-coverage' and getattr(args, 'preview_at', None) is not None:
-        counts = _preview_coverage(db, raw, args.scope, _coverage_time(db, args.preview_at),
-                                   impact_cidr=getattr(args, 'impact_cidr', None), faults=getattr(args, 'faults', False),
-                                   activity=activity)
+        counts = _preview_coverage(db, raw, args.scope, _coverage_time(db, args.preview_at), managed,
+                                   net=net, faults=getattr(args, 'faults', False), activity=activity)
     elif args.operation in INSPECTIONS:
         from connectors.preview import inspect_coverage, inspect_events
 
         if args.operation == 'inspect-events':
             at = _coverage_time(db, getattr(args, 'activity_at', None))
-            cidr = getattr(args, 'activity_cidr', None)
-            if cidr is None:
+            if net is None:
                 counts = inspect_events(db, raw, scope_id=args.scope, activity_at=at)
             else:
-                counts = _preview_event_block(db, raw, args.scope, at, cidr)
+                counts = _preview_event_block(db, raw, args.scope, at, managed, net)
         else:
             counts = inspect_coverage(db, raw, scope_id=args.scope)
     else:
@@ -1169,7 +1193,7 @@ def _execute(db, args):
         if args.operation == 'address-coverage':
             return _address_coverage(db, args.vrf, args.ip, gaps=gaps, as_of=as_of)
         if args.operation == 'block-coverage':
-            return _block_coverage(db, args.vrf, args.cidr, gaps=gaps, as_of=as_of,
+            return _block_coverage(db, args.vrf, _block_network(args.cidr), gaps=gaps, as_of=as_of,
                                    activity=getattr(args, 'activity', False),
                                    impact=getattr(args, 'impact', False),
                                    assume_recovered=getattr(args, 'assume_recovered', None),
@@ -1177,6 +1201,7 @@ def _execute(db, args):
                                    repair_target=getattr(args, 'repair_target', None))
         if not LABEL.fullmatch(args.scope):
             raise Refused('INVALID_INPUT')
+        _require_registration(db, args.scope)
         status = _scope_status(db, args.scope, as_of, gaps=gaps, faults=getattr(args, 'faults', False))
         return {'operation': args.operation, **status}
     if args.operation == 'inspect-source':

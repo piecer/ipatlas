@@ -93,6 +93,15 @@ def validate(path: str, method: str, status: int, body) -> None:
             raise ValidationError("CSV 응답은 1~65,536바이트여야 합니다")
         return
     _validator(media["schema"]).validate(body)
+    # 동적 키 일치와 VRF별 대역 포함 관계는 응답 전체가 있어야 확인할 수 있다.
+    if status == 200 and path in ("/api/v2/access", "/api/v2/session") and "vrf_scopes" in body:
+        scopes, vrfs = body["vrf_scopes"], body["vrfs"]
+        if len(scopes) != len(vrfs) or scopes.keys() != set(vrfs):
+            raise ValidationError("vrf_scopes 키와 vrfs는 중복 없이 정확히 일치해야 합니다")
+        for grant in body.get("grants", []):
+            scope = scopes.get(grant["vrf"])
+            if scope is None or not IPv4Network(grant["cidr"]).subnet_of(IPv4Network(scope)):
+                raise ValidationError("권한 대역은 해당 VRF의 관리 범위 안에 있어야 합니다")
 
 
 def _route(method, path):

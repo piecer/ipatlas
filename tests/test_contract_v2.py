@@ -210,8 +210,12 @@ class ContractCheckTest(unittest.TestCase):
         media = self.paths["/api/v2/session"]["get"]["responses"]["200"]["content"]["application/json"]
         media.setdefault("examples", {})["reader"] = {"$ref": "#/components/examples/reader"}
         self.examples["reader"] = {"value": {"as_of": AT, "subject": "alice", "actions": ["read"],
-                                             "vrfs": ["core"], "write_enabled": False}}
+                                             "vrfs": ["west"], "vrf_scopes": {"west": "172.20.0.0/16"},
+                                             "write_enabled": False}}
         self.assertCountEqual(check(), self.examples.keys())
+        self.examples["reader"]["value"]["vrfs"] = ["core"]
+        with self.assertRaises(ValidationError):
+            check()
         self.examples["reader"] = self.examples["normal"]
         with self.assertRaises(ValidationError):
             check()

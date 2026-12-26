@@ -42,5 +42,7 @@ def reference(subject, integrated):
         if subject == user:
             sources = ancestors(groups, [gid])
             vrfs = ('core', 'lab', 'edge', 'dr') if integrated else ('core', 'lab')
-            return Principal(user, name, (groups[gid],), tuple(g for g in grants(vrfs) if g.group_id in sources), 1)
+            rights = tuple(g for g in grants(vrfs) if g.group_id in sources)
+            return Principal(user, name, (groups[gid],), rights, 1,
+                             tuple((v, INVENTORY) for v in sorted({g.vrf for g in rights})))
     return None

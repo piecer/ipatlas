@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from api.inputs import Problem
 from auth import Grant, Principal
+from tests.vrf_fixture import insert_vrf
 
 
 BLOCK = '10.10.20.0/24'
@@ -35,7 +36,7 @@ class AuditTests(unittest.TestCase):
         self.limited = principal(self.grant(code='AUD-M'), self.grant(IP + '/32', 'AUD-U'))
         sql = self.db.execute
         sql("SET LOCAL TIME ZONE 'Asia/Seoul'")
-        sql('INSERT INTO ipam.vrf VALUES (%s)', (self.vrf,))
+        insert_vrf(self.db, self.vrf, '10.10.0.0/16')
         sql("INSERT INTO ipam.policy_history(vrf,version,valid_from) VALUES (%s,8,'2024-01-01Z')",
             (self.vrf,))
         sql("""WITH d AS (
@@ -200,7 +201,7 @@ class AuditTests(unittest.TestCase):
     def test_export_whole_block_projection(self):
         self.prepare_exports()
         other = self.vrf + '-alt'
-        self.db.execute('INSERT INTO ipam.vrf VALUES (%s)', (other,))
+        insert_vrf(self.db, other, '10.10.0.0/16')
         expected = []
         for action, count in [('REQUESTED', None), ('READY', 10), ('FAILED', None), ('DOWNLOADED', 10)]:
             (eid, job), = self.events(BLOCK, action=action, count=count)

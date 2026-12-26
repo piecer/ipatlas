@@ -1,5 +1,6 @@
 """Real browser and API against a disposable seeded PostgreSQL service."""
 import os
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import psycopg
@@ -26,10 +27,14 @@ def draft_conflicts(browser, base):
                                  params={'vrf': 'core', 'cidr': '10.10.10.0/24',
                                          'allocation': 'FREE', 'activity': 'QUIET'})
     ip = next(r['ip'] for r in source.json()['items'] if not r['future_reserved'])
-    manager.locator(f'#map button[data-ip="{ip}"]').click()
-    manager.locator('#request').click()
-    for field, value in [('target-department', 'DEV'), ('reason', '신청 사유'), ('ticket', 'CR-71'), ('purpose', '신청 목적')]:
-        manager.locator('#' + field).fill(value)
+
+    def draft(page):
+        page.locator(f'#map button[data-ip="{ip}"]').click()
+        page.locator('#request').click()
+        for field, value in [('target-department', 'DEV'), ('reason', '신청 사유'), ('ticket', 'CR-71'), ('purpose', '신청 목적')]:
+            page.locator('#' + field).fill(value)
+
+    draft(manager)
     url = base + '/api/v2/access'
     headers = {'Authorization': 'Bearer demo-access'}
 
@@ -79,8 +84,35 @@ def draft_conflicts(browser, base):
             'groups': groups, 'reason': '권한 축소', 'revision': revision})
         assert result.ok
 
-    change_manager(['observers'])
+    # Hold a successful map read from a newer revision until core is revoked.
+    reader = browser.new_page()
+    reader.goto(base)
+    expect(reader.locator('#ip')).to_have_text('10.10.10.2')
+    target = reader.url
+    revision = unrelated()
+    sent = []
+    reader.on('request', lambda r: sent.append(urlsplit(r.url).path) if '/api/v2/' in r.url else None)
+
+    def held_map(route):
+        result = route.fetch()
+        assert result.ok and result.headers['x-access-revision'] == str(revision)
+        assert result.json()['vrf'] == 'core'
+        change_manager(['observers'])
+        route.fulfill(response=result)
+
+    reader.route('**/api/v2/addresses?*', held_map, times=1)
+    # A denied preview can also initiate a refresh without a toolbar click.
+    bookmark = manager.url
+    assert parse_qs(urlsplit(bookmark).query)['vrf'] == ['core']
+    reads = []
+    manager.on('request', lambda r: reads.append(urlsplit(r.url).path)
+               if urlsplit(r.url).path in ('/api/v2/addresses', '/api/v2/rollups') else None)
     try:
+        reader.locator('#query').press('Enter')
+        expect(reader.locator('#vrf option')).to_have_text(['lab'])
+        expect(reader.locator('#search-error')).to_contain_text('링크의 VRF를 조회할 수 없습니다')
+        expect(reader.locator('#workspace')).to_be_hidden()
+        assert reader.url == target and sent == ['/api/v2/addresses', '/api/v2/session']
         with manager.expect_response('**/changes/preview') as denied:
             manager.locator('#preview').click()
         assert denied.value.status == 403
@@ -88,8 +120,66 @@ def draft_conflicts(browser, base):
         expect(manager.locator('#request')).to_be_hidden()
         expect(manager.locator('#change')).to_be_hidden()
         expect(manager.locator('#ticket')).to_have_value('')
+        expect(manager.locator('#search-error')).to_contain_text('링크의 VRF를 조회할 수 없습니다')
+        expect(manager.locator('#workspace')).to_be_hidden()
+        assert manager.url == bookmark and not reads
     finally:
+        reader.close()
         change_manager(current['groups'])
+
+    # A revision change during submission must leave a visible warning even
+    # after reauthorization and a successful map read for the same VRF.
+    sender = browser.new_page()
+    sender.goto(base)
+    expect(sender.locator('#ip')).to_have_text('10.10.10.2')
+    draft(sender)
+    sender.locator('#preview').click()
+    expect(sender.locator('#submit-change')).to_be_visible()
+    submissions = []
+    sender.on('request', lambda r: submissions.append(urlsplit(r.url).path) if r.method == 'POST' else None)
+    maps, revisions = [], []
+    warning = sender.locator('#publish-notice')
+    sender.on('request', lambda r: maps.append(parse_qs(urlsplit(r.url).query)['vrf'])
+              if urlsplit(r.url).path == '/api/v2/addresses' else None)
+
+    def second_revision(route):
+        # A separate administrator commits after reauthorization and before
+        # the first restored map read. Deliver the real newer response.
+        revision = unrelated()
+        response = route.fetch()
+        assert response.ok and response.headers['x-access-revision'] == str(revision)
+        assert response.json()['vrf'] == 'core'
+        revisions.append(revision)
+        route.fulfill(response=response)
+
+    sender.route('**/api/v2/addresses?*', second_revision, times=1)
+    try:
+        change_manager(['analysts'])
+        with sender.expect_response('**/api/v2/changes') as refused:
+            sender.locator('#submit-change').click()
+        assert refused.value.status == 403
+        expect(sender.locator('#vrf option')).to_have_text(['core'])
+        expect(sender.locator('#map button:enabled')).to_have_count(256)
+        expect(sender.locator('#request')).to_be_hidden()
+        expect(sender.locator('#change')).to_be_hidden()
+        assert maps == [['core'], ['core']] and len(revisions) == 1
+        expect(warning).to_be_visible()
+        expect(warning).to_contain_text('변경 내역을 다시 확인하세요')
+        sender.locator('#query').fill('not-an-ip')
+        sender.locator('#query').press('Enter')
+        expect(sender.locator('#search-error')).to_contain_text('IPv4')
+        expect(warning).to_be_visible()
+        sender.locator('#actor').select_option('viewer')
+        expect(sender.locator('#map button:enabled')).to_have_count(128)
+        expect(warning).to_be_hidden()
+        sender.locator('#actor').select_option('manager')
+        expect(sender.locator('#map button:enabled')).to_have_count(256)
+        expect(warning).to_be_hidden()
+        assert submissions == ['/api/v2/changes']
+    finally:
+        sender.close()
+        change_manager(current['groups'])
+
     editor.locator('#actor').select_option('viewer')
     expect(editor.locator('#access-console')).to_be_empty()
     for page in [editor, manager]:
@@ -246,6 +336,10 @@ def policy_journey(admin, url, headers):
     suffix = uuid4().hex[:8]
     group, subject = 'desk-' + suffix, 'operator-' + suffix
 
+    def check_scopes(data):
+        assert set(data['vrf_scopes']) == set(data['vrfs'])
+        assert data['vrf_scopes']['core'] == data['vrf_scopes']['lab'] == '10.10.0.0/16'
+
     def save(op):
         admin.locator('#acl-reason').fill('포털 통합 시험')
         with admin.expect_response(lambda r: r.url == url and r.request.method == 'POST') as submitted:
@@ -254,10 +348,14 @@ def policy_journey(admin, url, headers):
         assert response.ok, response.text()[:150]
         data = response.json()
         assert data['audit'][0]['op'] == op
+        check_scopes(data)
         expect(admin.locator('#acl-dialog')).to_have_count(0)
         return data
 
-    admin.locator('#acl-reload').click()
+    with admin.expect_response(lambda r: r.url == url and r.request.method == 'GET') as loaded:
+        admin.locator('#acl-reload').click()
+    directory = loaded.value.json()
+    check_scopes(directory)
     admin.locator('[data-group="observers"]').click()
     admin.locator('#acl-create-group').click()
     admin.locator('#acl-id').fill(group)
@@ -266,6 +364,8 @@ def policy_journey(admin, url, headers):
     save('create_group')
     admin.locator('#acl-add-grant').click()
     admin.locator('#acl-grant-vrf').select_option('core')
+    expect(admin.locator('#acl-dialog')).to_contain_text(directory['vrf_scopes']['core'])
+    expect(admin.locator('#acl-cidr')).to_have_value('')
     admin.locator('#acl-cidr').fill('10.10.10.0/24')
     admin.locator('#acl-department').select_option('SEC')
     admin.locator('#acl-actions [value=history]').check()
@@ -400,11 +500,33 @@ def exercise(browser, base):
         assert result.ok, result.text()[:150]
 
     try:
+        # Refresh must not reinterpret a previously selected lab address in core.
+        bookmark = person.url
+        assert parse_qs(urlsplit(bookmark).query)['vrf'] == ['lab']
+        reads = []
+
+        def record_map(request):
+            target = urlsplit(request.url)
+            if target.path in ('/api/v2/addresses', '/api/v2/rollups'):
+                reads.append((target.path, parse_qs(target.query).get('vrf')))
+
+        person.on('request', record_map)
         update(['security-team'])
         person.locator('#refresh').click()
         expect(person.locator('#vrf option')).to_have_text(['core'])
+        expect(person.locator('#search-error')).to_contain_text('링크의 VRF를 조회할 수 없습니다')
+        expect(person.locator('#workspace')).to_be_hidden()
+        expect(person.locator('#map button')).to_have_count(0)
+        expect(person.locator('#query')).to_have_value('')
+        assert person.url == bookmark and not reads
+        person.locator('#query').fill('10.10.10.0/24')
+        person.locator('#query').press('Enter')
         expect(person.locator('#map button:enabled')).to_have_count(1)
         expect(person.locator('#ip')).to_have_text('10.10.10.2')
+        expect(person.locator('#search-error')).to_be_empty()
+        assert reads == [('/api/v2/addresses', ['core'])]
+        assert parse_qs(urlsplit(person.url).query)['vrf'] == ['core']
+        person.remove_listener('request', record_map)
         expect(person.locator('#history')).to_be_visible()
         expect(person.locator('#request')).to_be_hidden()
         person.locator('#show-plan').click()

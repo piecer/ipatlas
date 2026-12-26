@@ -31,6 +31,60 @@ class AccessPolicy(unittest.TestCase):
         self.assertEqual({'manage_access'}, resolve(self.db, 'access').actions)
         self.assertIsNone(resolve(self.db, 'nobody'))
 
+    def _use_scoped_reader(self):
+        self.db.execute('CREATE ROLE scoped_reader')
+        self.db.execute('GRANT USAGE ON SCHEMA ipam TO scoped_reader')
+        self.db.execute('GRANT SELECT ON ALL TABLES IN SCHEMA ipam TO scoped_reader')
+        self.db.execute('GRANT UPDATE(revision) ON ipam.access_state TO scoped_reader')
+        self.db.execute('ALTER TABLE ipam.vrf ENABLE ROW LEVEL SECURITY')
+        self.db.execute('SET LOCAL ROLE scoped_reader')
+
+    def test_catalog_rejects_hidden_vrf_without_grants(self):
+        from api.access import catalog
+        from api.inputs import Problem
+        from auth.policy import resolve
+        from tests.vrf_fixture import insert_vrf
+
+        with self.db.transaction(force_rollback=True):
+            insert_vrf(self.db, 'ungranted', '172.20.0.0/16')
+            full = catalog(self.db, False)
+            self.assertIn('ungranted', full['vrfs'])
+            self.assertFalse(any(g['vrf'] == 'ungranted' for g in full['grants']))
+            self.db.execute("CREATE POLICY partial ON ipam.vrf FOR SELECT USING (vrf <> 'ungranted')")
+            self._use_scoped_reader()
+            self.assertIsNone(self.db.execute("SELECT 1 FROM ipam.vrf WHERE vrf='ungranted'").fetchone())
+            self.assertEqual(resolve(self.db, 'security').vrfs, ('core',))
+            with self.assertRaises(Problem) as error:
+                catalog(self.db, False)
+            self.assertEqual((503, 'UNAVAILABLE'), (error.exception.status, error.exception.code))
+
+    def test_unreadable_network_never_leaves_effective_grants(self):
+        from api.access import catalog
+        from api.inputs import Problem
+        from auth.policy import resolve
+
+        with self.db.transaction(force_rollback=True):
+            self.db.execute("CREATE POLICY partial ON ipam.vrf FOR SELECT USING (vrf='core')")
+            self._use_scoped_reader()
+            self.assertEqual(resolve(self.db, 'security').vrfs, ('core',))
+            with self.subTest('actor'), self.assertRaisesRegex(RuntimeError, 'management scope'):
+                resolve(self.db, 'manager')
+            with self.subTest('directory'), self.assertRaisesRegex(Problem, 'UNAVAILABLE'):
+                catalog(self.db, True)
+
+    def test_invalid_grant_cannot_escape_the_vrf_through_the_catalog(self):
+        from api.access import catalog
+        from api.inputs import Problem
+        from auth.policy import resolve
+
+        with self.db.transaction(force_rollback=True):
+            self.db.execute("""INSERT INTO ipam.access_grant(group_id,vrf,cidr,actions)
+                               VALUES ('managers','core','172.20.0.0/16','{read,request}')""")
+            with self.assertRaisesRegex(RuntimeError, 'management scope'):
+                resolve(self.db, 'manager')
+            with self.assertRaisesRegex(Problem, 'UNAVAILABLE'):
+                catalog(self.db, True)
+
     def test_policy_limits_fail_closed_even_for_invalid_direct_sql(self):
         import psycopg
         from auth.policy import resolve

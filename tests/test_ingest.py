@@ -11,6 +11,8 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
+from tests.vrf_fixture import insert_vrf
+
 HORIZON = timedelta(hours=720)
 TICK = timedelta(microseconds=1)
 
@@ -146,7 +148,7 @@ class IngestTests(unittest.TestCase):
         self.source = "flow-" + uuid4().hex
         self.scope = "test-scope-" + uuid4().hex
         self.ip = "192.0.2.5"
-        self.db.execute("INSERT INTO ipam.vrf(vrf) VALUES (%s)", (self.vrf,))
+        insert_vrf(self.db, self.vrf, '192.0.0.0/16')
         self.address = self.one(
             "INSERT INTO ipam.address(vrf, ip) VALUES (%s, %s) RETURNING id",
             self.vrf, self.ip,
@@ -613,7 +615,7 @@ class IngestTests(unittest.TestCase):
         self.register()
         other_vrf = self.vrf + "-other"
         other_scope = self.scope + "-other"
-        self.db.execute("INSERT INTO ipam.vrf(vrf) VALUES (%s)", (other_vrf,))
+        insert_vrf(self.db, other_vrf, '192.0.0.0/16')
         other = self.one("INSERT INTO ipam.address(vrf,ip) VALUES (%s,%s) RETURNING id",
                          other_vrf, self.ip)
         self.db.execute(

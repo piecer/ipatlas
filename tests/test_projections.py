@@ -4,6 +4,8 @@ import unittest
 from datetime import UTC, timedelta
 from uuid import uuid4
 
+from tests.vrf_fixture import insert_vrf
+
 
 @unittest.skipUnless(os.getenv("IPAM_DISPOSABLE") == "yes", "requires a migrated disposable database")
 class ProjectionTest(unittest.TestCase):
@@ -22,7 +24,7 @@ class ProjectionTest(unittest.TestCase):
         suffix = uuid4().hex[:12]
         self.vrf, self.other = "p" + suffix, "q" + suffix
         for vrf in (self.vrf, self.other):
-            self.db.execute("INSERT INTO ipam.vrf(vrf) VALUES (%s)", (vrf,))
+            insert_vrf(self.db, vrf, '10.1.0.0/16')
             self.db.execute("INSERT INTO ipam.policy_history(vrf,version,valid_from) VALUES (%s,1,%s)",
                             (vrf, self.start))
         self.owner, self.user, self.delegate = (letter + suffix.upper() for letter in "ABC")

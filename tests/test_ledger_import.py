@@ -10,6 +10,8 @@ from datetime import UTC, datetime
 from importlib.util import find_spec
 from uuid import uuid4
 
+from tests.vrf_fixture import insert_vrf
+
 
 HEADER = b"vrf,ip,allocation,department_code\n"
 WHEN = datetime(2024, 1, 1, tzinfo=UTC)
@@ -25,7 +27,8 @@ class ImportTest(unittest.TestCase):
         self.a = "csv-" + uuid4().hex
         self.b = self.a + "-other"
         self.code = "ops-" + uuid4().hex
-        self.db.execute("INSERT INTO ipam.vrf VALUES (%s), (%s)", (self.a, self.b))
+        for vrf in (self.a, self.b):
+            insert_vrf(self.db, vrf, '10.3.0.0/16')
         self.db.execute("INSERT INTO ipam.policy_history(vrf, version, valid_from) "
                         "VALUES (%s, 3, %s), (%s, 4, %s)", (self.a, WHEN, self.b, WHEN))
         self.db.execute("INSERT INTO ipam.department VALUES (%s, 'ops')", (self.code,))
@@ -87,7 +90,7 @@ class ImportTest(unittest.TestCase):
 
     def test_missing_duplicate_and_unknown_rows_are_quarantined_once(self):
         unversioned = self.b + "-gap"
-        self.db.execute("INSERT INTO ipam.vrf VALUES (%s)", (unversioned,))
+        insert_vrf(self.db, unversioned, '10.3.0.0/16')
         self.db.execute("INSERT INTO ipam.department VALUES (%s, 'no history')", (unversioned,))
         self.db.execute("INSERT INTO ipam.prefix VALUES (%s, '10.3.5.1/32', %s, %s, NULL)",
                         (self.a, unversioned, WHEN))

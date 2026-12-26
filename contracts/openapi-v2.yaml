@@ -388,12 +388,15 @@ paths:
     get:
       operationId: getSession
       summary: 인증된 사용자의 동작·VRF와 쓰기 활성화 여부 조회
+      description: 현재 서버는 사용자에게 보이는 VRF의 관리 범위만 vrf_scopes에 제공한다. 이전 응답에는 이 필드가 없을 수 있다.
       responses:
         '200':
           description: 허용 기능 및 범위 요약. 개별 대상 접근은 서버가 별도로 검사한다.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Session'}
+              examples:
+                scoped_session: {$ref: '#/components/examples/scoped_session'}
         '401': {$ref: '#/components/responses/Unauthenticated'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
@@ -425,6 +428,7 @@ paths:
         manage_access 권한과 쓰기 활성화가 필요하다. 조회한 revision이 다르면 409로 거절한다.
         name과 reason은 앞뒤 공백 없이 출력 가능한 문자로만 입력한다. 공백만 있거나 제어 문자가 포함되면 422로 거절한다.
         서버는 그룹 참조와 순환 여부, 최대 8단계의 상속 깊이, VRF와 부서 등록 여부를 검사한다.
+        add_grant의 cidr는 서버에 등록된 해당 VRF의 관리 범위 안에 있어야 한다. 요청에서 관리 범위를 지정할 수 없다.
         access 사용자와 access-admin 그룹은 변경할 수 없다. 보호 그룹은 소속·상위 그룹이나 권한 부여 대상으로 선택할 수 없다.
         계정 모드의 로그인 현황은 세션 회수까지 반영한 결과다.
         create_vrf는 계정 모드에서만, create_department는 계정 또는 격리된 --practice 모드에서만 가능하다.
@@ -1071,6 +1075,20 @@ components:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
   examples:
+    scoped_session:
+      summary: west의 관리 범위 중 보안팀의 한 주소만 조회할 수 있는 세션
+      value:
+        as_of: '2026-12-25T08:01:00Z'
+        subject: alice
+        name: 사용자
+        revision: 12
+        actions: [read]
+        vrfs: [west]
+        vrf_scopes: {west: '172.20.0.0/16'}
+        write_enabled: false
+        groups: [{id: ops, name: 운영팀}]
+        grants:
+          - {group_id: ops, group_name: 운영팀, vrf: west, cidr: '172.20.8.1/32', department_code: SEC, actions: [read]}
     group_move:
       summary: 권한 이력 · 운영팀을 최상위에서 본사 그룹 아래로 이동
       value:
@@ -2000,6 +2018,18 @@ components:
       maxItems: 8
       uniqueItems: true
       items: {$ref: '#/components/schemas/AssignableGroupId'}
+    VrfScope:
+      type: string
+      format: ipv4-cidr
+      pattern: '^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){2}0\.0/16$'
+      description: VRF의 관리 범위. 사설망에 한정하지 않으며 네트워크 경계에 정렬된 IPv4 /16 하나를 표준 CIDR로 지정한다.
+      examples: ['172.20.0.0/16', '8.8.0.0/16']
+    VrfScopes:
+      type: object
+      description: 키는 같은 응답의 vrfs와 정확히 일치한다. 여러 VRF가 같은 관리 범위를 사용할 수 있으며 관리 범위 자체는 접근 권한이 아니다.
+      maxProperties: 128
+      propertyNames: {type: string, minLength: 1}
+      additionalProperties: {$ref: '#/components/schemas/VrfScope'}
     AccessMutation:
       oneOf:
         - type: object
@@ -2016,14 +2046,15 @@ components:
               not: {pattern: '\n'}
             name: {$ref: '#/components/schemas/AccessName'}
         - type: object
-          description: 계정 모드 전용. VRF와 최초 정책 버전 1을 등록하며 대역과 접근 권한은 부여하지 않는다.
+          description: 계정 모드 전용. VRF와 명시한 관리 범위, 최초 정책 버전 1을 등록한다. 대역 배정이나 접근 권한 부여는 하지 않는다.
           additionalProperties: false
-          required: [op, revision, reason, vrf]
+          required: [op, revision, reason, vrf, scope]
           properties:
             op: {const: create_vrf}
             revision: {$ref: '#/components/schemas/AccessRevision'}
             reason: {$ref: '#/components/schemas/AccessReason'}
             vrf: {$ref: '#/components/schemas/AccessId'}
+            scope: {$ref: '#/components/schemas/VrfScope'}
         - type: object
           additionalProperties: false
           required: [op, revision, reason, id, name, parent_id]
@@ -2076,7 +2107,7 @@ components:
     AccessState:
       type: object
       additionalProperties: false
-      required: [as_of, revision, write_enabled, groups, users, grants, vrfs, departments, audit]
+      required: [as_of, revision, write_enabled, groups, users, grants, vrfs, vrf_scopes, departments, audit]
       properties:
         as_of: {$ref: '#/components/schemas/UTC'}
         revision: {$ref: '#/components/schemas/AccessRevision'}
@@ -2109,7 +2140,8 @@ components:
           type: array
           maxItems: 128
           items: {$ref: '#/components/schemas/AccessGrant'}
-        vrfs: {type: array, maxItems: 128, items: {type: string, minLength: 1}}
+        vrfs: {type: array, maxItems: 128, uniqueItems: true, items: {type: string, minLength: 1}}
+        vrf_scopes: {$ref: '#/components/schemas/VrfScopes'}
         departments:
           type: array
           maxItems: 256
@@ -2171,11 +2203,13 @@ components:
             before: {type: 'null'}
             after:
               type: object
+              description: 관리 범위 도입 전의 등록 이력에는 scope가 없다.
               additionalProperties: false
               required: [vrf, policy_version]
               properties:
                 vrf: {$ref: '#/components/schemas/AccessId'}
                 policy_version: {const: 1}
+                scope: {$ref: '#/components/schemas/VrfScope'}
         - properties:
             op: {const: create_department}
             before: {type: 'null'}
@@ -2261,6 +2295,7 @@ components:
         subject: {type: string}
         actions: {type: array, items: {type: string}}
         vrfs: {type: array, items: {type: string}}
+        vrf_scopes: {$ref: '#/components/schemas/VrfScopes'}
         write_enabled: {type: boolean}
         integrated: {const: true, description: '확장 합성 대역 탐색 가능. 기본 모드 및 제한 역할에서는 생략한다.'}
         pool_vrfs: {type: array, items: {type: string}, minItems: 1, maxItems: 128, uniqueItems: true}
@@ -2316,8 +2351,8 @@ components:
     GrantCIDR:
       type: string
       format: ipv4-cidr
-      pattern: '^10\.10\.[0-9]{1,3}\.[0-9]{1,3}/(1[6-9]|2[0-9]|3[0-2])$'
-      description: 10.10.0.0/16 안에서 네트워크 경계에 정렬된 IPv4 /16~32
+      pattern: '^([0-9]{1,3}\.){3}[0-9]{1,3}/(1[6-9]|2[0-9]|3[0-2])$'
+      description: 해당 VRF의 관리 범위 안에서 네트워크 경계에 정렬된 IPv4 /16~32의 표준 CIDR
     GrantDepartment:
       type: [string, 'null']
       minLength: 1

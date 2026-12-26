@@ -31,6 +31,7 @@ class IntegratedFixture(Fixture):
         if url.path == "/api/v2/session":
             actions = ["read", "history", "approve"] + (["request"] if role == "manager" else [])
             return route.fulfill(json={'as_of': NOW, 'subject': role, 'actions': actions, 'vrfs': VRFS,
+                                       'vrf_scopes': dict.fromkeys(VRFS, '10.10.0.0/16'),
                                        'write_enabled': False, 'integrated': True})
         assert request.method == "GET" and vrf in VRFS
         if url.path == "/api/v2/rollups":

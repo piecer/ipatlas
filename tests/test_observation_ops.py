@@ -56,6 +56,7 @@ def replacement_signer(db):
     db.execute('GRANT USAGE ON SCHEMA ipam TO signer')
     db.execute('GRANT SELECT(version,local_only), UPDATE(version) ON ipam.login_profile TO signer')
     db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO signer')
+    db.execute('GRANT SELECT(vrf,management_cidr) ON ipam.vrf TO signer')
     db.execute('GRANT SELECT ON ipam.observation_scope,ipam.scope_replacement_request TO signer')
     db.execute('GRANT SELECT(old_scope,new_scope,request_id,effective_at) ON ipam.scope_replacement TO signer')
     db.execute('GRANT SELECT(scope_id,operation) ON ipam.observation_audit TO signer')
@@ -69,7 +70,7 @@ def historical_pair(case):
     from ops import local
 
     db = replacement_pair(case)
-    local.install(operator_env(), ('db/025_scope_replacement.sql',))
+    local.install(operator_env(), ('db/025_scope_replacement.sql', 'db/027_replacement_network.sql'))
     db.execute("INSERT INTO ipam.address(vrf,ip) VALUES ('west-hq','10.10.32.5')")
     cut, = db.execute("SELECT now()-interval '744 hours'").fetchone()
     start = cut - timedelta(days=32)
@@ -177,7 +178,7 @@ class Profile(unittest.TestCase):
         from ops import local, observations
 
         db = replacement_pair(self)
-        local.install(operator_env(), ('db/025_scope_replacement.sql',))
+        local.install(operator_env(), ('db/025_scope_replacement.sql', 'db/027_replacement_network.sql'))
         db.execute('CREATE ROLE "Scope Writer" LOGIN')
         db.execute('GRANT USAGE ON SCHEMA ipam TO "Scope Writer"')
         db.execute('GRANT SELECT ON ipam.observation_scope,ipam.address TO "Scope Writer"')
@@ -189,6 +190,7 @@ class Profile(unittest.TestCase):
             db.execute('''GRANT SELECT ON ipam.login_profile,ipam.pool_leaf,ipam.observation_audit,
                 ipam.scope_replacement_request,ipam.scope_replacement TO "Scope Writer"''')
             db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO "Scope Writer"')
+            db.execute('GRANT SELECT(vrf,management_cidr) ON ipam.vrf TO "Scope Writer"')
             db.execute('GRANT UPDATE(version) ON ipam.login_profile TO "Scope Writer"')
             db.execute('GRANT INSERT ON ipam.scope_replacement_request TO "Scope Writer"')
             (request_id, actor, recent), = writer.execute('''INSERT INTO ipam.scope_replacement_request
@@ -203,6 +205,9 @@ class Profile(unittest.TestCase):
         db.execute('REVOKE USAGE ON SCHEMA ipam FROM "Scope Writer"')
         self.assertEqual(invoke(*approval, status=1), 'REQUEST_EXPIRED_OR_REVOKED')
         db.execute('GRANT USAGE ON SCHEMA ipam TO "Scope Writer"')
+        db.execute('REVOKE SELECT(management_cidr) ON ipam.vrf FROM "Scope Writer"')
+        self.assertEqual(invoke(*approval, status=1), 'REQUEST_EXPIRED_OR_REVOKED')
+        db.execute('GRANT SELECT(management_cidr) ON ipam.vrf TO "Scope Writer"')
         db.execute('REVOKE SELECT ON ipam.pool_leaf FROM "Scope Writer"')
         self.assertEqual(invoke(*approval, status=1), 'REQUEST_EXPIRED_OR_REVOKED')
         db.execute('GRANT SELECT(vrf,cidr,state) ON ipam.pool_leaf TO "Scope Writer"')
@@ -219,7 +224,7 @@ class Profile(unittest.TestCase):
         pair = ('--vrf', 'west-hq', '--old-scope', 'original', '--new-scope', 'successor')
         request = ('request-replacement', *pair, '--ticket', 'NOC-101')
         self.assertEqual(invoke(*request, status=1), 'REPLACEMENT_NOT_INSTALLED')
-        local.install(operator_env(), ('db/025_scope_replacement.sql',))
+        local.install(operator_env(), ('db/025_scope_replacement.sql', 'db/027_replacement_network.sql'))
         before = db.execute('SELECT * FROM ipam.observation_audit ORDER BY id').fetchall()
         pending = invoke(*request)
         self.assertEqual(pending['status'], 'PENDING')
@@ -281,7 +286,7 @@ class Profile(unittest.TestCase):
         from ops import local
 
         db = replacement_pair(self)
-        local.install(operator_env(), ('db/025_scope_replacement.sql',))
+        local.install(operator_env(), ('db/025_scope_replacement.sql', 'db/027_replacement_network.sql'))
         for key, options in [('narrower', {'cidr': '10.10.32.4/32'}), ('stricter', {'freshness': '0'}), ('arp', {})]:
             args = registration(key, **options)
             if key == 'arp':
@@ -361,7 +366,7 @@ class Profile(unittest.TestCase):
                 return result
 
         with private_db(), psycopg.connect(autocommit=True) as owner, psycopg.connect(cursor_factory=PolicyChange) as reader:
-            owner.execute("INSERT INTO ipam.vrf VALUES ('policy-check')")
+            owner.execute("INSERT INTO ipam.vrf(vrf,management_cidr) VALUES ('policy-check','10.10.0.0/16')")
             owner.execute("""INSERT INTO ipam.address(vrf,ip) VALUES
                 ('policy-check','10.10.32.4'), ('policy-check','10.10.32.5')""")
             owner.execute('CREATE ROLE policy_reader')
@@ -391,7 +396,7 @@ class Profile(unittest.TestCase):
                 accounts.bootstrap(owner, token_urlsafe(24))
             owner.autocommit = True
             invoke('install')
-            owner.execute("INSERT INTO ipam.vrf VALUES ('policy-check')")
+            owner.execute("INSERT INTO ipam.vrf(vrf,management_cidr) VALUES ('policy-check','10.10.0.0/16')")
             owner.execute("""INSERT INTO ipam.address(vrf,ip) VALUES
                 ('policy-check','10.10.32.4'), ('policy-check','10.10.32.5')""")
             owner.execute("""INSERT INTO ipam.observation_scope(scope_id,source,vrf,network)
@@ -404,6 +409,7 @@ class Profile(unittest.TestCase):
             owner.execute('GRANT USAGE ON SCHEMA ipam TO policy_reader')
             owner.execute('GRANT SELECT(version,local_only) ON ipam.login_profile TO policy_reader')
             owner.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO policy_reader')
+            owner.execute('GRANT SELECT(vrf,management_cidr) ON ipam.vrf TO policy_reader')
             owner.execute('GRANT SELECT(operation,scope_id) ON ipam.observation_audit TO policy_reader')
             owner.execute('GRANT SELECT ON ipam.observation_scope TO policy_reader')
             owner.execute('GRANT SELECT(scope_id,start_at,end_at,completed_at,quality) ON ipam.coverage_interval TO policy_reader')
@@ -573,7 +579,8 @@ class Intake(unittest.TestCase):
         with psycopg.connect() as db:
             accounts.install(db)
             accounts.bootstrap(db, token_urlsafe(24))
-            db.execute("INSERT INTO ipam.vrf VALUES ('west-hq'), ('other')")
+            db.execute("""INSERT INTO ipam.vrf(vrf,management_cidr) VALUES
+                ('west-hq','10.10.0.0/16'), ('other','10.10.0.0/16')""")
             db.execute("INSERT INTO ipam.department VALUES ('HQ-ENG','개발')")
             db.execute("INSERT INTO ipam.pool VALUES ('west-hq','10.10.32.0/20','본사')")
             db.execute("INSERT INTO ipam.address(vrf,ip,pool_root) VALUES ('west-hq','10.10.32.4','10.10.32.0/20')")
@@ -583,13 +590,118 @@ class Intake(unittest.TestCase):
         invoke('install')
 
     def coverage_target(self, db, vrf):
-        db.execute('INSERT INTO ipam.vrf VALUES (%s)', (vrf,))
+        db.execute("INSERT INTO ipam.vrf(vrf,management_cidr) VALUES (%s,'10.10.0.0/16')", (vrf,))
         db.execute("INSERT INTO ipam.pool VALUES (%s,'10.10.32.0/24','test')", (vrf,))
         db.execute('''INSERT INTO ipam.pool_leaf VALUES
             (%s,'10.10.32.0/24','10.10.32.0/24','DELEGATED','HQ-ENG')''', (vrf,))
         (address,), = db.execute('''INSERT INTO ipam.address(vrf,ip,pool_root)
             VALUES (%s,'10.10.32.4','10.10.32.0/24') RETURNING id''', (vrf,)).fetchall()
         return address
+
+    def test_management_network_follows_registered_vrf_through_previews_and_intake(self):
+        import psycopg
+
+        vrf, scope, ip = 'managed-east', 'east-host', '172.20.255.255'
+        cidr = ip + '/32'
+        at = datetime(2025, 6, 1, tzinfo=UTC)
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as folder:
+            db.execute("""INSERT INTO ipam.vrf(vrf,management_cidr) VALUES
+                ('managed-east','172.20.0.0/16'), ('managed-twin','172.20.0.0/16')""")
+            db.execute("INSERT INTO ipam.pool VALUES (%s,'172.20.255.0/24','test')", (vrf,))
+            db.execute('''INSERT INTO ipam.pool_leaf VALUES
+                (%s,'172.20.255.0/24','172.20.255.0/24','DELEGATED','HQ-ENG')''', (vrf,))
+            db.execute("INSERT INTO ipam.address(vrf,ip) VALUES (%s,%s), ('managed-twin',%s)", (vrf, ip, ip))
+            events, coverage = Path(folder, 'events'), Path(folder, 'coverage')
+            events.write_text(json.dumps(dict(event(at, 'east-1', ip), vrf=vrf)), encoding='utf-8')
+            coverage.write_text(json.dumps(interval(at, scope)), encoding='utf-8')
+            sample = ('inspect-source', *scope_options(scope, vrf=vrf, cidr=cidr), '--kind', 'events', str(events))
+            check = invoke(*sample)
+            self.assertEqual((check['would_accept'], check['diagnostic_limits']['address_count']), (1, 1))
+            self.assertEqual(invoke(*registration(scope, vrf=vrf, cidr=cidr))['cidr'], cidr)
+
+            point = ('address-coverage', '--vrf', vrf, '--ip', ip, '--as-of', at.isoformat())
+            block = ('block-coverage', '--vrf', vrf, '--cidr', cidr, '--as-of', at.isoformat(), '--activity')
+            status = ('scope-status', '--scope', scope, '--as-of', at.isoformat())
+            self.assertEqual(invoke(*point, status=2)['scopes'][0]['scope_id'], scope)
+            self.assertEqual(invoke(*status, status=2)['vrf'], vrf)
+            self.assertEqual(invoke(*block, status=2)['activity']['unknown_count'], 1)
+            preview = ('--scope', scope, '--preview-at', at.isoformat())
+            event_args = ('inspect-events', '--scope', scope, str(events), '--activity-at', at.isoformat(),
+                          '--activity-cidr')
+            interval_args = ('inspect-coverage', *preview, str(coverage), '--impact-cidr')
+            replay_args = ('inspect-replay', *preview, '--events', str(events), '--coverage', str(coverage), '--cidr')
+            for command in (event_args, interval_args, replay_args):
+                self.assertEqual(invoke(*command, '10.10.32.4/32', status=1), 'INVALID_INPUT')
+                self.assertEqual(invoke(*command, '172.20.255.254/32', status=1), 'OUT_OF_SCOPE')
+            self.assertEqual(invoke(*event_args, cidr)['activity_preview']['block']['newly_seen_count'], 1)
+            self.assertEqual(invoke(*interval_args, cidr)['coverage_preview']['block']['newly_covered_count'], 1)
+            projected = invoke(*replay_args, cidr)['replay_preview']['after_coverage']
+            self.assertEqual((projected['seen_count'], projected['incomplete_count']), (1, 0))
+            self.assertEqual(intake('events', scope, events)['accepted'], 1)
+            self.assertEqual(intake('coverage', scope, coverage)['accepted'], 1)
+            self.assertTrue(invoke(*status)['covered'])
+            self.assertTrue(invoke(*point)['covered'])
+            self.assertEqual(invoke(*block)['activity']['seen_count'], 1)
+            twin = invoke('block-coverage', '--vrf', 'managed-twin', '--cidr', cidr, '--activity',
+                          '--as-of', at.isoformat(), status=2)
+            self.assertEqual((twin['no_scope_count'], twin['activity']['seen_count']), (1, 0))
+            invoke(*registration('east-next', vrf=vrf, cidr=cidr))
+            report = invoke('inspect-replacement', '--vrf', vrf, '--old-scope', scope, '--new-scope', 'east-next',
+                            '--as-of', at.isoformat(), status=2)
+            self.assertEqual((report['review_reasons'], report['overlap']['shared_count']), (['NEW_INCOMPLETE'], 1))
+
+    def test_management_network_distinguishes_wrong_range_from_an_absent_vrf(self):
+        import psycopg
+
+        vrf = 'managed-wrong'
+        with psycopg.connect(autocommit=True) as db:
+            # Even a stale delegation and ledger host cannot authorize the old default network.
+            db.execute("INSERT INTO ipam.vrf(vrf,management_cidr) VALUES (%s,'172.20.0.0/16')", (vrf,))
+            db.execute("INSERT INTO ipam.pool VALUES (%s,'10.10.32.0/24','test')", (vrf,))
+            db.execute('''INSERT INTO ipam.pool_leaf VALUES
+                (%s,'10.10.32.0/24','10.10.32.0/24','DELEGATED','HQ-ENG')''', (vrf,))
+            db.execute("INSERT INTO ipam.address(vrf,ip) VALUES (%s,'10.10.32.4')", (vrf,))
+            for target in (vrf, 'managed-absent'):
+                options = scope_options('managed-invalid', vrf=target)
+                for command, missing in [
+                        (('register', *options, '--ticket', 'T'), 'NOT_DELEGATED'),
+                        (('inspect-source', *options, '--kind', 'events', 'absent'), 'NOT_DELEGATED'),
+                        (('address-coverage', '--vrf', target, '--ip', '10.10.32.4'), 'UNKNOWN_ADDRESS'),
+                        (('block-coverage', '--vrf', target, '--cidr', '10.10.32.4/32'), 'EMPTY_BLOCK')]:
+                    with self.subTest(command=command):
+                        self.assertEqual(invoke(*command, status=1), 'INVALID_INPUT' if target == vrf else missing)
+            self.assertEqual(invoke('block-coverage', '--vrf', 'managed-absent', '--cidr', '10.10.32.4/32',
+                                    '--assume-recovered', 'bad id', status=1), 'INVALID_INPUT')
+            self.assertEqual(invoke('inspect-replacement', '--vrf', 'managed-absent', '--old-scope', 'a',
+                                    '--new-scope', 'b', status=1), 'UNKNOWN_SCOPE')
+            self.assertEqual(db.execute('SELECT scope_id FROM ipam.observation_scope WHERE vrf=%s', (vrf,)).fetchall(), [])
+
+    def test_management_network_rejects_a_receipted_scope_extending_outside_the_vrf(self):
+        import psycopg
+
+        vrf, scope = 'managed-legacy', 'legacy-wide'
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as folder:
+            self.coverage_target(db, vrf)
+            db.execute('''INSERT INTO ipam.observation_scope(scope_id,source,vrf,network)
+                VALUES (%s,'branch-flow',%s,'10.0.0.0/8')''', (scope, vrf))
+            db.execute("INSERT INTO ipam.observation_audit(ticket,operation,scope_id) VALUES ('T','register',%s)",
+                       (scope,))
+            # A broader, manually installed requirement must not disappear from an otherwise valid host check.
+            for command in [('scope-status', '--scope', scope),
+                            ('address-coverage', '--vrf', vrf, '--ip', '10.10.32.4'),
+                            ('block-coverage', '--vrf', vrf, '--cidr', '10.10.32.4/32')]:
+                with self.subTest(command=command):
+                    self.assertEqual(invoke(*command, status=1), 'UNKNOWN_SCOPE')
+            at = datetime(2025, 6, 1, tzinfo=UTC)
+            for kind, row in [('events', dict(event(at, 'managed-legacy'), vrf=vrf)),
+                              ('coverage', interval(at, scope))]:
+                path = Path(folder, kind)
+                path.write_text(json.dumps(row), encoding='utf-8')
+                with self.subTest(kind=kind):
+                    self.assertEqual(invoke('inspect-' + kind, '--scope', scope, str(path), status=1), 'UNKNOWN_SCOPE')
+                    self.assertEqual(intake(kind, scope, path, status=1), 'UNKNOWN_SCOPE')
+            self.assertEqual(db.execute('SELECT operation FROM ipam.observation_audit WHERE scope_id=%s',
+                                        (scope,)).fetchall(), [('register',)])
 
     def test_block_coverage_groups_only_adjacent_inventory_with_identical_requirements(self):
         import psycopg
@@ -777,6 +889,7 @@ class Intake(unittest.TestCase):
             db.execute('GRANT USAGE ON SCHEMA ipam TO block_activity_reader')
             db.execute('GRANT SELECT(version,local_only) ON ipam.login_profile TO block_activity_reader')
             db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO block_activity_reader')
+            db.execute('GRANT SELECT(vrf,management_cidr) ON ipam.vrf TO block_activity_reader')
             db.execute('GRANT SELECT(operation,scope_id) ON ipam.observation_audit TO block_activity_reader')
             db.execute('GRANT SELECT(vrf,ip) ON ipam.address TO block_activity_reader')
             db.execute('''GRANT SELECT(scope_id,source,vrf,network,evidence_type,freshness_seconds,mandatory)
@@ -1705,6 +1818,7 @@ class Intake(unittest.TestCase):
             db.execute('GRANT USAGE ON SCHEMA ipam TO replacement_reader')
             db.execute('GRANT SELECT(version,local_only) ON ipam.login_profile TO replacement_reader')
             db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO replacement_reader')
+            db.execute('GRANT SELECT(vrf,management_cidr) ON ipam.vrf TO replacement_reader')
             db.execute('GRANT SELECT(operation,scope_id) ON ipam.observation_audit TO replacement_reader')
             db.execute('GRANT SELECT ON ipam.observation_scope TO replacement_reader')
             db.execute('''GRANT SELECT(scope_id,start_at,end_at,completed_at,quality)
@@ -1847,6 +1961,10 @@ class Intake(unittest.TestCase):
             db.execute('GRANT SELECT ON ipam.observation_scope TO scope_reader')
             db.execute('''GRANT SELECT(scope_id,start_at,end_at,completed_at,quality)
                           ON ipam.coverage_interval TO scope_reader''')
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege), db.transaction():
+                db.execute('SET LOCAL ROLE scope_reader')
+                observations._execute(db, Namespace(operation='scope-status', scope=scope))
+            db.execute('GRANT SELECT(vrf,management_cidr) ON ipam.vrf TO scope_reader')
             with db.transaction():
                 db.execute('SET LOCAL ROLE scope_reader')
                 db.execute("SET LOCAL TIME ZONE 'America/New_York'")
@@ -2120,7 +2238,7 @@ class Intake(unittest.TestCase):
         from ops import local
 
         replacement_pair(self)  # Separate 025 cluster, never upgrade the shared legacy fixture.
-        local.install(operator_env(), ('db/025_scope_replacement.sql',))
+        local.install(operator_env(), ('db/025_scope_replacement.sql', 'db/027_replacement_network.sql'))
         self.check_primary_fault_cost()
 
     def check_primary_fault_cost(self):
@@ -2791,7 +2909,7 @@ class Intake(unittest.TestCase):
 
         vrf, scope = 'sparse-limits', 'sparse-proposal'
         with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as directory:
-            db.execute('INSERT INTO ipam.vrf VALUES (%s)', (vrf,))
+            db.execute("INSERT INTO ipam.vrf(vrf,management_cidr) VALUES (%s,'10.10.0.0/16')", (vrf,))
             db.execute("INSERT INTO ipam.pool VALUES (%s,'10.10.32.0/22','test')", (vrf,))
             db.execute('''INSERT INTO ipam.pool_leaf VALUES
                 (%s,'10.10.32.0/22','10.10.32.0/22','DELEGATED','HQ-ENG')''', (vrf,))
@@ -2867,7 +2985,7 @@ class Intake(unittest.TestCase):
 
         vrf = 'dense-limits'
         with psycopg.connect(cursor_factory=CountingCursor) as db, db.transaction(force_rollback=True):
-            db.execute('INSERT INTO ipam.vrf VALUES (%s)', (vrf,))
+            db.execute("INSERT INTO ipam.vrf(vrf,management_cidr) VALUES (%s,'10.10.0.0/16')", (vrf,))
             db.execute('''INSERT INTO ipam.address(vrf,ip)
                 SELECT %s,'10.10.0.0'::inet+n FROM generate_series(0,65535) n''', (vrf,))
             db.execute('''INSERT INTO ipam.observation_scope(scope_id,source,vrf,network)
@@ -2939,6 +3057,7 @@ class Intake(unittest.TestCase):
             db.execute('GRANT USAGE ON SCHEMA ipam TO sample_reader')
             db.execute('GRANT SELECT(version,local_only) ON ipam.login_profile TO sample_reader')
             db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO sample_reader')
+            db.execute('GRANT SELECT(vrf,management_cidr) ON ipam.vrf TO sample_reader')
             db.execute('GRANT SELECT(vrf,cidr,state) ON ipam.pool_leaf TO sample_reader')
             db.execute('GRANT SELECT(scope_id,vrf,network,mandatory) ON ipam.observation_scope TO sample_reader')
             db.execute('''GRANT SELECT(scope_id,start_at,end_at,completed_at,quality,reason)
@@ -3356,6 +3475,7 @@ class Intake(unittest.TestCase):
             db.execute('GRANT USAGE ON SCHEMA ipam TO replay_reader')
             db.execute('GRANT SELECT(version,local_only) ON ipam.login_profile TO replay_reader')
             db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO replay_reader')
+            db.execute('GRANT SELECT(vrf,management_cidr) ON ipam.vrf TO replay_reader')
             db.execute('GRANT SELECT(operation,scope_id) ON ipam.observation_audit TO replay_reader')
             db.execute('GRANT SELECT(id,vrf,ip) ON ipam.address TO replay_reader')
             db.execute('''GRANT SELECT(scope_id,source,vrf,network,evidence_type,freshness_seconds,mandatory)
@@ -3663,6 +3783,7 @@ class Intake(unittest.TestCase):
             db.execute('GRANT USAGE ON SCHEMA ipam TO activity_reader')
             db.execute('GRANT SELECT(version,local_only) ON ipam.login_profile TO activity_reader')
             db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO activity_reader')
+            db.execute('GRANT SELECT(vrf,management_cidr) ON ipam.vrf TO activity_reader')
             db.execute('GRANT SELECT(operation,scope_id) ON ipam.observation_audit TO activity_reader')
             db.execute('GRANT SELECT(id,vrf,ip) ON ipam.address TO activity_reader')
             db.execute('''GRANT SELECT(scope_id,source,vrf,evidence_type,network,mandatory,freshness_seconds)
@@ -3831,6 +3952,7 @@ class Intake(unittest.TestCase):
             db.execute('GRANT USAGE ON SCHEMA ipam TO preview_reader')
             db.execute('GRANT SELECT(version,local_only) ON ipam.login_profile TO preview_reader')
             db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO preview_reader')
+            db.execute('GRANT SELECT(vrf,management_cidr) ON ipam.vrf TO preview_reader')
             db.execute('GRANT SELECT(operation,scope_id) ON ipam.observation_audit TO preview_reader')
             db.execute('GRANT SELECT(scope_id,source,vrf,evidence_type,network) ON ipam.observation_scope TO preview_reader')
             db.execute('''GRANT SELECT(source,event_id,address_id,observed_at,scope_id,evidence_type)
@@ -4141,6 +4263,7 @@ class Intake(unittest.TestCase):
             db.execute('GRANT USAGE ON SCHEMA ipam TO transition_reader')
             db.execute('GRANT SELECT(version,local_only) ON ipam.login_profile TO transition_reader')
             db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO transition_reader')
+            db.execute('GRANT SELECT(vrf,management_cidr) ON ipam.vrf TO transition_reader')
             db.execute('GRANT SELECT(operation,scope_id) ON ipam.observation_audit TO transition_reader')
             db.execute('''GRANT SELECT(scope_id,source,vrf,network,evidence_type,freshness_seconds,mandatory)
                           ON ipam.observation_scope TO transition_reader''')
@@ -4284,6 +4407,7 @@ class Intake(unittest.TestCase):
             db.execute('GRANT USAGE ON SCHEMA ipam TO file_reader')
             db.execute('GRANT SELECT(version,local_only) ON ipam.login_profile TO file_reader')
             db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO file_reader')
+            db.execute('GRANT SELECT(vrf,management_cidr) ON ipam.vrf TO file_reader')
             db.execute('GRANT SELECT(operation,scope_id) ON ipam.observation_audit TO file_reader')
             db.execute('''GRANT SELECT(scope_id,source,vrf,network,evidence_type,freshness_seconds,mandatory)
                           ON ipam.observation_scope TO file_reader''')
@@ -4850,6 +4974,7 @@ class Intake(unittest.TestCase):
             db.execute('GRANT USAGE ON SCHEMA ipam TO interval_reader')
             db.execute('GRANT SELECT(version,local_only) ON ipam.login_profile TO interval_reader')
             db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO interval_reader')
+            db.execute('GRANT SELECT(vrf,management_cidr) ON ipam.vrf TO interval_reader')
             db.execute('GRANT SELECT(operation,scope_id) ON ipam.observation_audit TO interval_reader')
             db.execute('GRANT SELECT ON ipam.observation_scope TO interval_reader')
             db.execute('''GRANT SELECT(scope_id,start_at,end_at,completed_at,quality,reason)
@@ -4924,7 +5049,7 @@ class Intake(unittest.TestCase):
                                   (cutoff, vrf)).fetchall()
 
             for vrf in ('continuous', 'interrupted'):
-                db.execute('INSERT INTO ipam.vrf VALUES (%s)', (vrf,))
+                db.execute("INSERT INTO ipam.vrf(vrf,management_cidr) VALUES (%s,'10.10.0.0/16')", (vrf,))
                 db.execute("INSERT INTO ipam.pool VALUES (%s,'10.10.32.0/24','test')", (vrf,))
                 db.execute('''INSERT INTO ipam.pool_leaf VALUES
                     (%s,'10.10.32.0/24','10.10.32.0/24','DELEGATED','HQ-ENG')''', (vrf,))

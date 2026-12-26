@@ -65,7 +65,7 @@ def setup_database(test):
     with psycopg.connect() as db:
         accounts.install(db)
         accounts.bootstrap(db, token_urlsafe(24))
-        db.execute("INSERT INTO ipam.vrf VALUES ('west-hq')")
+        db.execute("INSERT INTO ipam.vrf(vrf,management_cidr) VALUES ('west-hq','10.10.0.0/16')")
     return test.enterContext(psycopg.connect(autocommit=True))
 
 

@@ -6,10 +6,12 @@ from ipaddress import IPv4Network
 from uuid import uuid4
 
 from benchmark.oracle import FULL, INSTANTS, SPARSE, fixture
+from tests.vrf_fixture import insert_vrf
 
 
 def seed(cur, data):
-    cur.executemany('INSERT INTO ipam.vrf (vrf) VALUES (%s)', [(v,) for v in data.vrfs])
+    for vrf in data.vrfs:
+        insert_vrf(cur, vrf, '10.84.0.0/16')
     cur.executemany('INSERT INTO ipam.department (code, name) VALUES (%s, %s)',
                     [(code, periods[-1].value) for code, periods in data.names.items()])
     cur.executemany('''INSERT INTO ipam.department_history

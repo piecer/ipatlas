@@ -71,7 +71,8 @@ class Pools(Client):
         self.assertNotIn('pool_vrfs', self.call('session', role='soc'))
         for role, vrf in [('security', 'core'), ('viewer', 'lab'), ('soc', 'core'), ('access', 'core')]:
             self.call('pools', {'vrf': vrf}, role=role, status=(403, 404))
-        for extra in [{'demand': '0'}, {'demand': '65535'}, {'after': 'x'}, {'group_by': 'department'}]:
+        for extra in [{'demand': '0'}, {'demand': '65535'}, {'after': 'x'}, {'group_by': 'department'},
+                      {'root': AREA}, {'root': '10.10.0.1/24', 'demand': '1'}, {'root': '10.10.0.0/25', 'demand': '1'}]:
             self.call('pools', {'vrf': 'core', **extra}, status=422)
         self.call('pools', {'vrf': 'other'}, status=404)
         body = self.body('REGISTER', '10.10.64.0/18', name='등록')
@@ -81,15 +82,25 @@ class Pools(Client):
         self.call('changes/preview', body={**body, 'cidr': '10.11.0.0/16'}, status=404)
 
     def test_atomicity_and_scope(self):
+        from dataclasses import replace
+
         import psycopg
 
         import workflow
+        from api.inputs import Problem
+        from api.pools import report
         from auth.policy import resolve
 
         with psycopg.connect() as db:
             try:
                 manager, reviewer = resolve(db, 'manager'), resolve(db, 'approver')
                 body = self.body('REGISTER', '10.10.192.0/20', 'lab', name='원자성')
+                # Even a former full-network grant cannot supply a missing management scope.
+                unscoped = replace(manager, vrf_scopes=())
+                with self.assertRaisesRegex(Problem, 'NOT_FOUND'):
+                    report(db, unscoped, {'vrf': 'lab'})
+                with self.assertRaisesRegex(workflow.ChangeError, 'NOT_FOUND'):
+                    workflow.preview(db, unscoped, body)
                 pending = workflow.submit(db, manager, body, str(uuid4()))
                 db.execute('''CREATE FUNCTION pg_temp.reject_event() RETURNS trigger
                               LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$''')
@@ -108,6 +119,119 @@ class Pools(Client):
             finally:
                 db.rollback()
 
+    def test_out_of_scope_pool_is_not_a_source_of_capacity(self):
+        import psycopg
+
+        from api.inputs import Problem
+        from api.pools import report
+        from auth.policy import resolve
+
+        with psycopg.connect() as db, db.transaction(force_rollback=True):
+            actor = resolve(db, 'manager')
+            db.execute("INSERT INTO ipam.pool VALUES ('lab','10.11.0.0/16','범위 밖')")
+            db.execute("""INSERT INTO ipam.pool_leaf(vrf,root,cidr,state)
+                          VALUES ('lab','10.11.0.0/16','10.11.0.0/16','FREE')""")
+            params = {'vrf': 'lab', 'demand': '65534'}
+            with self.subTest('selected'), self.assertRaisesRegex(Problem, 'NOT_FOUND'):
+                report(db, actor, dict(params, root='10.11.0.0/16'))
+            with self.subTest('ledger'), self.assertRaisesRegex(Problem, 'HISTORY_INCOMPLETE'):
+                report(db, actor, params)
+
+    def test_configured_scope_protects_only_local_legacy_blocks(self):
+        import psycopg
+
+        vrf, scope = 'east', '172.23.0.0/16'
+        db = self.enterContext(psycopg.connect(autocommit=True))
+        db.execute("""INSERT INTO ipam.vrf(vrf,management_cidr) VALUES
+                      ('east','172.23.0.0/16'), ('west','172.23.0.0/16')""")
+        db.execute("INSERT INTO ipam.policy_history(vrf,version,valid_from) VALUES ('east',1,now())")
+        db.execute("""INSERT INTO ipam.address(vrf,ip) VALUES
+                      ('east','172.23.0.7'), ('west','172.23.1.1'), ('east','10.10.8.1')""")
+        db.execute("""INSERT INTO ipam.address_lifecycle(address_id,valid_from)
+                      SELECT id,now() FROM ipam.address WHERE vrf IN ('east','west')""")
+        db.execute("""INSERT INTO ipam.prefix(vrf,network,department_code,valid_from)
+                      VALUES ('east','172.23.255.255/32','LAB',now()+interval '1 day')""")
+        self.call('pools', {'vrf': vrf}, status=404)
+        self.assertNotIn(vrf, self.call('session')['vrfs'])
+        self.addCleanup(db.execute, "DELETE FROM ipam.access_grant WHERE vrf='east'")
+        db.execute("""INSERT INTO ipam.access_grant(group_id,vrf,cidr,department_code,actions) VALUES
+                      ('managers','east','172.23.0.0/16','DEV','{read,request}'),
+                      ('managers','east','172.23.0.0/17',NULL,'{read,request}'),
+                      ('managers','east','172.23.128.0/17',NULL,'{read,request}')""")
+        self.assertNotIn(vrf, self.call('session')['pool_vrfs'])
+        self.call('pools', {'vrf': vrf}, status=404)
+        register = {'action': 'POOL_REGISTER', 'vrf': vrf, 'cidr': scope, 'policy_version': 1,
+                    'ticket': 'IP-501', 'reason': '신규 관리망', 'name': '동부'}
+        self.submit(register, status=404)
+        db.execute("""INSERT INTO ipam.access_grant(group_id,vrf,cidr,actions) VALUES
+                      ('managers','east','172.23.0.0/16','{read,request,approve}'),
+                      ('approvers','east','172.23.0.0/16','{read,approve}')""")
+        session = self.call('session')
+        self.assertEqual(scope, session['vrf_scopes'][vrf])
+        self.assertIn(vrf, session['pool_vrfs'])
+        self.assertNotIn('west', session['vrfs'])
+        self.call('pools', {'vrf': 'west'}, status=404)
+        self.submit(dict(register, cidr=AREA), status=404)
+        self.submit(dict(register, vrf='core'), status=404)
+        before = self.report(vrf)
+        self.assertEqual(scope, before['scope'])
+        self.assertEqual([('172.23.0.0/24', 1), ('172.23.255.0/24', 0)],
+                         [(l['cidr'], l['registered']) for l in before['legacy']])
+        self.apply(register)
+        data = self.report(vrf, root=scope, demand=2)
+        self.assertEqual([], data['legacy'])
+        root, = data['pools']
+        self.assertEqual(before['legacy'], [l for l in root['leaves'] if l['state'] == 'LEGACY'])
+        for target in ('172.23.0.0/32', '172.23.255.0/32'):
+            self.submit(self.body('ALLOCATE', target, vrf, department_code='DEV'), status=409)
+        src, dst = '172.23.1.0/31', '172.23.2.0/31'
+        self.assertEqual({'root': scope, 'cidr': src, 'usable': 2}, data['recommendation'])
+        self.apply(self.body('ALLOCATE', src, vrf, department_code='DEV'))
+        move = self.body('MOVE', src, vrf, from_department='DEV', destination=dst)
+        self.submit(dict(move, destination='172.24.0.0/31'), status=404)
+        self.submit(dict(move, destination='172.23.2.1/31'), status=422)
+        self.apply(move)
+        applied = self.report(vrf)
+        self.assertEqual(move, applied['history'][0]['payload'])
+        leaf, = [l for l in applied['pools'][0]['leaves'] if l['state'] == 'DELEGATED']
+        self.assertEqual((dst, 'DEV', 2), (leaf['cidr'], leaf['department_code'], leaf['registered']))
+        rows = self.call('addresses', {'vrf': vrf, 'cidr': dst})['items']
+        self.assertEqual(['172.23.2.0', '172.23.2.1'], [r['ip'] for r in rows])
+
+    def test_approval_rechecks_exact_grant_on_configured_network(self):
+        import psycopg
+
+        import workflow
+        from api.inputs import Problem
+        from api.pools import report
+        from auth.policy import resolve
+        from workflow.pools import legacy
+
+        with psycopg.connect() as db, db.transaction(force_rollback=True):
+            db.execute("INSERT INTO ipam.vrf(vrf,management_cidr) VALUES ('north','255.255.0.0/16')")
+            db.execute("INSERT INTO ipam.policy_history(vrf,version,valid_from) VALUES ('north',1,now())")
+            db.execute("""INSERT INTO ipam.prefix(vrf,network,department_code,valid_from)
+                          VALUES ('north','255.255.255.255/32','LAB',now()+interval '1 day')""")
+            db.execute("""INSERT INTO ipam.access_grant(group_id,vrf,cidr,actions) VALUES
+                          ('managers','north','255.255.0.0/16','{read,request}'),
+                          ('approvers','north','255.255.0.0/16','{read,approve}')""")
+            manager, reviewer = resolve(db, 'manager'), resolve(db, 'approver')
+            (now,), = db.execute('SELECT now()').fetchall()
+            with self.subTest('missing'), self.assertRaisesRegex(workflow.ChangeError, 'NOT_FOUND'):
+                legacy(db, 'missing', now)
+            with self.subTest('last /24'):
+                self.assertEqual({'255.255.255.0/24'}, {str(n) for n in legacy(db, 'north', now)})
+            body = {'action': 'POOL_REGISTER', 'vrf': 'north', 'cidr': '255.255.255.0/24',
+                    'policy_version': 1, 'ticket': 'IP-502', 'reason': '경계', 'name': '북부'}
+            pending = workflow.submit(db, manager, body, str(uuid4()))
+            db.execute("""UPDATE ipam.access_grant SET department_code='DEV'
+                          WHERE vrf='north' AND group_id='managers'""")
+            with self.assertRaisesRegex(Problem, 'NOT_FOUND'):
+                report(db, resolve(db, 'manager'), {'vrf': 'north'})
+            with self.assertRaisesRegex(workflow.ChangeError, 'REQUESTER_REVOKED'):
+                workflow.approve(db, reviewer, pending['change_id'], pending['diff_hash'])
+            self.assertEqual([], db.execute("SELECT cidr FROM ipam.pool WHERE vrf='north'").fetchall())
+
     def test_new_legacy_delegation_protects_whole_24_after_registration(self):
         import psycopg
 
@@ -122,6 +246,11 @@ class Pools(Client):
         self.apply(self.body('ALLOCATE', src, vrf, department_code='DEV'))
         move = self.submit(self.body('MOVE', src, vrf, from_department='DEV', destination=dst))
         allocate = self.body('ALLOCATE', '10.10.129.2/32', vrf, department_code='QA')
+        with psycopg.connect() as db, db.transaction(force_rollback=True):
+            db.execute("""UPDATE ipam.change_request SET payload=jsonb_set(payload,'{destination}',
+                          to_jsonb('10.11.129.0/31'::text)) WHERE change_id=%s""", (move['change_id'],))
+            with self.assertRaisesRegex(Problem, 'HISTORY_INCOMPLETE'):
+                report(db, resolve(db, 'approver'), {'vrf': vrf})
         with psycopg.connect() as db, db.transaction(force_rollback=True):
             manager, reviewer = resolve(db, 'manager'), resolve(db, 'approver')
             # A separate scheduled delegation arrived while the move was pending.
@@ -146,7 +275,7 @@ class Pools(Client):
         from auth.policy import resolve, seed_grants
 
         with psycopg.connect() as db, db.transaction(force_rollback=True):
-            db.execute("INSERT INTO ipam.vrf VALUES ('edge')")
+            db.execute("INSERT INTO ipam.vrf(vrf,management_cidr) VALUES ('edge','10.10.0.0/16')")
             db.execute("INSERT INTO ipam.policy_history(vrf,version,valid_from) VALUES ('edge',1,now())")
             seed_grants(db, ('edge',))
             actor = resolve(db, 'manager')

@@ -9,6 +9,8 @@ from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
 
+from tests.vrf_fixture import insert_vrf
+
 
 @unittest.skipUnless(os.getenv("IPAM_DISPOSABLE") == "yes", "needs disposable PostgreSQL")
 class PilotFeedTests(unittest.TestCase):
@@ -20,7 +22,8 @@ class PilotFeedTests(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.addCleanup(self.db.rollback)
         self.db.execute("SET LOCAL TIME ZONE 'UTC'")
-        self.db.execute("INSERT INTO ipam.vrf(vrf) VALUES ('core') ON CONFLICT DO NOTHING")
+        if not self.db.execute("SELECT 1 FROM ipam.vrf WHERE vrf='core'").fetchone():
+            insert_vrf(self.db, 'core', '10.10.0.0/16')
         self.db.execute("""INSERT INTO ipam.address(vrf,ip) SELECT 'core','10.10.10.8'
                            WHERE NOT EXISTS (SELECT FROM ipam.address
                                              WHERE vrf='core' AND ip='10.10.10.8')""")
