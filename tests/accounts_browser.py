@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 from secrets import token_urlsafe
 
+from tests.lookup import check_lookup
 from tests.test_accounts import private_db, server
 
 
@@ -64,8 +65,7 @@ def approval(browser, admin, base, errors):
     key = manager.locator('#receipt').inner_text()
     manager.locator('#close').click()
     approver.locator('#review').click()
-    approver.locator('#change-id').fill(key)
-    approver.locator('#lookup').click()
+    check_lookup(approver, key, own=False)
     with approver.expect_response(f'**/changes/{key}/approve') as response:
         approver.locator('#approve').click()
     result = response.value.json()

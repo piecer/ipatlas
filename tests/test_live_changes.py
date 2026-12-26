@@ -69,7 +69,12 @@ class LiveChanges(SeededHTTP):
         self.call('changes', body={**payload, 'reason': 'changed'}, headers=key, status=409)
         other = self.call('changes', body=payload, headers={'Idempotency-Key': str(uuid4())}, status=202)
         path = 'changes/' + request['change_id']
-        self.assertEqual(payload, self.call(path, route='changes/{id}', role='approver')['payload'])
+        ident = request['change_id']
+        for spelling in (ident, ident.upper(), ident[:18].upper() + ident[18:]):
+            receipt = self.call('changes/' + spelling, route='changes/{id}', role='approver')
+            self.assertEqual(request, receipt)
+            self.assertEqual(payload, receipt['payload'])
+        self.call(path[:-1], route='changes/{id}', role='approver', status=422)
         route = 'changes/{id}/approve'
         self.call(path + '/approve', body={'diff_hash': request['diff_hash']}, route=route, status=403)
         self.call(path + '/approve', body={'diff_hash': '0' * 64}, role='approver', route=route, status=409)
