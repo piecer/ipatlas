@@ -426,6 +426,15 @@ def check_approval_time(browser):
     lookup = page.locator('#lookup')
     approve = page.locator('#approve')
     clock = page.locator('#approval-time')
+    page.locator('#change-id').fill(key.upper())
+    receipt['change_id'] = '717157b7-3c5c-4e79-970e-f01fa711071f'
+    lookup.click()
+    expect(page.locator('#change-error')).to_contain_text('응답을 확인하지 못했습니다')
+    expect(approve).to_be_hidden()
+    expect(page.locator('#receipt')).to_have_count(0)
+    assert calls == ['GET']
+    calls.clear()
+    receipt['change_id'] = key
     lookup.click()
     expect(page.locator('#receipt')).to_have_text(key)
     expect(clock).to_contain_text('00:02', timeout=1200)

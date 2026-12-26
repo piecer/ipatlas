@@ -7,6 +7,7 @@ from playwright.sync_api import expect, sync_playwright
 
 from ops import local, recovery
 from ops.http_test import serve
+from tests.lookup import check_lookup
 
 
 def directory(page):
@@ -366,7 +367,7 @@ def receipt_recovery(browser, base):
     expect(page.locator('#ip')).to_have_text('10.10.10.2')
     page.locator('#review').click()
     expect(page.locator('#change-id')).to_have_value(key)
-    page.locator('#lookup').click()
+    check_lookup(page, key, own=True)
     expect(page.locator('#practice-review')).to_be_visible()
     membership('approver', 'approvers', 'observers')
     page.locator('#practice-review').click()

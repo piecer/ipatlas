@@ -1919,8 +1919,9 @@ $('lookup-form').onsubmit = event => {
   event.preventDefault();
   if (publishing) return;
   clearDiff();
-  const id = $('change-id').value.trim();
-  if (!uuid.test(id)) return changeError('요청 ID 형식을 확인하세요.');
+  const input = $('change-id').value.trim();
+  if (!uuid.test(input)) return changeError('요청 ID 형식을 확인하세요.');
+  const id = input.toLowerCase(); // The receipt always echoes a canonical UUID.
   $('diff').textContent = '요청을 확인하고 있습니다.';
   api('change', 'changes/' + id, null, (result, timing) => {
     requireData(result.change_id === id && result.status !== 'PREVIEW');
