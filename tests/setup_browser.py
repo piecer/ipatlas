@@ -23,8 +23,12 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
     expect(admin.locator('#show-pools')).to_be_hidden()
     admin.locator('#setup-vrf-add').click()
     admin.locator('#acl-id').fill('west-hq')
+    expect(admin.locator('#acl-scope')).to_have_value('')
+    admin.locator('#acl-scope').fill('172.20.0.0/16')
     save()
     expect(admin.locator('#setup-vrf')).to_have_value('west-hq')
+    assert admin.request.get(base + '/api/v2/access').json()['vrf_scopes'] == {'west-hq': '172.20.0.0/16'}
+    assert admin.request.get(base + '/api/v2/session').json()['vrf_scopes'] == {}
     admin.locator('#setup-department-add').click()
     admin.locator('#acl-id').fill('HQ-ENG')
     admin.locator('#acl-name').fill('본사 개발팀')
@@ -40,6 +44,7 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
     expect(record.locator('code')).to_have_text(history.value.json()['items'][0]['request_id'])
     admin.locator('#setup-vrf-add').click()
     admin.locator('#acl-id').fill('west-hq')
+    admin.locator('#acl-scope').fill('10.10.0.0/16')
     admin.locator('#acl-reason').fill('중복 확인')
     admin.locator('#acl-save').click()
     expect(admin.locator('#acl-error')).to_contain_text('이미')
@@ -56,11 +61,11 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
             admin.locator('#acl-groups').click()
             admin.locator(f'[data-group="{group}"]').click()
             admin.locator('#acl-add-grant').click()
-            admin.locator('#acl-cidr').fill('10.10.32.0/24')
+            admin.locator('#acl-cidr').fill('172.20.32.0/24')
             admin.locator('#acl-actions [value=history]').check()
         else:
             admin.locator('#setup-' + role).click()
-            expect(admin.locator('#acl-cidr')).to_have_value('10.10.0.0/16')
+            expect(admin.locator('#acl-cidr')).to_have_value('172.20.0.0/16')
         expect(admin.locator('#acl-grant-vrf')).to_have_value('west-hq')
         expect(admin.locator('#acl-department')).to_have_value('')
         assert admin.locator('#acl-actions input:checked').evaluate_all('els=>els.map(e=>e.value)') == ['read', role]
@@ -89,7 +94,7 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
     expect(admin.locator('#setup-group')).to_have_value('writers')
     admin.locator('#acl-add-grant').click()
     admin.locator('#acl-grant-vrf').select_option('west-hq')
-    admin.locator('#acl-cidr').fill('10.10.32.4/32')
+    admin.locator('#acl-cidr').fill('172.20.32.4/32')
     admin.locator('#acl-actions [value=history]').check()
     save()
     expect(admin.locator('#setup-readiness')).to_contain_text('신청 0명 · 승인 0명 · 비밀번호 발급 또는 변경 필요 2명')
@@ -119,14 +124,14 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
         admin.keyboard.press('Tab')
         expect(admin.locator(f'.acl-directory [data-{row}]').first).to_be_focused()
     admin.set_viewport_size(size)
-    for invalid in ['10.10.21.0/20', '10.10.32.0/25', '10.11.0.0/16']:
+    for invalid in ['172.20.21.0/20', '172.20.32.0/25', '172.21.0.0/16', '10.10.0.0/16']:
         admin.locator('#setup-cidr').fill(invalid)
         expect(admin.locator('#setup-handoff')).to_have_value('')
         expect(admin.locator('#setup-copy')).to_be_disabled()
-    admin.locator('#setup-cidr').fill('10.10.32.0/20')
+    admin.locator('#setup-cidr').fill('172.20.32.0/20')
     link = admin.locator('#setup-handoff').input_value()
     assert link.startswith(base + '/?')
-    assert parse_qs(urlsplit(link).query) == {'view': ['pools'], 'vrf': ['west-hq'], 'register': ['10.10.32.0/20']}
+    assert parse_qs(urlsplit(link).query) == {'view': ['pools'], 'vrf': ['west-hq'], 'register': ['172.20.32.0/20']}
     for width in [320, 360, 768, 1366]:
         admin.set_viewport_size({'width': width, 'height': 950})
         admin.evaluate('window.scrollTo(0, 0)')
@@ -144,15 +149,17 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
         page.goto(link if page is manager else base + '/?view=pools&vrf=west-hq')
         first_login(page, subject, temp)
         expect(page.locator('#pool-meta')).to_contain_text('west-hq')
+        assert page.request.get(base + '/api/v2/session').json()['vrf_scopes'] == {'west-hq': '172.20.0.0/16'}
         expect(page.locator('#acl-setup')).to_have_count(0)
         proof = page.request.get(base + '/api/v2/auth/me').json()['csrf_token']
         denied = page.request.post(base + '/api/v2/access', headers={'Origin': base, 'X-CSRF-Token': proof},
-                                   data={'op': 'create_vrf', 'vrf': 'extra', 'reason': '권한 확인', 'revision': 1})
+                                   data={'op': 'create_vrf', 'vrf': 'extra', 'scope': '172.20.0.0/16',
+                                         'reason': '권한 확인', 'revision': 1})
         assert denied.status == 403 and denied.json()['code'] == 'FORBIDDEN'
     admin.locator('#acl-reload').click()
     expect(admin.locator('#setup-readiness')).to_contain_text('신청 1명 · 승인 1명')
     expect(admin.locator('#setup-readiness')).to_contain_text('서로 다른 계정')
-    expect(manager.locator('#pool-cidr')).to_have_value('10.10.32.0/20')
+    expect(manager.locator('#pool-cidr')).to_have_value('172.20.32.0/20')
     # A failed initial ledger read must not consume the link or broaden the draft.
     manager.route('**/api/v2/pools?vrf=west-hq',
                   lambda route: route.fulfill(status=503, json={'code': 'UNAVAILABLE'}), times=1)
@@ -160,13 +167,13 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
     expect(manager.locator('#message')).to_contain_text('UNAVAILABLE')
     expect(manager.locator('#pool-edit')).not_to_be_visible()
     manager.reload()
-    expect(manager.locator('#pool-cidr')).to_have_value('10.10.32.0/20')
+    expect(manager.locator('#pool-cidr')).to_have_value('172.20.32.0/20')
     manager.reload()
-    expect(manager.locator('#pool-cidr')).to_have_value('10.10.32.0/20')
+    expect(manager.locator('#pool-cidr')).to_have_value('172.20.32.0/20')
     expect(manager.locator('#pool-action')).to_have_value('POOL_REGISTER')
     expect(manager.locator('#pool-steps')).to_be_visible()
     manager.get_by_role('button', name='관리 대역 추가', exact=True).click()
-    expect(manager.locator('#pool-cidr')).to_have_value('10.10.32.0/20')
+    expect(manager.locator('#pool-cidr')).to_have_value('172.20.32.0/20')
     expect(manager.locator('#pool-cidr')).to_be_focused()
     assert not changes
     expect(manager.locator('#pool-history [data-pool-change]')).to_have_count(0)
@@ -201,11 +208,11 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
     manager.locator('#pool-name').fill('본사 상위 대역')
     submit_and_approve('상위 대역 등록')
     assert 'register' not in parse_qs(urlsplit(manager.url).query)
-    manager.get_by_role('combobox', name='미배정 구간', exact=True).select_option('10.10.32.0/20')
+    manager.get_by_role('combobox', name='미배정 구간', exact=True).select_option('172.20.32.0/20')
     manager.get_by_role('button', name='부서 배정', exact=True).press('Enter')
     expect(manager.locator('#pool-action')).to_have_value('POOL_ALLOCATE')
     expect(manager.locator('#pool-cidr')).to_be_focused()
-    manager.locator('#pool-cidr').fill('10.10.32.0/24')
+    manager.locator('#pool-cidr').fill('172.20.32.0/24')
     manager.locator('#pool-team').select_option('HQ-ENG')
     manager.locator('#pool-ticket').fill('HQ-201')
     # A second department is added while the requester has an unsent draft.
@@ -224,12 +231,12 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
     expect(manager.locator('#pool-meta')).to_contain_text('west-hq')
     expect(manager.locator('#pool-team option[value="HQ-OPS"]')).to_contain_text('본사 운영팀')
     expect(manager.locator('#pool-team')).to_have_value('HQ-ENG')
-    expect(manager.locator('#pool-cidr')).to_have_value('10.10.32.0/24')
+    expect(manager.locator('#pool-cidr')).to_have_value('172.20.32.0/24')
     expect(manager.locator('#pool-ticket')).to_have_value('HQ-201')
     submit_and_approve('부서 배정')
     assigned = manager.get_by_role('combobox', name='부서 배정 대역', exact=True)
     expect(assigned.locator('option:checked')).to_contain_text('HQ-ENG')
-    expect(assigned).to_have_value('10.10.32.0/24')
+    expect(assigned).to_have_value('172.20.32.0/24')
     expect(manager.locator('#pool-owner')).to_contain_text('본사 개발팀 · HQ-ENG')
     expect(manager.locator('#pool-steps [aria-current=step] button')).to_have_text('IP 사용 등록')
     for width in (320, 768, 1366):
@@ -265,8 +272,8 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
     expect(inspector.locator('#show-dashboard')).to_be_visible()
     first_ip(manager, approver, base, screenshots, unrelated_edit, inspector)
     for page, bad in [(approver, link), (manager, link.replace('west-hq', 'wrong-vrf')),
-                      (manager, link.replace('10.10.32.0', '10.10.33.0')),
-                      (manager, link.replace('10.10.32.0', '10.11.32.0')),
+                      (manager, link.replace('172.20.32.0', '172.20.33.0')),
+                      (manager, link.replace('172.20.32.0', '10.10.32.0')),
                       (manager, link + '&vrf=west-hq')]:
         page.goto(bad)
         expect(page.locator('#message')).to_contain_text('등록 링크')
@@ -275,4 +282,4 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
     expect(manager.locator('#pool-impact')).to_contain_text('겹칩니다')
     expect(manager.locator('#pool-preview')).to_be_disabled()
     assert not errors, errors
-    print('PASS HTTPS setup: empty directory → VRF and department → separate roles → /20 registration → /24 delegation')
+    print('PASS HTTPS setup: empty directory → west-hq 172.20.0.0/16 → separate roles → /20 registration → /24 delegation')

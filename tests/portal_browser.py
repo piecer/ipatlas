@@ -75,8 +75,9 @@ class Fixture:
             if role == "manager":
                 actions.append("request")
             vrfs = {"viewer": ["lab"], "soc": ["core"], "security": ["core"]}
-            return reply(subject=role, actions=actions,
-                         vrfs=vrfs.get(role, ["core", "lab"]), write_enabled=True)
+            visible = vrfs.get(role, ["core", "lab"])
+            return reply(subject=role, actions=actions, vrfs=visible,
+                         vrf_scopes=dict.fromkeys(visible, "10.10.0.0/16"), write_enabled=True)
         if url.path == "/api/v2/addresses":
             assert vrf in ("core", "lab")
             network = ip_network(args.get("cidr", args.get("ip")))

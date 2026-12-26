@@ -77,10 +77,10 @@ def authorize(actor, action, payload, block, original=()):
     vrf = payload["vrf"]
     if payload['action'].startswith('POOL_'):
         from . import pools
-        scope = IPv4Network(pools.INVENTORY)
-        require(pools.permitted(actor, vrf, action) and block.subnet_of(scope)
-                and ('destination' not in payload or IPv4Network(payload['destination']).subnet_of(scope)),
-                404, 'NOT_FOUND')
+        targets = [block]
+        if 'destination' in payload:
+            targets.append(IPv4Network(payload['destination']))
+        require(pools.permitted(actor, vrf, action, *targets), 404, 'NOT_FOUND')
         return
     networks = tuple(actor.networks(vrf, action))
     require(all(any(ip in network for network in networks) for ip in block), 404, "NOT_FOUND")

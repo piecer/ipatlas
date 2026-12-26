@@ -84,7 +84,7 @@ const reviewMap = accountMode || practiceMode;
 let pilot, identity;
 const credentials = () => accountMode ? identity.headers() :
   pilotMode ? pilot.headers() : {Authorization: 'Bearer demo-' + actor};
-let unmountAccess, reconnectAfterPublish = false;
+let unmountAccess, reconnectAfterPublish = null;
 let unmountOperations, refreshingExports, jobs = {};
 let unmountPlanning, unmountDashboard, unmountPools;
 const channels = new Map();
@@ -109,6 +109,7 @@ const day = 86400000;
 const present = obj => Object.fromEntries(Object.entries(obj).filter(([, value]) => value !== ''));
 
 function network(value) {
+  if (typeof value !== 'string') return null;
   const [ip, size, ...rest] = value.split('/');
   if (rest.length || !validIP(ip) || !/^(1[6-9]|2\d|3[0-2])$/.test(size)) return null;
   const [, , third, fourth] = ip.split('.').map(Number);
@@ -131,12 +132,30 @@ function intersects(left, right) {
   return Math.floor(numericIP(a.ip) / size) === Math.floor(numericIP(b.ip) / size);
 }
 
+// A management network bounds the grants; it never replaces one. All networks
+// accepted by network() are /16 or narrower, so intersection means containment here.
+function validScopes({vrfs, vrf_scopes: scopes, grants, pool_vrfs: pools = []}) {
+  if (!Array.isArray(vrfs) || vrfs.length > 128 || new Set(vrfs).size !== vrfs.length ||
+      !scopes || typeof scopes !== 'object' || Array.isArray(scopes) || Object.keys(scopes).length !== vrfs.length ||
+      !vrfs.every(v => typeof v === 'string' && v && Object.hasOwn(scopes, v) && network(scopes[v])?.bits === 16) ||
+      !Array.isArray(pools) || !pools.every(v => vrfs.includes(v))) return false;
+  if (grants === undefined) return !accountMode && !pools.length;
+  return Array.isArray(grants) && grants.every(g => g && vrfs.includes(g.vrf) && intersects(scopes[g.vrf], g.cidr) &&
+    Array.isArray(g.actions) && g.actions.includes('read')) && vrfs.every(v => grants.some(g => g.vrf === v));
+}
+
 function permits(action, row) {
   if (!session?.grants) return allowed(action);
   return session.grants.some(g => g.vrf === state.vrf && g.actions.includes(action) &&
     intersects(g.cidr, row ? `${row.ip}/32` : state.cidr) &&
     (!row || g.department_code === null || g.department_code === row.department_code));
 }
+
+function poolGrant(vrf, action) {
+  return session?.pool_vrfs?.includes(vrf) && allowed(action) && session.grants.some(g =>
+    g.vrf === vrf && g.cidr === session.vrf_scopes[vrf] && g.department_code === null && g.actions.includes(action));
+}
+const canViewPools = vrf => poolGrant(vrf, 'request') || poolGrant(vrf, 'approve');
 
 // The current owner and an override can require different grants. Boundary
 // addresses belong to the authorized map but have no editor action.
@@ -184,10 +203,23 @@ function coverageHold(code) {
 }
 
 function initialBlock(vrf, current) {
-  const rules = session?.grants?.filter(g => g.vrf === vrf && g.actions.includes('read'));
-  if (!rules?.length || rules.some(g => intersects(g.cidr, current))) return current;
+  const scope = session.vrf_scopes[vrf];
+  const rules = session.grants?.filter(g => g.vrf === vrf && g.actions.includes('read'));
+  if (!rules?.length) return intersects(scope, current) ? current : scope;
+  if (rules.some(g => intersects(g.cidr, current))) return current;
   const net = network(rules[0].cidr);
   return net.bits < 24 ? rules[0].cidr : prefix(net.ip) + '0/24';
+}
+
+// Changing VRFs may change both the visible address and the kind of read:
+// /16–23 is a rollup, never an address-map query.
+function mapSelection(vrf, current, ip = '', group = '') {
+  const cidr = initialBlock(vrf, current);
+  return {vrf, cidr, ip: inside(ip, cidr) ? ip : '', group_by: network(cidr).bits < 24 ? group || 'block' : ''};
+}
+
+function scopeError() {
+  $('search-error').textContent = `${session.vrf_scopes[state.vrf]} 안에서 IPv4 또는 경계에 맞는 CIDR을 입력하세요.`;
 }
 
 function myAccess() {
@@ -225,6 +257,7 @@ function save(push = false) {
 
 function restore(deferMap = false) {
   if (!allowed('read') || !session.vrfs.length) return;
+  $('search-error').textContent = '';
   const params = new URLSearchParams(pilotMode ? pilot.restore(session) : location.search);
   Object.assign(state, initial);
   for (const key of Object.keys(initial)) {
@@ -232,29 +265,25 @@ function restore(deferMap = false) {
   }
   // A setup link is only a draft. Never substitute another visible VRF or
   // the entire /16 when the requested network is invalid or out of scope.
-  if (accountMode && params.has('register')) {
-    const target = params.get('register');
-    const eligible = params.size === 3 && params.has('vrf') && state.view === 'pools' &&
-      session.pool_vrfs?.includes(state.vrf) && session.grants.some(g => g.vrf === state.vrf &&
-        g.cidr === '10.10.0.0/16' && g.department_code === null && g.actions.includes('request')) &&
-      network(target)?.bits <= 24 && intersects('10.10.0.0/16', target);
-    if (!eligible) {
+  const registration = accountMode ? params.get('register') : null;
+  if (state.view === 'pools' || registration !== null) {
+    const eligible = state.view === 'pools' && params.getAll('vrf').length === 1 && canViewPools(state.vrf);
+    const draft = params.size === 3 && poolGrant(state.vrf, 'request') && network(registration)?.bits <= 24 &&
+      intersects(session.vrf_scopes[state.vrf], registration);
+    if (!eligible || (registration !== null && !draft)) {
       Object.assign(state, initial, {vrf: session.vrfs[0], view: 'invalid', ip: ''});
       return load();
     }
-  }
-  if (!session.vrfs.includes(state.vrf)) state.vrf = session.vrfs.includes('core') ? 'core' : session.vrfs[0];
-  if (state.view === 'pools' && session.pool_vrfs?.includes(state.vrf)) {
     Object.assign(state, initial, {vrf: state.vrf, view: 'pools', ip: ''});
     // Keep the original scope through reloads until a request is accepted.
-    const registration = accountMode ? params.get('register') : null;
     if (!registration) save();
     return load({registration});
   }
+  if (!session.vrfs.includes(state.vrf)) state.vrf = session.vrfs.includes('core') ? 'core' : session.vrfs[0];
   if (state.view === 'followup') {
     const permitted = session.followup === true && state.vrf === 'lab';
     Object.assign(state, initial, permitted ? {...handoverRange, view: 'followup'} :
-      {vrf: state.vrf, cidr: initialBlock(state.vrf, initial.cidr), ip: ''});
+      mapSelection(state.vrf, initial.cidr));
     save();
     return load();
   }
@@ -264,16 +293,22 @@ function restore(deferMap = false) {
     return load();
   }
   Object.assign(state, mapView);
+  // A default VRF can seed the controls, but must not inherit another VRF's target.
+  const requested = params.getAll('vrf');
+  const invalidVrf = requested.length > 1 || (requested.length === 1 && requested[0] !== state.vrf);
   if (state.mode !== 'activity') state.mode = 'allocation';
-  if (!params.has('cidr') && validIP(state.ip)) state.cidr = prefix(state.ip) + '0/24';
-  if (!params.has('cidr') && !params.has('ip')) state.cidr = initialBlock(state.vrf, state.cidr);
+  if (!params.has('cidr')) state.cidr = params.has('ip') ? prefix(state.ip) + '0/24' : initialBlock(state.vrf, state.cidr);
+  if (invalidVrf || !intersects(session.vrf_scopes[state.vrf], state.cidr) ||
+      (params.has('ip') && (!validIP(state.ip) || !inside(state.ip, state.cidr)))) {
+    Object.assign(state, initial, {vrf: state.vrf, cidr: '', ip: ''});
+    return load({invalidVrf});
+  }
   if (!permits('history')) state.as_of = '';
   if (!validIP(state.ip) || !inside(state.ip, state.cidr)) state.ip = '';
-  const net = network(state.cidr);
-  if (!net || (state.as_of && !validTime(state.as_of)) ||
+  if ((state.as_of && !validTime(state.as_of)) ||
       (state.activity && !Object.hasOwn(activity, state.activity)) ||
       (state.allocation && !Object.hasOwn(allocation, state.allocation)) || state.department_code.length > 40) {
-    Object.assign(state, initial, {vrf: state.vrf});
+    Object.assign(state, initial, mapSelection(state.vrf, initial.cidr, initial.ip));
     $('search-error').textContent = '지원하지 않는 URL입니다. 기본 대역을 표시합니다.';
   }
   if (network(state.cidr).bits < 24) {
@@ -297,7 +332,7 @@ function showControls() {
   $('vrf').value = state.vrf;
   const plan = state.view === 'plan', followup = state.view === 'followup', dashboard = state.view === 'dashboard';
   $('vrf').disabled = followup;
-  $('show-pools').hidden = !session.pool_vrfs?.includes(state.vrf);
+  $('show-pools').hidden = !canViewPools(state.vrf);
   if (practiceMode && actor === 'manager') $('practice-pools').hidden = $('show-pools').hidden || state.view === 'pools';
   $('show-pools').setAttribute('aria-pressed', String(state.view === 'pools'));
   $('show-dashboard').setAttribute('aria-pressed', String(dashboard));
@@ -358,7 +393,8 @@ function cancel(channel) {
 }
 
 function sameGrants(previous, current) {
-  return Array.isArray(current.grants) &&
+  return Array.isArray(current.grants) && validScopes(current) &&
+    previous.vrfs.every(v => previous.vrf_scopes[v] === current.vrf_scopes[v]) &&
     ['subject', 'actions', 'vrfs', 'write_enabled', 'groups', 'grants', 'followup', 'pool_vrfs'].every(key =>
       JSON.stringify(previous[key]) === JSON.stringify(current[key]));
 }
@@ -427,20 +463,12 @@ async function api(channel, path, params, done, onError, payload, key) {
         await samePermissions(owner, rev, previous, lateReceipt);
       if (channels.get(channel) !== owner) return;
       if (stalePoolRead()) {
-        // An older directory can still disprove the mounted pool policy.
-        const version = body.vrf === params.vrf && integer(body.policy_version) ? body.policy_version : undefined;
-        return onError('이전 응답입니다. 다시 조회하세요.', 'STALE_POOL_READ', response.status, version);
+        // An older directory can still disprove the mounted ledger's scope or policy.
+        return onError('이전 응답입니다. 다시 조회하세요.', 'STALE_POOL_READ', response.status, body);
       }
       if (!confirmed || session !== previous) {
-        if (publishing) reconnectAfterPublish = true;
-        else if (practiceMode && ['map', 'blocks', 'pools'].includes(channel)) {
-          // Either the ledger or its companion rollup can invalidate a guided
-          // return. Refresh the grants without selecting a different target.
-          connect(true, () => {
-            $('query').value = '';
-            $('search-error').textContent = '권한 정책이 변경되어 자동 선택을 중단했습니다. VRF와 조회 권한을 확인한 뒤 다시 조회하세요.';
-          });
-        } else connect(true);
+        if (publishing) reconnectAfterPublish = response.status;
+        else reconnect(response.status, channel);
         return;
       }
       // A late permission check must not roll back a newer revision or name.
@@ -504,7 +532,7 @@ async function download(jobId, signal) {
   }
   const rev = response.headers.get('X-Access-Revision');
   if (response.status === 401 || (rev && rev !== String(owner.revision))) {
-    connect(true);
+    reconnect(response.status);
     throw new Error('세션 변경');
   }
   if (!response.ok) throw Object.assign(new Error('다운로드 실패'), {code: (await response.json()).code});
@@ -532,7 +560,8 @@ function showOperations() {
 function validateRow(row, vrf) {
   if (row.release_hold !== undefined) requireData(row.allocation === 'BLOCKED' &&
     uuid.test(row.release_hold.release_id) && validTime(row.release_hold.eligible_at));
-  requireData(row.vrf === vrf && validIP(row.ip) && integer(row.address_version) && integer(row.policy_version) &&
+  requireData(row.vrf === vrf && validIP(row.ip) && intersects(session.vrf_scopes[vrf], `${row.ip}/32`) &&
+    integer(row.address_version) && integer(row.policy_version) &&
     typeof row.allocation === 'string' && Object.hasOwn(allocation, row.allocation) &&
     typeof row.activity === 'string' && Object.hasOwn(activity, row.activity) &&
     [row.covered, row.seen_during_assignment, row.future_reserved].every(v => typeof v === 'boolean') &&
@@ -579,11 +608,13 @@ function coverageFacts(row) {
 }
 
 function operatorScope(vrf) {
-  return accountMode && location.protocol === 'https:' && typeof vrf === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(vrf);
+  if (!accountMode || location.protocol !== 'https:' || vrf !== state.vrf ||
+      typeof vrf !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(vrf)) return null;
+  return session?.vrf_scopes[vrf];
 }
 
 function appendVerificationHandoff(target, {vrf, cidr, generation}) {
-  if (!operatorScope(vrf) || typeof cidr !== 'string' || !cidr.startsWith('10.10.') ||
+  if (!intersects(operatorScope(vrf), cidr) ||
       !(network(cidr)?.bits >= 24) || !integer(generation) || generation < 1) return;
   const label = '운영자에게 전달할 대조 조건', panel = node('details', '', 'coverage-handoff');
   panel.id = 'verify-handoff';
@@ -597,11 +628,12 @@ function appendVerificationHandoff(target, {vrf, cidr, generation}) {
 
 function appendCoverageHandoff(target, vrf, mapAt, {ip, cidr, ips}) {
   // The HTTP account demo and non-account profiles have no corresponding operator database.
-  if (!operatorScope(vrf) || !utc(mapAt) || mapAt.slice(0, 10) < '0001-01-31') return;
+  const scope = operatorScope(vrf);
+  if (!scope || !utc(mapAt) || mapAt.slice(0, 10) < '0001-01-31') return;
   const block = cidr !== undefined;
   if (block) {
-    if (typeof cidr !== 'string' || network(cidr)?.bits !== 24 || !cidr.startsWith('10.10.')) return;
-  } else if (!(ips ?? [ip]).every(value => validIP(value) && value.startsWith('10.10.'))) return;
+    if (network(cidr)?.bits !== 24 || !intersects(scope, cidr)) return;
+  } else if (!(ips ?? [ip]).every(value => validIP(value) && intersects(scope, `${value}/32`))) return;
   const label = block ? '운영자에게 전달할 대역 조회 조건' : ips ? '운영자에게 전달할 IP 조회 조건' : '운영자에게 전달할 조회 조건';
   const panel = node('details', '', 'coverage-handoff');
   panel.id = ips ? 'plan-coverage-handoff' : 'coverage-handoff';
@@ -854,7 +886,7 @@ function usageJump(label, matches) {
 function usagePicker() {
   if (state.as_of || !permits('request') || pilotMode || rehearsal) return [];
   const managed = rows.filter(row => row.pool_managed === true && inRequestScope(row));
-  if (!managed.length && !session.pool_vrfs?.includes(state.vrf)) return [];
+  if (!managed.length && !poolGrant(state.vrf, 'request')) return [];
   const group = node('div', '', 'usage-picker');
   group.tabIndex = -1;
   group.setAttribute('role', 'group');
@@ -1013,7 +1045,8 @@ function clearMap() {
   for (const id of ['map', 'summary', 'ip', 'evidence', 'as-of', 'scope-count', 'vrf-name', 'scope', 'codes', 'next', 'to-detail']) $(id).replaceChildren();
 }
 
-function load({registration = null, appliedPool = null, appliedIp = null, recheck = null, timelinePoint = false, focusUsage = false} = {}) {
+function load({registration = null, appliedPool = null, appliedIp = null, recheck = null,
+               timelinePoint = false, focusUsage = false, invalidVrf = false} = {}) {
   if ($('change').open && !publishing) dismissChange();
   cancel('find');
   cancel('map');
@@ -1028,8 +1061,10 @@ function load({registration = null, appliedPool = null, appliedIp = null, rechec
     clearBlocks();
     const owner = session, vrf = state.vrf;
     let retired = false;
-    unmountPools = () => {
+    unmountPools = function retire() {
+      if (retired) return;
       retired = true;
+      if (poolDraftOwner === retire) dismissChange();
       for (const channel of ['pools', 'pool-fit', 'pool-log']) cancel(channel);
       $('pools').hidden = true;
       $('pools').replaceChildren();
@@ -1038,7 +1073,7 @@ function load({registration = null, appliedPool = null, appliedIp = null, rechec
     import('./pools.js').then(({mountPools}) => {
       if (retired || owner !== session) return;
       mountPools({vrf, session, registration, appliedPool, api, cancel, stamp, timeKey, node, network, intersects, numericIP, requireData,
-        actions, previewPool, reviewPool, retire: unmountPools, canHandoff: canHandoff(), changeNotes,
+        actions, previewPool, reviewPool, retire: unmountPools, canRequest: poolGrant(vrf, 'request'), canHandoff: canHandoff(), changeNotes,
         openMap: (cidr, focusUsage) => navigate({...initial, vrf, cidr, ip: ''}, {focusUsage})});
     }).catch(() => {
       if (!retired) $('message').textContent = 'IP 자원 관리 화면을 불러오지 못했습니다. 새로고침하세요.';
@@ -1089,6 +1124,14 @@ function load({registration = null, appliedPool = null, appliedIp = null, rechec
       }});
     return;
   }
+  if (!intersects(session.vrf_scopes[state.vrf], state.cidr)) {
+    clearBlocks();
+    $('filters').hidden = $('up').hidden = true;
+    $('message').textContent = '';
+    if (!invalidVrf) return scopeError();
+    $('search-error').textContent = '링크의 VRF를 조회할 수 없습니다. VRF를 확인하고 IP 또는 CIDR을 다시 입력하세요.';
+    return;
+  }
   syncBlocks();
   if (state.group_by) return loadStats();
   $('message').textContent = '주소를 불러오고 있습니다.';
@@ -1120,7 +1163,16 @@ function load({registration = null, appliedPool = null, appliedIp = null, rechec
   });
 }
 
-function clearSession() {
+// The warning belongs to this signed-in document, not to a search or a
+// single refresh. Never retain the draft, request ID or body in the banner.
+const publishNotice = $('publish-notice');
+$('ack-publish').onclick = () => {
+  publishNotice.hidden = true;
+  $('main').focus();
+};
+
+function clearSession(preserveNotice = false) {
+  if (!preserveNotice) publishNotice.hidden = true;
   if (demoMode) $('practice-guide').hidden = $('practice-help').hidden = true;
   if (practiceMode) $('practice-recover').hidden = true;
   pilot?.empty();
@@ -1162,20 +1214,43 @@ function clearSession() {
   $('access').textContent = '';
 }
 
-function connect(reset = false, afterConnect) {
+function reconnect(status, channel) {
+  if (status === 401) publishNotice.hidden = true;
+  else if (channel === 'publish') publishNotice.hidden = false;
+  // A guided practice return owns the target. A policy change must discard
+  // that route and defer all reads, not restore it as a normal bookmark.
+  if (practiceMode && ['map', 'blocks', 'pools'].includes(channel)) {
+    return connect(true, () => {
+      $('query').value = '';
+      $('search-error').textContent = '권한 정책이 변경되어 자동 선택을 중단했습니다. VRF와 조회 권한을 확인한 뒤 다시 조회하세요.';
+    });
+  }
+  // Retire drafts and export jobs, but revalidate the same user's explicit
+  // address or rollup link against the new session before selecting anything.
+  const keepLink = status !== 401 && !pilotMode && !state.view && new URLSearchParams(location.search).has('vrf');
+  connect(true, null, {keepLink});
+}
+
+function connect(reset = false, afterConnect, {keepLink = false} = {}) {
   // A toolbar refresh is not an identity switch. Retire all old callbacks
   // immediately; restore the receipt or unresolved key only after reauth.
   if (reset || pilotMode) refreshingExports = null;
   else if (session) refreshingExports = allowed('export') ? {owner: session, jobs} : null;
-  if (reset) history.replaceState(null, '', location.pathname);
-  clearSession();
+  if (reset && !keepLink) history.replaceState(null, '', location.pathname);
+  clearSession(true);
   api('session', 'session', null, data => {
     if (pilotMode) {
       requireData(['soc', 'security'].includes(data.subject) && data.write_enabled === false &&
         data.vrfs.every(v => v === 'core') && data.actions.every(a => ['read', 'history'].includes(a)));
       actor = data.subject;
     }
+    if (data.subject !== actor) publishNotice.hidden = true;
     requireData(data.subject === actor && Array.isArray(data.actions) && Array.isArray(data.vrfs));
+    if (!validScopes(data)) {
+      refreshingExports = null;
+      $('message').textContent = 'VRF 관리 범위를 확인할 수 없습니다. 새로고침 후 다시 확인하세요.';
+      return;
+    }
     const previous = refreshingExports?.owner;
     if (previous && previous.revision === data.revision && sameGrants(previous, data)) jobs = refreshingExports.jobs;
     refreshingExports = null;
@@ -1225,6 +1300,7 @@ function connect(reset = false, afterConnect) {
       else $('search-error').textContent = own ? '신청자의 권한을 확인하세요.' : '승인자의 권한을 확인하세요.';
     } else if (practiceMode && data.write_enabled) afterConnect?.();
   }, (error, code) => {
+    if (code === 'UNAUTHENTICATED') publishNotice.hidden = true;
     if (code === 'UNAUTHENTICATED' || code === 'FORBIDDEN') refreshingExports = null;
     $('message').textContent = error;
     if (practiceTransfer) $('practice-recover').hidden = false;
@@ -1233,6 +1309,7 @@ function connect(reset = false, afterConnect) {
 
 function switchUser(subject, afterConnect) {
   if (accountMode || pilotMode || publishing || !/^[a-z][a-z0-9_-]{0,31}$/.test(subject)) return;
+  if (subject !== actor) publishNotice.hidden = true;
   if (practiceTransfer && (afterConnect || (subject !== 'approver' && subject !== practiceTransfer.requester))) practiceTransfer = null;
   actor = subject;
   $('actor').querySelector('[data-custom]')?.remove();
@@ -1261,7 +1338,7 @@ if (!accountMode) {
   $('actor').onchange = () => switchUser($('actor').value);
 }
 $('show-pools').onclick = () => {
-  if (session?.pool_vrfs?.includes(state.vrf) && state.view !== 'pools') {
+  if (canViewPools(state.vrf) && state.view !== 'pools') {
     navigate({...initial, view: 'pools', vrf: state.vrf, ip: ''});
   }
 };
@@ -1276,8 +1353,7 @@ $('show-followup').onclick = () => {
 };
 $('show-map').onclick = () => {
   if (!state.view) return;
-  const cidr = initialBlock(state.vrf, state.cidr);
-  navigate({...mapView, cidr, group_by: network(cidr).bits < 24 ? state.group_by || 'block' : ''});
+  navigate({...mapView, ...mapSelection(state.vrf, state.cidr, state.ip, state.group_by)});
 };
 window.addEventListener('popstate', () => {
   if (pilotMode && !session) {
@@ -1288,11 +1364,13 @@ window.addEventListener('popstate', () => {
   else restore();
 });
 $('vrf').onchange = () => {
-  const vrf = $('vrf').value, cidr = initialBlock(vrf, state.cidr);
-  if (state.view === 'pools') return navigate({...initial, view: session.pool_vrfs.includes(vrf) ? 'pools' : '', vrf, cidr, ip: ''});
-  if (state.view === 'dashboard') return navigate({...initial, view: 'dashboard', vrf, cidr, ip: ''});
-  if (state.view === 'plan') return navigate({...initial, view: 'plan', basis: state.basis, vrf, cidr});
-  navigate({vrf, cidr, as_of: '', ...noFilter});
+  const vrf = $('vrf').value;
+  if (!session?.vrfs.includes(vrf)) return;
+  const selection = mapSelection(vrf, state.cidr, state.view ? '' : state.ip, state.group_by);
+  if (state.view === 'pools') return navigate({...initial, ...selection, view: canViewPools(vrf) ? 'pools' : ''});
+  if (state.view === 'dashboard') return navigate({...initial, ...selection, view: 'dashboard'});
+  if (state.view === 'plan') return navigate({...initial, ...selection, view: 'plan', basis: state.basis});
+  navigate({...selection, as_of: '', ...noFilter});
 };
 for (const [field, labels] of Object.entries({allocation, activity})) {
   for (const [code, label] of Object.entries(labels)) $(field).add(new Option(label, code));
@@ -1320,11 +1398,22 @@ $('filters').onsubmit = event => {
 };
 $('clear-filters').onclick = () => navigate(noFilter);
 $('now').onclick = () => navigate({as_of: ''});
+
+// Even a rejected submission supersedes the pending address lookup.
+function retireFind() {
+  if (!channels.has('find')) return;
+  cancel('find');
+  $('message').textContent = '';
+}
+$('query').oninvalid = retireFind; // Native required validation precedes submit.
 $('find').onsubmit = event => {
   event.preventDefault();
   if (!session) return;
+  retireFind();
   const value = $('query').value.trim();
   const net = network(value);
+  const scope = session.vrf_scopes[state.vrf];
+  if (net && !intersects(scope, value)) return scopeError();
   if (net?.bits >= 24) return navigate({cidr: value, ip: inside(state.ip, value) ? state.ip : '', group_by: ''});
   if (net) return openStats(value);
   const ip = /^\d+$/.test(value) ? prefix(state.cidr) + value : value;
@@ -1332,6 +1421,7 @@ $('find').onsubmit = event => {
     $('search-error').textContent = 'IPv4, 끝자리(0~255) 또는 정렬된 CIDR(/16~23 통계, /24~32 지도)을 입력하세요.';
     return;
   }
+  if (!intersects(scope, `${ip}/32`)) return scopeError();
   cancel('map');
   clearMap();
   $('search-error').textContent = '';
@@ -1346,7 +1436,7 @@ $('find').onsubmit = event => {
 function openStats(cidr) {
   navigate({cidr, group_by: 'block', ip: '', as_of: '', allocation: '', activity: ''});
 }
-$('up').onclick = () => openStats(state.cidr.split('.').slice(0, 2).join('.') + '.0.0/16');
+$('up').onclick = () => openStats(session.vrf_scopes[state.vrf]);
 $('group-by').onchange = () => navigate({group_by: $('group-by').value});
 
 function statsRow(key, totals, footer = false) {
@@ -1357,6 +1447,7 @@ function statsRow(key, totals, footer = false) {
   if (!footer && ['block', 'department'].includes(group)) {
     const link = node('button', label);
     link.onclick = () => {
+      if (!link.isConnected) return;
       if (group === 'department') navigate({department_code: key ?? '-', group_by: 'block'});
       else navigate({cidr: key, ip: '', group_by: ''});
     };
@@ -1392,13 +1483,14 @@ function syncBlocks() {
     return;
   }
   clearBlocks();
-  blockVrf = state.vrf;
-  api('blocks', 'rollups', {vrf: blockVrf, cidr: '10.10.0.0/16', group_by: 'block'}, (data, receivedAt) => {
-    const {keys, groups} = aggregate(data, state.vrf, 'block');
+  const {vrf} = state, cidr = session.vrf_scopes[vrf];
+  blockVrf = vrf;
+  api('blocks', 'rollups', {vrf, cidr, group_by: 'block'}, (data, receivedAt) => {
+    const {keys, groups} = aggregate(data, vrf, 'block');
     requireData(keys.length);
     const options = keys.map(key => {
       const count = groups.get(key).total;
-      requireData(key.startsWith('10.10.') && count <= 256);
+      requireData(intersects(cidr, key) && count <= 256);
       return new Option(`${key} · 관리 ${count}개`, key);
     });
     $('block').replaceChildren(...options);
@@ -1414,6 +1506,7 @@ $('block').onchange = () => {
 
 function renderStats(data, receivedAt) {
   const {keys, groups, totals} = aggregate(data, state.vrf, state.group_by);
+  if (state.group_by === 'block') requireData(keys.every(key => intersects(state.cidr, key)));
   $('rollups').tBodies[0].replaceChildren(...keys.map(key => statsRow(key, groups.get(key))));
   $('rollups').tFoot.replaceChildren(statsRow(null, totals, true));
   $('rollups').hidden = !groups.size;
@@ -1578,6 +1671,7 @@ const appliedNotes = {
 const statuses = {PREVIEW: '미리보기', PENDING: '승인 대기', APPLIED: '적용 완료'};
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 let selected, preview, review, lastId = '', publishing = false;
+let poolDraftOwner = null;
 // Only the active practice handoff survives a failed role switch. No cached body or authorization.
 let practiceTransfer = null, guidedReview = false;
 let inbox, inboxActive = false;
@@ -1662,6 +1756,7 @@ function trackApproval(result, timing, title, impact) {
 
 function clearDiff() {
   cancel('change');
+  poolDraftOwner = null;
   inboxActive = false;
   inbox?.reset();
   stopApprovalClock();
@@ -1786,19 +1881,20 @@ function departmentOptions(row) {
     targets.replaceChildren(new Option(row.managing_department_name || row.managing_department_code, row.managing_department_code));
     return;
   }
-  const grants = session.grants?.filter(g => g.vrf === row.vrf && g.actions.includes('request') &&
-    intersects(g.cidr, `${row.ip}/32`)) || [];
   // The directory is already part of the authorized pool snapshot. Partial
   // grants get only visible suggestions, never a broader directory request.
-  if (session.pool_vrfs?.includes(row.vrf) && grants.some(g => g.cidr === '10.10.0.0/16' && g.department_code === null)) {
+  if (poolGrant(row.vrf, 'request')) {
     api('targets', 'pools', {vrf: row.vrf}, page => {
       if (selected !== row) return;
-      requireData(page.vrf === row.vrf && Array.isArray(page.departments) && page.departments.length <= 256 &&
+      requireData(page.vrf === row.vrf && page.scope === session.vrf_scopes[row.vrf] &&
+        Array.isArray(page.departments) && page.departments.length <= 256 &&
         page.departments.every(d => typeof d.code === 'string' && d.code.trim() && typeof d.name === 'string'));
       targets.replaceChildren(...page.departments.map(d => new Option(d.name, d.code)));
     }, () => { /* Suggestions are optional. Manual codes still require server validation. */ });
     return;
   }
+  const grants = session.grants?.filter(g => g.vrf === row.vrf && g.actions.includes('request') &&
+    intersects(g.cidr, `${row.ip}/32`)) || [];
   const codes = grants.some(g => g.department_code === null) ?
     rows.flatMap(r => [r.managing_department_code, r.department_code, r.using_department_code]) :
     grants.map(g => g.department_code);
@@ -1857,8 +1953,10 @@ function openChange(isRequest, withInbox = false) {
 }
 
 function previewPool(payload) {
-  if (publishing || !allowed('request')) return;
+  if (publishing || state.view !== 'pools' || payload.vrf !== state.vrf || !poolGrant(payload.vrf, 'request')) return;
   dismissChange();
+  // Bind before the preview response, while there is no submit payload yet.
+  poolDraftOwner = unmountPools;
   $('draft').hidden = $('lookup-form').hidden = true;
   $('change-title').textContent = '대역 변경 미리보기';
   $('change').showModal();
@@ -1937,7 +2035,7 @@ function showChange(result, timing) {
         if (!back.isConnected || publishing) return;
         const {vrf, ip, cidr} = p;
         switchUser(result.requester, () => {
-          if (pool ? session.pool_vrfs?.includes(vrf) : session.vrfs.includes(vrf)) {
+          if (pool ? canViewPools(vrf) : session.vrfs.includes(vrf)) {
             if (pool) navigate({...initial, view: 'pools', vrf, ip: ''}, {appliedPool: p});
             else navigate({...initial, vrf, cidr: cidr || prefix(ip) + '0/24', ip: ip || ''}, {appliedIp: ip});
             $('main').focus();
@@ -2056,6 +2154,8 @@ async function publish(approve) {
   const path = approve ? `changes/${review.change_id}/approve` : 'changes';
   const body = approve ? {diff_hash: review.diff_hash} : preview.payload;
   publishing = true;
+  // The write now owns its receipt and any same-key recovery, not the ledger.
+  poolDraftOwner = null;
   $('diff').querySelector('.change-next')?.remove();
   $('usage-guide').hidden = true;
   $('submit-change').hidden = $('approve').hidden = true;
@@ -2111,9 +2211,9 @@ async function publish(approve) {
     // Account expiry retires the document before this request settles.
     if (session) $('inbox').disabled = $('lookup').disabled = $('change-id').disabled = $('close').disabled = false;
     if (session && reconnectAfterPublish) {
-      reconnectAfterPublish = false;
-      connect(true);
-      $('search-error').textContent = '권한이 변경되어 화면을 갱신했습니다. 변경 내역을 다시 확인하세요.';
+      const status = reconnectAfterPublish;
+      reconnectAfterPublish = null;
+      reconnect(status, 'publish');
     }
   }
 }

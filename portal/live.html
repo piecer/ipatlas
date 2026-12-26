@@ -97,6 +97,10 @@
     </section>
     <details id="pilot-status" hidden></details>
     <!-- pilot-panel:end -->
+    <div id="publish-notice" class="notice" hidden>
+      <span role="alert">처리 중 권한이 변경됐습니다. 재신청이나 승인 전에 변경 내역을 다시 확인하세요.</span>
+      <button type="button" id="ack-publish">안내 확인</button>
+    </div>
     <section id="access-console" hidden aria-label="그룹 및 사용자 권한 관리"></section>
     <div class="workspace-tools">
     <details id="my-access" hidden>
@@ -199,7 +203,7 @@
             <form id="pool-edit" autocomplete="off">
               <p id="pool-form-help"></p>
               <label>변경 작업<select id="pool-action" required></select></label>
-              <label><span id="pool-cidr-label">대상 CIDR</span><input id="pool-cidr" class="mono" maxlength="18" placeholder="10.10.32.0/24" required aria-describedby="pool-form-help pool-impact"></label>
+              <label><span id="pool-cidr-label">대상 CIDR</span><input id="pool-cidr" class="mono" maxlength="18" required aria-describedby="pool-form-help pool-impact"></label>
               <label>대역 이름<input id="pool-name" required maxlength="60" placeholder="예: 본사 서비스망"></label>
               <label>배정 부서<select id="pool-team" required></select></label>
               <label>옮길 CIDR<input id="pool-destination" class="mono" required maxlength="18"></label>

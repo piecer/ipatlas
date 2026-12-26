@@ -8,6 +8,45 @@ from tests.test_live_read import CORE, Client
 
 @unittest.skipUnless(os.getenv('IPATLAS_TEST_DOCKER') == 'yes', 'requires private PostgreSQL')
 class ReplayUpgrade(Client):
+    def test_replacement_needs_managed_validator_and_accepts_new_network(self):
+        import psycopg
+
+        from ops import local
+        from tests.test_observation_ops import (
+            invoke,
+            operator_env,
+            registration,
+            replacement_pair,
+            replacement_signer,
+        )
+
+        db = replacement_pair(self)
+        local.install(operator_env(), ('db/025_scope_replacement.sql',))
+        old = ('--vrf', 'west-hq', '--old-scope', 'original', '--new-scope', 'successor')
+        self.assertEqual(invoke('request-replacement', *old, '--ticket', 'OLD-1', status=1),
+                         'REPLACEMENT_NOT_INSTALLED')
+        self.assertEqual(db.execute('TABLE ipam.scope_replacement_request').fetchall(), [])
+        oid, = db.execute("SELECT 'ipam.validate_replacement()'::regprocedure::oid").fetchone()
+        local.install(operator_env(), ('db/027_replacement_network.sql',))
+        self.assertEqual(db.execute("SELECT 'ipam.validate_managed_replacement()'::regprocedure::oid").fetchone(), (oid,))
+        db.execute("INSERT INTO ipam.vrf(vrf,management_cidr) VALUES ('east','172.20.0.0/16')")
+        db.execute("INSERT INTO ipam.pool VALUES ('east','172.20.0.0/24','test')")
+        db.execute("INSERT INTO ipam.pool_leaf VALUES ('east','172.20.0.0/24','172.20.0.0/24','DELEGATED','HQ-ENG')")
+        db.execute("INSERT INTO ipam.address(vrf,ip) VALUES ('east','172.20.0.1')")
+        for scope in ('east-old', 'east-new'):
+            invoke(*registration(scope, vrf='east', cidr='172.20.0.0/24'))
+        db.execute("""INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                      VALUES ('east-new',now()-interval '31 days',now(),now(),'COMPLETE','OK')""")
+        pair = ('--vrf', 'east', '--old-scope', 'east-old', '--new-scope', 'east-new')
+        pending = invoke('request-replacement', *pair, '--ticket', 'EAST-1')
+        replacement_signer(db)
+        db.execute('GRANT INSERT ON ipam.scope_replacement TO signer')
+        with psycopg.connect(user='signer') as signer:
+            signer.execute('''INSERT INTO ipam.scope_replacement(request_id,vrf,old_scope,new_scope,ticket)
+                              VALUES (%s,'east','east-old','east-new','EAST-2')''', (pending['request_id'],))
+        self.assertEqual(db.execute('SELECT vrf,old_scope,new_scope,approver FROM ipam.scope_replacement').fetchall(),
+                         [('east', 'east-old', 'east-new', 'signer')])
+
     def _covered_pair(self):
         from tests.test_observation_ops import replacement_pair
 
@@ -45,7 +84,7 @@ class ReplayUpgrade(Client):
                     db.execute('SELECT * FROM ipam.rollup ORDER BY activity').fetchall())
 
         before = snapshot()
-        local.install(operator_env(), ('db/025_scope_replacement.sql',))
+        local.install(operator_env(), ('db/025_scope_replacement.sql', 'db/027_replacement_network.sql'))
         self.assertEqual(db.execute('TABLE ipam.scope_replacement_request').fetchall(), [])
         self.assertEqual(db.execute('TABLE ipam.scope_replacement').fetchall(), [])
         self.assertEqual(snapshot(), before)
@@ -71,7 +110,7 @@ class ReplayUpgrade(Client):
         at, = db.execute('SELECT now()').fetchone()
         history = ('address-coverage', '--vrf', 'west-hq', '--ip', '10.10.32.4', '--as-of', at.isoformat())
         before = invoke(*history)
-        local.install(operator_env(), ('db/025_scope_replacement.sql',))
+        local.install(operator_env(), ('db/025_scope_replacement.sql', 'db/027_replacement_network.sql'))
         replacement_signer(db)
         db.execute('GRANT INSERT ON ipam.scope_replacement TO signer')
 
@@ -213,7 +252,7 @@ class ReplayUpgrade(Client):
             os.environ.update(config)
             local.install(config, local.MIGRATIONS[:end])
             with psycopg.connect() as db:
-                seed(db)
+                seed(db, legacy_schema=True)
                 db.execute('CREATE ROLE evidence_reader')
                 db.execute('REVOKE EXECUTE ON FUNCTION ipam.evidence_at(bigint,timestamptz) FROM PUBLIC')
                 db.execute('GRANT EXECUTE ON FUNCTION ipam.evidence_at(bigint,timestamptz) TO evidence_reader')

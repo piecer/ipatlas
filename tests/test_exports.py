@@ -31,7 +31,7 @@ class ExportUpgrade(unittest.TestCase):
             local.install(config, local.MIGRATIONS[:end])
             os.environ.update(config)
             with psycopg.connect() as db:
-                seed(db)
+                seed(db, legacy_schema=True)
                 actor = resolve(db, 'manager')
                 data = {**CORE, 'reason': '갱신 전 신청'}
                 key = uid()
@@ -47,6 +47,26 @@ class ExportUpgrade(unittest.TestCase):
                 self.assertEqual(first, exports.submit(db, actor, data, key, uid())['job_id'])
                 self.assertEqual(jobs, db.execute('SELECT * FROM ipam.export_job ORDER BY job_id').fetchall())
                 self.assertEqual(audit, db.execute('SELECT * FROM ipam.export_audit ORDER BY id').fetchall())
+                before = db.execute('SELECT * FROM ipam.access_grant ORDER BY id').fetchall()
+                db.execute("""INSERT INTO ipam.access_audit(revision,request_id,actor,op,target,reason,after_data)
+                              VALUES (1,gen_random_uuid(),'access','create_vrf','lab','기존 등록',
+                                      '{"vrf":"lab","policy_version":1}')""")
+            local.install(config, ('db/026_vrf_networks.sql',))
+            with psycopg.connect() as db:
+                from api.access import history
+                self.assertEqual(resolve(db, 'manager').vrf_scopes, (('core', '10.10.0.0/16'), ('lab', '10.10.0.0/16')))
+                self.assertEqual(before, db.execute('SELECT * FROM ipam.access_grant ORDER BY id').fetchall())
+                self.assertEqual(jobs, db.execute('SELECT * FROM ipam.export_job ORDER BY job_id').fetchall())
+                self.assertEqual(audit, db.execute('SELECT * FROM ipam.export_audit ORDER BY id').fetchall())
+                item, = history(db, resolve(db, 'access'), {})['items']
+                self.assertEqual(item['after'], {'vrf': 'lab', 'policy_version': 1})
+                with self.assertRaises(psycopg.errors.NotNullViolation), db.transaction():
+                    db.execute("INSERT INTO ipam.vrf(vrf) VALUES ('missing')")
+                with self.assertRaises(psycopg.errors.CheckViolation), db.transaction():
+                    db.execute("UPDATE ipam.vrf SET management_cidr='172.20.0.0/16' WHERE vrf='lab'")
+                for invalid in ('172.20.0.0/17', '::/16'):
+                    with self.assertRaises(psycopg.errors.CheckViolation), db.transaction():
+                        db.execute("INSERT INTO ipam.vrf(vrf,management_cidr) VALUES ('outside',%s)", (invalid,))
 
 
 @unittest.skipUnless(LIVE, 'requires isolated seeded PostgreSQL')
@@ -86,6 +106,50 @@ class Exports(unittest.TestCase):
     def events(self, job):
         return [r[0] for r in self.db.execute('SELECT action FROM ipam.export_audit WHERE job_id=%s ORDER BY id',
                                               (job,))]
+
+    def test_custom_network_history_and_csv_keep_host_and_department_together(self):
+        from api import inventory
+        from api.inputs import Cursors
+        from auth.policy import resolve
+
+        db = self.db
+        db.execute("""INSERT INTO ipam.vrf(vrf,management_cidr) VALUES
+                      ('east','172.20.0.0/16'),('twin','172.20.0.0/16')""")
+        db.execute("""INSERT INTO ipam.policy_history(vrf,version,valid_from)
+                      VALUES ('east',1,'2024-01-01Z'), ('twin',1,'2024-01-01Z')""")
+        db.execute("""INSERT INTO ipam.prefix(vrf,network,department_code,valid_from) VALUES
+                      ('east','172.20.8.0/24','SEC','2024-01-01Z'),
+                      ('east','172.20.8.2/32','DEV','2024-01-01Z'),
+                      ('twin','172.20.8.0/24','DEV','2024-01-01Z')""")
+        db.execute("""WITH added AS (INSERT INTO ipam.address(vrf,ip) VALUES
+                      ('east','172.20.8.1'),('east','172.20.8.2'),('east','172.20.8.3'),
+                      ('twin','172.20.8.1') RETURNING id)
+                      INSERT INTO ipam.address_lifecycle(address_id,valid_from) SELECT id,'2024-01-01Z' FROM added""")
+        db.execute("""INSERT INTO ipam.access_grant(group_id,vrf,cidr,department_code,actions) VALUES
+                      ('ex-scope','east','172.20.8.1/32','SEC','{read,history,export}'),
+                      ('ex-scope','east','172.20.8.2/32','SEC','{read,history,export}'),
+                      ('ex-scope','east','172.20.8.3/32','DEV','{read,history,export}'),
+                      ('ex-read','twin','172.20.8.1/32','DEV','{read}')""")
+        actor = self.actor = resolve(db, 'ex-one')
+        self.assertEqual(str(actor.management_scope('east')), '172.20.0.0/16')
+        self.assertEqual(str(actor.management_scope('core')), '10.10.0.0/16')
+        target = {'vrf': 'east', 'cidr': '172.20.8.0/24'}
+        visible, = inventory.addresses(db, actor, target, Cursors())['items']
+        self.assertEqual((visible['ip'], visible['department_code']), ('172.20.8.1', 'SEC'))
+        other, = inventory.addresses(db, actor, dict(target, vrf='twin'), Cursors())['items']
+        self.assertEqual((other['ip'], other['department_code']), ('172.20.8.1', 'DEV'))
+        params = {'vrf': 'east', 'ip': visible['ip'], 'from': '2024-04-01T00:00:00Z', 'to': '2024-04-02T00:00:00Z'}
+        item, = inventory.history(db, actor, params)['items']
+        self.assertEqual(item['item']['department_code'], 'SEC')
+        for denied in [dict(params, vrf='twin'), dict(params, ip='172.20.8.2'), dict(params, ip='172.20.8.3')]:
+            self.denied('NOT_FOUND', inventory.history, actor, denied)
+        for forbidden in [dict(target, vrf='twin'), dict(target, cidr=CORE['cidr'])]:
+            self.denied('NOT_FOUND', self.api.submit, actor, dict(forbidden, reason='거절'), uid(), uid())
+        job = self.submit(**target)
+        self.assertTrue(self.api.run_one(db))
+        row, = csv.DictReader(io.StringIO(self.api.download(db, actor, job, uid()).decode()))
+        self.assertEqual(row, {k: visible[k] for k in ('vrf', 'ip', 'allocation', 'department_code', 'activity')})
+        self.assertEqual(self.events(job), ['REQUESTED', 'READY', 'DOWNLOADED'])
 
     def test_my_exports_are_scoped_before_paging_and_never_replayed(self):
         from api.inputs import Cursors

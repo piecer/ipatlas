@@ -219,7 +219,8 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
     import psycopg
     from playwright.sync_api import expect
 
-    ip, seen = '10.10.32.8', '10.10.32.4'
+    ip, seen = '172.20.32.8', '172.20.32.4'
+    subnet = '172.20.32.0/24'
     scope, vrf = 'branch-32', 'west-hq'
     api = base + '/api/v2/'
     proof = manager.request.get(api + 'auth/me').json()['csrf_token']
@@ -270,7 +271,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         expect(marked).to_have_count(expected)
         assert marked.evaluate_all('cells => cells.map(b => b.dataset.ip)') == [row['ip'] for row in gaps]
         # This requester can read the whole /24. Compare every host at the response instant, including SEEN.
-        block = invoke('block-coverage', '--vrf', vrf, '--cidr', '10.10.32.0/24', '--gaps', '--impact',
+        block = invoke('block-coverage', '--vrf', vrf, '--cidr', subnet, '--gaps', '--impact',
                        '--activity', '--as-of', data['as_of'], status=2 if expected else 0)
         states = [row['activity'] for row in items]
         assert block['activity'] == {'seen_count': states.count('SEEN'), 'quiet_count': states.count('QUIET'),
@@ -301,7 +302,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
             expect(handoff).to_have_count(0)
         return data['as_of']
 
-    verify = ('verify-rollup', '--vrf', vrf, '--cidr', '10.10.32.0/24')
+    verify = ('verify-rollup', '--vrf', vrf, '--cidr', subnet)
 
     def check_generation(published, changed_ips=()):
         changed = len(changed_ips)
@@ -508,7 +509,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
             # This fixture has exactly one mandatory scope. Compare the independent operator and HTTPS views.
             status = invoke('scope-status', '--scope', scope, status=2 if reason else 0)
             current = point(ip)
-            assert status['vrf'] == vrf and status['cidr'] == '10.10.32.0/24'
+            assert status['vrf'] == vrf and status['cidr'] == subnet
             assert status['covered'] == current['covered'] == (reason is None)
             assert status['coverage_reason'] == current['coverage_reason'] == reason
             return status['fault']
@@ -516,7 +517,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         def block_evidence(instant):
             # The account reads the live /24, but has historical access only to .4.
             # Independently compare all live rows to the operator's exact-instant DB result.
-            response = manager.request.get(api + 'addresses', params={'vrf': vrf, 'cidr': '10.10.32.0/24'})
+            response = manager.request.get(api + 'addresses', params={'vrf': vrf, 'cidr': subnet})
             assert response.ok
             data = response.json()
             assert len(data['items']) == 256 and data['next_cursor'] is None
@@ -524,7 +525,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
             exact = {host: (state, covered) for host, state, covered in db.execute('''
                 SELECT host(a.ip),e.activity,e.covered FROM ipam.address a
                 CROSS JOIN LATERAL ipam.evidence_at(a.id,%s) e
-                WHERE a.vrf=%s AND a.ip <<= '10.10.32.0/24' ''', (datetime.fromisoformat(instant), vrf))}
+                WHERE a.vrf=%s AND a.ip <<= %s::cidr''', (datetime.fromisoformat(instant), vrf, subnet))}
             assert live == exact and len(live) == 256
             return exact
 
@@ -554,7 +555,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
 
         def recover_event_import(sample_digest):
             # The actual export differs from the preregistration sample. Only its own review applies.
-            actual = event(clock() - timedelta(hours=2), 'fixture-32-4')
+            actual = event(clock() - timedelta(hours=2), 'fixture-32-4', seen)
             path.write_text(json.dumps(actual) + '\n', encoding='utf-8')
             instant = clock().astimezone(UTC).isoformat()
 
@@ -568,10 +569,10 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
                 return item['activity']
 
             reviewed = invoke('inspect-events', '--scope', scope, '--activity-at', instant,
-                              '--activity-cidr', '10.10.32.0/24', str(path))
+                              '--activity-cidr', subnet, str(path))
             completion = path.with_suffix('.coverage')
             completion.write_text(json.dumps(baseline) + '\n', encoding='utf-8')
-            pair = invoke('inspect-replay', '--scope', scope, '--cidr', '10.10.32.0/24', '--preview-at', instant,
+            pair = invoke('inspect-replay', '--scope', scope, '--cidr', subnet, '--preview-at', instant,
                           '--events', str(path), '--coverage', str(completion))
             assert pair['events']['sha256'] == reviewed['sha256'] and pair['coverage']['sha256'] == digests['coverage']
             replay = pair['replay_preview']
@@ -638,7 +639,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
             before = point(address)
             flags = [] if preview_at is None else ['--preview-at', preview_at]
             if block_impact:
-                flags.extend(['--impact-cidr', '10.10.32.0/24', '--activity'])
+                flags.extend(['--impact-cidr', subnet, '--activity'])
                 initial_block = block_evidence(preview_at)
             if faults:
                 flags.append('--faults')
@@ -692,23 +693,23 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
 
         invoke('install')
         refresh_coverage(256, 0)
-        sample = event(clock() - timedelta(hours=2), 'preregistration-sample')
+        sample = event(clock() - timedelta(hours=2), 'preregistration-sample', seen)
         baseline = interval(clock(), scope)
         digests = {}
         for kind, row in [('events', sample), ('coverage', baseline)]:
             path.write_text(json.dumps(row) + '\n', encoding='utf-8')
-            report = invoke('inspect-source', *scope_options(scope), '--kind', kind, str(path))
+            report = invoke('inspect-source', *scope_options(scope, cidr=subnet), '--kind', kind, str(path))
             assert not report['overlaps_mandatory'] and report['would_accept'] == 1
             limits = report['diagnostic_limits']
             assert (limits['status'], limits['address_count'], limits['max_scopes_per_ip']) == ('WITHIN_LIMIT', 256, 1)
             block, = limits['blocks']
-            assert (block['cidr'], block['scope_count'], block['over_limit_ip_count']) == ('10.10.32.0/24', 1, 0)
+            assert (block['cidr'], block['scope_count'], block['over_limit_ip_count']) == (subnet, 1, 0)
             digests[kind] = report['sha256']
         assert point(ip)['coverage_reason'] == point(seen)['coverage_reason'] == 'NO_SCOPE'
         assert point(seen)['last_seen'] is None
         assert not db.execute('SELECT FROM ipam.observation_audit').fetchall()
         denied(point(ip), 'COVERAGE_GAP')
-        invoke(*registration(scope))
+        invoke(*registration(scope, cidr=subnet))
         assert point(ip)['coverage_reason'] == 'COVERAGE_GAP'
         assert check_scope('COVERAGE_GAP') is None
         replay = recover_event_import(digests['events'])
@@ -731,9 +732,9 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
             manager.set_viewport_size({'width': width, 'height': 900})
             picker.get_by_role('button', name='최근 관측 1개').press('Enter')
             expect(manager.locator('#ip')).to_have_text(seen)
-            picker.get_by_role('button', name='다음 후보 IP · 10.10.32.5').press('Enter')
-            expect(manager.locator('#map [data-ip="10.10.32.5"]')).to_be_focused()
-            expect(picker.locator('select')).to_have_value('10.10.32.5')
+            picker.get_by_role('button', name='다음 후보 IP · 172.20.32.5').press('Enter')
+            expect(manager.locator('#map [data-ip="172.20.32.5"]')).to_be_focused()
+            expect(picker.locator('select')).to_have_value('172.20.32.5')
             expect(manager.locator('#change')).to_be_hidden()
             assert manager.evaluate('document.documentElement.scrollWidth <= innerWidth')
         manager.locator('#show-pools').click()
@@ -838,7 +839,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         recovery = path.with_suffix('.prefix')
         recovery.write_text(json.dumps(prefix) + '\n', encoding='utf-8')
         path.write_text(json.dumps(late) + '\n', encoding='utf-8')
-        pair = invoke('inspect-replay', '--scope', scope, '--cidr', '10.10.32.0/24', '--preview-at', fault['end_at'],
+        pair = invoke('inspect-replay', '--scope', scope, '--cidr', subnet, '--preview-at', fault['end_at'],
                       '--events', str(path), '--coverage', str(recovery), '--faults')
         projected = pair['replay_preview']
         check = ('scope-status', '--scope', scope, '--gaps', '--faults', '--as-of', fault['end_at'])
@@ -876,7 +877,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         expect(manager.locator('#ip')).to_have_text(seen)
         expect(manager.locator('#assignment-hold')).to_contain_text('수집 장애')
         print('PASS HTTPS managed map: no scope → candidates → overlapping outage and observation')
-        select('10.10.32.3')
+        select('172.20.32.3')
         expect(manager.locator('#history')).to_be_hidden()
         jump.press('Enter')
         expect(manager.locator('#ip')).to_have_text(seen)
@@ -1035,7 +1036,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         expect(field).to_be_visible()
         expect(field).not_to_be_editable()
         block_args = field.input_value().split(' ')
-        if block_args != ['--vrf', vrf, '--cidr', '10.10.32.0/24', '--as-of', ledger['as_of']]:
+        if block_args != ['--vrf', vrf, '--cidr', subnet, '--as-of', ledger['as_of']]:
             raise AssertionError('Expected only the selected live block and its exact response instant')
 
         def check_block_handoff(gaps):
@@ -1059,7 +1060,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
             assert report['impact'] == {
                 'single_scope_count': 256 if gaps else 0, 'multi_scope_count': 0, 'shared_groups': [],
                 'by_scope': [{'scope_id': scope, 'sole_count': 256, 'affected_count': 256}] if gaps else []}
-            expected = {'first_ip': '10.10.32.0', 'last_ip': '10.10.32.255', 'scope_ids': [scope],
+            expected = {'first_ip': '172.20.32.0', 'last_ip': '172.20.32.255', 'scope_ids': [scope],
                         'status': 'INCOMPLETE' if gaps else 'COVERED'}
             if (datetime.fromisoformat(report['as_of']) != datetime.fromisoformat(ledger['as_of']) or
                     report['ranges'] != [expected] or report['incomplete_count'] != (256 if gaps else 0) or
@@ -1463,7 +1464,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
                 assert db.execute(pending, (ident,)).fetchall() == [('dana', 'mina', True)]
             path.write_text(json.dumps(event(clock(), 'fixture-32-8', ip)) + '\n', encoding='utf-8')
             preview = invoke('inspect-events', '--scope', scope, '--activity-at', clock().isoformat(),
-                             '--activity-cidr', '10.10.32.0/24', str(path))
+                             '--activity-cidr', subnet, str(path))
             check_activity_block(preview['activity_preview'], 'before', 'quiet')
             if preview['activity_preview']['newly_seen_count'] != 1:
                 raise AssertionError('Expected the quiet address to become seen')
@@ -1526,7 +1527,7 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         print('PASS HTTPS return: evidence during approval → refused without mutation → preview held')
 
         # A successful /24 alone cannot clear a newly required, overlapping /32.
-        neighbour = '10.10.32.9'
+        neighbour = '172.20.32.9'
         extra = 'host-9'
         select(neighbour)
         expect(manager.locator('#request')).to_be_enabled()
@@ -1629,15 +1630,15 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
                          {'scope_id': extra, 'sole_count': 0, 'affected_count': 1}],
             'shared_groups': [{'scope_ids': [scope, extra], 'address_count': 1}]})
         marked_before = check_file_impact(outage_file, marked_before)
-        block_lookup = ('block-coverage', '--vrf', vrf, '--cidr', '10.10.32.0/24', '--as-of', outage_basis, '--impact')
+        block_lookup = ('block-coverage', '--vrf', vrf, '--cidr', subnet, '--as-of', outage_basis, '--impact')
         wide_only = invoke(*block_lookup, '--assume-recovered', scope, status=2)['recovery_preview']
         planned = invoke(*block_lookup, '--assume-recovered', scope, '--assume-recovered', extra, status=2)
         assert not planned['covered'] and planned['incomplete_count'] == 256
         forecast = planned['recovery_preview']
         assert forecast['steps'] == [
             {'scope_id': scope, 'newly_covered_count': 255, 'remaining_incomplete_count': 1,
-             'newly_covered_ranges': [{'first_ip': '10.10.32.0', 'last_ip': ip},
-                                      {'first_ip': '10.10.32.10', 'last_ip': '10.10.32.255'}]},
+             'newly_covered_ranges': [{'first_ip': '172.20.32.0', 'last_ip': ip},
+                                      {'first_ip': '172.20.32.10', 'last_ip': '172.20.32.255'}]},
             {'scope_id': extra, 'newly_covered_count': 1, 'remaining_incomplete_count': 0,
              'newly_covered_ranges': [{'first_ip': neighbour, 'last_ip': neighbour}]}]
         reverse = invoke(*block_lookup, '--assume-recovered', extra, '--assume-recovered', scope, status=2)
@@ -1721,8 +1722,8 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         print('PASS HTTPS scope coverage --faults: delay over outage → two remaining gaps → full recovery')
         print('PASS address-coverage: /32 outage blocks one host despite healthy /24; replay restores HTTPS review')
 
-        for host, future, delay, edit in [(neighbour, True, 10, None), ('10.10.32.10', False, 10, None),
-                                          ('10.10.32.11', True, 30, unrelated_edit)]:
+        for host, future, delay, edit in [(neighbour, True, 10, None), ('172.20.32.10', False, 10, None),
+                                          ('172.20.32.11', True, 30, unrelated_edit)]:
             select(host)
             boundary = clock().astimezone(UTC).replace(microsecond=0) + timedelta(minutes=delay)
             start = boundary if future else None

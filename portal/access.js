@@ -52,18 +52,39 @@ function button(id, text, click, className = '') {
 }
 const select = (id, pairs) => el('select', {id}, ...pairs.map(([value, text]) => new Option(text, value)));
 
-function validNetwork(cidr) {
-  const match = /^10\.10\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\/(1[6-9]|2\d|3[0-2])$/.exec(cidr);
-  if (!match) return false;
-  const [, high, low, prefix] = match.map(Number);
-  return high < 256 && low < 256 && (high * 256 + low) % (2 ** (32 - prefix)) === 0;
+// Keep the exclusive upper bound as a Number: it may be one past 255.255.255.255.
+function parseNetwork(cidr) {
+  if (typeof cidr !== 'string') return null;
+  const [ip, bits, ...extra] = cidr.split('/');
+  const parts = ip.split('.');
+  if (extra.length || !/^(1[6-9]|2\d|3[0-2])$/.test(bits) || parts.length !== 4 ||
+      !parts.every(p => /^(0|[1-9]\d{0,2})$/.test(p) && Number(p) < 256)) return null;
+  const start = parts.reduce((n, p) => n * 256 + Number(p), 0);
+  const prefix = Number(bits), size = 2 ** (32 - prefix);
+  if (start % size) return null;
+  return {scope: `${parts[0]}.${parts[1]}.0.0/16`, prefix, start, end: start + size};
+}
+
+function inScope(cidr, scope, maxPrefix = 32) {
+  const net = parseNetwork(cidr);
+  return net !== null && net.scope === scope && net.prefix <= maxPrefix;
+}
+
+function scopeIndex({vrfs, vrf_scopes: values, grants}) {
+  if (!Array.isArray(vrfs) || !values || typeof values !== 'object' || Array.isArray(values)) throw Error('Missing VRF scopes');
+  const scopes = new Map(Object.entries(values));
+  if (scopes.size !== vrfs.length || new Set(vrfs).size !== vrfs.length ||
+      !vrfs.every(v => typeof v === 'string' && v && parseNetwork(scopes.get(v))?.prefix === 16) ||
+      !grants.every(g => inScope(g.cidr, scopes.get(g.vrf)))) throw Error('Invalid VRF scopes');
+  return scopes;
 }
 
 // A partial CIDR or a department-specific grant cannot be combined into
 // authority over the whole pool ledger. Count people, not rules.
 function readiness(model, logins, vrf) {
   if (!vrf) return '먼저 주소 공간(VRF)을 등록하세요.';
-  const rules = model.grants.filter(g => g.vrf === vrf && g.cidr === '10.10.0.0/16' &&
+  const scope = model.scopes.get(vrf);
+  const rules = model.grants.filter(g => g.vrf === vrf && g.cidr === scope &&
     g.department_code === null && g.actions.includes('read'));
   const writers = new Set(), reviewers = new Set();
   let waiting = 0;
@@ -77,7 +98,7 @@ function readiness(model, logins, vrf) {
     if (rights.has('approve')) reviewers.add(user.subject);
   }
   const pair = writers.size && reviewers.size && new Set([...writers, ...reviewers]).size >= 2;
-  return `${vrf} · 신청 ${writers.size}명 · 승인 ${reviewers.size}명` +
+  return `${vrf} · ${scope} · 신청 ${writers.size}명 · 승인 ${reviewers.size}명` +
     (waiting ? ` · 비밀번호 발급 또는 변경 필요 ${waiting}명` : '') +
     (pair ? ' — 서로 다른 계정에 신청·승인 권한이 있습니다.' : ' — 신청자와 별도 승인자를 준비하세요.');
 }
@@ -86,6 +107,7 @@ function index(data) {
   if (!Number.isSafeInteger(data.revision) || data.revision < 0 || data.groups.length > 64 ||
       data.users.length > 128 || data.grants.length > 128 || data.vrfs.length > 128 ||
       data.departments.length > 256) throw Error('Invalid snapshot');
+  const scopes = scopeIndex(data);
   const groups = data.groups.filter(g => g.protected === false && g.id !== 'access-admin');
   const byId = new Map(groups.map(g => [g.id, g]));
   const paths = new Map();
@@ -102,14 +124,14 @@ function index(data) {
   // Index complete rules, never the Cartesian product of their scopes and actions.
   const rules = new Map(groups.map(g => [g.id, data.grants.filter(r => paths.get(g.id).includes(r.group_id))]));
   const members = new Map(groups.map(g => [g.id, users.filter(u => u.groups.includes(g.id))]));
-  return {...data, groups, byId, paths, users, departments, rules, members,
+  return {...data, scopes, groups, byId, paths, users, departments, rules, members,
     groupCount: data.groups.length, userCount: data.users.length};
 }
 
 const impactLabels = {gain: '새로 받음', loss: '잃음', kept: '다른 경로로 유지'};
 
 function rangeName({start, end}) {
-  const ip = n => `10.10.${Math.floor(n / 256)}.${n % 256}`;
+  const ip = n => [24, 16, 8, 0].map(shift => (n >>> shift) & 255).join('.');
   const bits = Math.log2(end - start);
   return Number.isInteger(bits) && start % (end - start) === 0
     ? `${ip(start)}/${32 - bits}` : `${ip(start)}–${ip(end - 1)}`;
@@ -150,9 +172,8 @@ function departmentNames(model, codes) {
 function scopeChanges(removed, added, other) {
   const changes = {gain: [], loss: [], kept: []};
   const ranges = Object.entries({removed, added, other}).flatMap(([side, grants]) => grants.map(g => {
-    const [, , high, low, prefix] = g.cidr.split(/[./]/).map(Number);
-    const start = high * 256 + low;
-    return {g, side, start, end: start + 2 ** (32 - prefix)};
+    const {start, end} = parseNetwork(g.cidr);
+    return {g, side, start, end};
   }));
   for (const vrf of new Set([...removed, ...added].map(g => g.vrf))) {
     for (const [action, label] of Object.entries(actions)) {
@@ -255,7 +276,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
   let logins, refreshPending = false;
   let retired = false, pending = false, sequence = 0;
   const setup = el('details', {id: 'acl-setup', className: 'panel'});
-  let setupVrf, setupDept, setupCidr = '10.10.0.0/16';
+  let setupVrf, setupDept, setupCidr;
   const team = {code: '', query: '', vrf: '', action: '', specific: false, page: 0};
   let returnToTeam = false;
   let directoryScope;
@@ -334,7 +355,12 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       try {
         if (!model) setup.open = !data.vrfs.length || !data.departments.length;
         const previousParent = model?.byId.get(groupId)?.parent_id;
-        model = index(data);
+        const next = index(data);
+        if (payload?.op === 'create_vrf' && next.scopes.get(payload.vrf) !== payload.scope) {
+          return fail('등록한 VRF의 관리 대역을 확인할 수 없습니다.');
+        }
+        if (setupVrf && next.scopes.get(setupVrf) !== model.scopes.get(setupVrf)) setupCidr = '';
+        model = next;
         logins = switchUser === null ? loginIndex(data.logins, model.users) : null;
         if (payload?.op === 'create_vrf') {
           setupVrf = payload.vrf;
@@ -420,7 +446,8 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     }
     if (draftContext(p) !== original ||
         (draft.team?.vrf && !model.vrfs.includes(draft.team.vrf)) ||
-        (p.op === 'add_grant' && (!model.vrfs.includes(p.vrf) || (p.department_code && !model.departments.has(p.department_code))))) {
+        (p.op === 'add_grant' && (!inScope(p.cidr, model.scopes.get(p.vrf)) ||
+          (p.department_code && !model.departments.has(p.department_code))))) {
       status.textContent = `대상·하위 그룹·영향 사용자 또는 상속 권한이 변경되어 복원할 수 없습니다. 이전 초안: ${JSON.stringify(p)}`;
       return;
     }
@@ -428,7 +455,8 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     if (p.op === 'create_vrf' || p.op === 'create_department') {
       register(p.op);
       field('id').value = p.vrf ?? p.code;
-      if (p.name) field('name').value = p.name;
+      if (p.op === 'create_vrf') field('scope').value = p.scope;
+      else field('name').value = p.name;
     } else if (p.op.endsWith('_user')) {
       choose(false, target?.subject ?? subject);
       editUser(target);
@@ -451,6 +479,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
         addGrant(target);
       }
       field('grant-vrf').value = p.vrf;
+      field('grant-vrf').onchange();
       field('cidr').value = p.cidr;
       field('department').value = p.department_code ?? '';
       for (const input of field('actions').querySelectorAll('input')) input.checked = p.actions.includes(input.value);
@@ -543,18 +572,23 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
   function register(op) {
     const vrf = op === 'create_vrf';
     const id = el('input', {id: 'acl-id', required: true, maxLength: 32, placeholder: vrf ? '예: west-hq' : '예: HQ-ENG'});
-    const name = el('input', {id: 'acl-name', required: true, maxLength: 60});
+    const input = vrf ? el('input', {id: 'acl-scope', required: true, maxLength: 18, placeholder: '10.10.0.0/16'}) :
+      el('input', {id: 'acl-name', required: true, maxLength: 60});
     const fields = [el('label', {}, vrf ? 'VRF ID' : '부서 코드', id),
       hint(`${vrf ? '영문 소문자' : '영문자'}로 시작 · ${vrf ? '소문자' : '대소문자'}, 숫자, - 및 _ 사용 · 최대 32자`),
+      el('label', {}, vrf ? '관리 대역 (IPv4 /16)' : '부서 이름', input),
       hint(vrf ? '주소 공간과 최초 정책만 만듭니다. IP 대역이나 권한을 자동 등록하지 않습니다.' :
         '모든 VRF에서 사용할 공통 부서입니다. 저장 시점부터 부서 이력이 시작됩니다.')];
-    if (!vrf) fields.push(el('label', {}, '부서 이름', name));
     editor(op, fields, () => {
       const key = id.value.trim();
       if (!(vrf ? /^[a-z][a-z0-9_-]{0,31}$/ : /^[A-Za-z][A-Za-z0-9_-]{0,31}$/).test(key)) return 'ID 형식을 확인하세요.';
       if (vrf ? model.vrfs.includes(key) : model.departments.has(key)) return '이미 등록된 항목입니다.';
-      if (!vrf && !name.value.trim()) return '부서 이름을 입력하세요.';
-      return vrf ? {vrf: key} : {code: key, name: name.value.trim()};
+      if (vrf) {
+        if (parseNetwork(input.value)?.prefix !== 16) return '관리 대역은 IPv4 네트워크 시작 주소와 /16으로 입력하세요.';
+        return {vrf: key, scope: input.value};
+      }
+      if (!input.value.trim()) return '부서 이름을 입력하세요.';
+      return {code: key, name: input.value.trim()};
     });
   }
 
@@ -666,21 +700,30 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       if (filteredVrf || setupVrf) vrf.value = filteredVrf || setupVrf;
       if (model.departments.has(filteredDepartment)) department.value = filteredDepartment;
     }
-    const cidr = el('input', {id: 'acl-cidr', required: true, maxLength: 18, placeholder: '예: 10.10.10.0/24'});
+    const cidr = el('input', {id: 'acl-cidr', required: true, maxLength: 18});
+    const guidance = el('small', {ariaLive: 'polite'});
+    vrf.onchange = () => {
+      const scope = model.scopes.get(vrf.value);
+      vrf.form?.querySelector('#acl-error')?.replaceChildren();
+      cidr.value = '';
+      cidr.placeholder = scope ?? '';
+      guidance.textContent = scope ? `${scope} 내의 네트워크 주소 · /16~32` : '먼저 VRF를 선택하세요.';
+    };
+    vrf.onchange();
     const choices = el('fieldset', {id: 'acl-actions'}, el('legend', {}, '허용 작업'),
       ...Object.entries(actions).map(([key, label]) => checkbox(key, label, key === 'read')));
     choices.querySelector('[value=read]').disabled = true;
     if (preset) {
-      cidr.value = '10.10.0.0/16';
+      cidr.value = model.scopes.get(vrf.value);
       choices.querySelector(`[value=${preset}]`).checked = true;
     }
     editor('add_grant', [...fields, el('label', {}, 'VRF', vrf),
-      el('label', {}, '대역 (CIDR)', cidr), hint('10.10.0.0/16 내의 네트워크 주소 · /16~32'),
+      el('label', {}, '대역 (CIDR)', cidr), guidance,
       el('label', {}, '담당 부서', department), choices], () => {
       const target = group ?? model.byId.get(picker.value);
       if (!target || !model.vrfs.includes(vrf.value)) return '대상 그룹과 VRF를 선택하세요.';
-      const network = cidr.value.trim();
-      if (!validNetwork(network)) return '10.10.0.0/16 안에서 대역 시작 주소로 정렬한 CIDR(/16~32)을 입력하세요.';
+      const network = cidr.value, scope = model.scopes.get(vrf.value);
+      if (!inScope(network, scope)) return `${scope} 안에서 대역 시작 주소로 정렬한 CIDR(/16~32)을 입력하세요.`;
       const selected = Array.from(choices.querySelectorAll('input:checked'), input => input.value);
       const code = fromTeam ? filteredDepartment : department.value || null;
       if (model.grants.some(g => g.group_id === target.id && g.vrf === vrf.value && g.cidr === network &&
@@ -806,7 +849,8 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     const teamRights = button('setup-team-rights', '이 부서 권한 보기', () => openTeam(depts.value));
     teamRights.disabled = !model.departments.size;
     const groups = picker('group', '대상 그룹', model.groups.map(g => [g.id, identity(g)]), groupId);
-    if (setupVrf && setupVrf !== vrfs.value) setupCidr = '';
+    if (setupVrf === undefined) setupCidr = model.scopes.get(vrfs.value) ?? '';
+    else if (setupVrf !== vrfs.value) setupCidr = '';
     setupVrf = vrfs.value;
 
     depts.onchange = () => { setupDept = depts.value; };
@@ -837,17 +881,19 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       }
     });
     function updateLink() {
-      const valid = setupVrf && validNetwork(cidr.value) && Number(cidr.value.split('/')[1]) <= 24;
+      const scope = model.scopes.get(setupVrf);
+      const valid = inScope(cidr.value, scope, 24);
       setupCidr = cidr.value;
       link.value = valid ? `${location.origin}/?` + new URLSearchParams({view: 'pools', vrf: setupVrf, register: setupCidr}) : '';
       copy.disabled = !valid;
       feedback.textContent = !setupVrf ? 'VRF를 등록하세요.' : valid ? '신청자가 링크에서 내용을 검토한 뒤 직접 신청합니다.' :
-        '10.10.0.0/16 안에서 경계에 맞는 /16~24 대역을 입력하세요.';
+        `${scope} 안에서 경계에 맞는 /16~24 대역을 입력하세요.`;
     }
     cidr.oninput = updateLink;
     vrfs.onchange = () => {
       if (setupVrf !== vrfs.value) cidr.value = '';
       setupVrf = vrfs.value;
+      cidr.placeholder = model.scopes.get(setupVrf) ?? '';
       ready.textContent = readiness(model, logins, setupVrf);
       updateLink();
     };
@@ -870,7 +916,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     // read. An audit page never replaces the editor's revision or draft.
     const history = accessHistory(model, (params, done, fail) => {
       if (!pending && !retired) api('access', 'access/history', params, done, fail);
-    }, {el, stamp, actions, operations});
+    }, {el, stamp, actions, operations, parseNetwork});
     content.replaceChildren(box('acl-workspace', sidebar, detail), history.panel);
     navigation?.replaceChildren(el('span', {className: 'nav-label'}, '접근 권한'), groupTab, userTab, teamTab);
     if (logins) {
@@ -1171,7 +1217,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     // Legacy department codes may contain punctuation; avoid a real code as the filter sentinel.
     let globalOnly = '*';
     while (model.departments.has(globalOnly)) globalOnly += '*';
-    const dept = select('acl-scope', [['', '모든 규칙'], [globalOnly, '전체 부서 규칙만'], ...model.departments]);
+    const dept = select('acl-department-filter', [['', '모든 규칙'], [globalOnly, '전체 부서 규칙만'], ...model.departments]);
     const specific = el('input', {type: 'checkbox', id: 'acl-specific'});
     const only = el('label', {className: 'acl-check'}, specific, '이 부서 지정만');
     vrf.value = scope.vrf ?? '';

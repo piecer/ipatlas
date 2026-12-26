@@ -11,7 +11,7 @@ CODES = {'망운영팀': 'NET', 'IDC운영팀': 'IDC', '기업망팀': 'BIZ', '�
          '개발팀': 'DEV', '플랫폼개발팀': 'LAB', '인프라검증팀': 'QA'}
 
 
-def seed(db, *, pilot=False):
+def seed(db, *, pilot=False, legacy_schema=False):
     if os.getenv('IPAM_DISPOSABLE') != 'yes':
         raise SystemExit('IPAM_DISPOSABLE=yes required for synthetic data')
     if db.execute('SELECT EXISTS(SELECT FROM ipam.vrf) OR EXISTS(SELECT FROM ipam.department)').fetchone()[0]:
@@ -30,7 +30,10 @@ def seed(db, *, pilot=False):
     for vrf, rows in snapshot().items():
         if pilot and vrf != 'core':
             continue
-        db.execute('INSERT INTO ipam.vrf VALUES (%s)', (vrf,))
+        if legacy_schema:  # Only for tests starting from a pre-026 schema.
+            db.execute('INSERT INTO ipam.vrf(vrf) VALUES (%s)', (vrf,))
+        else:
+            db.execute("INSERT INTO ipam.vrf(vrf,management_cidr) VALUES (%s,'10.10.0.0/16')", (vrf,))
         db.execute("INSERT INTO ipam.policy_history(vrf,version,valid_from) VALUES (%s,1,'2020-01-01Z')", (vrf,))
         for network, name in PREFIXES[vrf].items():
             db.execute("""INSERT INTO ipam.prefix(vrf,network,department_code,valid_from)

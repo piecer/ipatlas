@@ -4,7 +4,7 @@ import {utc} from './metrics.js';
 
 const labels = {id: 'ID', name: '이름', parent_id: '상위 그룹', subject: '사용자 ID', enabled: '계정 상태',
   groups: '직접 소속', group_id: '그룹 ID', vrf: 'VRF', cidr: '대역', department_code: '담당 부서',
-  actions: '허용 작업', code: '부서 코드', policy_version: 'VRF 정책 버전'};
+  actions: '허용 작업', code: '부서 코드', policy_version: 'VRF 정책 버전', scope: '관리 대역'};
 const fields = {
   group: ['id', 'name', 'parent_id'], user: ['subject', 'name', 'enabled', 'groups'],
   grant: ['id', 'group_id', 'vrf', 'cidr', 'department_code', 'actions'],
@@ -35,7 +35,7 @@ function display(key, value, actions) {
   return String(value);
 }
 
-export function accessHistory(model, read, {el, stamp, actions, operations}) {
+export function accessHistory(model, read, {el, stamp, actions, operations, parseNetwork}) {
   const heading = el('h2', {tabIndex: -1}, '최근 변경 기록');
   const op = el('select', {id: 'acl-history-op'}, new Option('모든 작업', ''),
     ...Object.entries(operations).map(([key, label]) => new Option(label, key)));
@@ -63,10 +63,19 @@ export function accessHistory(model, read, {el, stamp, actions, operations}) {
   function record(row) {
     requireValue(utc(row.at) && text(row.op) && Object.hasOwn(operations, row.op) && text(row.actor) && text(row.reason) && text(row.target) &&
       text(row.request_id) && uuid.test(row.request_id));
-    const [verb, kind] = row.op.split('_'), keys = fields[kind];
+    const [verb, kind] = row.op.split('_'), keys = [...fields[kind]];
     const {before, after} = row;
     for (const [item, absent] of [[before, verb === 'create' || verb === 'add'], [after, verb === 'delete' || verb === 'revoke']]) {
       requireValue(absent ? item === null : item && String(item[keys[0]]) === row.target);
+      if (item && kind === 'grant') requireValue(parseNetwork(item.cidr));
+    }
+    if (kind === 'vrf') {
+      // Legacy registrations did not record a scope. Never substitute today's value.
+      if (Object.hasOwn(after, 'scope')) {
+        requireValue(parseNetwork(after.scope)?.prefix === 16);
+        keys.push('scope');
+      }
+      requireValue(after.policy_version === 1 && Object.keys(after).length === keys.length);
     }
     const changes = el('div', {className: 'acl-changes'});
     for (const key of keys) {

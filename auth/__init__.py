@@ -6,8 +6,17 @@ from ipaddress import IPv4Address, IPv4Network
 
 IDENTIFIER = re.compile('[a-z][a-z0-9_-]{0,31}')
 ADMIN_GROUP = 'access-admin'
-INVENTORY = '10.10.0.0/16'
+INVENTORY = '10.10.0.0/16'  # Disposable demo seed only; never a policy fallback.
 DATA_ACTIONS = frozenset(('read', 'history', 'request', 'approve', 'audit', 'export'))
+
+
+def management_scope(db, vrf: str) -> IPv4Network | None:
+    """Read this VRF's immutable network; a missing row confers no scope."""
+    from psycopg.rows import tuple_row
+
+    with db.cursor(row_factory=tuple_row) as cur:
+        row = cur.execute('SELECT management_cidr FROM ipam.vrf WHERE vrf=%s', (vrf,)).fetchone()
+    return row[0] if row and isinstance(row[0], IPv4Network) and row[0].prefixlen == 16 else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +59,7 @@ class Principal:
     groups: tuple[Group, ...]
     grants: tuple[Grant, ...]
     revision: int
+    vrf_scopes: tuple[tuple[str, str], ...] = ()
     actions: frozenset[str] = field(init=False)
     vrfs: tuple[str, ...] = field(init=False)
 
@@ -59,6 +69,14 @@ class Principal:
             actions = frozenset({'manage_access'})
         object.__setattr__(self, 'actions', actions)
         object.__setattr__(self, 'vrfs', tuple(sorted({g.vrf for g in self.grants})))
+
+    def management_scope(self, vrf: str) -> IPv4Network | None:
+        if type(vrf) is not str or vrf not in self.vrfs:
+            return None
+        for name, cidr in self.vrf_scopes:
+            if name == vrf:
+                return IPv4Network(cidr)
+        return None
 
     def matching(self, vrf, action):
         if type(vrf) is not str or type(action) is not str:

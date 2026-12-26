@@ -59,7 +59,7 @@ def _bootstrap(db, size):
         db.execute('INSERT INTO ipam.department VALUES (%s,%s)', (code, name))
     db.execute("INSERT INTO ipam.department_history(code,name,valid_from) SELECT code,name,'2019-01-01Z' FROM ipam.department")
     for v, vrf in enumerate(VRFS):
-        db.execute('INSERT INTO ipam.vrf VALUES (%s)', (vrf,))
+        db.execute("INSERT INTO ipam.vrf(vrf,management_cidr) VALUES (%s,'10.10.0.0/16')", (vrf,))
         db.execute("INSERT INTO ipam.policy_history(vrf,version,valid_from) VALUES (%s,1,'2019-01-01Z')", (vrf,))
         db.execute("""INSERT INTO ipam.prefix(vrf,network,department_code,valid_from)
                       VALUES (%s,'10.0.0.0/8','NET','2019-01-01Z'),(%s,'10.10.0.0/16',%s,'2019-01-01Z')""",

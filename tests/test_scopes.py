@@ -7,6 +7,14 @@ from auth.scopes import partition
 
 
 class PartitionTests(unittest.TestCase):
+    def test_custom_network_last_host_does_not_extend_to_a_neighbor(self):
+        rules = [('255.255.0.0/16', 'OPS'), ('255.255.255.255/32', 'SEC'), ('255.254.255.255/32', None)]
+        self.assertEqual(partition(rules, IPv4Network('255.255.255.254/31')), (
+            (IPv4Network('255.255.255.254/32'), frozenset({'OPS'})),
+            (IPv4Network('255.255.255.255/32'), frozenset({'OPS', 'SEC'})),
+        ))
+        self.assertEqual(partition(rules, IPv4Network('10.10.0.0/16')), ())
+
     def test_overlaps_keep_departments_local_and_merge_identical_siblings(self):
         rules = [
             ("10.10.0.64/26", "OPS"),

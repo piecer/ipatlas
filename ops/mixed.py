@@ -79,7 +79,7 @@ def _departments(db, start, pivot):
                   SELECT code,name,'NET',%s FROM ipam.department WHERE code='BIZ'""", (pivot,))
     for vrf, owner in zip(VRFS, OWNERS, strict=True):
         if vrf in ('edge', 'dr'):
-            db.execute('INSERT INTO ipam.vrf VALUES (%s)', (vrf,))
+            db.execute("INSERT INTO ipam.vrf(vrf,management_cidr) VALUES (%s,'10.10.0.0/16')", (vrf,))
             db.execute('''INSERT INTO ipam.policy_history(vrf,version,valid_from,valid_to)
                           VALUES (%s,1,%s,%s), (%s,2,%s,NULL)''', (vrf, start, pivot, vrf, pivot))
         for block in range(11 if vrf in ('core', 'lab') else 10, 20):

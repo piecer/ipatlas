@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from ipaddress import IPv4Network
 
-from auth import INVENTORY
+from auth import management_scope
 
 from ._plan import ChangeError, require
 
@@ -15,9 +15,14 @@ FIELDS = {
 LIMIT = 512
 
 
-def permitted(actor, vrf, action):
-    return action in actor.actions and any(g.cidr == INVENTORY and g.department_code is None
-                                           for g in actor.matching(vrf, action))
+def permitted(actor, vrf, action, *targets):
+    scope = actor.management_scope(vrf)
+    if scope is None or scope.prefixlen != 16 or action not in actor.actions:
+        return False
+    # A collection of narrower or department-specific grants is not a pool grant.
+    cidr = str(scope)
+    return (all(net.subnet_of(scope) for net in targets)
+            and any(g.cidr == cidr and g.department_code is None for g in actor.matching(vrf, action)))
 
 
 def validate(body):
@@ -42,6 +47,9 @@ def validate(body):
 
 def legacy(db, vrf, at):
     """Protect a whole /24 even for a partial import or a scheduled delegation."""
+    scope = management_scope(db, vrf)
+    if scope is None:
+        raise ChangeError(404, 'NOT_FOUND')
     return {r[0] for r in db.execute('''
         SELECT DISTINCT network(set_masklen(ip,24)) FROM ipam.address
         WHERE vrf=%s AND pool_root IS NULL AND ip <<= %s::cidr
@@ -52,7 +60,7 @@ def legacy(db, vrf, at):
           AND p.network && b AND (p.valid_to IS NULL OR p.valid_to>%s)
           AND NOT EXISTS (SELECT FROM ipam.pool_leaf l WHERE l.vrf=p.vrf AND l.cidr=p.network
                           AND l.state='DELEGATED' AND l.department_code=p.department_code))
-    ''', (vrf, INVENTORY, IPv4Network(INVENTORY).network_address, vrf, at))}
+    ''', (vrf, scope, scope.network_address, vrf, at))}
 
 
 def check_owner(db, body, block):

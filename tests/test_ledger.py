@@ -5,6 +5,8 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+from tests.vrf_fixture import insert_vrf
+
 
 START = datetime(2020, 1, 1, tzinfo=UTC)
 CHANGE = datetime(2021, 1, 1, tzinfo=UTC)
@@ -20,7 +22,7 @@ class LedgerTest(unittest.TestCase):
         self.db = psycopg.connect("")
         self.addCleanup(self.db.close)  # Roll back test fixtures, even on assertion failure.
         self.vrf = "ledger-" + uuid4().hex
-        self.db.execute("INSERT INTO ipam.vrf VALUES (%s)", (self.vrf,))
+        insert_vrf(self.db, self.vrf, '10.2.0.0/16')
         self.addr = self.db.execute(
             "INSERT INTO ipam.address(vrf, ip, version) VALUES (%s, '10.2.3.4', 7) RETURNING id",
             (self.vrf,),

@@ -29,12 +29,16 @@ function reveal(element) {
 
 // The tree splits at address midpoints. Verify exact partitioning and host
 // conservation before rendering or deriving a department change from it.
-function validateLedger({vrf, network, numericIP, intersects, requireData}, data) {
+function validateLedger({vrf, session, network, numericIP, intersects, requireData}, data) {
   const count = n => Number.isSafeInteger(n) && n >= 0;
-  requireData(data.vrf === vrf && data.scope === '10.10.0.0/16' && count(data.policy_version) &&
-    data.pools.length <= 256 && data.legacy.length <= 256 && data.departments.length <= 256);
-  requireData(Array.isArray(data.departments) && data.departments.every(d => typeof d.code === 'string' && d.code.trim() &&
+  requireData(data.vrf === vrf && data.scope === session.vrf_scopes[vrf] && network(data.scope)?.bits === 16 &&
+    count(data.policy_version) && Array.isArray(data.pools) && Array.isArray(data.legacy) &&
+    data.pools.length <= 256 && data.legacy.length <= 256);
+  requireData(Array.isArray(data.departments) && data.departments.length <= 256 &&
+    data.departments.every(d => typeof d.code === 'string' && d.code.trim() &&
     typeof d.name === 'string' && d.name.trim()) && new Set(data.departments.map(d => d.code)).size === data.departments.length);
+  requireData(Array.isArray(data.history) && data.history.length <= 20 && data.history.every(({payload: p}) =>
+    p.vrf === vrf && intersects(data.scope, p.cidr) && (p.destination === undefined || intersects(data.scope, p.destination))));
   let limit = 512, end = 0;
   for (const root of [...data.pools, ...data.legacy.map(l => ({cidr: l.cidr, leaves: [l], outside: true}))]
     .sort((a, b) => numericIP(network(a.cidr).ip) - numericIP(network(b.cidr).ip))) {
@@ -58,16 +62,28 @@ function validateLedger({vrf, network, numericIP, intersects, requireData}, data
   }
 }
 
-function samePolicy(ctx, data, version) {
-  if (version === data.policy_version) return true;
+function acceptLedger(ctx, data) {
+  try {
+    validateLedger(ctx, data);
+    return true;
+  } catch {
+    ctx.retire();
+    $('message').textContent = '대역 원장 응답을 확인할 수 없습니다. 새로고침 후 다시 확인하세요.';
+    return false;
+  }
+}
+
+function samePolicy(ctx, data, page) {
+  if (!acceptLedger(ctx, page)) return false;
+  if (page.policy_version === data.policy_version) return true;
   ctx.retire();
   $('message').textContent = '대역 구성이 바뀌었습니다. 새로고침 후 다시 확인하세요.';
   return false;
 }
 
 function poolReadError(ctx, data, target) {
-  return (error, code, status, version) => {
-    if (version === undefined || samePolicy(ctx, data, version)) target.textContent = error;
+  return (error, code, status, page) => {
+    if (code !== 'STALE_POOL_READ' || samePolicy(ctx, data, page)) target.textContent = error;
   };
 }
 
@@ -75,7 +91,6 @@ function historyPane(ctx, data, syncDirectory) {
   const {api, vrf, actions, stamp, node, requireData, reviewPool} = ctx;
   const log = el('history');
   function display(page, previous) {
-    requireData(page.vrf === vrf && Array.isArray(page.history) && page.history.length <= 20);
     const rows = page.history.map(entry => {
       const p = entry.payload;
       requireData(p.vrf === vrf && p.action.startsWith('POOL_') && Object.hasOwn(actions, p.action) &&
@@ -93,7 +108,7 @@ function historyPane(ctx, data, syncDirectory) {
       const when = node('span', stamp(entry.requested_at));
       when.append(node('small', detail));
       row.append(node('b', status[entry.status]), context, facts, when, node('span', '확인 ›'));
-      row.onclick = () => reviewPool(entry.change_id);
+      row.onclick = () => { if (row.isConnected) reviewPool(entry.change_id); };
       return row;
     });
     log.replaceChildren(...(rows.length ? rows : [node('p', '아직 신청한 대역 변경이 없습니다.')]));
@@ -104,6 +119,7 @@ function historyPane(ctx, data, syncDirectory) {
     el('first').onclick = () => load(null);
   }
   function load(before) {
+    if (!log.isConnected) return;
     el('error').textContent = '';
     api('pool-log', 'pools', before ? {vrf, before} : {vrf}, page => {
       if (!syncDirectory(page)) return;
@@ -111,7 +127,7 @@ function historyPane(ctx, data, syncDirectory) {
       reveal(el('log'));
     }, poolReadError(ctx, data, el('error')));
   }
-  el('log-link').onclick = () => reveal(el('log'));
+  el('log-link').onclick = () => { if (log.isConnected) reveal(el('log')); };
   display(data, false);
 }
 
@@ -141,6 +157,7 @@ function calculator(ctx, data, select, canRequest, syncDirectory) {
     result.append(adopt);
   }
   function reset() {
+    if (!result.isConnected) return;
     ready = null;
     cancel('pool-fit');
     result.textContent = '경계 주소를 제외하고 한 구간에 들어가는 가장 작은 CIDR을 찾습니다.';
@@ -149,13 +166,14 @@ function calculator(ctx, data, select, canRequest, syncDirectory) {
   el('fit').oninput = reset;
   el('fit').onsubmit = event => {
     event.preventDefault();
+    if (!result.isConnected) return;
     ready = null;
     const count = demand.valueAsNumber;
     const params = {vrf, demand: count};
     if (root.value) params.root = root.value;
     result.textContent = '미배정 대역을 확인하고 있습니다.';
     api('pool-fit', 'pools', params, page => {
-      requireData(page.vrf === vrf && page.demand === count && page.scope === data.scope);
+      requireData(page.demand === count);
       if (!syncDirectory(page)) return;
       const match = page.recommendation;
       if (match === null) {
@@ -271,6 +289,7 @@ function editor(ctx, data, canRequest) {
   const form = el('edit'), action = el('action'), cidr = el('cidr'), team = el('team');
   const dest = el('destination'), impact = el('impact'), block = el('block');
   const start = value => numericIP(network(value).ip);
+  const example = data.scope.replace(/0\.0\/16$/, '32.0/24');
   const contains = (outer, inner) => intersects(outer, inner) && size(outer) >= size(inner);
   const options = {FREE: ['ALLOCATE', 'HOLD', 'SPLIT'], HELD: ['UNHOLD'],
     DELEGATED: ['TRANSFER', 'MOVE', 'RECLAIM'], LEGACY: []};
@@ -288,6 +307,7 @@ function editor(ctx, data, canRequest) {
   };
 
   function explain() {
+    if (!form.isConnected) return false;
     const op = action.value, target = cidr.value.trim(), net = network(target);
     let error = '', note = '';
     if (!net || !contains(data.scope, target)) error = `${data.scope} 안에서 경계에 맞는 CIDR을 입력하세요.`;
@@ -325,10 +345,12 @@ function editor(ctx, data, canRequest) {
   }
 
   function fields() {
+    if (!form.isConnected) return;
     const op = action.value;
     const adding = op === 'POOL_REGISTER', allocating = op === 'POOL_ALLOCATE';
     el('cidr-label').textContent = adding ? '추가할 관리 대역 (CIDR)' : allocating ? '부서에 배정할 범위 (CIDR)' : '대상 CIDR';
-    el('form-help').textContent = adding ? '예: 10.10.32.0/24. 승인 후 부서에 배정해야 개별 IP를 선택할 수 있습니다.' :
+    cidr.placeholder = adding ? example : leaf.cidr;
+    el('form-help').textContent = adding ? `예: ${example}. 승인 후 부서에 배정해야 개별 IP를 선택할 수 있습니다.` :
       allocating ? `선택한 ${leaf.cidr} 전체 또는 더 작은 범위를 입력하고 관리 부서를 고르세요. 개별 IP 사용 등록은 다음 단계입니다.` :
       '대역 전체에 적용하는 작업입니다. 개별 IP를 변경하려면 주소 탐색을 이용하세요.';
     for (const [field, live] of [[el('name'), op === 'POOL_REGISTER'], [dest, op === 'POOL_MOVE'],
@@ -372,10 +394,8 @@ function editor(ctx, data, canRequest) {
   // changes that leave every displayed owner's identity and eligibility intact.
   let directoryAt = data.as_of;
   function syncDirectory(page) {
-    ctx.requireData(page.vrf === vrf);
-    if (!samePolicy(ctx, data, page.policy_version)) return false;
+    if (!samePolicy(ctx, data, page)) return false;
     if (!canRequest || ctx.timeKey(page.as_of) < ctx.timeKey(directoryAt)) return true;
-    validateLedger(ctx, page);
     directoryAt = page.as_of;
     if (JSON.stringify(page.departments) === JSON.stringify(data.departments)) return true;
     const names = list => new Map(list.map(d => [d.code, d.name]));
@@ -455,17 +475,10 @@ function editor(ctx, data, canRequest) {
 }
 
 export function mountPools(ctx) {
-  const {vrf, session, api, stamp} = ctx;
+  const {vrf, canRequest, api, stamp} = ctx;
   const container = $('pools');
   api('pools', 'pools', {vrf}, data => {
-    try {
-      validateLedger(ctx, data);
-    } catch {
-      $('message').textContent = '대역 원장 응답을 확인할 수 없습니다. 새로고침 후 다시 확인하세요.';
-      return;
-    }
-    const canRequest = session.grants.some(g => g.vrf === vrf && g.cidr === data.scope &&
-      g.department_code === null && g.actions.includes('request'));
+    if (!acceptLedger(ctx, data)) return;
     container.replaceChildren(el('template').content.cloneNode(true));
     el('meta').textContent = `${vrf} · ${data.scope} · 정책 v${data.policy_version}`;
     $('as-of').textContent = `${stamp(data.as_of)} 원장 기준`;
