@@ -1,0 +1,135 @@
+// Display only the saved policy object. Current names, memberships and login
+// status are not evidence of who was affected by a historical change.
+import {utc} from './metrics.js';
+
+const labels = {id: 'ID', name: '이름', parent_id: '상위 그룹', subject: '사용자 ID', enabled: '계정 상태',
+  groups: '직접 소속', group_id: '그룹 ID', vrf: 'VRF', cidr: '대역', department_code: '담당 부서',
+  actions: '허용 작업', code: '부서 코드', policy_version: 'VRF 정책 버전'};
+const fields = {
+  group: ['id', 'name', 'parent_id'], user: ['subject', 'name', 'enabled', 'groups'],
+  grant: ['id', 'group_id', 'vrf', 'cidr', 'department_code', 'actions'],
+  department: ['code', 'name'], vrf: ['vrf', 'policy_version'],
+};
+const positive = value => Number.isSafeInteger(value) && value > 0;
+const text = value => typeof value === 'string' && value.length > 0;
+const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+
+function requireValue(ok) {
+  if (!ok) throw Error('Invalid policy history');
+}
+
+function display(key, value, actions) {
+  if (key === 'enabled') {
+    requireValue(typeof value === 'boolean');
+    return value ? '활성' : '비활성';
+  }
+  if (key === 'parent_id' && value === null) return '최상위';
+  if (key === 'department_code' && value === null) return '전체 부서';
+  if (key === 'groups' || key === 'actions') {
+    requireValue(Array.isArray(value) && value.length <= 8 && value.every(text));
+    if (key === 'groups') return value.join(', ') || '소속 없음';
+    requireValue(value.includes('read') && value.every(a => Object.hasOwn(actions, a)));
+    return value.map(a => actions[a]).join(', ');
+  }
+  requireValue(text(value) || ((key === 'id' || key === 'policy_version') && positive(value)));
+  return String(value);
+}
+
+export function accessHistory(model, read, {el, stamp, actions, operations}) {
+  const heading = el('h2', {tabIndex: -1}, '최근 변경 기록');
+  const op = el('select', {id: 'acl-history-op'}, new Option('모든 작업', ''),
+    ...Object.entries(operations).map(([key, label]) => new Option(label, key)));
+  const target = el('input', {id: 'acl-history-target', placeholder: 'ID 또는 규칙 번호', maxLength: 32, autocomplete: 'off'});
+  const reset = el('button', {id: 'acl-history-reset', type: 'button'}, '조건 초기화');
+  const form = el('form', {className: 'acl-row', ariaLabel: '권한 변경 이력 검색'}, el('label', {}, '작업', op),
+    el('label', {}, '대상', target), el('button', {id: 'acl-history-load', className: 'primary', type: 'submit'}, '이력 조회'), reset);
+  const status = el('p', {id: 'acl-history-status', role: 'status', tabIndex: -1});
+  const results = el('div', {});
+  const next = el('button', {type: 'button', id: 'acl-history-next', hidden: true}, '이전 기록 보기');
+  const panel = el('section', {id: 'acl-audit', className: 'panel'}, heading, form,
+    el('small', {}, '대상은 대소문자를 구분해 정확히 입력하세요. 이력 조회 후 항목을 펼치면 저장 당시의 전후 값을 볼 수 있습니다.'),
+    status, results, next);
+  let sequence = 0, newest = model.revision;
+
+  function summary(row, tag) {
+    const name = Object.hasOwn(operations, row.op) ? operations[row.op] : row.op;
+    return el(tag, {className: 'acl-record'}, el('small', {}, `버전 ${row.revision} · ${stamp(row.at)}`),
+      el('strong', {}, `${name} · ${row.target}`), el('span', {}, `${row.actor} · ${row.reason}`));
+  }
+  const recent = [...model.audit].sort((a, b) => b.revision - a.revision).slice(0, 20);
+  if (!recent.length) status.textContent = '아직 변경 기록이 없습니다.';
+  results.append(...recent.map(row => summary(row, 'div')));
+
+  function record(row) {
+    requireValue(utc(row.at) && text(row.op) && Object.hasOwn(operations, row.op) && text(row.actor) && text(row.reason) && text(row.target) &&
+      text(row.request_id) && uuid.test(row.request_id));
+    const [verb, kind] = row.op.split('_'), keys = fields[kind];
+    const {before, after} = row;
+    for (const [item, absent] of [[before, verb === 'create' || verb === 'add'], [after, verb === 'delete' || verb === 'revoke']]) {
+      requireValue(absent ? item === null : item && String(item[keys[0]]) === row.target);
+    }
+    const changes = el('div', {className: 'acl-changes'});
+    for (const key of keys) {
+      const oldValue = before ? display(key, before[key], actions) : '없음';
+      const newValue = after ? display(key, after[key], actions) : '없음';
+      if (before && after && oldValue === newValue) continue;
+      changes.append(el('div', {className: 'acl-delta'}, el('strong', {}, labels[key]),
+        el('span', {}, el('small', {}, '변경 전'), oldValue), el('span', {}, el('small', {}, '변경 후'), newValue)));
+    }
+    requireValue(changes.childElementCount > 0);
+    changes.append(el('small', {}, '요청 ID · ', el('code', {}, row.request_id)));
+    return el('details', {}, summary(row, 'summary'), changes);
+  }
+
+  function clear() {
+    sequence++;
+    results.replaceChildren();
+    next.hidden = true;
+    next.onclick = null;
+    status.textContent = '조건을 적용하려면 이력 조회를 누르세요.';
+  }
+  function load(before) {
+    if (!panel.isConnected || panel.closest('[inert]')) return;
+    clear();
+    heading.textContent = '권한 변경 이력';
+    const params = {};
+    if (op.value) params.op = op.value;
+    if (target.value) params.target = target.value;
+    if (before) params.before = before;
+    const owner = sequence;
+    const current = () => panel.isConnected && owner === sequence && !panel.closest('[inert]');
+    status.textContent = '변경 이력을 조회하고 있습니다.';
+    if (before) status.focus();
+    read(params, data => {
+      if (!current()) return;
+      try {
+        const {items, revision, next_before: more} = data;
+        requireValue(utc(data.as_of) && positive(revision) && revision >= newest && Array.isArray(items) && items.length <= 20);
+        let upper = before ?? Infinity;
+        const rows = items.map(row => {
+          requireValue(positive(row.revision) && row.revision < upper && row.revision <= revision &&
+            (!params.op || params.op === row.op) && (!params.target || params.target === row.target));
+          upper = row.revision;
+          return record(row);
+        });
+        requireValue(more === null || (items.length === 20 && more === upper));
+        newest = revision;
+        results.replaceChildren(...rows);
+        status.textContent = (rows.length ? `이번 페이지 ${rows.length}건 · 버전 ${items[0].revision}~${upper}` : '해당 기록이 없습니다.') +
+          (revision > model.revision ? ' · 새 변경이 있습니다. 편집 전 새로고침하세요.' : '');
+        next.hidden = more === null;
+        if (more) next.onclick = () => load(more);
+      } catch {
+        status.textContent = '변경 이력을 확인할 수 없습니다. 다시 조회하세요.';
+      }
+    }, error => { if (current()) status.textContent = `${error} 이력을 다시 조회하세요.`; });
+  }
+  op.onchange = target.oninput = clear;
+  form.onsubmit = event => { event.preventDefault(); load(); };
+  reset.onclick = () => { form.reset(); load(); };
+  return {panel, open() {
+    heading.focus();
+    heading.scrollIntoView({block: 'start'});
+    load();
+  }};
+}

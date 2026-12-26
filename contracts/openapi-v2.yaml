@@ -443,6 +443,30 @@ paths:
         '422': {$ref: '#/components/responses/InvalidInput'}
         '429': {$ref: '#/components/responses/RateLimited'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v2/access/history:
+    get:
+      operationId: listAccessHistory
+      summary: 권한 관리자 전용 변경 전후 기록
+      description: 작업과 대상 ID를 정확히 일치시킨 뒤 정책 버전 내림차순으로 최대 20건을 반환한다. before는 제외한다. 저장 당시의 변경 대상만 제공하며 현재 조직으로 재구성하지 않는다.
+      parameters:
+        - {name: before, in: query, schema: {$ref: '#/components/schemas/AccessRevision'}}
+        - {name: op, in: query, schema: {$ref: '#/components/schemas/AccessOperation'}}
+        - {name: target, in: query, schema: {$ref: '#/components/schemas/AccessTarget'}}
+      responses:
+        '200':
+          description: 다음 페이지에는 같은 필터와 next_before를 사용한다. null이면 마지막 페이지다.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AccessHistory'}
+              examples:
+                group_move: {$ref: '#/components/examples/group_move'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /api/v2/addresses:
     get:
       operationId: listAddresses
@@ -1017,6 +1041,22 @@ components:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
   examples:
+    group_move:
+      summary: 권한 이력 · 운영팀을 최상위에서 본사 그룹 아래로 이동
+      value:
+        as_of: '2026-12-25T08:01:00Z'
+        revision: 12
+        next_before: null
+        items:
+          - revision: 12
+            actor: access
+            op: update_group
+            target: ops
+            reason: 본사 운영 조직 통합
+            at: '2026-12-25T08:00:00Z'
+            request_id: 7b91dfab-e3a7-4a64-b38a-cf7eba900555
+            before: {id: ops, name: 운영팀, parent_id: null, protected: false}
+            after: {id: ops, name: 운영팀, parent_id: hq, protected: false}
     normal:
       summary: 정상 · core에서 개별 지정한 보안팀 주소
       value:
@@ -2033,6 +2073,89 @@ components:
               reason: {$ref: '#/components/schemas/AccessReason'}
               at: {$ref: '#/components/schemas/UTC'}
               target: {type: string}
+    AccessOperation:
+      type: string
+      enum: [create_vrf, create_department, create_group, update_group, delete_group, create_user, update_user, add_grant, revoke_grant]
+    AccessTarget:
+      type: string
+      pattern: '^([A-Za-z][A-Za-z0-9_-]{0,31}|[1-9][0-9]{0,18})$'
+      not: {pattern: '\n'}
+    AccessHistory:
+      type: object
+      additionalProperties: false
+      required: [as_of, revision, items, next_before]
+      properties:
+        as_of: {$ref: '#/components/schemas/UTC'}
+        revision: {$ref: '#/components/schemas/AccessRevision'}
+        items: {type: array, maxItems: 20, items: {$ref: '#/components/schemas/AccessEvent'}}
+        next_before:
+          anyOf: [{$ref: '#/components/schemas/AccessRevision'}, {type: 'null'}]
+    AccessEvent:
+      type: object
+      additionalProperties: false
+      required: [revision, actor, op, target, reason, at, request_id, before, after]
+      properties:
+        revision: {$ref: '#/components/schemas/AccessRevision'}
+        actor: {$ref: '#/components/schemas/AccessId'}
+        op: {$ref: '#/components/schemas/AccessOperation'}
+        target: {$ref: '#/components/schemas/AccessTarget'}
+        reason: {$ref: '#/components/schemas/AccessReason'}
+        at: {$ref: '#/components/schemas/UTC'}
+        request_id: {type: string, format: uuid}
+        before: {type: [object, 'null']}
+        after: {type: [object, 'null']}
+      oneOf:
+        - properties:
+            op: {const: create_vrf}
+            before: {type: 'null'}
+            after:
+              type: object
+              additionalProperties: false
+              required: [vrf, policy_version]
+              properties:
+                vrf: {$ref: '#/components/schemas/AccessId'}
+                policy_version: {const: 1}
+        - properties:
+            op: {const: create_department}
+            before: {type: 'null'}
+            after:
+              type: object
+              additionalProperties: false
+              required: [code, name]
+              properties:
+                code:
+                  type: string
+                  pattern: '^[A-Za-z][A-Za-z0-9_-]{0,31}$'
+                  not: {pattern: '\n'}
+                name: {$ref: '#/components/schemas/AccessName'}
+        - properties:
+            op: {const: create_group}
+            before: {type: 'null'}
+            after: {$ref: '#/components/schemas/AccessGroup'}
+        - properties:
+            op: {const: update_group}
+            before: {$ref: '#/components/schemas/AccessGroup'}
+            after: {$ref: '#/components/schemas/AccessGroup'}
+        - properties:
+            op: {const: delete_group}
+            before: {$ref: '#/components/schemas/AccessGroup'}
+            after: {type: 'null'}
+        - properties:
+            op: {const: create_user}
+            before: {type: 'null'}
+            after: {$ref: '#/components/schemas/AccessUser'}
+        - properties:
+            op: {const: update_user}
+            before: {$ref: '#/components/schemas/AccessUser'}
+            after: {$ref: '#/components/schemas/AccessUser'}
+        - properties:
+            op: {const: add_grant}
+            before: {type: 'null'}
+            after: {$ref: '#/components/schemas/AccessGrant'}
+        - properties:
+            op: {const: revoke_grant}
+            before: {$ref: '#/components/schemas/AccessGrant'}
+            after: {type: 'null'}
     AccessGroup:
       type: object
       additionalProperties: false

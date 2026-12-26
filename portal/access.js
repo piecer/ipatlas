@@ -1,4 +1,6 @@
 // The parent owns authentication and cancellation. A mount owns just one access snapshot.
+import {accessHistory} from './access_history.js';
+
 const actions = {read: '조회·통계', history: '이력', request: '변경 요청', approve: '승인', audit: '감사', export: '내보내기'};
 const operations = {
   create_vrf: 'VRF 등록', create_department: '부서 등록',
@@ -14,6 +16,7 @@ const scopeName = (model, g) => model.departments.get(g.department_code) ?? g.de
 const applies = (g, {vrf, action, code, specific}) => (!vrf || g.vrf === vrf) && (!action || g.actions.includes(action)) &&
   (!code || g.department_code === code || (!specific && g.department_code === null));
 const effectiveRules = (model, direct, enabled) => enabled ? [...new Set(direct.flatMap(id => model.rules.get(id)))] : [];
+const recipients = (model, group) => model.users.filter(u => u.groups.some(id => model.paths.get(id).includes(group)));
 const loginLabels = {ALL: '전체 사용자', UNISSUED: '비밀번호 미발급', TEMPORARY: '변경 대기',
   SET: '설정 완료', DISABLED: '비활성', LIVE: '세션 보유'};
 
@@ -103,6 +106,143 @@ function index(data) {
     groupCount: data.groups.length, userCount: data.users.length};
 }
 
+const impactLabels = {gain: '새로 받음', loss: '잃음', kept: '다른 경로로 유지'};
+
+function rangeName({start, end}) {
+  const ip = n => `10.10.${Math.floor(n / 256)}.${n % 256}`;
+  const bits = Math.log2(end - start);
+  return Number.isInteger(bits) && start % (end - start) === 0
+    ? `${ip(start)}/${32 - bits}` : `${ip(start)}–${ip(end - 1)}`;
+}
+
+// Compare department codes, never their display names. A leading null means
+// all departments (including unassigned), except the remaining codes.
+function departmentChanges({removed, added, other}) {
+  const classify = code => {
+    const covers = codes => codes.has(null) || codes.has(code);
+    const from = covers(removed), to = covers(added);
+    if (!from && !to) return null;
+    if (covers(other) || (from && to)) return 'kept';
+    return from ? 'loss' : 'gain';
+  };
+  const all = classify(null), exceptions = [], scopes = new Map();
+  const affected = new Set([...removed, ...added]);
+  if (all) for (const code of other) affected.add(code);
+  for (const code of affected) {
+    const key = classify(code);
+    if (!key || key === all) continue;
+    exceptions.push(code);
+    if (!scopes.has(key)) scopes.set(key, []);
+    scopes.get(key).push(code);
+  }
+  if (all) scopes.set(all, [null, ...exceptions]);
+  return scopes;
+}
+
+function departmentNames(model, codes) {
+  const name = code => model.departments.get(code) ?? code;
+  if (codes[0] !== null) return codes.map(name).join(', ');
+  return codes.length === 1 ? '전체 부서' : `전체 부서(미지정 포함) 중 ${codes.slice(1).map(name).join(', ')} 제외`;
+}
+
+// Slice the /16 only at rule boundaries, independently for each VRF/action.
+// Merge adjacent runs even if a redundant grant introduced another boundary.
+function scopeChanges(removed, added, other) {
+  const changes = {gain: [], loss: [], kept: []};
+  const ranges = Object.entries({removed, added, other}).flatMap(([side, grants]) => grants.map(g => {
+    const [, , high, low, prefix] = g.cidr.split(/[./]/).map(Number);
+    const start = high * 256 + low;
+    return {g, side, start, end: start + 2 ** (32 - prefix)};
+  }));
+  for (const vrf of new Set([...removed, ...added].map(g => g.vrf))) {
+    for (const [action, label] of Object.entries(actions)) {
+      const rules = ranges.filter(r => r.g.vrf === vrf && r.g.actions.includes(action));
+      if (!rules.some(r => r.side !== 'other')) continue;
+      const edges = [...new Set(rules.flatMap(r => [r.start, r.end]))].sort((a, b) => a - b);
+      for (let i = 1; i < edges.length; i++) {
+        const start = edges[i - 1], end = edges[i];
+        const codes = {removed: new Set(), added: new Set(), other: new Set()};
+        for (const r of rules) if (r.start <= start && start < r.end) codes[r.side].add(r.g.department_code);
+        for (const [key, dept] of departmentChanges(codes)) {
+          const last = changes[key].at(-1);
+          if (last && last.end === start && last.vrf === vrf && last.label === label && sameSet(last.dept, dept)) last.end = end;
+          else changes[key].push({key, start, end, vrf, label, dept});
+        }
+      }
+    }
+  }
+  return changes;
+}
+
+function impactUser(model, user, changes, open, showKinds) {
+  const summary = el('summary', {}, identity(user));
+  const details = el('details', {name: 'acl-impact-user', open}, summary);
+  const kinds = Object.keys(changes).filter(key => changes[key].length);
+  if (showKinds) summary.append(hint(kinds.map(key => impactLabels[key]).join(' · ')));
+  function expand() {
+    const rows = kinds.flatMap(key => changes[key]);
+    const size = 6;
+    let offset = 0;
+    const list = el('ul', {}), page = el('span', {ariaLive: 'polite'});
+    const prev = button('', '이전 범위', () => draw(offset - size));
+    const next = button('', '다음 범위', () => draw(offset + size));
+    function draw(start) {
+      offset = start;
+      const focused = document.activeElement;
+      prev.disabled = offset === 0;
+      next.disabled = offset + size >= rows.length;
+      if (prev.disabled && focused === prev) next.focus();
+      if (next.disabled && focused === next) prev.focus();
+      page.textContent = `${offset / size + 1} / ${Math.ceil(rows.length / size)}`;
+      list.replaceChildren(...rows.slice(offset, offset + size).map(scope => el('li', {},
+        el('b', {className: `acl-${scope.key}`}, impactLabels[scope.key]),
+        ` · ${scope.vrf} · ${rangeName(scope)} · ${departmentNames(model, scope.dept)} · ${scope.label}`)));
+    }
+    draw(0);
+    if (rows.length > size) details.append(box('acl-row', prev, page, next));
+    details.append(list);
+  }
+  if (open) expand();
+  details.ontoggle = () => {
+    if (!details.isConnected) return;
+    if (!details.open) details.replaceChildren(summary);
+    else if (details.childElementCount === 1) expand();
+  };
+  return details;
+}
+
+function impactPreview(model, group, {grant, parent}) {
+  // A common ancestor is not a changed path. Its grants can still cover a
+  // change, as can a separate membership outside the moving subtree.
+  const from = grant ? [grant] : model.rules.get(group.parent_id) ?? [];
+  const to = model.rules.get(parent) ?? [];
+  const removed = from.filter(g => !to.includes(g)), added = to.filter(g => !from.includes(g));
+  const people = recipients(model, group.id);
+  const inactive = people.filter(u => !u.enabled);
+  const active = people.length - inactive.length;
+  const byRules = new Map();
+  const counts = {gain: 0, loss: 0, kept: 0};
+  const title = '권한 변화 미리보기';
+  const status = el('div', {role: 'status'});
+  const list = box('acl-impact-list');
+  for (const user of people) {
+    if (!user.enabled) continue;
+    const outside = user.groups.filter(id => !model.paths.get(id).includes(group.id));
+    const other = effectiveRules(model, user.groups, true).filter(g => !removed.includes(g) ||
+      (!grant && outside.some(id => model.rules.get(id).includes(g))));
+    const ids = other.map(g => g.id).join(',');
+    if (!byRules.has(ids)) byRules.set(ids, scopeChanges(removed, added, other));
+    const changes = byRules.get(ids);
+    for (const key of Object.keys(counts)) if (changes[key].length) counts[key]++;
+    if (removed.length || added.length) list.append(impactUser(model, user, changes, !list.childElementCount, active > 1));
+  }
+  status.append(el('strong', {}, `${title} · 활성 ${active}명 · 비활성 ${inactive.length}명 제외`),
+    box('acl-row', ...Object.entries(impactLabels).map(([key, label]) => el('b', {className: `acl-${key}`}, `${label} ${counts[key]}명`))));
+  if (!list.childElementCount) list.append(hint('활성 사용자에게 적용되는 권한 변화가 없습니다.'));
+  if (inactive.length) list.append(el('details', {}, el('summary', {}, '비활성 사용자 보기'), hint(inactive.map(identity).join(', '))));
+  return el('section', {id: 'acl-impact', ariaLabel: title}, status, list);
+}
+
 function ruleRow(model, grant, inherited, directLabel = '직접 부여') {
   const source = model.byId.get(grant.group_id);
   return box('acl-grant', box('acl-scope', el('strong', {}, grant.vrf), el('code', {}, grant.cidr), hint(scopeName(model, grant))),
@@ -124,7 +264,8 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
   const status = el('p', {id: 'acl-status', role: 'status'});
   const content = box('acl-content');
   const sectionTitle = el('h2', {}, '접근 권한 관리');
-  const heading = box('acl-row acl-heading', sectionTitle, meta, reload);
+  const openHistory = el('button', {id: 'acl-history-open', type: 'button', hidden: true}, '변경 이력');
+  const heading = box('acl-row acl-heading', sectionTitle, meta, reload, openHistory);
   root.replaceChildren(heading, status, content);
 
   let dialog, draft;
@@ -152,6 +293,8 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     const owner = ++sequence;
     restore.hidden = true;
     pending = reload.disabled = content.inert = true;
+    openHistory.hidden = true;
+    openHistory.onclick = null;
     if (navigation) navigation.inert = true;
     status.className = '';
     status.textContent = payload ? '저장 중입니다.' : '권한 정보를 불러오고 있습니다.';
@@ -244,17 +387,27 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     const ids = [...(p.groups ?? []), ...(target?.groups ?? []), p.parent_id, p.group_id, target?.group_id];
     if (p.op.endsWith('_group')) ids.push(p.id);
     const sources = new Set(ids.flatMap(id => model.paths.get(id) ?? []));
-    let recipients = [];
+    const alternatePaths = new Map();
+    let people = [];
     const moving = p.op === 'update_group' && target?.parent_id !== p.parent_id;
     const affected = moving ? p.id : p.op === 'revoke_grant' ? target?.group_id : p.group_id;
     if (affected) {
       // Both ancestry paths supply rules; only the edited subtree inherits the change.
-      const receives = id => model.paths.get(id).includes(affected);
-      for (const group of model.groups) if (receives(group.id)) sources.add(group.id);
-      recipients = model.users.filter(u => u.groups.some(receives)).map(u => [u.subject, u.groups, u.enabled]);
+      for (const group of model.groups) if (model.paths.get(group.id).includes(affected)) sources.add(group.id);
+      const members = recipients(model, affected);
+      // A separate membership can turn a loss into retained access, even
+      // when the edited group and the user's direct memberships did not change.
+      if (moving || p.op === 'revoke_grant') {
+        for (const user of members) if (user.enabled) {
+          for (const id of user.groups) for (const source of model.paths.get(id)) {
+            if (!sources.has(source)) alternatePaths.set(source, model.byId.get(source).parent_id);
+          }
+        }
+      }
+      people = members.map(u => [u.subject, u.groups, u.enabled]);
     }
-    return JSON.stringify([target, model.groups.filter(g => sources.has(g.id)),
-      model.grants.filter(g => sources.has(g.group_id)), recipients]);
+    return JSON.stringify([target, model.groups.filter(g => sources.has(g.id)), [...alternatePaths],
+      model.grants.filter(g => sources.has(g.group_id) || alternatePaths.has(g.group_id)), people]);
   }
 
   function restoreDraft() {
@@ -321,6 +474,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
         status.textContent = '기존 상위 그룹으로 이동할 수 없습니다. 그룹 계층을 다시 확인하세요.';
         return;
       }
+      field('parent').onchange?.();
     }
     field('reason').value = p.reason;
     field('error').textContent = '초안을 복원했습니다. 최신 소속과 권한을 확인한 후 직접 저장하세요.';
@@ -419,6 +573,15 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     const depthWarning = '선택한 그룹은 이미 8단계입니다. 최상위 또는 다른 상위 그룹을 선택하세요.';
     fields.push(el('label', {}, '상위 그룹', parent), hint(parent.selectedIndex < 0 ? depthWarning :
       '최대 8단계 · 이동하면 하위 그룹과 소속 사용자의 상속 권한도 바뀝니다.'));
+    if (group) {
+      const preview = el('div', {});
+      parent.onchange = () => {
+        const target = parent.value || null;
+        preview.replaceChildren();
+        if (target !== group.parent_id) preview.append(impactPreview(model, group, {parent: target}));
+      };
+      fields.push(preview);
+    }
     editor(group ? 'update_group' : 'create_group', fields, () => {
       if (parent.selectedIndex < 0) return depthWarning;
       if (!name.value.trim()) return '그룹 이름을 입력하세요.';
@@ -530,7 +693,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     const scope = `${grant.vrf} · ${grant.cidr} · ${department}`;
     editor('revoke_grant', [el('p', {}, identity(group)), el('strong', {}, scope),
       el('p', {}, grantActions(grant)),
-      hint('하위 그룹도 이 권한을 잃습니다. 다른 그룹을 통해 받은 권한은 유지됩니다.')],
+      hint('하위 그룹에서도 이 규칙을 회수합니다. 다른 규칙으로 허용된 범위는 유지됩니다.'), impactPreview(model, group, {grant})],
       () => ({id: grant.id}), () => `${identity(group)} 그룹에서 ${scope} · ${grantActions(grant)} 권한을 회수할까요?`);
   }
 
@@ -703,14 +866,12 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
   }
 
   function render() {
-    const audit = el('section', {id: 'acl-audit', className: 'panel'}, el('h2', {}, '최근 변경 기록'));
-    if (!model.audit.length) audit.append(hint('아직 변경 기록이 없습니다.'));
-    for (const row of [...model.audit].sort((a, b) => b.revision - a.revision).slice(0, 20)) {
-      const op = Object.hasOwn(operations, row.op) ? operations[row.op] : row.op;
-      audit.append(box('acl-record', hint(`버전 ${row.revision} · ${stamp(row.at)}`),
-        el('strong', {}, `${op} · ${row.target}`), el('span', {}, `${row.actor} · ${row.reason}`)));
-    }
-    content.replaceChildren(box('acl-workspace', sidebar, detail), audit);
+    // Sharing the directory channel makes a refresh or save supersede a history
+    // read. An audit page never replaces the editor's revision or draft.
+    const history = accessHistory(model, (params, done, fail) => {
+      if (!pending && !retired) api('access', 'access/history', params, done, fail);
+    }, {el, stamp, actions, operations});
+    content.replaceChildren(box('acl-workspace', sidebar, detail), history.panel);
     navigation?.replaceChildren(el('span', {className: 'nav-label'}, '접근 권한'), groupTab, userTab, teamTab);
     if (logins) {
       loginOverview();
@@ -718,6 +879,8 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       content.prepend(setup, overview);
     }
     browse();
+    openHistory.onclick = history.open;
+    openHistory.hidden = false;
   }
 
   function browse(filter = 'ALL', scope) {
@@ -970,7 +1133,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       const children = model.groups.filter(g => g.parent_id === group.id);
       if (children.length) title.after(el('div', {id: 'acl-children', className: 'acl-row acl-links'},
         el('strong', {}, `하위 그룹 ${children.length}개`), ...children.map(g => groupLink(g.id, filters))));
-      const people = model.users.filter(u => u.groups.some(id => model.paths.get(id).includes(groupId)));
+      const people = recipients(model, groupId);
       const occupied = people.length > 0 || children.length > 0 ||
         model.grants.some(grant => grant.group_id === group.id);
       const remove = editButton('acl-delete-group', '그룹 삭제', () => editor('delete_group',

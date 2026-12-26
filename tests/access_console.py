@@ -17,6 +17,10 @@ window.calls = [];
 window.switches = [];
 window.dispose = mountAccess(document.querySelector('section'),
     (channel, path, params, done, fail, payload) => {
+        if (channel === 'access' && path === 'access/history' && !payload) {
+            calls.push({done, fail, params});
+            return;
+        }
         if (channel !== 'access' || path !== 'access' || params !== null) throw Error('wrong API');
         calls.push({done, fail, payload});
     }, subject => switches.push(subject));
@@ -48,7 +52,7 @@ def serve(route):
     path = urlsplit(route.request.url).path
     if path == '/':
         route.fulfill(body=HTML, content_type='text/html; charset=utf-8')
-    elif path in ('/live.css', '/access.css', '/access.js') and (PORTAL / path[1:]).exists():
+    elif path in ('/live.css', '/access.css', '/access.js', '/access_history.js', '/metrics.js') and (PORTAL / path[1:]).exists():
         route.fulfill(path=PORTAL / path[1:])
     else:
         route.abort()
@@ -558,6 +562,19 @@ def edit_grants(page, data):
     revoke = page.locator('[data-grant="3"] button')
     assert '변경 요청' in revoke.get_attribute('aria-label')
     revoke.click()
+    preview = page.get_by_role('region', name='권한 변화 미리보기')
+    assert preview.is_visible(), '회수 확인 전에 사용자별 권한 변화가 필요합니다.'
+    counts = preview.get_by_role('status').inner_text()
+    assert '활성 1명' in counts and '비활성 1명 제외' in counts
+    assert '새로 받음 0명' in counts and '잃음 1명' in counts and '다른 경로로 유지 1명' in counts
+    assert preview.locator('summary').all_text_contents() == ['김담당 · kim', '비활성 사용자 보기']
+    assert preview.locator('li').all_inner_texts() == [
+        '잃음 · lab · 10.10.2.0/24 · 품질 · QA · 변경 요청',
+        '다른 경로로 유지 · lab · 10.10.2.0/24 · 품질 · QA · 조회·통계',
+    ]
+    preview.locator('summary').last.press('Enter')
+    assert '박담당 · park' in preview.inner_text()
+    assert page.evaluate('calls.length') == before + 1  # only the prior add_grant
     submit(page, data, 'revoke_grant', confirm=True, id=3)
     data['grants'].pop()
     publish(page, data)
@@ -604,6 +621,130 @@ def edit_grants(page, data):
     assert page.locator('#acl-add-grant').is_disabled() and page.locator('[data-grant="4"] button').is_disabled()
     page.locator('#acl-users').click()
     assert page.locator('#acl-create-user').is_disabled() and page.locator('#acl-edit-user').is_disabled()
+
+
+def preview_revoke(page):
+    page.set_viewport_size({'width': 320, 'height': 690})
+    data = snapshot()
+    data['departments'].append({'code': 'qa', 'name': '검사'})
+    data['grants'] = []
+
+    def rule(group, cidr, dept, *actions, vrf='core'):
+        data['grants'].append({'id': len(data['grants']) + 1, 'group_id': group, 'vrf': vrf, 'cidr': cidr,
+                               'department_code': dept, 'actions': ['read', *actions]})
+
+    def preview():
+        page.reload()
+        reply(page, data)
+        page.locator('[data-grant="1"] button').click()
+        rows = page.locator('#acl-impact li').all_inner_texts()
+        no_overflow(page)
+        page.keyboard.press('Escape')
+        assert page.evaluate('calls.length') == 1
+        return sorted(rows)
+
+    rule('net', '10.10.2.0/24', 'QA', 'history', 'request', 'approve')
+    rule('ops', '10.10.0.0/16', None)  # wider, but only for read
+    rule('ops', '10.10.2.0/25', 'QA', 'history')
+    rule('east', '10.10.2.128/25', 'QA', 'request')
+    rule('east', '10.10.2.0/24', 'qa', 'approve')  # case-sensitive
+    rule('ops', '10.10.2.0/24', 'QA', 'approve', vrf='lab')
+    assert preview() == sorted([
+        '잃음 · core · 10.10.2.128/25 · 품질 · QA · 이력',
+        '잃음 · core · 10.10.2.0/25 · 품질 · QA · 변경 요청',
+        '잃음 · core · 10.10.2.0/24 · 품질 · QA · 승인',
+        '다른 경로로 유지 · core · 10.10.2.0/24 · 품질 · QA · 조회·통계',
+        '다른 경로로 유지 · core · 10.10.2.0/25 · 품질 · QA · 이력',
+        '다른 경로로 유지 · core · 10.10.2.128/25 · 품질 · QA · 변경 요청',
+    ])
+    data['grants'].clear()
+    rule('net', '10.10.255.254/31', None)
+    rule('ops', '10.10.255.255/32', 'QA')
+    assert preview() == sorted([
+        '잃음 · core · 10.10.255.254/32 · 전체 부서 · 조회·통계',
+        '잃음 · core · 10.10.255.255/32 · 전체 부서(미지정 포함) 중 품질 · QA 제외 · 조회·통계',
+        '다른 경로로 유지 · core · 10.10.255.255/32 · 품질 · QA · 조회·통계',
+    ])
+
+
+def preview_move(page):
+    page.reload()
+    data = snapshot()
+    data['grants'].append({'id': 3, 'group_id': 'lab', 'vrf': 'core', 'cidr': '10.10.0.0/16',
+                           'department_code': 'QA', 'actions': ['read', 'approve']})
+    data['users'].extend([
+        {'subject': 'lee', 'name': '이담당', 'groups': ['east', 'net'], 'enabled': True},
+        {'subject': 'cho', 'name': '조담당', 'groups': ['east', 'lab'], 'enabled': True},
+        {'subject': 'moon', 'name': '문담당', 'groups': ['lab'], 'enabled': True},
+    ])
+    reply(page, data)
+    page.locator('[data-group=ops]').click()
+    page.locator('#acl-edit-group').click()
+    preview = page.get_by_role('region', name='권한 변화 미리보기')
+    assert not preview.is_visible()
+    parent = page.get_by_role('combobox', name='상위 그룹')
+    parent.select_option('lab')
+    assert preview.is_visible(), '상위 그룹 변경 시 저장 전에 미리보기가 필요합니다.'
+    counts = preview.get_by_role('status').inner_text()
+    assert '활성 3명' in counts and '비활성 1명 제외' in counts
+    assert '새로 받음 2명' in counts and '잃음 2명' in counts and '다른 경로로 유지 3명' in counts
+    assert '문담당' not in preview.text_content() and not preview.locator('img').count()
+    assert preview.locator('summary').count() == 4
+    assert sorted(preview.locator('li:visible').all_inner_texts()) == sorted([
+        '새로 받음 · core · 10.10.0.0/16 · 품질 · QA · 승인',
+        '잃음 · core · 10.10.0.0/16 · 전체 부서 · 이력',
+        '잃음 · core · 10.10.0.0/16 · 전체 부서(미지정 포함) 중 품질 · QA 제외 · 조회·통계',
+        '다른 경로로 유지 · core · 10.10.0.0/16 · 품질 · QA · 조회·통계',
+    ])
+    # Another direct membership keeps the old parent's grant or already supplies the new one.
+    preview.locator('summary').filter(has_text='이담당').press('Enter')
+    preview.locator('details[open]').filter(has_text='이담당').locator('li').first.wait_for()
+    rows = preview.locator('li:visible').all_inner_texts()
+    assert len(rows) == 3 and not any('잃음' in row for row in rows)
+    assert '다른 경로로 유지 · core · 10.10.0.0/16 · 전체 부서 · 이력' in rows
+    preview.locator('summary').filter(has_text='조담당').press('Space')
+    preview.locator('details[open]').filter(has_text='조담당').locator('li').first.wait_for()
+    rows = preview.locator('li:visible').all_inner_texts()
+    assert len(rows) == 4 and not any('새로 받음' in row for row in rows)
+    assert '다른 경로로 유지 · core · 10.10.0.0/16 · 품질 · QA · 승인' in rows
+    no_overflow(page)
+    parent.select_option('')
+    assert '새로 받음 0명' in preview.inner_text() and '승인' not in preview.locator('details[open]').inner_text()
+    parent.select_option('net')
+    assert not preview.is_visible() and page.evaluate('calls.length') == 1
+    page.keyboard.press('Escape')
+
+
+def preview_limits(page):
+    page.reload()
+    data = snapshot()
+    data['users'].extend({'subject': f'user{i}', 'name': '가' * 60, 'enabled': True, 'groups': ['ops', 'east']}
+                         for i in range(125))
+    data['grants'] = [{'id': i + 1, 'group_id': 'lab', 'vrf': 'core', 'cidr': f'10.10.2.{2 * i}/32',
+                       'department_code': None, 'actions': ['read']} for i in range(128)]
+    reply(page, data)
+    page.locator('[data-group=ops]').click()
+    page.locator('#acl-edit-group').click()
+    parent = page.locator('#acl-parent')
+    parent.select_option('lab')
+    preview = page.locator('#acl-impact')
+    assert '새로 받음 126명' in preview.inner_text()
+    assert preview.locator('li').count() == 6, '펼친 사용자 한 명의 현재 범위 페이지만 표시합니다.'
+    assert preview.locator('details:not([open]) li').count() == 0
+    preview.get_by_role('button', name='다음 범위').press('Enter')
+    assert '10.10.2.12/32' in preview.inner_text() and '10.10.2.0/32' not in preview.inner_text()
+    preview.get_by_role('button', name='이전 범위').press('Enter')
+    assert preview.get_by_role('button', name='다음 범위').evaluate('el => el === document.activeElement')
+    assert '10.10.2.0/32' in preview.inner_text()
+    preview.locator('summary').filter(has_text='user124').click()
+    page.wait_for_function('document.querySelectorAll("#acl-impact details[open] li").length === 6')
+    assert preview.locator('li').count() == 6
+    assert preview.locator('.acl-impact-list').evaluate('el => el.scrollWidth <= el.clientWidth')
+    no_overflow(page)
+    parent.select_option('')
+    assert '권한 변화가 없습니다' in preview.inner_text() and not preview.locator('li').count()
+    assert page.evaluate('calls.length') == 1
+    page.keyboard.press('Escape')
 
 
 def inspect_limits(page, data):
@@ -727,10 +868,14 @@ def review_conflicts(page):
 
     for operation in ('revoke', 'move', 'rename'):
         restored = []
-        for change in ('join', 'leave', 'disable', 'subtree', 'sibling', 'new parent grant'):
+        for change in ('join', 'leave', 'disable', 'subtree', 'sibling', 'new parent grant', 'alternate path',
+                       'alternate rename', 'alternate move'):
             page.reload()
             data = snapshot()
             data['users'].append({'subject': 'lee', 'name': '이담당', 'enabled': True, 'groups': ['lab']})
+            if change.startswith('alternate'):
+                data['groups'].append({'id': 'west', 'name': '서부', 'parent_id': None, 'protected': False})
+                data['users'][1]['groups'].append('west')
             reply(page, data)
             page.locator('[data-group=ops]').click()
             if operation == 'revoke':
@@ -752,17 +897,74 @@ def review_conflicts(page):
                 data['groups'][3]['parent_id'] = 'net'
             elif change == 'sibling':
                 data['groups'].append({'id': 'west', 'name': '서부', 'parent_id': 'net', 'protected': False})
+            elif change == 'alternate path':
+                covered = data['grants'][1 if operation == 'revoke' else 0]
+                data['grants'].append({**covered, 'id': 3, 'group_id': 'west'})
+            elif change == 'alternate rename':
+                data['groups'][-1]['name'] = '서부 본부'
+            elif change == 'alternate move':
+                data['groups'][-1]['parent_id'] = 'net'
             else:
                 data['grants'].append({**data['grants'][0], 'id': 3, 'group_id': 'lab'})
             conflict()
             if page.locator('dialog[open]').count():
                 restored.append(change)
                 assert page.locator('#acl-reason').input_value() == '조직 개편'
+                if operation == 'rename':
+                    assert not page.locator('#acl-impact').is_visible()
+                else:
+                    assert '잃음 1명' in page.locator('#acl-impact').inner_text()
+                    assert ('10.10.0.0/16' if operation == 'move' else '10.10.2.0/24') in page.locator('#acl-impact').inner_text()
             else:
                 assert '이전 초안' in page.locator('#acl-status').inner_text()
-        expected = {'move': ['sibling'], 'revoke': ['sibling', 'new parent grant'],
-                    'rename': ['join', 'leave', 'disable', 'subtree', 'sibling', 'new parent grant']}
+        expected = {'move': ['sibling', 'alternate rename'], 'revoke': ['sibling', 'new parent grant', 'alternate rename'],
+                    'rename': ['join', 'leave', 'disable', 'subtree', 'sibling', 'new parent grant', 'alternate path',
+                               'alternate rename', 'alternate move']}
         assert restored == expected[operation], (operation, restored)
+
+
+def inspect_history(page):
+    data = snapshot()
+    group = data['groups'][2]
+    event = {**data['audit'][0], 'request_id': '7b91dfab-e3a7-4a64-b38a-cf7eba900555',
+             'before': group, 'after': {**group, 'name': UNTRUSTED}}
+    history = {'revision': 7, 'as_of': TIME, 'items': [event], 'next_before': None}
+    audit = page.locator('#acl-audit')
+    load = page.locator('#acl-history-load')
+    load.click()
+    target = page.locator('#acl-history-target')
+    target.fill('ops')
+    target.press('Enter')
+    assert page.evaluate('calls.at(-1).params') == {'target': 'ops'}
+    reply(page, history)
+    audit.locator('summary').click()
+    assert UNTRUSTED in audit.locator('.acl-delta').inner_text()
+    assert not audit.locator('img').count()
+    page.evaluate('calls.at(-2).fail("지연된 실패")')
+    assert '지연된 실패' not in audit.inner_text()
+    target.fill('net')
+    assert not audit.locator('details').count()
+    load.click()
+    reply(page, history)
+    assert not audit.locator('details').count() and '다시' in audit.inner_text()
+    target.fill('ops')
+    for bad in ({'before': None}, {'after': {**group, 'id': 'east'}}, {'at': None}, {'revision': 8},
+                {'at': '2026-02-30T03:00:00Z'}):
+        load.click()
+        reply(page, {**history, 'items': [{**event, **bad}]})
+        assert not audit.locator('details').count() and '다시' in audit.inner_text(), bad
+    load.click()
+    reply(page, history)
+    assert audit.locator('details').count() == 1
+    load.click()
+    page.locator('#acl-reload').click()
+    reply(page, data)
+    reply(page, history, -2)
+    assert not audit.locator('details').count()
+    load.click()
+    page.evaluate('dispose()')
+    reply(page, history)
+    assert not audit.count()
 
 
 def inspect_setup(page):
@@ -879,12 +1081,18 @@ def main():
         reply(page, data)
         assert not page.locator('#access-console > *').count()
         inspect_setup(page)
+        preview_revoke(page)
+        preview_move(page)
+        preview_limits(page)
         review_conflicts(page)
         page.reload()
         reply(page, snapshot())
         inspect_teams(page)
         inspect_team_limits(page)
         edit_team_grant(page)
+        page.reload()
+        reply(page, snapshot())
+        inspect_history(page)
         assert not errors, errors
         browser.close()
     print('access_console: OK')
