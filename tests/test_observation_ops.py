@@ -38,6 +38,97 @@ def invoke(*args, status=0, env=None):
 
 @unittest.skipUnless(DOCKER, 'requires private PostgreSQL')
 class Profile(unittest.TestCase):
+    def test_inspect_source_never_counts_partial_inventory_during_policy_change(self):
+        from ipaddress import IPv4Network
+
+        import psycopg
+
+        from ops import observations
+
+        changes = []
+
+        class PolicyChange(psycopg.Cursor):
+            def execute(self, query, *args, **kwargs):
+                result = super().execute(query, *args, **kwargs)
+                if 'has_column_privilege' in str(query):
+                    owner.execute('ALTER TABLE ipam.address ENABLE ROW LEVEL SECURITY')
+                    changes.append(True)
+                return result
+
+        with private_db(), psycopg.connect(autocommit=True) as owner, psycopg.connect(cursor_factory=PolicyChange) as reader:
+            owner.execute("INSERT INTO ipam.vrf VALUES ('policy-check')")
+            owner.execute("""INSERT INTO ipam.address(vrf,ip) VALUES
+                ('policy-check','10.10.32.4'), ('policy-check','10.10.32.5')""")
+            owner.execute('CREATE ROLE policy_reader')
+            owner.execute('GRANT USAGE ON SCHEMA ipam TO policy_reader')
+            owner.execute('GRANT SELECT(vrf,ip) ON ipam.address TO policy_reader')
+            owner.execute('GRANT SELECT(vrf,mandatory,network) ON ipam.observation_scope TO policy_reader')
+            owner.execute("CREATE POLICY single_host ON ipam.address FOR SELECT TO policy_reader USING (ip='10.10.32.4')")
+            owner.execute("SET lock_timeout='1s'")
+            reader.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+            reader.execute('SET LOCAL ROLE policy_reader')
+            report = observations._diagnostic_limits(reader, 'policy-check', IPv4Network('10.10.32.0/24'))
+            self.assertEqual(changes, [True])
+            self.assertEqual(report, {'status': 'NOT_CHECKED', 'scope_limit': 32})
+
+    def test_inspect_replacement_never_reports_partial_inventory_during_policy_change(self):
+        from argparse import Namespace
+        from unittest.mock import patch
+
+        import psycopg
+
+        from ops import accounts, observations
+
+        # A dedicated test cluster keeps the changed policy out of all other cases.
+        with private_db(), psycopg.connect() as owner, psycopg.connect(autocommit=True) as reader:
+            with owner.transaction():
+                accounts.install(owner)
+                accounts.bootstrap(owner, token_urlsafe(24))
+            owner.autocommit = True
+            invoke('install')
+            owner.execute("INSERT INTO ipam.vrf VALUES ('policy-check')")
+            owner.execute("""INSERT INTO ipam.address(vrf,ip) VALUES
+                ('policy-check','10.10.32.4'), ('policy-check','10.10.32.5')""")
+            owner.execute("""INSERT INTO ipam.observation_scope(scope_id,source,vrf,network)
+                SELECT k,k,'policy-check','10.10.32.0/24' FROM unnest(ARRAY['old','new']) k""")
+            owner.execute("""INSERT INTO ipam.observation_audit(ticket,operation,scope_id)
+                SELECT 'TEST','register',scope_id FROM ipam.observation_scope""")
+            owner.execute("""INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                SELECT scope_id,now()-interval '31 days',now(),now(),'COMPLETE','OK' FROM ipam.observation_scope""")
+            owner.execute('CREATE ROLE policy_reader')
+            owner.execute('GRANT USAGE ON SCHEMA ipam TO policy_reader')
+            owner.execute('GRANT SELECT(version,local_only) ON ipam.login_profile TO policy_reader')
+            owner.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO policy_reader')
+            owner.execute('GRANT SELECT(operation,scope_id) ON ipam.observation_audit TO policy_reader')
+            owner.execute('GRANT SELECT ON ipam.observation_scope TO policy_reader')
+            owner.execute('GRANT SELECT(scope_id,start_at,end_at,completed_at,quality) ON ipam.coverage_interval TO policy_reader')
+            owner.execute('GRANT SELECT(vrf,ip) ON ipam.address TO policy_reader')
+            owner.execute("CREATE POLICY single_host ON ipam.address FOR SELECT TO policy_reader USING (ip='10.10.32.4')")
+            owner.execute("SET lock_timeout='1s'")
+            (at,), = owner.execute('SELECT min(end_at) FROM ipam.coverage_interval').fetchall()
+            args = Namespace(operation='inspect-replacement', vrf='policy-check', old_scope='old', new_scope='new',
+                             as_of=[at.isoformat()])
+            with reader.transaction():
+                reader.execute('SET LOCAL ROLE policy_reader')
+                full = observations._execute(reader, args)
+                self.assertEqual((full['status'], full['overlap']['shared_count']), ('ALIGNED', 2))
+
+            overlap = observations._replacement_overlap
+
+            def change_policy(*params):
+                owner.execute('ALTER TABLE ipam.address ENABLE ROW LEVEL SECURITY')
+                return overlap(*params)
+
+            with patch.object(observations, '_replacement_overlap', side_effect=change_policy) as hook:
+                with self.assertRaisesRegex(observations.Refused, 'OPERATION_FAILED'), reader.transaction():
+                    reader.execute('SET LOCAL ROLE policy_reader')
+                    partial = observations._execute(reader, args)
+                    self.fail((partial['status'], partial['overlap']['shared_count']))
+                hook.assert_called_once()
+            with reader.transaction():
+                reader.execute('SET LOCAL ROLE policy_reader')
+                self.assertEqual(reader.execute('SELECT count(ip) FROM ipam.address').fetchone(), (1,))
+
     def test_audit_install_needs_the_bootstrapped_dedicated_profile(self):
         import psycopg
 
@@ -58,6 +149,8 @@ class Profile(unittest.TestCase):
             self.assertEqual('INSTALL_REQUIRED', invoke('scope-status', '--scope', 'test', status=1))
             self.assertEqual('INSTALL_REQUIRED', invoke('scope-status', '--scope', 'test', '--gaps', status=1))
             self.assertEqual('INSTALL_REQUIRED', invoke('scope-status', '--scope', 'test', '--faults', status=1))
+            replacement = ('inspect-replacement', '--vrf', 'core', '--old-scope', 'old', '--new-scope', 'new')
+            self.assertEqual('INSTALL_REQUIRED', invoke(*replacement, status=1))
             address = ('address-coverage', '--vrf', 'core', '--ip', '10.10.32.4')
             self.assertEqual('INSTALL_REQUIRED', invoke(*address, status=1))
             self.assertEqual('INSTALL_REQUIRED', invoke(*address, '--gaps', status=1))
@@ -90,6 +183,7 @@ class Profile(unittest.TestCase):
             self.assertEqual('PROFILE_REQUIRED', invoke('inspect-coverage', '--scope', 'test', 'absent',
                                                         status=1, env=clean))
             self.assertEqual('PROFILE_REQUIRED', invoke(*sample, status=1, env=clean))
+            self.assertEqual('PROFILE_REQUIRED', invoke(*replacement, status=1, env=clean))
             self.assertEqual('PROFILE_REQUIRED', invoke(*batch, status=1, env=clean))
             self.assertEqual('PROFILE_REQUIRED', invoke('scope-status', '--scope', 'test', status=1, env=clean))
             self.assertEqual('PROFILE_REQUIRED', invoke('scope-status', '--scope', 'test', '--gaps', status=1, env=clean))
@@ -1165,6 +1259,222 @@ class Intake(unittest.TestCase):
                 self.assertEqual(invoke('address-coverage', '--vrf', vrf, '--ip', ip, status=1), 'INVALID_INPUT')
         self.assertEqual(invoke('address-coverage', '--vrf', 'other', '--ip', '10.10.32.4', status=1),
                          'UNKNOWN_ADDRESS')
+
+    def test_inspect_replacement_keeps_old_gaps_until_its_own_replay(self):
+        import psycopg
+
+        vrf, old, new = 'compare-history', 'z-original', 'a-successor'
+        at = datetime(2025, 11, 2, 5, 30, 0, 123456, tzinfo=UTC)
+        since, tick = at - timedelta(hours=720), timedelta(microseconds=1)
+        command = ('inspect-replacement', '--vrf', vrf, '--old-scope', old, '--new-scope', new)
+        with psycopg.connect(autocommit=True) as db:
+            address = self.coverage_target(db, vrf)
+            invoke(*registration(old, vrf=vrf))
+            options = registration(new, vrf=vrf)
+            options[options.index('--source') + 1] = 'new-feed'
+            invoke(*options)
+
+            def add(scope, start, end, done, quality='COMPLETE'):
+                db.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                    VALUES (%s,%s,%s,%s,%s,%s)''',
+                           (scope, start, end, done, quality, 'OK' if quality == 'COMPLETE' else 'PRIVATE_NOTE'))
+
+            def check(when, reasons):
+                args = ('--as-of', when.astimezone(timezone(timedelta(hours=9))).isoformat())
+                report = invoke(*command, *args, status=2 if reasons else 0)
+                expected = {'operation': 'inspect-replacement', 'vrf': vrf, 'as_of': when.isoformat(),
+                            'window_start': (when - timedelta(hours=720)).isoformat(),
+                            'status': 'REVIEW' if reasons else 'ALIGNED', 'review_reasons': reasons,
+                            'overlap': {'relation': 'SAME', 'cidr': '10.10.32.0/24', 'shared_count': 1,
+                                        'old_only_count': 0, 'new_only_count': 0}}
+                for side, scope in [('old', old), ('new', new)]:
+                    result = invoke('scope-status', '--scope', scope, '--gaps', '--faults', *args,
+                                    status=2 if side.upper() + '_INCOMPLETE' in reasons else 0)
+                    result.pop('operation')
+                    expected[side] = result
+                self.assertEqual(report, expected)
+                self.assertNotIn('PRIVATE_NOTE', json.dumps(report))
+                self.assertEqual(db.execute('SELECT covered FROM ipam.evidence_at(%s,%s)', (address, when)).fetchone(),
+                                 (not reasons,))
+                return report
+
+            add(old, since - tick, at + tick, at + tick)
+            empty = check(at, ['NEW_INCOMPLETE'])
+            self.assertEqual(empty['new']['coverage_reason'], 'COVERAGE_GAP')
+            add(old, at, at + tick, at + tick, 'OUTAGE')
+            add(new, since - tick, at + tick, at + 2*tick)
+            check(at - tick, [])
+            fault = check(at, ['OLD_INCOMPLETE'])
+            self.assertEqual(fault['old']['gaps'], [{'start_at': at.isoformat(), 'end_at': at.isoformat(),
+                                                     'start_inclusive': True, 'end_inclusive': True}])
+            self.assertTrue(fault['new']['covered'])
+            add(old, at, at, at + 3*tick)
+            partial = check(at + tick, ['OLD_INCOMPLETE'])
+            self.assertFalse(partial['old']['gaps'][0]['start_inclusive'])
+            add(old, at, at + tick, at + 4*tick)
+            check(at + tick, [])
+            check(at - tick, [])
+
+    def test_inspect_replacement_distinguishes_cidr_from_shared_inventory(self):
+        import psycopg
+
+        vrf = 'pair-members'
+        with psycopg.connect(autocommit=True) as db:
+            self.coverage_target(db, vrf)
+            self.coverage_target(db, 'pair-neighbour')  # Same IP in another VRF.
+            db.execute('''INSERT INTO ipam.address(vrf,ip,pool_root)
+                SELECT %s,'10.10.32.0'::inet+n,'10.10.32.0/24' FROM unnest(ARRAY[0,127,255]) n''', (vrf,))
+            for key, cidr in [('wide', '0/24'), ('left', '0/25'), ('right', '128/25'), ('empty', '6/32'),
+                              ('empty2', '6/32'), ('arp', '0/24')]:
+                options = registration('pair-' + key, vrf=vrf, cidr='10.10.32.' + cidr)
+                if key == 'arp':
+                    options[options.index('--evidence-type') + 1] = 'ARP'
+                    options[options.index('--freshness-seconds') + 1] = '0'
+                invoke(*options)
+            at = datetime(2025, 6, 1, tzinfo=UTC)
+            db.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                SELECT scope_id,%s,%s,%s,'COMPLETE','OK' FROM ipam.observation_scope WHERE vrf=%s''',
+                       (at - timedelta(hours=720), at, at, vrf))
+            for old, new, relation, common, shared, lost, gained, reasons in [
+                    ('wide', 'left', 'NARROWER', '10.10.32.0/25', 3, 1, 0, ['CIDR_CHANGED']),
+                    ('left', 'wide', 'WIDER', '10.10.32.0/25', 3, 0, 1, ['CIDR_CHANGED']),
+                    ('left', 'right', 'DISJOINT', None, 0, 3, 1, ['CIDR_CHANGED', 'NO_SHARED_ADDRESS']),
+                    ('empty', 'empty2', 'SAME', '10.10.32.6/32', 0, 0, 0, ['NO_SHARED_ADDRESS']),
+                    ('wide', 'arp', 'SAME', '10.10.32.0/24', 4, 0, 0, ['EVIDENCE_TYPE_CHANGED', 'FRESHNESS_CHANGED'])]:
+                with self.subTest(old=old, new=new):
+                    report = invoke('inspect-replacement', '--vrf', vrf, '--old-scope', 'pair-' + old,
+                                    '--new-scope', 'pair-' + new, '--as-of', at.isoformat(), status=2)
+                    self.assertEqual(report['overlap'], {'relation': relation, 'cidr': common, 'shared_count': shared,
+                                                         'old_only_count': lost, 'new_only_count': gained})
+                    self.assertEqual((report['status'], report['review_reasons']), ('REVIEW', reasons))
+                    self.assertTrue(report['old']['covered'] and report['new']['covered'])
+
+    def test_inspect_replacement_refuses_ambiguous_targets_without_partial_results(self):
+        import psycopg
+
+        vrf, old, new = 'pair-target', 'target-old', 'target-new'
+        with psycopg.connect(autocommit=True) as db:
+            self.coverage_target(db, vrf)
+            invoke(*registration(old, vrf=vrf))
+            invoke(*registration(new, vrf=vrf))
+            db.execute('''INSERT INTO ipam.observation_scope(scope_id,source,vrf,network,mandatory) VALUES
+                ('target-foreign','private','other','10.10.32.0/24',true),
+                ('target-optional','private',%s,'10.10.32.0/24',false),
+                ('target-outside','private',%s,'10.0.0.0/8',true),
+                ('target-legacy','private',%s,'10.10.32.0/24',true),
+                ('target-bad',repeat('x',65),%s,'10.10.32.0/24',true)''', (vrf,) * 4)
+            db.execute('''INSERT INTO ipam.observation_audit(ticket,operation,scope_id)
+                SELECT 'TEST','register',scope_id FROM ipam.observation_scope
+                WHERE scope_id IN ('target-foreign','target-optional','target-outside','target-bad')''')
+            (future,), = db.execute("SELECT now() + interval '1 day'").fetchall()
+        base = ('inspect-replacement', '--vrf', vrf, '--old-scope', old, '--new-scope')
+        for key in ['target-foreign', 'target-legacy', 'target-optional', 'target-outside', 'target-bad', 'absent']:
+            self.assertEqual(invoke(*base, key, status=1), 'UNKNOWN_SCOPE')
+        at = ('--as-of', '2025-06-01T00:00:00Z')
+        for tail in [(old,), ('bad scope',), (new, '--new-scope', new), (new, '--old-scope', old), (new, '--vrf', vrf),
+                     (new, *at, *at), (new, '--as-of', future.isoformat()), (new, '--as-of', '2025-06-01')]:
+            self.assertEqual(invoke(*base, *tail, status=1), 'INVALID_INPUT')
+        self.assertEqual(invoke(*base, new, status=1, env={**os.environ, 'IPAM_DISPOSABLE': 'yes'}), 'PROFILE_REQUIRED')
+        for extra in ['--apply', '--ticket', '--gaps', '--new']:
+            result = subprocess.run([sys.executable, '-B', '-m', 'ops.observations', *base, new, extra],
+                                    env=operator_env(), capture_output=True, timeout=30, check=False)
+            self.assertEqual((result.returncode, result.stdout), (2, b''))
+            self.assertIn(extra.encode(), result.stderr)
+
+    def test_inspect_replacement_uses_one_read_only_snapshot_for_both_scopes_and_inventory(self):
+        from argparse import Namespace
+        from unittest.mock import patch
+
+        import psycopg
+
+        from ops import observations
+
+        vrf, old, new = 'replacement-read', 'original-feed', 'candidate-feed'
+        args = Namespace(operation='inspect-replacement', vrf=vrf, old_scope=old, new_scope=new, as_of=None)
+        command = (args.operation, '--vrf', vrf, '--old-scope', old, '--new-scope', new)
+        with psycopg.connect(autocommit=True) as db, psycopg.connect(autocommit=True) as reader:
+            self.coverage_target(db, vrf)
+            invoke(*registration(old, vrf=vrf))
+            invoke(*registration(new, vrf=vrf))
+            db.execute('CREATE ROLE replacement_reader')
+            db.execute('GRANT USAGE ON SCHEMA ipam TO replacement_reader')
+            db.execute('GRANT SELECT(version,local_only) ON ipam.login_profile TO replacement_reader')
+            db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO replacement_reader')
+            db.execute('GRANT SELECT(operation,scope_id) ON ipam.observation_audit TO replacement_reader')
+            db.execute('GRANT SELECT ON ipam.observation_scope TO replacement_reader')
+            db.execute('''GRANT SELECT(scope_id,start_at,end_at,completed_at,quality)
+                          ON ipam.coverage_interval TO replacement_reader''')
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege), reader.transaction():
+                reader.execute('SET LOCAL ROLE replacement_reader')
+                observations._execute(reader, args)
+            db.execute('GRANT SELECT(vrf,ip) ON ipam.address TO replacement_reader')
+            with db.transaction(force_rollback=True), self.assertRaisesRegex(observations.Refused, 'OPERATION_FAILED'):
+                db.execute('ALTER TABLE ipam.coverage_interval ENABLE ROW LEVEL SECURITY')
+                db.execute('SET LOCAL ROLE replacement_reader')
+                observations._inspect_replacement(db, args)
+
+            original = observations._scope_status
+
+            def concurrent(conn, scope, at, **kwargs):
+                result = original(conn, scope, at, **kwargs)
+                if scope == old:
+                    invoke(*registration('concurrent-third', vrf=vrf))
+                    db.execute('''INSERT INTO ipam.address(vrf,ip,pool_root)
+                        VALUES (%s,'10.10.32.8','10.10.32.0/24')''', (vrf,))
+                    db.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                        VALUES (%s,now()-interval '31 days',now(),now(),'COMPLETE','OK')''', (new,))
+                return result
+
+            with reader.transaction(), patch.object(observations, '_scope_status', side_effect=concurrent):
+                reader.execute('SET LOCAL ROLE replacement_reader')
+                reader.execute("SET LOCAL TIME ZONE 'Asia/Seoul'")
+                report = observations._execute(reader, args)
+                self.assertEqual(reader.execute('SHOW transaction_read_only').fetchone(), ('on',))
+                self.assertEqual(reader.execute('SHOW transaction_isolation').fetchone(), ('repeatable read',))
+            self.assertTrue(report['as_of'].endswith('+00:00'))
+            for key in ('as_of', 'window_start'):
+                self.assertEqual((report['old'][key], report['new'][key]), (report[key], report[key]))
+            self.assertEqual(report['review_reasons'], ['OLD_INCOMPLETE', 'NEW_INCOMPLETE'])
+            self.assertEqual(report['overlap']['shared_count'], 1)
+            later = invoke(*command, '--as-of', report['as_of'], status=2)
+            self.assertEqual(later['overlap']['shared_count'], 2)
+            self.assertEqual(later['review_reasons'], ['OLD_INCOMPLETE'])
+            self.assertNotIn('concurrent-third', json.dumps(later))
+
+    def test_inspect_replacement_bounds_each_sides_faults_and_preserves_ledger(self):
+        import psycopg
+
+        vrf, old, new = 'pair-bound', 'cap-old', 'cap-new'
+        at = datetime(2025, 6, 1, tzinfo=UTC)
+        with psycopg.connect(autocommit=True) as db:
+            self.coverage_target(db, vrf)
+            for scope in (old, new):
+                invoke(*registration(scope, vrf=vrf))
+                db.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                    SELECT %s, t, t, %s::timestamptz + interval '1 second', 'COMPLETE','OK'
+                    FROM generate_series(%s::timestamptz-interval '33 hours',%s::timestamptz,interval '1 hour') p(t)''',
+                           (scope, at, at, at))
+                db.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                    SELECT %s,%s::timestamptz-n*interval '1 hour',%s,%s,'DELAYED','PRIVATE_FAILURE'
+                    FROM generate_series(33,65) n''', (scope, at, at, at))
+            query = '''SELECT (SELECT count(*) FROM ipam.observation_scope),
+                              (SELECT count(*) FROM ipam.observation_event),
+                              (SELECT count(*) FROM ipam.coverage_interval),
+                              (SELECT count(*) FROM ipam.observation_quarantine),
+                              (SELECT count(*) FROM ipam.observation_audit), last_value, is_called
+                       FROM ipam.observation_audit_id_seq'''
+            before = db.execute(query).fetchone()
+            report = invoke('inspect-replacement', '--vrf', vrf, '--old-scope', old, '--new-scope', new,
+                            '--as-of', at.isoformat(), status=2)
+            self.assertEqual(db.execute(query).fetchone(), before)
+            self.assertEqual(report['review_reasons'], ['OLD_INCOMPLETE', 'NEW_INCOMPLETE'])
+            self.assertNotIn('PRIVATE_FAILURE', json.dumps(report))
+            for side in ('old', 'new'):
+                status = report[side]
+                self.assertEqual((len(status['faults']), status['faults_more']), (32, True))
+                self.assertEqual(status['gaps'], status['faults'][0]['gaps'])
+                for fault in status['faults']:
+                    self.assertEqual((len(fault['gaps']), fault['gaps_more']), (32, True))
 
     def test_scope_status_reads_only_the_registered_scope_and_does_not_publish(self):
         import psycopg

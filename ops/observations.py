@@ -28,7 +28,8 @@ LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}')
 SCHEDULER_LOCK = (0x4950414D, 17)  # PostgreSQL two-int advisory key: IPAM, audited rollups
 INSPECTIONS = ('inspect-events', 'inspect-coverage')
 COVERAGE_CHECKS = ('scope-status', 'address-coverage', 'block-coverage')
-READ_ONLY = ('status', 'verify-rollup', 'batch-status', 'inspect-source', 'inspect-replay', *COVERAGE_CHECKS, *INSPECTIONS)
+READ_ONLY = ('status', 'verify-rollup', 'batch-status', 'inspect-source', 'inspect-replay', 'inspect-replacement',
+             *COVERAGE_CHECKS, *INSPECTIONS)
 MAX_ADDRESS_SCOPES = 32
 MAX_BATCH_RECEIPTS = 10
 MAX_GAPS = 32
@@ -684,19 +685,25 @@ def _block_limits(block, hosts, weights):
 def _diagnostic_limits(db, vrf, proposed):
     # Coverage samples historically need no address grant. Never infer a safe
     # count from missing columns or an inventory filtered by row policies.
+    unchecked = {'status': 'NOT_CHECKED', 'scope_limit': MAX_ADDRESS_SCOPES}
     (visible,), = db.execute('''SELECT has_column_privilege('ipam.address','vrf','SELECT')
         AND has_column_privilege('ipam.address','ip','SELECT')
         AND NOT row_security_active('ipam.address') AND NOT row_security_active('ipam.observation_scope')''').fetchall()
     if not visible:
-        return {'status': 'NOT_CHECKED', 'scope_limit': MAX_ADDRESS_SCOPES}
+        return unchecked
 
     # Even a new /32 can push a /24 over the limit without overlapping another
     # scope. Group equal networks, not sources: every scope ID counts once.
     window = proposed.supernet(new_prefix=24) if proposed.prefixlen > 24 else proposed
-    hosts = [ip for ip, in db.execute('''SELECT ip FROM ipam.address
-        WHERE vrf=%s AND ip BETWEEN %s AND %s ORDER BY ip''', (vrf, window.network_address, window.broadcast_address))]
     weights = Counter(dict(db.execute('''SELECT network, count(*) FROM ipam.observation_scope
         WHERE vrf=%s AND mandatory AND network::inet && %s::inet GROUP BY network''', (vrf, window))))
+    # Recheck with both read locks held. NULL means filtered; an empty array is a real empty ledger.
+    (hosts,), = db.execute('''SELECT CASE WHEN NOT row_security_active('ipam.address')
+        AND NOT row_security_active('ipam.observation_scope') THEN ARRAY(
+            SELECT ip FROM ipam.address WHERE vrf=%s AND ip BETWEEN %s AND %s ORDER BY ip
+        ) END''', (vrf, window.network_address, window.broadcast_address)).fetchall()
+    if hosts is None:
+        return unchecked
     weights[proposed] += 1
     blocks = []
     affected_count, peak = 0, None
@@ -777,6 +784,75 @@ def _file_activity(db, vrf, impact, at):
 def _scope_status(db, scope, at, *, gaps=True, faults=False, proposal=None):
     summary, (detail,) = _coverage(db, [scope], gaps=gaps, as_of=at, faults=faults, proposal=proposal)
     return {**summary, **detail}
+
+
+def _replacement_overlap(db, vrf, old, new):
+    """Aligned CIDRs are nested or disjoint. Count only ledger IPs in the two networks."""
+    if old == new:
+        relation, common = 'SAME', old
+    elif new.subnet_of(old):
+        relation, common = 'NARROWER', new
+    elif old.subnet_of(new):
+        relation, common = 'WIDER', old
+    else:
+        relation, common = 'DISJOINT', None
+    (old_count, new_count), = db.execute('''
+        SELECT count(*) FILTER (WHERE ip <<= %s), count(*) FILTER (WHERE ip <<= %s)
+        FROM ipam.address WHERE vrf=%s AND (ip BETWEEN %s AND %s OR ip BETWEEN %s AND %s)''',
+        (old, new, vrf, old.network_address, old.broadcast_address, new.network_address, new.broadcast_address)).fetchall()
+    shared = min(old_count, new_count) if common else 0
+    return {'relation': relation, 'cidr': str(common) if common else None, 'shared_count': shared,
+            'old_only_count': old_count - shared, 'new_only_count': new_count - shared}
+
+
+def _require_replacement_visibility(db):
+    # A hidden outage or address would make even a complete-looking comparison unreliable.
+    (filtered,), = db.execute('''SELECT row_security_active('ipam.address')
+        OR row_security_active('ipam.observation_scope') OR row_security_active('ipam.observation_audit')
+        OR row_security_active('ipam.coverage_interval')''').fetchall()
+    if filtered:
+        raise Refused('OPERATION_FAILED')
+
+
+def _inspect_replacement(db, args):
+    """Compare two still-mandatory scopes. Neither source can repair the other."""
+    pair = [args.old_scope, args.new_scope]
+    if (not IDENTIFIER.fullmatch(args.vrf) or args.old_scope == args.new_scope
+            or not all(LABEL.fullmatch(key) for key in pair)):
+        raise Refused('INVALID_INPUT')
+    at = _coverage_time(db, args.as_of)
+    _require_replacement_visibility(db)
+    # Validate both targets before reading history, including older manually installed rows.
+    scopes = db.execute('''SELECT scope_id, source FROM ipam.observation_scope
+        JOIN ipam.observation_audit USING (scope_id)
+        WHERE scope_id=ANY(%s::text[]) AND vrf=%s AND mandatory AND operation='register'
+          AND network <<= %s::cidr AND octet_length(source)<=64''', (pair, args.vrf, INVENTORY)).fetchall()
+    if len(scopes) != 2 or any(not LABEL.fullmatch(source) for _, source in scopes):
+        _require_replacement_visibility(db)
+        raise Refused('UNKNOWN_SCOPE')
+
+    old = _scope_status(db, args.old_scope, at, faults=True)
+    # In current mode the first coverage statement sets the instant for both sides.
+    new = _scope_status(db, args.new_scope, _time(old['as_of']), faults=True)
+    overlap = _replacement_overlap(db, args.vrf, IPv4Network(old['cidr']), IPv4Network(new['cidr']))
+    # Policies could change after the preflight, before each SELECT took its relation lock.
+    _require_replacement_visibility(db)
+    reasons = []
+    if overlap['relation'] != 'SAME':
+        reasons.append('CIDR_CHANGED')
+    if not overlap['shared_count']:
+        reasons.append('NO_SHARED_ADDRESS')
+    if old['evidence_type'] != new['evidence_type']:
+        reasons.append('EVIDENCE_TYPE_CHANGED')
+    if old['freshness_seconds'] != new['freshness_seconds']:
+        reasons.append('FRESHNESS_CHANGED')
+    if not old['covered']:
+        reasons.append('OLD_INCOMPLETE')
+    if not new['covered']:
+        reasons.append('NEW_INCOMPLETE')
+    return {'operation': args.operation, 'vrf': args.vrf, 'as_of': old['as_of'], 'window_start': old['window_start'],
+            'status': 'REVIEW' if reasons else 'ALIGNED', 'review_reasons': reasons,
+            'overlap': overlap, 'old': old, 'new': new}
 
 
 def _preview_coverage(db, raw, scope, at, *, impact_cidr=None, faults=False, activity=False):
@@ -1000,6 +1076,8 @@ def _execute(db, args):
         return {'operation': args.operation, **status}
     if args.operation == 'inspect-source':
         return _inspect_source(db, args)
+    if args.operation == 'inspect-replacement':
+        return _inspect_replacement(db, args)
     if args.operation == 'inspect-replay':
         return _inspect_replay(db, args)
     if args.operation in INSPECTIONS:
@@ -1098,6 +1176,15 @@ def main():
     scope_status.add_argument('--scope', required=True, action='append', help='One registered mandatory scope ID')
     scope_status.add_argument('--faults', action='store_true',
                               help='List up to 32 distinct unresolved faults for this scope, newest completion first')
+    replacement = commands.add_parser('inspect-replacement', allow_abbrev=False,
+                                      help='Compare two registered mandatory scopes without replacing either',
+                                      description='Read-only comparison of ledger overlap and independent 720-hour '
+                                      'coverage, faults and gaps. Exit 2 for review. Exit 0 is not cutover approval.')
+    replacement.add_argument('--vrf', required=True, action='append', help='One VRF shared by both scopes')
+    replacement.add_argument('--old-scope', required=True, action='append', help='Existing mandatory scope ID')
+    replacement.add_argument('--new-scope', required=True, action='append', help='Candidate mandatory scope ID')
+    replacement.add_argument('--as-of', action='append', metavar='TIME',
+                             help='Evaluate current evidence at one past instant (ISO timestamp with seconds and Z or offset)')
     address = commands.add_parser('address-coverage', allow_abbrev=False,
                                   help='Check all mandatory scopes for one inventory IPv4 address')
     address.add_argument('--vrf', required=True)
@@ -1188,6 +1275,10 @@ def main():
                 raise Refused('INVALID_INPUT')
             args.scope, args.cidr = args.scope[0], args.cidr[0]
             args.events, args.coverage = args.events[0], args.coverage[0]
+        if args.operation == 'inspect-replacement':
+            if any(len(values) != 1 for values in (args.vrf, args.old_scope, args.new_scope)):
+                raise Refused('INVALID_INPUT')
+            args.vrf, args.old_scope, args.new_scope = args.vrf[0], args.old_scope[0], args.new_scope[0]
         if args.operation == 'scope-status':
             if len(args.scope) != 1:
                 raise Refused('INVALID_INPUT')
@@ -1234,6 +1325,8 @@ def main():
     print(json.dumps(result, sort_keys=True))
     if args.operation == 'verify-rollup':
         return 0 if result['status'] == 'MATCH' else 2
+    if args.operation == 'inspect-replacement':
+        return 0 if result['status'] == 'ALIGNED' else 2
     if args.operation == 'batch-status':
         return 0 if result['status'] == 'ONE_MATCH' and not result['receipts'][0]['quarantined'] else 2
     if args.operation in COVERAGE_CHECKS:
