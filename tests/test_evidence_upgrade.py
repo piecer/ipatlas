@@ -8,6 +8,118 @@ from tests.test_live_read import CORE, Client
 
 @unittest.skipUnless(os.getenv('IPATLAS_TEST_DOCKER') == 'yes', 'requires private PostgreSQL')
 class ReplayUpgrade(Client):
+    def _covered_pair(self):
+        from tests.test_observation_ops import replacement_pair
+
+        db = replacement_pair(self)
+        db.execute("""INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+            SELECT scope_id,now()-interval '31 days',now(),now(),'COMPLETE','OK' FROM ipam.observation_scope""")
+        return db
+
+    def test_replacement_opt_in_preserves_published_evidence(self):
+        from ops import local
+        from tests.test_observation_ops import invoke, operator_env
+
+        db = self._covered_pair()
+        self.assertEqual(db.execute("""SELECT to_regclass('ipam.scope_replacement_request'),
+            to_regclass('ipam.scope_replacement')""").fetchone(), (None, None))
+        db.execute("""INSERT INTO ipam.observation_event(address_id,source,event_id,observed_at,scope_id)
+            SELECT id,'branch-flow','prior',now(),'original' FROM ipam.address""")
+        db.execute("INSERT INTO ipam.address(vrf,ip) VALUES ('west-hq','10.10.32.5')")
+        at = invoke('publish', '--ticket', 'NOC-100', '--bulk')['as_of']
+
+        def snapshot():
+            points = db.execute('''SELECT e.* FROM ipam.address a CROSS JOIN LATERAL
+                ipam.evidence_at(a.id,%s) e ORDER BY a.ip''', (at,)).fetchall()
+            self.assertEqual([p[2:] for p in points], [(True, 'SEEN', None), (True, 'QUIET', None)])
+            inventory = db.execute("SELECT * FROM ipam.inventory_at('west-hq','10.10.32.0/24',%s) ORDER BY ip",
+                                   (at,)).fetchall()
+            self.assertEqual(len(inventory), 2)
+            report = invoke('address-coverage', '--vrf', 'west-hq', '--ip', '10.10.32.5', '--gaps', '--as-of', at)
+            return (points, inventory, report,
+                    db.execute('SELECT * FROM ipam.observation_scope ORDER BY scope_id').fetchall(),
+                    db.execute('TABLE ipam.observation_event').fetchall(),
+                    db.execute('SELECT * FROM ipam.coverage_interval ORDER BY scope_id').fetchall(),
+                    db.execute('SELECT * FROM ipam.observation_audit ORDER BY id').fetchall(),
+                    db.execute('TABLE ipam.rollup_head').fetchall(),
+                    db.execute('SELECT * FROM ipam.rollup ORDER BY activity').fetchall())
+
+        before = snapshot()
+        local.install(operator_env(), ('db/025_scope_replacement.sql',))
+        self.assertEqual(db.execute('TABLE ipam.scope_replacement_request').fetchall(), [])
+        self.assertEqual(db.execute('TABLE ipam.scope_replacement').fetchall(), [])
+        self.assertEqual(snapshot(), before)
+
+    def test_replacement_serializes_reverse_approval_registration_and_intake(self):
+        import json
+        from argparse import Namespace
+        from concurrent.futures import ThreadPoolExecutor
+        from time import monotonic, sleep
+
+        import psycopg
+
+        from connectors.ingest import ingest_batch
+        from ops import local, observations
+        from tests.test_observation_ops import (
+            invoke,
+            operator_env,
+            registration,
+            replacement_signer,
+        )
+
+        db = self._covered_pair()
+        at, = db.execute('SELECT now()').fetchone()
+        history = ('address-coverage', '--vrf', 'west-hq', '--ip', '10.10.32.4', '--as-of', at.isoformat())
+        before = invoke(*history)
+        local.install(operator_env(), ('db/025_scope_replacement.sql',))
+        replacement_signer(db)
+        db.execute('GRANT INSERT ON ipam.scope_replacement TO signer')
+
+        def request(old, new):
+            pending = invoke('request-replacement', '--vrf', 'west-hq', '--old-scope', old, '--new-scope', new,
+                             '--ticket', 'request-' + old)
+            return Namespace(operation='approve-replacement', vrf='west-hq', old_scope=old, new_scope=new,
+                             request_id=pending['request_id'], ticket='approve-' + old)
+
+        # Opposite directions don't collide on either UNIQUE column. The second
+        # approval must recheck the first decision after it acquires the lock.
+        forward = request('original', 'successor')
+        reverse = request('successor', 'original')
+
+        def compete():
+            with psycopg.connect(user='signer') as other:
+                return observations._execute(other, reverse)
+
+        db.execute("SET lock_timeout='5s'")
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            with psycopg.connect(user='signer') as signer:
+                applied = observations._execute(signer, forward)
+                self.assertEqual(applied['status'], 'APPLIED')
+                cut = applied['effective_at']
+                fault = {'scope_id': 'successor', 'start_at': cut, 'end_at': cut, 'completed_at': cut,
+                         'quality': 'OUTAGE', 'reason': 'LINK_DOWN'}
+                competing = pool.submit(compete)
+                registering = pool.submit(invoke, *registration('parallel', cidr='10.10.32.5/32'))
+                importing = pool.submit(ingest_batch, db, json.dumps(fault).encode(), scope_id='successor',
+                                        kind='coverage', bound_coverage=True)
+                deadline = monotonic() + 4
+                while signer.execute('''SELECT count(DISTINCT pid) FROM pg_locks WHERE NOT granted
+                        AND pg_backend_pid()=ANY(pg_blocking_pids(pid))''').fetchone() != (3,):
+                    self.assertLess(monotonic(), deadline, 'expected three writers blocked by approval')
+                    sleep(.01)
+            with self.assertRaisesRegex(observations.Refused, '^REPLACEMENT_CONFLICT$'):
+                competing.result(timeout=6)
+            receipt = registering.result(timeout=6)
+            self.assertEqual(importing.result(timeout=6)['accepted'], 1)
+        self.assertEqual(db.execute('''SELECT scope_id,mandatory FROM ipam.observation_scope
+            JOIN ipam.observation_audit USING (scope_id) WHERE operation='register' AND id=%s''',
+                                    (receipt['audit_id'],)).fetchall(), [('parallel', True)])
+        self.assertEqual(db.execute('SELECT request_id::text,approver FROM ipam.scope_replacement').fetchall(),
+                         [(forward.request_id, 'signer')])
+        self.assertEqual(invoke(*history), before)
+        self.assertEqual(invoke('scope-status', '--scope', 'successor', '--as-of', cut, status=2)['coverage_reason'],
+                         'OUTAGE')
+
     def test_operator_preview_across_upgrade_with_different_row_factories(self):
         import psycopg
         from psycopg import sql

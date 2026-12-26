@@ -351,6 +351,26 @@ python -m ops.observations inspect-replacement --vrf west-hq \
 
 중복 인자·동일 범위 ID·잘못된 식별자나 시각은 `INVALID_INPUT`이다. 미등록·등록 감사 누락·필수가 아닌 범위·다른 VRF·관리망 밖 범위·유효하지 않은 원천 ID는 `UNKNOWN_SCOPE`다. 실패 시 종료 1로 한쪽 결과도 출력하지 않는다. 필수 인자 누락 등 구문 오류는 JSON 없이 종료 2다. 티켓·파일은 필요 없으며 범위, 관측, 감사, 집계는 바뀌지 않는다.
 
+### 필수 원천 교체 모의 승인
+
+**격리 합성 DB에서만 검증한 선택 기능**이다. 운영 원천의 교체 기준과 담당자 승인은 별도다. 기본 설치, `install`, 실습, 파일럿에는 포함하지 않는다. 024까지 갱신하고 전용 계정(016)과 관측 감사(017)를 설치한 별도 시험 원장에서만 함수 소유자가 `db/025_scope_replacement.sql`을 한 번 적용한다. 반입·조회·발행·승인 작업을 멈추고 [추가 권한](#감사와-권한)을 준비한다. 기존 함수 변경과 이력 생성은 한 트랜잭션이다. 025 설치 자체는 어떤 원천도 중단하지 않는다.
+
+대상은 **이미 등록 감사가 있는 서로 다른 필수 범위**다. 같은 VRF·CIDR·증거 종류·허용 지연이어야 하며 관리망의 부서 배정 대역에 있고 원장 주소가 있어야 한다. 예를 들어 위의 `/24`와 `/32`는 교체할 수 없다. 선택 원천의 승격, 등록 전 원천의 예약 활성화, 후속 원천 없는 중단, 과거·미래 시각 지정은 지원하지 않는다.
+
+1. 각 원천의 누락과 복구 근거를 `inspect-replacement`로 확인한다. `ALIGNED`는 승인이 아니다. 아래 예시는 같은 `/24`의 `branch-32`와 `branch-next`를 사용한다.
+2. 신청자는 `python -m ops.observations request-replacement --vrf west-hq --old-scope branch-32 --new-scope branch-next --ticket NOC-101`을 실행한다. `PENDING`과 `request_id`, `requested_at`을 확인한다. 아직 원장 판정은 바뀌지 않는다.
+3. 다른 담당자가 **별도 DB 로그인**으로 신청 내용과 승인 근거를 대조한 후, 신청 시각부터 15분이 되기 전에 `python -m ops.observations approve-replacement --vrf west-hq --old-scope branch-32 --new-scope branch-next --request-id 신청UUID --ticket NOC-102`를 실행한다. `신청UUID`는 발급된 소문자 UUID로 바꾼다. `SET ROLE`은 다른 로그인이 아니다. 잠금을 얻은 뒤 범위·신청·신청자 권한과 후속 원천의 720시간 충족을 다시 검사한다. 승인 시각은 DB가 정한다. 이전 원천의 미복구 공백이 있어도 교체할 수 있지만, 해당 주소는 계속 보류된다.
+4. `APPLIED`와 `effective_at`을 확인한다. 승인 뒤에는 주소·대역을 다시 조회하고 발행본이 필요하면 별도로 발행한다. 기존 발행본·등록·관측·격리·감사 기록은 덮어쓰지 않는다. 응답이 유실되면 재시도 전에 신청자와 신청 티켓으로 `ipam.scope_replacement_request`를 찾아 `request_id`로 `ipam.scope_replacement`와 대조한다. 신청과 승인에는 각각 로그인·티켓·시각이 남는다. 두 명령 모두 결과 JSON에 티켓과 계정명은 출력하지 않는다.
+
+성공은 종료 0이다. `REPLACEMENT_NOT_INSTALLED`(025 없음), `INCOMPATIBLE_SCOPES`(대상 불일치), `UNKNOWN_REQUEST`(신청 번호·대상 불일치), `SEPARATE_APPROVER_REQUIRED`(본인 승인), `REQUEST_EXPIRED_OR_REVOKED`(시간·신청 권한 재확인 실패), `SUCCESSOR_INCOMPLETE`(후속 원천 미충족), `REPLACEMENT_CONFLICT`(신청 티켓 재사용·중복 또는 경쟁 교체), `INVALID_INPUT`, `AUDIT_UNAVAILABLE` 또는 `OPERATION_FAILED`는 JSON 없이 종료 1이다. 필수 인자 누락 등 구문 오류는 종료 2다. 거절된 승인으로는 교체 이력이 생기지 않는다. 만료된 신청은 새 티켓으로 다시 검토한다.
+
+**교체 시각 T와 직전 720시간**
+
+- T 이전에는 두 범위 모두 필수였다. 후속 원천의 과거 의무도 지우지 않는다. T부터 기존 원천의 의무만 끝난다. 판정 시각이 S라면 기존 원천은 `[S−720시간, S]`와 `T 미만`의 교집합, 후속 원천은 창 전체를 검사한다. 다른 필수 범위는 그대로다. 등록 시각을 효력 시작 시각으로 해석하지 않는다.
+- 기존 원천이 T 직전까지 전송 지연 허용치 안에 있었어도 T까지 덮지 못한 구간은 교체 후 내부 공백이다. 기존 원천의 T에서 시작한 장애는 제외하고, T를 가로지른 장애는 T 이전 부분만 검사한다. 장애는 그 부분을 덮는 **같은 원천의 더 늦은 완료 보고**로만 복구한다. 완료 시각을 임의로 연장하지 않는다. 실제 관측과 지연 재생은 보존하며 최근 관측이 있으면 수집 불완전과 `SEEN`이 공존할 수 있다.
+- `T ≤ S < T+720시간`이면 기존 범위의 상세에 `required_until_exclusive`로 T를 표시한다. `--gaps`는 T를 포함하지 않으며 원본 장애 시각은 그대로다. `S = T+720시간`부터 기존 범위를 필수 목록과 32개 진단 상한에서 제외한다. 그때부터 해당 ID의 `scope-status`는 `SCOPE_INACTIVE`로 종료 1이다. 교체 전 비교는 T부터 종료된 범위를 대상으로 실행할 수 없다. 과거 시각은 `--as-of`로 다시 확인한다.
+- 의무가 끝나도 등록 CIDR 안의 관측 이벤트는 검사·반입할 수 있다. 만료 후 `inspect-events --activity-cidr`와 `inspect-replay`는 현재 필요한 범위로 수집 상태를 계산한다. 기존 원천의 완료 보고만으로는 이때의 판정이 바뀌지 않는다. 해당 원천의 구간 판정을 직접 요청하는 `inspect-coverage --preview-at`와 `inspect-replay --faults`는 `SCOPE_INACTIVE`다. 이력 조회에서는 T부터 시작한 기존 원천의 수집 보고로 전환 시점을 추가하지 않는다.
+
 ### 한 범위가 정상인데 특정 IP에서 수집 공백이 보인다면
 
 운영자는 주소 탐색에서 확인한 VRF와 IPv4 주소 하나를 지정한다. CIDR 대신 원장에 등록된 주소를 입력한다.
@@ -612,6 +632,12 @@ python -m ops.observations verify-rollup --vrf west-hq --cidr 10.10.32.0/24 --ex
 - 구간 검사(`--preview-at` 포함)는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality`, `reason` 조회 권한을 추가한다. `--impact-cidr`에는 `address(vrf,ip)` 조회도 필요하다. 구간 검사 중 `--activity`에만 `address(id)`, `observation_event(address_id,observed_at)`, `last_observation(address_id,seen_at)`, `observation_legacy(address_id,seen_at)` 조회를 추가한다. 이벤트 ID와 격리 내역은 읽지 않는다. 직접 SQL에 대한 접근 제어와 감사 기록 보존은 별도로 관리한다.
 
 - `inspect-replay`는 `inspect-events --activity-at … --activity-cidr …`와 기본 `inspect-coverage`의 조회 권한이 모두 필요하다. `--faults`는 추가 권한을 요구하지 않는다. 격리 내역이나 감사 티켓은 읽지 않는다. 검사 대상 대역과 두 파일 전체의 조회 승인을 먼저 확인한다.
+
+025를 설치한 시험 원장에서는 다음 권한도 필요하다. 개인별로 담당 범위 전체를 조회할 수 있는 역할을 사용한다. 일반 조회·반입 역할에 신청·승인 쓰기나 원장 수정 권한을 주지 않는다.
+
+- 승인 시에는 신청자의 DB 로그인 이름·역할 ID와 로그인 가능 여부, DB `CONNECT`, 스키마 `USAGE`, 신청에 필요한 테이블·열 권한을 다시 확인한다. 별도 역할로 일시 전환해야만 신청할 수 있는 공용 로그인은 사용하지 않는다.
+- 수집 판정·지도·이력·집계·IP 승인에는 `scope_replacement(old_scope,effective_at)` 조회 및 `scope_window`, `scope_assessment` 실행 권한이 필요하다. 이력이 가려지면 부분 결과로 대체하지 않는다. `inspect-source`의 상한 계산만 이력 조회 권한이 없거나 행 수준 보안이 적용되면 `NOT_CHECKED`를 반환한다.
+- 신청·승인 역할에는 프로필 조회·행 잠금 권한, `observation_scope`, 등록 감사의 `scope_id,operation`, `pool_leaf(vrf,cidr,state)`, `address(vrf,ip)`, `scope_replacement(old_scope,new_scope,effective_at)` 조회가 필요하다. 신청자는 신청 테이블 `INSERT`와 발급 번호·시각 조회, 승인자는 신청 내역 조회와 교체 이력 `INSERT` 및 발급 번호·효력 시각 조회, 후속 범위 판정 권한을 사용한다. 기본 `READ COMMITTED`에서 실행한다. 고정 테이블 잠금 전용 트리거 외의 검사와 기록은 호출자 권한을 쓴다. 두 테이블의 수정·삭제·비우기는 허용하지 않는다.
 
 ## 범위와 인수 기준
 
