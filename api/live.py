@@ -404,17 +404,30 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
     def export_audit(request: Request):
         return read(request, 'audit', audits.exports)
 
+    def remaining_ms(db, expires_at):
+        # Receipt timestamps are stable on retry, not a fresh reading of the DB clock.
+        (checked_at,) = db.execute('SELECT clock_timestamp()').fetchone()
+        remaining = (datetime.fromisoformat(expires_at) - checked_at) // timedelta(milliseconds=1)
+        return str(max(0, min(remaining, 900000)))
+
+    def export_receipt(db, result, status=200):
+        response = JSONResponse(result, status)
+        response.headers['X-Export-Remaining-Ms'] = (
+            '0' if result['status'] == 'EXPIRED' else remaining_ms(db, result['expires_at']))
+        return response
+
     @app.post('/api/v2/exports')
     def submit_export(request: Request):
         with authorized(request, 'export', mutate=True) as (db, actor):
             result = exports.submit(db, actor, body(request), request_key(request), request.state.request_id)
+            response = export_receipt(db, result, 202)
         app.state.export_wake.set()
-        return JSONResponse(result, 202)
+        return response
 
     @app.get('/api/v2/exports/{job_id}')
     def export_status(request: Request, job_id: str):
         with authorized(request, 'export') as (db, actor):
-            return JSONResponse(exports.status(db, actor, job_id))
+            return export_receipt(db, exports.status(db, actor, job_id))
 
     @app.post('/api/v2/exports/{job_id}/download')
     def download(request: Request, job_id: str):
@@ -461,10 +474,7 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
         # submission, not the current DB clock used to enforce approval expiry.
         response = JSONResponse(result, status)
         if result['status'] == 'PENDING':
-            (checked_at,) = db.execute('SELECT clock_timestamp()').fetchone()
-            expires = datetime.fromisoformat(result['expires_at'])
-            remaining = (expires - checked_at) // timedelta(milliseconds=1)
-            response.headers['X-Approval-Remaining-Ms'] = str(max(0, min(remaining, 900000)))
+            response.headers['X-Approval-Remaining-Ms'] = remaining_ms(db, result['expires_at'])
         return response
 
     @app.post('/api/v2/changes')

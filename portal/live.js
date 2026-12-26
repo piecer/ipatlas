@@ -458,6 +458,7 @@ async function api(channel, path, params, done, onError, payload, key) {
       for (const item of body.items) validateEvidence(item, tick);
     }
     if (path === 'rollups' || path === 'dashboard') done(body, receivedAt);
+    else if (channel === 'ops-export') done(body, response.headers.get('X-Export-Remaining-Ms'));
     else if (timing) done(body, {...timing, remaining: response.headers.get('X-Approval-Remaining-Ms')});
     else done(body);
   } catch {

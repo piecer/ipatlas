@@ -9,7 +9,7 @@ from playwright.sync_api import sync_playwright
 PORTAL = Path(__file__).resolve().parents[1] / 'portal'
 JOB = '551bd860-3ade-4a61-b734-470e3f10026a'
 NOW = '2026-01-02T03:04:05Z'
-LATER = '2026-01-02T04:04:05Z'
+LATER = '2026-01-02T03:19:05Z'
 MAP = dict(vrf='core', ip='10.10.10.2', cidr='10.10.10.0/24', group_by='', as_of='',
            department_code='QA', activity='UNKNOWN', allocation='FREE', mode='activity')
 EXPORT = dict(actions=['export'], write_enabled=True)
@@ -50,8 +50,8 @@ def mount(page, session=EXPORT, state=MAP, *, reset=True):
     page.evaluate('args => mount(...args)', [session, state, reset])
 
 
-def reply(page, body, index=-1):
-    page.evaluate('([i, body]) => calls.at(i).done(body)', [index, body])
+def reply(page, body, index=-1, *, remaining='900000'):
+    page.evaluate('([i, body, ms]) => calls.at(i).done(body, ms)', [index, body, remaining])
 
 
 def receipt(status='QUEUED', **overrides):
@@ -276,7 +276,7 @@ def check_ownership(page):
         reason.fill('새 작업')
         submit.click()
         assert page.evaluate('calls.at(-1).payload') == dict(vrf='core', cidr='10.10.10.2/32', reason='새 작업')
-        reply(page, receipt(status, expires_at='2026-01-02T03:04:07Z'))
+        reply(page, receipt(status, expires_at='2026-01-02T03:04:07Z'), remaining='2000')
         if status == 'FAILED':
             assert '실패' in receipt_area.inner_text() and save.is_disabled()
     assert save.is_enabled()
@@ -289,6 +289,60 @@ def check_ownership(page):
     page.evaluate('dispose()')
     page.clock.run_for(15000)
     assert not files and page.evaluate('calls.length') == n
+
+
+def check_remaining(page):
+    mount(page)
+    page.locator('#ops-export > summary').click()
+    submit = page.locator('#export-submit')
+    reason = page.locator('#export-reason')
+    save = page.locator('#export-download')
+    refresh = page.locator('#export-check')
+    ready = receipt('READY', as_of='2026-01-02T03:04:07Z')
+    reason.fill('첫 응답 유실')
+    submit.click()
+    key = page.evaluate('calls.at(-1).key')
+    page.evaluate('calls.at(-1).fail("연결 실패")')
+    page.clock.run_for(840000)
+    submit.click()
+    assert key == page.evaluate('calls.at(-1).key')
+    page.clock.run_for(2500)  # Body still in flight.
+    reply(page, ready, remaining='60000')
+    assert save.is_enabled()
+    page.clock.run_for(57499)
+    refresh.click()
+    reply(page, ready, remaining='60000')  # A poll cannot extend the first deadline.
+    assert save.is_enabled()
+    page.clock.run_for(1)
+    assert save.is_disabled() and refresh.is_enabled()
+    assert '다시 확인' in page.locator('#export-status').inner_text()
+    refresh.click()
+    reply(page, receipt('EXPIRED'), remaining='0')
+    assert save.is_disabled() and refresh.is_disabled()
+
+    for value in (None, '0', '1e4', '-1', '100, 100', '900001', '899000'):
+        reason.fill('기한 미확인')
+        submit.click()
+        reply(page, ready, remaining=value)
+        assert save.is_disabled() and refresh.is_enabled(), value
+        assert JOB in page.locator('#export-receipt').inner_text()
+    refresh.click()
+    page.clock.run_for(500)
+    reply(page, ready, remaining='500')
+    assert save.is_disabled()
+
+    for event in ('visibility', 'click'):
+        reason.fill('절전 후 복귀')
+        submit.click()
+        reply(page, ready, remaining='60000')
+        assert save.is_enabled()
+        count = page.evaluate('downloads.length')
+        page.clock.set_system_time(page.evaluate('new Date(Date.now() + 61000).toISOString()'))
+        if event == 'visibility':
+            page.evaluate('document.dispatchEvent(new Event("visibilitychange"))')
+        else:
+            save.evaluate('el => el.click()')
+        assert save.is_disabled() and page.evaluate('downloads.length') == count
 
 
 def check_retry_isolation(page):
@@ -363,6 +417,7 @@ def main():
         check_export(page)
         narrow(page)
         check_ownership(page)
+        check_remaining(page)
         check_audit(page)
         check_retry_isolation(page)
         check_combined(page)

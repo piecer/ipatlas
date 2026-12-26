@@ -77,17 +77,35 @@ function target({vrf, cidr, department_code, allocation: kind, activity: seen}) 
     .filter(Boolean).join(' · ');
 }
 
-function receipt(data, previous, scope) {
+// A server budget is relative to this request, not the original job's as_of.
+// Count suspension as well as elapsed monotonic time, including body delivery.
+function remaining(clock) {
+  const now = performance.now(), wall = Date.now();
+  clock.left = Math.max(0, clock.left - Math.max(0, now - clock.now, wall - clock.wall));
+  clock.now = now;
+  clock.wall = wall;
+  return clock.left;
+}
+
+function receipt(data, previous, scope, clock, raw) {
   if (!uuid(data?.job_id) || (previous && previous.job_id !== data.job_id) ||
       !known(statusNames, data.status) || !utc(data.as_of) || !utc(data.expires_at) ||
       !(data.status === 'READY' ? integer(data.row_count) && data.row_count <= 256 &&
         text(data.sha256) && /^[a-f\d]{64}$/.test(data.sha256) : data.row_count === null && data.sha256 === null)) return null;
-  // Anchor server time once: a browser clock offset must not extend a receipt
-  // on every remount, nor may a delayed poll revive an expired download.
-  const remaining = Date.parse(data.expires_at) - Date.parse(data.as_of);
-  const deadline = Math.min(previous?.deadline ?? Infinity, Date.now() + remaining);
   const {job_id, status, as_of, expires_at, row_count, sha256} = data;
-  return {job_id, status, as_of, expires_at, row_count, sha256, deadline, scope, polls: previous?.polls ?? 0};
+  const duration = Date.parse(expires_at) - Date.parse(as_of);
+  const knownTime = text(raw) && /^(0|[1-9]\d{0,5})$/.test(raw) && Number(raw) <= duration && duration <= 900000;
+  // Retain the earlier bound even through a bad poll, but require a fresh
+  // valid header to enable downloads again. Never restart a consumed budget.
+  let bound = previous?.clock;
+  if (knownTime) {
+    clock.left = Number(raw);
+    remaining(clock);
+    if (bound) clock.left = Math.min(clock.left, remaining(bound));
+    bound = clock;
+  }
+  return {job_id, status, as_of, expires_at, row_count, sha256, clock: bound, knownTime,
+    scope, polls: previous?.polls ?? 0};
 }
 
 function mountExport(root, context) {
@@ -124,13 +142,15 @@ function mountExport(root, context) {
     form, message, error, info, controls);
 
   let busy = false, pollTimer, expiryTimer;
-  const expired = job => job.status === 'EXPIRED' || job.deadline <= Date.now();
-  const ready = job => enabled && job?.status === 'READY' && !job.stale && !expired(job);
+  const ready = job => enabled && job?.status === 'READY' && !job.stale && job.knownTime && remaining(job.clock) > 0;
   function stop() {
     clearTimeout(pollTimer);
     clearTimeout(expiryTimer);
   }
   signal.addEventListener('abort', stop, {once: true});
+  document.addEventListener('visibilitychange', () => {
+    if (!busy && jobs.current) render();
+  }, {signal});
 
   function render(notice = '') {
     stop();
@@ -138,7 +158,7 @@ function mountExport(root, context) {
     reason.disabled = submit.disabled = busy || !enabled;
     controls.hidden = !job;
     save.disabled = busy || !ready(job);
-    refresh.disabled = busy || !job || job.stale || expired(job);
+    refresh.disabled = busy || !job || job.stale || job.status === 'EXPIRED';
     info.replaceChildren();
     message.textContent = notice;
     if (!job) {
@@ -146,26 +166,33 @@ function mountExport(root, context) {
       if (!notice && jobs.pending) message.textContent = '접수 여부를 확인하지 못했습니다. 같은 조건과 사유로 다시 요청하세요.';
       return;
     }
-    const status = expired(job) ? 'EXPIRED' : job.status;
+    const {status} = job;
+    const left = job.knownTime ? remaining(job.clock) : 0;
+    const timed = status === 'QUEUED' || status === 'READY';
     const summary = job.stale ? '원장 변경 · 재신청 필요' :
+      timed && !left ? '다운로드 기한을 다시 확인하세요.' :
       statusNames[status] + (job.row_count === null ? '' : ` · ${job.row_count}행`);
     section.firstElementChild.textContent = `CSV 내보내기 · ${summary}`;
     info.append(node('strong', `최근 작업 · ${summary}`), node('p', target(job.scope)),
       node('p', `작업 ID · ${job.job_id}`), node('p', `만료 · ${stamp(job.expires_at)}`));
     if (job.sha256) info.append(node('p', `SHA-256 · ${job.sha256}`));
-    if (busy) return;
+    if (busy || job.stale) return;
+    if (timed && !left) {
+      save.disabled = true;
+      message.textContent = summary;
+      return;
+    }
     if (status === 'QUEUED' && job.polls < 10) {
       pollTimer = setTimeout(() => {
-        if (signal.aborted || expired(job)) return;
+        if (signal.aborted) return;
+        if (!remaining(job.clock)) return render();
         job.polls++;
         check();
       }, 1000);
     }
     if (!notice) message.textContent = status === 'QUEUED' && job.polls >= 10 ?
       '자동 확인을 마쳤습니다. 상태를 다시 확인하세요.' : summary;
-    if (status === 'QUEUED' || status === 'READY') {
-      expiryTimer = setTimeout(() => render(), Math.min(job.deadline - Date.now(), 2147483647));
-    }
+    if (timed) expiryTimer = setTimeout(() => render(), Math.ceil(left));
   }
 
   function run(previous, payload, key) {
@@ -179,8 +206,9 @@ function mountExport(root, context) {
       error.textContent = message;
       render();
     }
-    request(context, 'ops-export', previous ? `exports/${previous.job_id}` : 'exports', null, data => {
-      const result = receipt(data, previous, previous?.scope ?? scope);
+    const clock = {now: performance.now(), wall: Date.now()};
+    request(context, 'ops-export', previous ? `exports/${previous.job_id}` : 'exports', null, (data, raw) => {
+      const result = receipt(data, previous, previous?.scope ?? scope, clock, raw);
       if (!result) return fail('작업 응답을 확인할 수 없습니다. 다시 시도하세요.');
       if (!previous) {
         delete jobs.pending;
@@ -194,7 +222,7 @@ function mountExport(root, context) {
 
   function check() {
     if (busy || signal.aborted || !jobs.current) return;
-    if (expired(jobs.current)) return render();
+    if (jobs.current.status === 'EXPIRED' || jobs.current.stale) return render();
     run(jobs.current);
   }
   refresh.addEventListener('click', check, {signal});
