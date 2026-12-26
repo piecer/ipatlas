@@ -27,7 +27,7 @@ IPAtlas는 관리 부서·사용 부서·할당 이력과 관측 근거를 구�
 
 빈 DB에서는 `access`로 로그인해 **접근 권한 관리 → 운영 초기 설정**에서 VRF와 부서를 등록하고 신청자와 승인자를 준비한다. [첫 대역 등록과 부서 배정](docs/Initial-Setup.md)은 두 업무 계정이 별도로 진행한다. 현재 관리 범위는 VRF마다 `10.10.0.0/16` 안이다.
 
-부서 배정 후에는 [관측 근거 반입과 첫 IP 할당](docs/Observation-Intake.md)을 따른다. `python -m ops.observations inspect-source`로 필수 범위를 등록하기 전에 비식별 JSONL 표본과 기존 범위 중첩을 읽기 전용으로 검사한다.
+부서 배정 후에는 [관측 근거 반입과 첫 IP 할당](docs/Observation-Intake.md)을 따른다. 등록 전 `python -m ops.observations inspect-source`로 비식별 JSONL 표본과 기존 범위 중첩을 읽기 전용으로 검사한다. [진단 상한 사전 점검](docs/Observation-Intake.md#진단-상한-사전-점검)에서 새 범위를 포함해 한 IP 또는 한 `/24`의 필수 범위가 32개를 넘는지 확인한다. 미검사는 통과가 아니다.
 
 장애 복구 시 지연 이벤트와 구간 파일이 모두 준비됐다면 `inspect-replay`로 [두 파일을 순서대로 반입할 때의 변화](docs/Observation-Intake.md#이벤트와-구간을-순서대로-미리-보기)를 확인한다. 반입 전, 이벤트 반입 후, 구간 반입 후의 대역 집계를 한 번에 비교한다. `--faults`를 붙이면 선택한 수집 범위에 남을 장애와 시간 공백도 확인할 수 있다. 실제 반입은 별도다.
 

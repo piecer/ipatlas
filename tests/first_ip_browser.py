@@ -699,6 +699,10 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
             path.write_text(json.dumps(row) + '\n', encoding='utf-8')
             report = invoke('inspect-source', *scope_options(scope), '--kind', kind, str(path))
             assert not report['overlaps_mandatory'] and report['would_accept'] == 1
+            limits = report['diagnostic_limits']
+            assert (limits['status'], limits['address_count'], limits['max_scopes_per_ip']) == ('WITHIN_LIMIT', 256, 1)
+            block, = limits['blocks']
+            assert (block['cidr'], block['scope_count'], block['over_limit_ip_count']) == ('10.10.32.0/24', 1, 0)
             digests[kind] = report['sha256']
         assert point(ip)['coverage_reason'] == point(seen)['coverage_reason'] == 'NO_SCOPE'
         assert point(seen)['last_seen'] is None

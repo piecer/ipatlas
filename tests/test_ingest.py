@@ -384,6 +384,21 @@ class IngestTests(unittest.TestCase):
                             (self.scope,))
         self.assertEqual('UNKNOWN', self.evidence(self.now, other)[3])
 
+    def test_diagnostic_limit_does_not_cap_intake_or_drop_the_last_requirement(self):
+        full = self.interval(self.now - HORIZON, self.now)
+        for n in range(32):
+            scope = f"{self.scope}-{n}"
+            self.register(scope=scope)
+            self.assertEqual(self.ingest(full, scope=scope, kind="coverage")["accepted"], 1)
+        self.assertEqual(self.evidence(self.now)[2:], (True, "QUIET", None))
+
+        self.register(network=self.ip + "/32")
+        self.assertEqual(self.evidence(self.now)[2:], (False, "UNKNOWN", "COVERAGE_GAP"))
+        self.assertEqual(self.ingest(self.event("late-source", self.now))["accepted"], 1)
+        self.assertEqual(self.evidence(self.now)[2:], (False, "SEEN", "COVERAGE_GAP"))
+        self.assertEqual(self.ingest(full, kind="coverage")["accepted"], 1)
+        self.assertEqual(self.evidence(self.now)[2:], (True, "SEEN", None))
+
     def test_coverage_needs_all_mandatory_sources_and_no_interior_gap(self):
         self.register(mandatory=False)
         start = self.now - HORIZON

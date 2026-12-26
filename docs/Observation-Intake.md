@@ -30,9 +30,27 @@ python -m ops.observations inspect-source --scope branch-32 \
 ```
 
 - `--kind`는 필수다. 아래의 등록 후 검사와 같은 JSONL 제한·행 판정·해시·건수 형식을 쓴다. 이벤트는 주소 원장과 원천별 기존 이벤트 키도 대조한다. 구간은 행마다 제안한 `scope_id`와 일치해야 한다. 결과의 원천·증거 종류·허용 지연은 **제안값**이지 파일이 입증한 값이 아니다.
-- 종료 2와 JSON은 격리 예상 행이 있거나 `overlaps_mandatory=true`라는 뜻이다. 같은 VRF의 기존 필수 범위와 한 주소라도 겹치면 등록 감사 기록이 없는 범위까지 포함해 경고한다. 다른 범위의 ID는 출력하지 않는다. 실제 등록은 중첩을 금지하지 않으므로 의도한 추가 요건인지 먼저 확인한다.
-- 종료 0은 두 경고가 없다는 뜻이다. `OUTAGE` 같은 유효한 장애 보고도 0일 수 있으므로 `quality_counts`를 별도로 확인한다. 실제 수집의 진위나 완전성, 할당 가능 여부는 판정하지 않는다. 종료 1은 `NOT_DELEGATED`, `SCOPE_EXISTS`, 파일 오류 등 검사 실패다. 인자 오류는 JSON 없이 2다.
+- 종료 2와 JSON은 격리 예상 행이 있거나, `overlaps_mandatory=true`이거나, 아래 `diagnostic_limits.status`가 `REVIEW` 또는 `NOT_CHECKED`라는 뜻이다. 중첩 경고는 같은 VRF의 기존 필수 범위와 CIDR이 겹치면 원장 IP나 등록 감사 기록이 없어도 발생한다. 다른 범위의 ID는 출력하지 않는다.
+- 종료 0은 위 경고가 없다는 뜻이다. `OUTAGE` 같은 유효한 장애 보고도 0일 수 있으므로 `quality_counts`를 별도로 확인한다. 실제 수집의 진위나 완전성, 할당 가능 여부는 판정하지 않는다. 종료 1은 `NOT_DELEGATED`, `SCOPE_EXISTS`, 파일 오류 등 검사 실패다. 인자 오류는 JSON 없이 2다.
 - 파일마다 별도 읽기 전용 스냅샷을 사용한다. 티켓은 필요 없으며 등록·반입·격리·감사 기록을 남기지 않는다. 범위 ID나 대역을 선점하지 않는다. 검사 중이나 이후에 원장·키·등록 상태가 달라질 수 있다. **검사 성공만으로 등록하지 않는다.** 등록 승인 후에도 실제 파일은 2절에 따라 다시 검사한다.
+
+#### 진단 상한 사전 점검
+
+`diagnostic_limits`는 **제안한 필수 범위 하나를 추가한 경우**를 같은 스냅샷에서 계산한다. `address-coverage`와 `block-coverage`의 상한(`scope_limit`)은 각각 32개다. 같은 원천·같은 CIDR이라도 범위 ID가 다르면 따로 센다. 필수가 아닌 범위, 다른 VRF, 원장 IP가 하나도 없는 범위는 세지 않는다.
+
+- `address_count`와 `max_scopes_per_ip`는 제안한 CIDR 안의 원장 IP 수와 한 IP에 동시에 적용될 최대 필수 범위 수다. 대상이 없으면 각각 0과 `null`이다.
+- `blocks`는 제안과 겹치는 `/24`를 주소순으로 보여 준다(최대 256개). 제안이 `/32`여도 해당 `/24` **전체 원장**을 기준으로 계산한다. 각 행의 `scope_count`는 원장 IP에 하나라도 적용되는 서로 다른 필수 범위 수다. 여러 IP에 걸친 범위는 한 번만 센다. 각 행의 `address_count`, `max_scopes_per_ip`, `over_limit_ip_count`는 해당 `/24`의 원장 IP 수, IP별 최댓값, 상한을 넘은 IP 수다.
+
+| `blocks`의 `status` | 확인할 사항 |
+|---|---|
+| `WITHIN_LIMIT` | 범위 수가 상한 이하다. 등록 이력이나 실제 수집 상태는 별도로 확인한다. |
+| `NARROW_BLOCK` | 대역 전체만 초과한다. `suggested_prefix`는 원장이 있는 모든 조각이 상한에 들어오는 가장 짧은 공통 접두 길이다. 예를 들어 27이면 승인된 범위 안에서 `/27` 또는 더 작은 대역으로 나누어 같은 `--as-of`로 조회한다. |
+| `ADDRESS_LIMIT_EXCEEDED` | 한 IP부터 초과한다. 그 IP는 `/32`로도 해결되지 않는다. 등록 전에 원천 담당자와 필수 요건을 재검토한다. |
+| `EMPTY_BLOCK` | 이 `/24`에 원장 IP가 없다. 배정과 원장을 대조한다. |
+
+예를 들어 `.4`부터 `.36`까지 각 IP에 서로 다른 `/32`가 하나씩 적용되면 한 IP의 최댓값은 1이지만 `/24` 전체에는 33개가 걸린다. `/26` 하나에도 33개가 모두 들어가므로 `/27`을 안내한다. `NARROW_BLOCK` 이외에는 `suggested_prefix`가 `null`이다.
+
+제안 범위에 원장이 있고 모든 행이 `WITHIN_LIMIT`일 때만 상위 상태도 `WITHIN_LIMIT`이다. 그 밖에는 `REVIEW`다. 권한 때문에 전체를 확인할 수 없으면 `NOT_CHECKED`(미검사)와 상한만 표시한다. **검사 결과는 등록을 차단하거나 승인하지 않는다.** 실제 진단은 여전히 상한 초과 시 일부 결과 없이 `TOO_MANY_SCOPES`로 중단한다. 이를 수집 실패로 해석하거나 필수 조건을 임의로 해제하지 않는다.
 
 ### 승인된 필수 범위 등록
 
@@ -567,7 +585,7 @@ python -m ops.observations verify-rollup --vrf west-hq --cidr 10.10.32.0/24 --ex
 
 - `verify-rollup`은 프로필과 017 설치 확인 외에 `rollup_head(generation,as_of)`, `rollup(generation,vrf,block,members,managing_department_code,using_department_code,department_code,allocation,activity)` 조회 및 [지도 조회 함수와 그 원장·관측 이력 접근 권한](Account-Login.md#기존-원장-갱신)이 필요하다. 발행 권한이나 outbox·감사 행 조회 권한은 필요 없다. 지정 대역 전체를 대조할 권한이 있는 DB 역할만 사용한다. 기본 출력에는 개별 IP 목록이 없지만 작은 대역의 건수로 개별 상태 차이를 알 수 있다. `--details`는 추가 DB 권한 없이 IP를 표시하므로 결과 공유 범위도 확인한다. 두 방식 모두 부서명·코드 값과 비트맵은 출력하지 않는다.
 - `batch-status`는 프로필 외에 `observation_audit(id,at,actor,ticket,operation,scope_id,sha256,accepted,duplicates,quarantined)` 조회가 필요하다. 명령은 `actor=session_user`로 제한한다. 역할 전환(`SET ROLE`)은 로그인 역할을 바꾸지 않는다. 이 조건은 직접 SQL에 대한 접근 제어가 아니다. 감사 열 조회가 승인된 담당자만 사용하며 공용 로그인 계정을 사용하지 않는다.
-- **등록 전** `inspect-source`는 프로필 외에 `pool_leaf(vrf,cidr,state)`, `observation_scope(scope_id,vrf,network,mandatory)` 및 파일 종류에 따른 아래 대조용 조회 권한을 사용한다. 감사 테이블 설치 여부는 확인하지만 감사 행은 읽지 않는다.
+- **등록 전** `inspect-source`는 프로필 외에 `pool_leaf(vrf,cidr,state)`, `observation_scope(scope_id,vrf,network,mandatory)` 및 파일 종류에 따른 아래 대조용 조회 권한을 사용한다. 감사 테이블 설치 여부는 확인하지만 감사 행은 읽지 않는다. 해당 `/24` 전체를 확인할 권한이 있는 담당자가 실행한다. 진단 상한은 `address`의 `vrf`, `ip` 중 한 열이라도 조회할 수 없거나 현재 역할에 `address` 또는 `observation_scope`의 행 수준 보안이 적용되면 `NOT_CHECKED`다. 구간 표본의 상한 계산에 이벤트 조회 권한은 필요 없다. 표본 대조 자체에 필요한 권한이 없으면 기존대로 검사에 실패한다.
 - `scope-status`는 `coverage_interval`의 `scope_id`, `start_at`, `end_at`, `completed_at`, `quality` 열 조회만 추가한다. `address-coverage`와 `block-coverage`는 여기에 `address`의 `vrf`, `ip` 열 조회를 추가한다. 세 명령 모두 기본적으로 관측 이벤트·격리 내역·티켓을 읽지 않는다.
 - 수집 상태 조회 중 `block-coverage --activity`에만 `address(id)`, `observation_event(address_id,observed_at)`, `last_observation(address_id,seen_at)`, `observation_legacy(address_id,seen_at)` 조회를 추가한다. 이벤트 ID나 관측 원문은 필요 없다. 조회 권한이 없으면 일부 집계로 대신하지 않고 `OPERATION_FAILED`로 종료 1이다.
 - 이벤트 검사는 `address(id,vrf,ip)`와 `observation_event(source,event_id,address_id,observed_at,scope_id,evidence_type)` 조회 권한을 추가한다. `--activity-at`에는 `last_observation`과 `observation_legacy`의 `address_id`, `seen_at` 열 조회도 필요하다. 이벤트 검사 중 `--activity-cidr`에만 `observation_scope(mandatory,freshness_seconds)`와 `coverage_interval(scope_id,start_at,end_at,completed_at,quality)` 조회 권한이 추가로 필요하다. 격리 테이블과 구간 사유는 읽지 않는다.
@@ -580,7 +598,7 @@ python -m ops.observations verify-rollup --vrf west-hq --cidr 10.10.32.0/24 --ex
 ### B03 · 신규 원천 등록 전 검사 계획
 
 1. 부서에 배정된 단일 대역 안에서 운영자가 제안한 범위와 비식별 JSONL 표본을 대조한다. 필수 범위를 등록하거나 완료 구간을 만들지 않는다. 기존 ID는 거절하고 같은 VRF의 다른 필수 범위와 겹치면 별도로 표시한다.
-2. 파일 한 개당 하나의 읽기 전용 DB 스냅샷을 사용한다. 이벤트와 구간 각각 등록 후 검사와 같은 행 판정·크기 제한을 적용하고 원문, 경로, 이벤트 ID, 다른 범위 ID는 결과에 넣지 않는다. 격리 예상 또는 필수 범위 중첩 시 검토를 요청한다.
+2. 파일 한 개당 하나의 읽기 전용 DB 스냅샷을 사용한다. 이벤트와 구간 각각 등록 후 검사와 같은 행 판정·크기 제한을 적용하고 원문, 경로, 이벤트 ID, 다른 범위 ID는 결과에 넣지 않는다. 격리 예상·필수 범위 중첩·진단 상한 초과·원장 부재·미검사 시 검토를 요청한다.
 3. 격리 DB에서 최소 권한, 동시 등록, 등록 전후 결과, 원장·감사 불변을 확인한다. HTTPS에서 등록 전에는 `NO_SCOPE`가 유지되고 실제 등록·반입을 거쳐서만 판정이 달라지는지 대조한다. 이 검사는 원천의 진위·방향·수집 주기·완전성에 대한 증명이나 운영 연결 승인이 아니다.
 
 ### B03 · 반입 결과 유실 시 대조 계획
