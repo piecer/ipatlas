@@ -13,6 +13,7 @@ from ipaddress import IPv4Address, IPv4Network
 from itertools import pairwise
 from pathlib import Path
 from time import monotonic, sleep
+from uuid import UUID
 
 import psycopg
 from psycopg import sql
@@ -27,6 +28,7 @@ MIGRATION = Path(__file__).resolve().parents[1] / 'db' / '017_observation_audit.
 LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}')
 SCHEDULER_LOCK = (0x4950414D, 17)  # PostgreSQL two-int advisory key: IPAM, audited rollups
 INSPECTIONS = ('inspect-events', 'inspect-coverage')
+REPLACEMENT_WRITES = ('request-replacement', 'approve-replacement')
 COVERAGE_CHECKS = ('scope-status', 'address-coverage', 'block-coverage')
 READ_ONLY = ('status', 'verify-rollup', 'batch-status', 'inspect-source', 'inspect-replay', 'inspect-replacement',
              *COVERAGE_CHECKS, *INSPECTIONS)
@@ -168,11 +170,14 @@ def _gap_window(row):
     fault_at = row['completed_at']
     if fault_at is not None:
         lo, hi = max(lo, row['start_at']), min(hi, row['end_at'])
-    else:
+    elif row.get('until_exclusive') is None:
         through = row['through_at']
         if through is not None and hi <= through + timedelta(seconds=row['freshness_seconds']):
             hi = min(hi, through)
-    return row['scope_id'], lo, hi, fault_at
+    stop = row.get('until_exclusive')
+    if stop is not None and stop <= hi:
+        return row['scope_id'], lo, stop, fault_at, '[)'
+    return row['scope_id'], lo, hi, fault_at, '[]'
 
 
 def _intervals(proposal):
@@ -204,13 +209,13 @@ def _scope_gaps(db, rows, *, proposal=None):
     extra, intervals, params = _intervals(proposal)
     query = sql.SQL('''
         WITH {extra} windows AS (
-            SELECT * FROM unnest(%s::int[], %s::text[], %s::timestamptz[], %s::timestamptz[], %s::timestamptz[])
-                 AS w(idx, scope_id, lo, hi, fault_at)
+            SELECT * FROM unnest(%s::int[], %s::text[], %s::timestamptz[], %s::timestamptz[], %s::timestamptz[],
+                                 %s::text[]) AS w(idx, scope_id, lo, hi, fault_at, bounds)
         )
         SELECT w.idx, ARRAY(SELECT gap FROM unnest(missing.spans) AS gaps(gap) ORDER BY gap LIMIT %s)
         FROM windows w
         CROSS JOIN LATERAL (
-            SELECT tstzmultirange(tstzrange(w.lo, w.hi, '[]')) -
+            SELECT tstzmultirange(tstzrange(w.lo, w.hi, w.bounds)) -
                    coalesce(range_agg(tstzrange(start_at, end_at, '[]')), '{{}}'::tstzmultirange) AS spans
             FROM {intervals} c
             WHERE c.scope_id=w.scope_id AND quality='COMPLETE' AND start_at<=w.hi AND end_at>=w.lo
@@ -280,16 +285,10 @@ def _mixed_faults(intervals, mode, limit, sweep):
         ''').format(intervals=intervals, mode=mode)
 
 
-def _coverage(db, scopes, *, vrf=None, gaps=False, as_of=None, faults=False, proposal=None):
-    """Use current evidence at one effective instant, matching ipam.evidence_at."""
-    if faults and len(scopes) != 1:
-        raise Refused('INVALID_INPUT')
-    with db.cursor(row_factory=tuple_row) as cur:
-        (_, sweep), = cur.execute("""SELECT set_config('TimeZone','UTC',true),
-            to_regproc('ipam.replay_faults') IS NOT NULL""").fetchall()
+def _legacy_checks(db, scopes, as_of, proposal, faults, limit, sweep):
+    """017 through 024 have no effective-time scope policy or shared preview evaluator."""
     extra, intervals, params = _intervals(proposal)
     mode = sql.SQL('DISTINCT') if faults else sql.SQL('ALL')
-    limit = MAX_FAULTS + 1 if faults else 1
     # Equal projected faults cannot change the first result. Only the list needs
     # deduplication before LIMIT; otherwise PostgreSQL can keep just the best row.
     query = sql.SQL('''
@@ -354,7 +353,50 @@ def _coverage(db, scopes, *, vrf=None, gaps=False, as_of=None, faults=False, pro
         ORDER BY c.scope_id COLLATE "C", c.completed_at DESC, c.issue, c.start_at, c.end_at'''
     ).format(extra=extra, intervals=intervals, mode=mode, mixed=_mixed_faults(intervals, mode, limit, sweep))
     with db.cursor(row_factory=dict_row) as cur:
-        rows = cur.execute(query, (*params, as_of, scopes, limit)).fetchall()
+        return cur.execute(query, (*params, as_of, scopes, limit)).fetchall()
+
+
+def _policy_checks(db, scopes, as_of, proposal, limit):
+    extra, batch, params = sql.SQL(''), sql.SQL('NULL'), ()
+    if proposal:
+        key, candidates = proposal
+        if scopes != [key]:
+            raise Refused('INVALID_INPUT')
+        params = tuple(list(c) for c in zip(*candidates, strict=True))
+        extra = sql.SQL('''batch AS MATERIALIZED (
+            SELECT ARRAY(SELECT (quality,lo,hi,done)::ipam.replay_fact FROM unnest(
+                %s::timestamptz[], %s::timestamptz[], %s::timestamptz[], %s::text[]) p(lo,hi,done,quality)) AS facts
+        ), ''')
+        batch = sql.SQL('(SELECT facts FROM batch)')
+    query = sql.SQL('''WITH {extra} basis AS (SELECT coalesce(%s::timestamptz, statement_timestamp()) AS at),
+        checks AS (
+            SELECT s.scope_id,s.source,s.vrf,s.network,s.evidence_type,s.freshness_seconds,
+                   c.through_at,c.issue,c.start_at,c.end_at,c.completed_at,
+                   CASE WHEN NOT upper_inc(c.required) THEN upper(c.required) END AS until_exclusive,
+                   c.required IS NULL AS inactive
+            FROM ipam.observation_scope s JOIN ipam.observation_audit a USING (scope_id) CROSS JOIN basis b
+            LEFT JOIN LATERAL ipam.scope_assessment(s.scope_id,s.freshness_seconds,b.at,{batch},%s) c ON true
+            WHERE s.scope_id=ANY(%s::text[]) AND s.mandatory AND a.operation='register'
+        ) SELECT b.at, b.at - interval '720 hours' AS since, min(c.issue) OVER () AS reason, c.*
+        FROM basis b LEFT JOIN checks c ON true
+        ORDER BY c.scope_id COLLATE "C", c.completed_at DESC,c.issue,c.start_at,c.end_at''').format(extra=extra, batch=batch)
+    with db.cursor(row_factory=dict_row) as cur:
+        rows = cur.execute(query, (*params, as_of, limit, scopes)).fetchall()
+    if any(row['inactive'] for row in rows):
+        raise Refused('SCOPE_INACTIVE')
+    return rows
+
+
+def _coverage(db, scopes, *, vrf=None, gaps=False, as_of=None, faults=False, proposal=None):
+    """Use current evidence at one effective instant, matching ipam.evidence_at."""
+    if faults and len(scopes) != 1:
+        raise Refused('INVALID_INPUT')
+    with db.cursor(row_factory=tuple_row) as cur:
+        (_, sweep, policy), = cur.execute("""SELECT set_config('TimeZone','UTC',true),
+            to_regproc('ipam.replay_faults') IS NOT NULL, to_regclass('ipam.scope_replacement') IS NOT NULL""").fetchall()
+    limit = MAX_FAULTS + 1 if faults else 1
+    rows = (_policy_checks(db, scopes, as_of, proposal, limit) if policy else
+            _legacy_checks(db, scopes, as_of, proposal, faults, limit, sweep))
     first = rows[0]
     primary = rows[:1] if faults else rows
     # The left join preserves the basis even when the address has no required scope.
@@ -390,6 +432,8 @@ def _coverage(db, scopes, *, vrf=None, gaps=False, as_of=None, faults=False, pro
                         'evidence_type': row['evidence_type'], 'freshness_seconds': row['freshness_seconds'],
                         'last_complete_end': through.isoformat() if through else None,
                         'covered': row['issue'] is None, 'coverage_reason': row['issue'], 'fault': fault})
+        if row.get('until_exclusive') is not None:
+            details[-1]['required_until_exclusive'] = row['until_exclusive'].isoformat()
         if gaps:
             details[-1].update(_gap_fields(missing.get(i, [])))
     return summary, details
@@ -412,10 +456,8 @@ def _address_coverage(db, vrf, ip, *, gaps=False, as_of=None):
         raise Refused('INVALID_INPUT')
     if not db.execute('SELECT 1 FROM ipam.address WHERE vrf=%s AND ip=%s', (vrf, host)).fetchone():
         raise Refused('UNKNOWN_ADDRESS')
-    matches = db.execute('''SELECT CASE WHEN octet_length(scope_id)<=64 THEN scope_id END
-        FROM ipam.observation_scope WHERE vrf=%s AND mandatory AND network::inet >>= %s
-        LIMIT %s''', (vrf, host, MAX_ADDRESS_SCOPES + 1)).fetchall()
-    summary, details = _coverage(db, _scope_ids(matches), vrf=vrf, gaps=gaps, as_of=as_of)
+    ids, at = _matching_scopes(db, vrf, IPv4Network(host), [host], as_of)
+    summary, details = _coverage(db, ids, vrf=vrf, gaps=gaps, as_of=at)
     return {'operation': 'address-coverage', 'ip': ip, **summary, 'scopes': details}
 
 
@@ -562,8 +604,8 @@ def _block_coverage(db, vrf, cidr, *, gaps=False, as_of=None, impact=False, assu
         raise Refused('INVALID_INPUT')
     hosts = [ip for ip, in db.execute('''SELECT ip FROM ipam.address
         WHERE vrf=%s AND ip BETWEEN %s AND %s ORDER BY ip''', (vrf, net.network_address, net.broadcast_address))]
-    ids = _block_scope_ids(db, vrf, net, hosts)
-    basis, details = _block_checks(db, vrf, ids, as_of, gaps=gaps, checked_scope=checked_scope)
+    ids, at = _matching_scopes(db, vrf, net, hosts, as_of)
+    basis, details = _block_checks(db, vrf, ids, at, gaps=gaps, checked_scope=checked_scope)
     networks = [(IPv4Network(s['cidr']), s) for s in details]
     ranges = []
     blockers: Counter[tuple[str, ...]] = Counter()
@@ -618,15 +660,24 @@ def _activity_totals(addresses, incomplete, seen, seen_incomplete):
             'unknown_count': unknown, 'seen_incomplete_count': seen_incomplete}
 
 
-def _block_scope_ids(db, vrf, net, hosts):
+def _required_filter(policy):
+    # Installations without 025 have no replacement table or window function.
+    return sql.SQL('AND NOT isempty(ipam.scope_window(scope_id,%s))' if policy else '')
+
+
+def _matching_scopes(db, vrf, net, hosts, as_of):
     if not hosts:
         raise Refused('EMPTY_BLOCK')
-    # A scope over an inventory hole must not count against the limit or affect the verdict.
-    matches = db.execute('''SELECT CASE WHEN octet_length(scope_id)<=64 AND octet_length(source)<=64
+    # Freeze membership and assessment at one instant, including T+720h. Neither a
+    # retired requirement nor a scope over an inventory hole counts toward the cap.
+    at, policy = db.execute('''SELECT coalesce(%s::timestamptz,statement_timestamp()),
+        to_regclass('ipam.scope_replacement') IS NOT NULL''', (as_of,)).fetchone()
+    query = sql.SQL('''SELECT CASE WHEN octet_length(scope_id)<=64 AND octet_length(source)<=64
                                         THEN scope_id END
         FROM ipam.observation_scope WHERE vrf=%s AND mandatory AND network::inet && %s::inet
-          AND network::inet >>= ANY(%s::inet[]) LIMIT %s''', (vrf, net, hosts, MAX_ADDRESS_SCOPES + 1)).fetchall()
-    return _scope_ids(matches)
+          AND network::inet >>= ANY(%s::inet[]) {} LIMIT %s''').format(_required_filter(policy))
+    params = (vrf, net, hosts) + ((at,) if policy else ()) + (MAX_ADDRESS_SCOPES + 1,)
+    return _scope_ids(db.execute(query, params).fetchall()), at
 
 
 def _batch(path):
@@ -686,17 +737,22 @@ def _diagnostic_limits(db, vrf, proposed):
     # Coverage samples historically need no address grant. Never infer a safe
     # count from missing columns or an inventory filtered by row policies.
     unchecked = {'status': 'NOT_CHECKED', 'scope_limit': MAX_ADDRESS_SCOPES}
-    (visible,), = db.execute('''SELECT has_column_privilege('ipam.address','vrf','SELECT')
+    visible, policy, at = db.execute('''SELECT has_column_privilege('ipam.address','vrf','SELECT')
         AND has_column_privilege('ipam.address','ip','SELECT')
-        AND NOT row_security_active('ipam.address') AND NOT row_security_active('ipam.observation_scope')''').fetchall()
+        AND NOT row_security_active('ipam.address') AND NOT row_security_active('ipam.observation_scope')
+        AND (history IS NULL OR (has_column_privilege(history,'old_scope','SELECT')
+             AND has_column_privilege(history,'effective_at','SELECT') AND NOT row_security_active(history))),
+        history IS NOT NULL, statement_timestamp()
+        FROM (SELECT to_regclass('ipam.scope_replacement') AS history) config''').fetchone()
     if not visible:
         return unchecked
 
     # Even a new /32 can push a /24 over the limit without overlapping another
     # scope. Group equal networks, not sources: every scope ID counts once.
     window = proposed.supernet(new_prefix=24) if proposed.prefixlen > 24 else proposed
-    weights = Counter(dict(db.execute('''SELECT network, count(*) FROM ipam.observation_scope
-        WHERE vrf=%s AND mandatory AND network::inet && %s::inet GROUP BY network''', (vrf, window))))
+    query = sql.SQL('''SELECT network, count(*) FROM ipam.observation_scope
+        WHERE vrf=%s AND mandatory AND network::inet && %s::inet {} GROUP BY network''').format(_required_filter(policy))
+    weights = Counter(dict(db.execute(query, (vrf, window, at) if policy else (vrf, window))))
     # Recheck with both read locks held. NULL means filtered; an empty array is a real empty ledger.
     (hosts,), = db.execute('''SELECT CASE WHEN NOT row_security_active('ipam.address')
         AND NOT row_security_active('ipam.observation_scope') THEN ARRAY(
@@ -834,6 +890,8 @@ def _inspect_replacement(db, args):
     old = _scope_status(db, args.old_scope, at, faults=True)
     # In current mode the first coverage statement sets the instant for both sides.
     new = _scope_status(db, args.new_scope, _time(old['as_of']), faults=True)
+    if 'required_until_exclusive' in old or 'required_until_exclusive' in new:
+        raise Refused('SCOPE_INACTIVE')
     overlap = _replacement_overlap(db, args.vrf, IPv4Network(old['cidr']), IPv4Network(new['cidr']))
     # Policies could change after the preflight, before each SELECT took its relation lock.
     _require_replacement_visibility(db)
@@ -855,6 +913,41 @@ def _inspect_replacement(db, args):
             'overlap': overlap, 'old': old, 'new': new}
 
 
+def _record_replacement(db, args):
+    if not IDENTIFIER.fullmatch(args.vrf) or args.old_scope == args.new_scope or not all(
+            LABEL.fullmatch(value) for value in (args.old_scope, args.new_scope, args.ticket)):
+        raise Refused('INVALID_INPUT')
+    if not db.execute("SELECT to_regclass('ipam.scope_replacement') IS NOT NULL").fetchone()[0]:
+        raise Refused('REPLACEMENT_NOT_INSTALLED')
+    db.execute("SET LOCAL TIME ZONE 'UTC'")
+    db.execute("SET LOCAL statement_timeout='10s'")
+    params = (args.vrf, args.old_scope, args.new_scope, args.ticket)
+    requesting = args.operation == 'request-replacement'
+    try:
+        if requesting:
+            row = db.execute('''INSERT INTO ipam.scope_replacement_request(vrf,old_scope,new_scope,ticket)
+                VALUES (%s,%s,%s,%s) RETURNING request_id,requested_at''', params).fetchone()
+        else:
+            try:
+                request_id = UUID(args.request_id)
+            except ValueError as exc:
+                raise Refused('INVALID_INPUT') from exc
+            if str(request_id) != args.request_id:
+                raise Refused('INVALID_INPUT')
+            row = db.execute('''INSERT INTO ipam.scope_replacement(vrf,old_scope,new_scope,ticket,request_id)
+                VALUES (%s,%s,%s,%s,%s) RETURNING request_id,effective_at''', (*params, request_id)).fetchone()
+    except psycopg.Error as exc:
+        errors = {'P2501': 'INCOMPATIBLE_SCOPES', 'P2502': 'REPLACEMENT_CONFLICT', '23505': 'REPLACEMENT_CONFLICT',
+                  'P2503': 'UNKNOWN_REQUEST', 'P2504': 'SEPARATE_APPROVER_REQUIRED',
+                  'P2505': 'REQUEST_EXPIRED_OR_REVOKED', 'P2506': 'SUCCESSOR_INCOMPLETE'}
+        raise Refused(errors.get(exc.sqlstate, 'OPERATION_FAILED')) from exc
+    if not row:
+        raise Refused('AUDIT_UNAVAILABLE')
+    return {'operation': args.operation, 'vrf': args.vrf, 'old_scope': args.old_scope, 'new_scope': args.new_scope,
+            'request_id': str(row[0]), 'status': 'PENDING' if requesting else 'APPLIED',
+            'requested_at' if requesting else 'effective_at': row[1].isoformat()}
+
+
 def _preview_coverage(db, raw, scope, at, *, impact_cidr=None, faults=False, activity=False):
     from connectors.preview import inspect_coverage_candidates
 
@@ -874,7 +967,7 @@ def _preview_coverage(db, raw, scope, at, *, impact_cidr=None, faults=False, act
         block = _block_coverage(db, counts['vrf'], impact_cidr, gaps=True, as_of=at)
         detail = next((s for s in block['scopes'] if s['scope_id'] == scope), None)
         if detail is None:
-            raise Refused('OUT_OF_SCOPE')
+            raise Refused('SCOPE_INACTIVE' if _retired(db, scope, at) else 'OUT_OF_SCOPE')
         before = {'vrf': block['vrf'], 'as_of': block['as_of'], 'window_start': block['window_start'], **detail}
     after = _scope_status(db, scope, at, faults=faults, proposal=(scope, candidates)) if candidates else before
     preview = {'before': before, 'after': after}
@@ -885,11 +978,19 @@ def _preview_coverage(db, raw, scope, at, *, impact_cidr=None, faults=False, act
     return {**counts, 'coverage_preview': preview}
 
 
+def _retired(db, scope, at):
+    if not db.execute("SELECT to_regclass('ipam.scope_replacement') IS NOT NULL").fetchone()[0]:
+        return False
+    return db.execute('SELECT isempty(ipam.scope_window(%s,%s))', (scope, at)).fetchone()[0]
+
+
 def _activity_block(db, vrf, net, scope, at, *, faults=False):
     hosts = dict(db.execute('''SELECT ip,id FROM ipam.address
         WHERE vrf=%s AND ip BETWEEN %s AND %s''', (vrf, net.network_address, net.broadcast_address)))
-    scopes = _block_scope_ids(db, vrf, net, list(hosts))
-    if scope not in scopes:
+    scopes, at = _matching_scopes(db, vrf, net, list(hosts), at)
+    # Both callers have checked registration and containment. The old source
+    # still provides positive observations even after its last obligation.
+    if scope not in scopes and not _retired(db, scope, at):
         raise Refused('OUT_OF_SCOPE')
     selected = _scope_status(db, scope, at, faults=True) if faults else None
     _, details = _block_checks(db, vrf, scopes, at, checked_scope=selected)
@@ -897,9 +998,13 @@ def _activity_block(db, vrf, net, scope, at, *, faults=False):
 
 
 def _incomplete_ids(hosts, details):
-    # The caller requires a contained block, so every host has at least the selected mandatory scope.
-    failed = [IPv4Network(s['cidr']) for s in details if not s['covered']]
-    return {key for ip, key in hosts.items() if any(ip in network for network in failed)}
+    networks = [(IPv4Network(s['cidr']), s['covered']) for s in details]
+    missing = set()
+    for ip, key in hosts.items():
+        required = [covered for net, covered in networks if ip in net]
+        if not required or not all(required):
+            missing.add(key)
+    return missing
 
 
 def _preview_event_block(db, raw, scope, at, cidr):
@@ -968,10 +1073,10 @@ def _inspect_replay(db, args):
     local = [row for row in accepted if row[0] in ids]
     activity, before, seen = project_activity(db, local, at, block_ids=ids)
     incomplete = _incomplete_ids(hosts, details)
-    current = next(s for s in details if s['scope_id'] == scope)
+    current = next((s for s in details if s['scope_id'] == scope), None)
     updated = current
     final = incomplete
-    if intervals:
+    if intervals and current is not None:
         updated = _scope_status(db, scope, at, gaps=faults, faults=faults, proposal=(scope, intervals))
         final = _incomplete_ids(hosts, [updated if s['scope_id'] == scope else s for s in details])
 
@@ -1078,6 +1183,8 @@ def _execute(db, args):
         return _inspect_source(db, args)
     if args.operation == 'inspect-replacement':
         return _inspect_replacement(db, args)
+    if args.operation in REPLACEMENT_WRITES:
+        return _record_replacement(db, args)
     if args.operation == 'inspect-replay':
         return _inspect_replay(db, args)
     if args.operation in INSPECTIONS:
@@ -1180,9 +1287,17 @@ def main():
                                       help='Compare two registered mandatory scopes without replacing either',
                                       description='Read-only comparison of ledger overlap and independent 720-hour '
                                       'coverage, faults and gaps. Exit 2 for review. Exit 0 is not cutover approval.')
-    replacement.add_argument('--vrf', required=True, action='append', help='One VRF shared by both scopes')
-    replacement.add_argument('--old-scope', required=True, action='append', help='Existing mandatory scope ID')
-    replacement.add_argument('--new-scope', required=True, action='append', help='Candidate mandatory scope ID')
+    request = commands.add_parser('request-replacement', allow_abbrev=False,
+                                  help='Request a replacement without changing coverage (optional migration 025)')
+    approve = commands.add_parser('approve-replacement', allow_abbrev=False,
+                                  help='Apply a pending replacement now as a different DB login (025)')
+    for command in (replacement, request, approve):
+        command.add_argument('--vrf', required=True, action='append', help='One VRF shared by both scopes')
+        command.add_argument('--old-scope', required=True, action='append', help='Existing mandatory scope ID')
+        command.add_argument('--new-scope', required=True, action='append', help='Candidate mandatory scope ID')
+    for command in (request, approve):
+        command.add_argument('--ticket', required=True, action='append')
+    approve.add_argument('--request-id', required=True, action='append')
     replacement.add_argument('--as-of', action='append', metavar='TIME',
                              help='Evaluate current evidence at one past instant (ISO timestamp with seconds and Z or offset)')
     address = commands.add_parser('address-coverage', allow_abbrev=False,
@@ -1275,10 +1390,13 @@ def main():
                 raise Refused('INVALID_INPUT')
             args.scope, args.cidr = args.scope[0], args.cidr[0]
             args.events, args.coverage = args.events[0], args.coverage[0]
-        if args.operation == 'inspect-replacement':
-            if any(len(values) != 1 for values in (args.vrf, args.old_scope, args.new_scope)):
-                raise Refused('INVALID_INPUT')
-            args.vrf, args.old_scope, args.new_scope = args.vrf[0], args.old_scope[0], args.new_scope[0]
+        if args.operation in ('inspect-replacement', *REPLACEMENT_WRITES):
+            for name in ('vrf', 'old_scope', 'new_scope', 'ticket', 'request_id'):
+                if hasattr(args, name):
+                    values = getattr(args, name)
+                    if len(values) != 1:
+                        raise Refused('INVALID_INPUT')
+                    setattr(args, name, values[0])
         if args.operation == 'scope-status':
             if len(args.scope) != 1:
                 raise Refused('INVALID_INPUT')

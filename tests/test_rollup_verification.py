@@ -25,6 +25,46 @@ def enroll(db, hosts):
 
 @unittest.skipUnless(DOCKER, 'requires private PostgreSQL')
 class RollupVerification(unittest.TestCase):
+    def test_replacement_rechecks_the_published_instant_after_late_replay(self):
+        from projections.worker import refresh
+        from tests.test_observation_ops import historical_pair, intake, interval
+
+        db, cut = historical_pair(self)
+        tick = timedelta(microseconds=1)
+        expiry = cut + timedelta(hours=720)
+
+        def publish(at, activity, *, bulk=False):
+            generation = refresh(db, at, bulk=bulk)
+            self.assertEqual(db.execute('SELECT activity,count FROM ipam.rollup').fetchall(), [(activity, 2)])
+            pin = (*COMMAND, '--expect-generation', str(generation), '--details')
+            report = invoke(*pin)
+            self.assertEqual((report['generation'], report['as_of'], report['status'], report['comparison']['matched_count']),
+                             (generation, at.isoformat(), 'MATCH', 2))
+            return pin
+
+        publish(cut - tick, 'QUIET')
+        publish(cut, 'UNKNOWN', bulk=True)
+        pin = publish(expiry - tick, 'UNKNOWN')
+        # Only the retired source can close its interior gap. Its late report
+        # changes the historical comparison, not the already published bits.
+        before = db.execute('TABLE ipam.rollup').fetchall()
+        history = db.execute('TABLE ipam.coverage_interval').fetchall()
+        with TemporaryDirectory() as directory:
+            path = Path(directory, 'replay.jsonl')
+            path.write_text(json.dumps({**interval(cut, 'original'), 'start_at': (cut - tick).isoformat(),
+                                        'completed_at': expiry.isoformat()}), encoding='utf-8')
+            self.assertEqual(intake('coverage', 'original', path)['accepted'], 1)
+        changed = invoke(*pin, status=2)
+        self.assertEqual((changed['status'], changed['as_of']), ('DIFFERENT', (expiry - tick).isoformat()))
+        self.assertEqual(changed['comparison']['details'], [
+            {'ip': f'10.10.32.{host}', 'reason': 'CHANGED', 'ledger_status': 'COMPLETE',
+             'published_memberships': 1, 'changed_fields': ['activity']} for host in (4, 5)])
+        self.assertEqual(db.execute('TABLE ipam.rollup').fetchall(), before)
+        self.assertCountEqual(db.execute('SELECT * FROM ipam.coverage_interval WHERE end_at<>%s', (cut,)).fetchall(),
+                              history)
+        publish(expiry - tick, 'QUIET', bulk=True)
+        publish(expiry, 'QUIET')
+
     def test_details_distinguish_absent_incomplete_and_duplicate_hosts_without_double_counting(self):
         db = setup_database(self)
         invoke('install')

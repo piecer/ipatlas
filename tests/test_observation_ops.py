@@ -36,8 +36,313 @@ def invoke(*args, status=0, env=None):
     return json.loads(proc.stdout)
 
 
+def replacement_pair(case):
+    from tests.test_rollup_schedule import setup_database
+
+    db = setup_database(case)
+    invoke('install')
+    db.execute("INSERT INTO ipam.department VALUES ('HQ-ENG','개발')")
+    db.execute("INSERT INTO ipam.pool VALUES ('west-hq','10.10.32.0/24','test')")
+    db.execute("INSERT INTO ipam.pool_leaf VALUES ('west-hq','10.10.32.0/24','10.10.32.0/24','DELEGATED','HQ-ENG')")
+    db.execute("INSERT INTO ipam.address(vrf,ip) VALUES ('west-hq','10.10.32.4')")
+    invoke(*registration('original'))
+    invoke(*registration('successor'))
+    return db
+
+
+def replacement_signer(db):
+    # No write to the ledger, no hash/session data and no raw collection reasons.
+    db.execute('CREATE ROLE signer LOGIN')
+    db.execute('GRANT USAGE ON SCHEMA ipam TO signer')
+    db.execute('GRANT SELECT(version,local_only), UPDATE(version) ON ipam.login_profile TO signer')
+    db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO signer')
+    db.execute('GRANT SELECT ON ipam.observation_scope,ipam.scope_replacement_request TO signer')
+    db.execute('GRANT SELECT(old_scope,new_scope,request_id,effective_at) ON ipam.scope_replacement TO signer')
+    db.execute('GRANT SELECT(scope_id,operation) ON ipam.observation_audit TO signer')
+    db.execute('GRANT SELECT(vrf,cidr,state) ON ipam.pool_leaf TO signer')
+    db.execute('GRANT SELECT(vrf,ip) ON ipam.address TO signer')
+    db.execute('GRANT SELECT(scope_id,start_at,end_at,completed_at,quality) ON ipam.coverage_interval TO signer')
+
+
+def historical_pair(case):
+    """Restore synthetic historical receipts in a new private cluster, not via a backdating option."""
+    from ops import local
+
+    db = replacement_pair(case)
+    local.install(operator_env(), ('db/025_scope_replacement.sql',))
+    db.execute("INSERT INTO ipam.address(vrf,ip) VALUES ('west-hq','10.10.32.5')")
+    cut, = db.execute("SELECT now()-interval '744 hours'").fetchone()
+    start = cut - timedelta(days=32)
+    with db.transaction():
+        db.execute("INSERT INTO ipam.policy_history(vrf,version,valid_from) VALUES ('west-hq',1,%s)", (start,))
+        db.execute('''INSERT INTO ipam.address_lifecycle(address_id,valid_from)
+            SELECT id,%s FROM ipam.address WHERE vrf='west-hq' ''', (start,))
+        db.execute('ALTER TABLE ipam.scope_replacement_request DISABLE TRIGGER check_request')
+        db.execute('ALTER TABLE ipam.scope_replacement DISABLE TRIGGER check_approval')
+        db.execute('''WITH fixture AS (
+            INSERT INTO ipam.scope_replacement_request(vrf,old_scope,new_scope,ticket,requester,requester_oid,requested_at)
+            VALUES ('west-hq','original','successor','FIX-1','fixture',42,%s::timestamptz-interval '1 minute')
+            RETURNING request_id,vrf,old_scope,new_scope)
+            INSERT INTO ipam.scope_replacement SELECT *, 'FIX-2','reviewer',%s FROM fixture''', (cut, cut))
+        db.execute('ALTER TABLE ipam.scope_replacement ENABLE TRIGGER check_approval')
+        db.execute('ALTER TABLE ipam.scope_replacement_request ENABLE TRIGGER check_request')
+        db.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+            VALUES ('original',%s,%s,now(),'COMPLETE','OK'),('successor',%s,now(),now(),'COMPLETE','OK')''',
+                   (start, cut - timedelta(microseconds=1), start))
+    return db, cut
+
+
 @unittest.skipUnless(DOCKER, 'requires private PostgreSQL')
 class Profile(unittest.TestCase):
+    def test_replacement_expires_before_scope_limits_and_preserves_history(self):
+        from ipaddress import IPv4Network
+
+        from api.inventory import history
+        from auth import Grant, Principal
+        from ops.observations import _diagnostic_limits
+
+        db, cut = historical_pair(self)
+        tick = timedelta(microseconds=1)
+        expires = cut + timedelta(hours=720)
+        grant = Grant('review', 'Review', 'west-hq', '10.10.32.4/32', None, frozenset({'history'}))
+        actor = Principal('reader', 'Reader', (), (grant,), 1)
+        # These reports have no intersection with the old obligation. Their
+        # starts and shifted endpoints must not exhaust history's 500 slots.
+        db.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+            SELECT 'original',ts,ts,now(),'OUTAGE','STOPPED' FROM generate_series(
+                %s::timestamptz,%s::timestamptz,interval '1 second') ts''', (expires, expires+timedelta(seconds=500)))
+        result = history(db, actor, {'vrf': 'west-hq', 'ip': '10.10.32.4', 'from': (cut-tick).isoformat(),
+                                     'to': (expires+timedelta(hours=1)).isoformat()})
+        self.assertEqual([(datetime.fromisoformat(i['from']), i['item']['activity']) for i in result['items']],
+                         [(cut - tick, 'QUIET'), (cut, 'UNKNOWN'), (expires, 'QUIET')])
+        address = ('address-coverage', '--vrf', 'west-hq', '--ip', '10.10.32.4', '--gaps')
+        block = ('block-coverage', '--vrf', 'west-hq', '--cidr', '10.10.32.0/24', '--repair-target', '2')
+        self.assertEqual(invoke('scope-status', '--scope', 'original', '--as-of', expires.isoformat(), status=1),
+                         'SCOPE_INACTIVE')
+        for command in (address, block):
+            before = invoke(*command, '--as-of', (expires - tick).isoformat(), status=2)
+            self.assertEqual(before['scopes'][0]['required_until_exclusive'], cut.isoformat())
+            for at in (expires, expires + tick):
+                after = invoke(*command, '--as-of', at.isoformat())
+                self.assertEqual([s['scope_id'] for s in after['scopes']], ['successor'])
+        # Overlapping /32 requirements remain binding even after the /24 handoff.
+        db.execute("""INSERT INTO ipam.observation_scope(scope_id,source,vrf,network)
+            SELECT 'extra-'||i,'feed','west-hq','10.10.32.4/32' FROM generate_series(1,31) i""")
+        db.execute("""INSERT INTO ipam.observation_audit(ticket,operation,scope_id)
+            SELECT 'FIX','register',scope_id FROM ipam.observation_scope WHERE scope_id LIKE 'extra-%'""")
+        for command in (address, block):
+            self.assertEqual(invoke(*command, '--as-of', (expires-tick).isoformat(), status=1), 'TOO_MANY_SCOPES')
+            report = invoke(*command, '--as-of', expires.isoformat(), status=2)
+            self.assertEqual(len(report['scopes']), 32)
+            self.assertFalse(report['covered'])
+        self.assertEqual(report['recovery_target']['minimum_scope_count'], 31)
+        limits = _diagnostic_limits(db, 'west-hq', IPv4Network('10.10.32.4/32'))
+        self.assertEqual(limits['max_scopes_per_ip'], 33)
+
+    def test_replacement_preserves_event_preview_after_coverage_expiry(self):
+        db, cut = historical_pair(self)
+        at = cut + timedelta(hours=720)
+        cidr = '10.10.32.0/24'
+        with TemporaryDirectory() as folder:
+            events, coverage = Path(folder, 'events.jsonl'), Path(folder, 'coverage.jsonl')
+            events.write_text(json.dumps(event(cut, 'old-late')), encoding='utf-8')
+            coverage.write_text(json.dumps(interval(at, 'original')), encoding='utf-8')
+            command = ('inspect-events', '--scope', 'original', '--activity-at', at.isoformat(), str(events))
+            expected = invoke(*command)['activity_preview']
+            self.assertEqual(expected['newly_seen_count'], 1)
+            self.assertEqual(invoke(*command, '--activity-cidr', '10.10.33.0/24', status=1), 'OUT_OF_SCOPE')
+            preview = invoke(*command, '--activity-cidr', cidr)['activity_preview']
+            block = preview.pop('block')
+            self.assertEqual(preview, expected)
+            self.assertEqual((block['incomplete_count'], block['from_quiet_count']), (0, 1))
+            replay = ('inspect-replay', '--scope', 'original', '--preview-at', at.isoformat(), '--cidr', cidr,
+                      '--events', str(events), '--coverage', str(coverage))
+            report = invoke(*replay)['replay_preview']
+            self.assertEqual(report['after_events'], report['after_coverage'])
+            self.assertEqual(report['after_events'], {**block['after'], 'incomplete_count': 0})
+            self.assertEqual(invoke(*replay, '--faults', status=1), 'SCOPE_INACTIVE')
+            self.assertEqual(db.execute('SELECT count(*) FROM ipam.observation_event').fetchone(), (0,))
+            self.assertEqual(invoke('inspect-coverage', '--scope', 'original', '--preview-at', at.isoformat(),
+                                    '--impact-cidr', cidr, str(coverage), status=1), 'SCOPE_INACTIVE')
+            self.assertEqual(intake('events', 'original', events)['accepted'], 1)
+            self.assertEqual(intake('coverage', 'original', coverage)['accepted'], 1)
+            actual = invoke('block-coverage', '--vrf', 'west-hq', '--cidr', cidr, '--as-of', at.isoformat(), '--activity')
+            self.assertEqual(actual['activity'], block['after'])
+
+    def test_replacement_rechecks_requester_and_history_grants(self):
+        from ipaddress import IPv4Network
+
+        import psycopg
+
+        from ops import local, observations
+
+        db = replacement_pair(self)
+        local.install(operator_env(), ('db/025_scope_replacement.sql',))
+        db.execute('CREATE ROLE "Scope Writer" LOGIN')
+        db.execute('GRANT USAGE ON SCHEMA ipam TO "Scope Writer"')
+        db.execute('GRANT SELECT ON ipam.observation_scope,ipam.address TO "Scope Writer"')
+        net = IPv4Network('10.10.32.0/24')
+        with psycopg.connect(user='Scope Writer', autocommit=True) as writer:
+            self.assertEqual(observations._diagnostic_limits(writer, 'west-hq', net)['status'], 'NOT_CHECKED')
+            db.execute('GRANT SELECT(old_scope,effective_at) ON ipam.scope_replacement TO "Scope Writer"')
+            self.assertEqual(observations._diagnostic_limits(writer, 'west-hq', net)['max_scopes_per_ip'], 3)
+            db.execute('''GRANT SELECT ON ipam.login_profile,ipam.pool_leaf,ipam.observation_audit,
+                ipam.scope_replacement_request,ipam.scope_replacement TO "Scope Writer"''')
+            db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO "Scope Writer"')
+            db.execute('GRANT UPDATE(version) ON ipam.login_profile TO "Scope Writer"')
+            db.execute('GRANT INSERT ON ipam.scope_replacement_request TO "Scope Writer"')
+            (request_id, actor, recent), = writer.execute('''INSERT INTO ipam.scope_replacement_request
+                (vrf,old_scope,new_scope,ticket,requester,requested_at)
+                VALUES ('west-hq','original','successor','FIX-3','other',now()-interval '1 day')
+                RETURNING request_id,requester,requested_at>=statement_timestamp()''').fetchall()
+            self.assertEqual((actor, recent), ('Scope Writer', True))
+        db.execute("""INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+            VALUES ('successor',now()-interval '31 days',now(),now(),'COMPLETE','OK')""")
+        approval = ('approve-replacement', '--vrf', 'west-hq', '--old-scope', 'original', '--new-scope', 'successor',
+                    '--request-id', str(request_id), '--ticket', 'FIX-4')
+        db.execute('REVOKE USAGE ON SCHEMA ipam FROM "Scope Writer"')
+        self.assertEqual(invoke(*approval, status=1), 'REQUEST_EXPIRED_OR_REVOKED')
+        db.execute('GRANT USAGE ON SCHEMA ipam TO "Scope Writer"')
+        db.execute('REVOKE SELECT ON ipam.pool_leaf FROM "Scope Writer"')
+        self.assertEqual(invoke(*approval, status=1), 'REQUEST_EXPIRED_OR_REVOKED')
+        db.execute('GRANT SELECT(vrf,cidr,state) ON ipam.pool_leaf TO "Scope Writer"')
+        db.execute('REVOKE INSERT ON ipam.scope_replacement_request FROM "Scope Writer"')
+        self.assertEqual(invoke(*approval, status=1), 'REQUEST_EXPIRED_OR_REVOKED')
+        self.assertEqual(db.execute('TABLE ipam.scope_replacement').fetchall(), [])
+
+    def test_replacement_requires_separate_install_and_distinct_operator_approval(self):
+        import psycopg
+
+        from ops import local
+
+        db = replacement_pair(self)
+        pair = ('--vrf', 'west-hq', '--old-scope', 'original', '--new-scope', 'successor')
+        request = ('request-replacement', *pair, '--ticket', 'NOC-101')
+        self.assertEqual(invoke(*request, status=1), 'REPLACEMENT_NOT_INSTALLED')
+        local.install(operator_env(), ('db/025_scope_replacement.sql',))
+        before = db.execute('SELECT * FROM ipam.observation_audit ORDER BY id').fetchall()
+        pending = invoke(*request)
+        self.assertEqual(pending['status'], 'PENDING')
+        approval = ('approve-replacement', *pair, '--request-id', pending['request_id'], '--ticket', 'NOC-102')
+        self.assertEqual(invoke(*approval, status=1), 'SEPARATE_APPROVER_REQUIRED')
+        self.assertEqual(db.execute('TABLE ipam.scope_replacement').fetchall(), [])
+        self.assertEqual(db.execute('SELECT * FROM ipam.observation_audit ORDER BY id').fetchall(), before)
+        self.assertEqual(invoke(*approval, '--ticket', 'NOC-103', status=1), 'INVALID_INPUT')
+        replacement_signer(db)
+
+        def sign(*args, status=0):
+            # Validate the owner connection first, then switch only the synthetic login.
+            env = dict(operator_env(), PGUSER='signer')
+            proc = subprocess.run([sys.executable, '-B', '-m', 'ops.observations', *args], env=env,
+                                  capture_output=True, text=True, timeout=20, check=False)
+            self.assertEqual(proc.returncode, status, proc.stderr[:100])
+            if status:
+                self.assertFalse(proc.stdout)
+                return proc.stderr.strip()
+            self.assertFalse(proc.stderr)
+            return json.loads(proc.stdout)
+
+        self.assertEqual(sign(*approval, status=1), 'OPERATION_FAILED')
+        db.execute('GRANT INSERT ON ipam.scope_replacement TO signer')
+        self.assertEqual(sign(*approval[:4], 'successor', '--new-scope', 'original', *approval[7:], status=1),
+                         'UNKNOWN_REQUEST')
+        self.assertEqual(sign(*approval, status=1), 'SUCCESSOR_INCOMPLETE')
+        db.execute("""INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+            VALUES ('successor',now()-interval '31 days',now(),now(),'COMPLETE','OK')""")
+        db.execute('''CREATE FUNCTION ipam.suppress_receipt() RETURNS trigger LANGUAGE plpgsql AS
+                      $$ BEGIN RETURN NULL; END $$''')
+        db.execute('''CREATE TRIGGER zz_suppress BEFORE INSERT ON ipam.scope_replacement
+                      FOR EACH ROW EXECUTE FUNCTION ipam.suppress_receipt()''')
+        self.assertEqual(sign(*approval, status=1), 'AUDIT_UNAVAILABLE')
+        self.assertEqual(db.execute('TABLE ipam.scope_replacement').fetchall(), [])
+        db.execute('DROP TRIGGER zz_suppress ON ipam.scope_replacement')
+        lower, = db.execute('SELECT clock_timestamp()').fetchone()
+        result = sign(*approval)
+        upper, = db.execute('SELECT clock_timestamp()').fetchone()
+        cut = datetime.fromisoformat(result['effective_at'])
+        self.assertLessEqual(lower, cut)
+        self.assertLessEqual(cut, upper)
+        self.assertEqual(result['status'], 'APPLIED')
+        self.assertEqual(db.execute('''SELECT r.requester=session_user,r.ticket,h.approver,h.ticket,
+            h.old_scope,h.new_scope,h.effective_at FROM ipam.scope_replacement h
+            JOIN ipam.scope_replacement_request r USING(request_id)''').fetchall(),
+                         [(True, 'NOC-101', 'signer', 'NOC-102', 'original', 'successor', cut)])
+        self.assertEqual(sign(*approval, status=1), 'REPLACEMENT_CONFLICT')
+        self.assertEqual(db.execute('SELECT * FROM ipam.observation_audit ORDER BY id').fetchall(), before)
+        for statement in ('DELETE FROM ipam.scope_replacement', 'DELETE FROM ipam.scope_replacement_request',
+                          'TRUNCATE ipam.scope_replacement', 'TRUNCATE ipam.scope_replacement_request CASCADE',
+                          "UPDATE ipam.scope_replacement SET ticket='CHANGED'",
+                          "UPDATE ipam.scope_replacement_request SET ticket='CHANGED'"):
+            with self.assertRaises(psycopg.errors.CheckViolation):
+                db.execute(statement)
+        self.check_replacement_replay(db, cut, pair)
+
+    def test_replacement_refuses_incompatible_candidates(self):
+        from ops import local
+
+        db = replacement_pair(self)
+        local.install(operator_env(), ('db/025_scope_replacement.sql',))
+        for key, options in [('narrower', {'cidr': '10.10.32.4/32'}), ('stricter', {'freshness': '0'}), ('arp', {})]:
+            args = registration(key, **options)
+            if key == 'arp':
+                args[args.index('FLOW_SRC')] = 'ARP'
+            invoke(*args)
+            self.assertEqual(invoke('request-replacement', '--vrf', 'west-hq', '--old-scope', 'original',
+                                    '--new-scope', key, '--ticket', 'NOC-100', status=1), 'INCOMPATIBLE_SCOPES')
+        self.assertEqual(db.execute('TABLE ipam.scope_replacement_request').fetchall(), [])
+
+    def check_replacement_replay(self, db, cut, pair):
+        # An active scope may tolerate delivery lag. At cutover that same lag
+        # becomes an interior gap, even though the successor is complete.
+        tick = timedelta(microseconds=1)
+        left, right = cut - tick, cut + tick
+        block = ('block-coverage', '--vrf', 'west-hq', '--cidr', '10.10.32.0/24', '--activity')
+        address = ('address-coverage', '--vrf', 'west-hq', '--ip', '10.10.32.4', '--gaps')
+        scope = ('scope-status', '--scope', 'original', '--faults', '--gaps')
+
+        def report(command, at, status=0):
+            return invoke(*command, '--as-of', at.isoformat(), status=status)
+
+        def add(start, end, quality, done):
+            db.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                VALUES ('original',%s,%s,%s,%s,%s)''',
+                       (start, end, done, quality, 'OK' if quality == 'COMPLETE' else 'FAULT'))
+
+        def point(at):
+            return db.execute('''SELECT covered,activity,coverage_reason FROM ipam.address a
+                CROSS JOIN LATERAL ipam.evidence_at(a.id,%s) WHERE vrf='west-hq' ''', (at,)).fetchone()
+
+        add(cut - timedelta(days=31), left, 'COMPLETE', left)
+        self.assertEqual(point(left), (True, 'QUIET', None))
+        self.assertTrue(report(address, left)['covered'])
+        gap = {'start_at': left.isoformat(), 'end_at': cut.isoformat(), 'start_inclusive': False, 'end_inclusive': False}
+        for at in (cut, right):
+            self.assertEqual(point(at), (False, 'UNKNOWN', 'COVERAGE_GAP'))
+            self.assertEqual(report(scope, at, 2)['gaps'], [gap])
+            self.assertEqual(report(address, at, 2)['scopes'][0]['gaps'], [gap])
+            self.assertEqual(report(block, at, 2)['activity']['unknown_count'], 1)
+        add(cut, cut, 'INVALID', right)
+        add(left, right, 'OUTAGE', right)
+        add(left, left, 'COMPLETE', right + tick)
+        fault = report(scope, right, 2)
+        self.assertEqual([f['quality'] for f in fault['faults']], ['OUTAGE'])
+        self.assertEqual(fault['faults'][0]['gaps'], [gap])
+        self.assertEqual(point(right), (False, 'UNKNOWN', 'OUTAGE'))
+        with TemporaryDirectory() as folder:
+            path = Path(folder, 'late.jsonl')
+            path.write_text(json.dumps({**interval(cut, 'original'), 'start_at': left.isoformat(),
+                                        'completed_at': (right + 2*tick).isoformat()}), encoding='utf-8')
+            preview = invoke('inspect-coverage', '--scope', 'original', '--preview-at', right.isoformat(),
+                             '--faults', '--impact-cidr', '10.10.32.0/24', str(path))['coverage_preview']
+            self.assertEqual(preview['block']['newly_covered_count'], 1)
+            self.assertEqual(preview['before']['gaps'], [gap])
+            self.assertEqual(intake('coverage', 'original', path)['accepted'], 1)
+        self.assertEqual(report(scope, right), {'operation': 'scope-status', **preview['after']})
+        self.assertEqual(point(right), (True, 'QUIET', None))
+        self.assertEqual(report(block, right)['activity']['quiet_count'], 1)
+        self.assertEqual(invoke('inspect-replacement', *pair, '--as-of', right.isoformat(), status=1), 'SCOPE_INACTIVE')
+        self.assertEqual(invoke('inspect-replacement', *pair, '--as-of', left.isoformat())['status'], 'ALIGNED')
+
     def test_inspect_source_never_counts_partial_inventory_during_policy_change(self):
         from ipaddress import IPv4Network
 
@@ -1809,6 +2114,16 @@ class Intake(unittest.TestCase):
                              {**invoke(*command, '--gaps'), 'faults': [], 'faults_more': False})
 
     def test_primary_fault_selection_does_not_spill_large_tied_histories(self):
+        self.check_primary_fault_cost()
+
+    def test_replacement_keeps_primary_fault_cost_bounded(self):
+        from ops import local
+
+        replacement_pair(self)  # Separate 025 cluster, never upgrade the shared legacy fixture.
+        local.install(operator_env(), ('db/025_scope_replacement.sql',))
+        self.check_primary_fault_cost()
+
+    def check_primary_fault_cost(self):
         import psycopg
         from psycopg import sql
 
@@ -1860,6 +2175,15 @@ class Intake(unittest.TestCase):
                         start + timedelta(seconds=16), at + timedelta(microseconds=1)))
             _, (detail,) = observations._coverage(db, [scope], gaps=True, as_of=at)
             self.assertEqual(detail['fault']['end_at'], (start + timedelta(seconds=17)).isoformat())
+            (document,), = db.execute(explain, params, prepare=False).fetchall()
+            plan = document[0]['Plan']
+            self.assertEqual((plan['Temp Read Blocks'], plan['Temp Written Blocks']), (0, 0))
+            # A later full report also retires mixed fault cutoffs without a sort.
+            db.execute("""INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                VALUES (%s,%s,%s,%s,'INVALID','FAULT'), (%s,%s,%s,%s,'COMPLETE','OK')""",
+                       (scope, start, at, at + timedelta(seconds=1), scope, at - timedelta(hours=720),
+                        at, at + timedelta(seconds=2)))
+            self.assertTrue(observations._coverage(db, [scope], as_of=at)[0]['covered'])
             (document,), = db.execute(explain, params, prepare=False).fetchall()
             plan = document[0]['Plan']
             self.assertEqual((plan['Temp Read Blocks'], plan['Temp Written Blocks']), (0, 0))

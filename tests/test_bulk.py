@@ -1,12 +1,46 @@
 """Run the publisher contract and differential fixtures on disposable PostgreSQL."""
+import unittest
 from datetime import timedelta
 
 from tests import test_projections
+from tests.test_accounts import DOCKER
 
 
 def bulk(db, at):
     from projections.worker import refresh
     return refresh(db, at, bulk=True)
+
+
+@unittest.skipUnless(DOCKER, 'requires private PostgreSQL')
+class ReplacementProjectionTest(unittest.TestCase):
+    def test_replacement_point_map_and_both_publishers_at_cut_and_expiry(self):
+        from projections.worker import refresh
+        from tests.test_observation_ops import historical_pair
+
+        db, cut = historical_pair(self)
+        tick = timedelta(microseconds=1)
+        expiry = cut + timedelta(hours=720)
+        # The old event is still evidence even while coverage is withheld.
+        db.execute('''INSERT INTO ipam.observation_event(address_id,source,event_id,observed_at,scope_id)
+            SELECT a.id,s.source,'last-old',%s,s.scope_id FROM ipam.address a JOIN ipam.observation_scope s USING(vrf)
+            WHERE a.ip='10.10.32.4' AND s.scope_id='original' ''', (cut - tick,))
+        for at in (cut - tick, cut, cut + tick, expiry - tick, expiry, expiry + tick):
+            with self.subTest(at=at):
+                covered = not (cut <= at < expiry)
+                issue = None if covered else 'COVERAGE_GAP'
+                quiet = 'QUIET' if covered else 'UNKNOWN'
+                expected = [('10.10.32.4', covered, 'SEEN' if at < expiry else 'QUIET', issue),
+                            ('10.10.32.5', covered, quiet, issue)]
+                self.assertEqual(db.execute('''SELECT host(ip),covered,activity,coverage_reason FROM ipam.address a
+                    CROSS JOIN LATERAL ipam.evidence_at(a.id,%s) ORDER BY ip''', (at,)).fetchall(), expected)
+                self.assertEqual(db.execute('''SELECT host(ip),covered,activity,coverage_reason
+                    FROM ipam.inventory_at('west-hq','10.10.32.0/24',%s) ORDER BY ip''', (at,)).fetchall(), expected)
+                masks = [('SEEN', 1, 1, 0), (quiet, 1, 0, 1)] if at < expiry else [('QUIET', 2, 1, 1)]
+                for use_bulk in (False, True):
+                    generation = refresh(db, at, bulk=use_bulk)
+                    self.assertCountEqual(db.execute('''SELECT activity,count,get_bit(members,4),get_bit(members,5)
+                        FROM ipam.rollup WHERE generation=%s AND vrf='west-hq' AND block='10.10.32.0/24' ''',
+                                                     (generation,)).fetchall(), masks, f'bulk={use_bulk}')
 
 
 class BulkProjectionTest(test_projections.ProjectionTest):
