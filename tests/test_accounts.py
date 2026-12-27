@@ -164,6 +164,22 @@ class AccountHTTP(unittest.TestCase):
         admin.api('auth/admin/reset', {'subject': subject, 'password': password})
         return admin, password
 
+    def test_receipt_module_follows_the_authenticated_portal(self):
+        from pathlib import Path
+
+        user = self.client()
+        module = '/change_receipt.js'
+        self.assertEqual(user.client.get(module).status_code, 401)
+        user.login('access', self.secret)
+        response = user.client.get(module)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers['Cache-Control'], 'no-store')
+        self.assertIn('javascript', response.headers['Content-Type'])
+        self.assertEqual(response.content, (Path(__file__).resolve().parents[1] / 'portal' / module[1:]).read_bytes())
+        self.assertIn("from './change_receipt.js'", user.client.get('/live.js').text)
+        user.api('auth/logout', {})
+        self.assertEqual(user.client.get(module).status_code, 401)
+
     def test_login_boundary_and_logout(self):
         user = self.client()
         self.assertNotIn('id="actor"', user.client.get('/').text)
@@ -270,6 +286,7 @@ class AccountHTTP(unittest.TestCase):
         admin, temp = self.enroll('north', ['observers'])
         viewer = self.client()
         self.assertTrue(viewer.login('north', temp)['must_change'])
+        self.assertEqual(403, viewer.client.get('/change_receipt.js').status_code)
         for path in ('session', 'access', 'addresses?vrf=lab&ip=10.10.10.132', 'auth/activity', 'auth/sessions'):
             self.assertEqual('PASSWORD_CHANGE_REQUIRED', viewer.api(path, status=403)['code'])
         viewer.api('auth/admin/reset', {'subject': 'access', 'password': temp}, 403)

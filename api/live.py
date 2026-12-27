@@ -269,7 +269,7 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
 
     @app.get('/{asset}')
     async def asset(asset: str):
-        assets = ('live.js', 'live.css', 'inbox.js', 'access.js', 'access.css', 'access_history.js',
+        assets = ('live.js', 'live.css', 'inbox.js', 'change_receipt.js', 'access.js', 'access.css', 'access_history.js',
                   'operations.js', 'operations.css',
                   'planning.js', 'planning.css', 'metrics.js', 'inspection.js', 'followup.js', 'followup.css',
                   'dashboard.js', 'dashboard.css', 'pools.js', 'pools.css', 'pool_tree.js', 'pool_tree.css')

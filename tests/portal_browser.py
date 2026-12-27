@@ -49,7 +49,8 @@ class Fixture:
     def __call__(self, route):
         request = route.request
         url = urlsplit(request.url)
-        if url.path in ("/", "/live.css", "/live.js", "/inbox.js", "/access.css", "/access.js", "/access_history.js",
+        if url.path in ("/", "/live.css", "/live.js", "/inbox.js", "/change_receipt.js",
+                        "/access.css", "/access.js", "/access_history.js",
                         "/operations.css", "/operations.js",
                         "/planning.css", "/planning.js", "/metrics.js", "/inspection.js", "/followup.css", "/followup.js",
                         "/dashboard.js", "/dashboard.css", "/pools.js", "/pools.css", "/pool_tree.js", "/pool_tree.css"):
@@ -625,6 +626,108 @@ def check_approval_time(browser):
     print('PASS approval clock: skewed browser, exact deadline, missing metadata, server refusal, cleanup')
 
 
+def check_receipt_owner(browser):
+    """A cancelled detail cannot own a later lookup of the same request ID."""
+    page = browser.new_page()
+    page.set_default_timeout(4000)
+    page.clock.install(time='2031-05-01T00:00:00Z')
+    page.clock.pause_at('2031-05-01T00:00:10Z')
+    errors, calls = [], []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    page.route('**/*', Fixture())
+    first, second = (str(UUID(int=i)) for i in (31, 32))
+
+    def respond(route):
+        request = route.request
+        path = urlsplit(request.url).path.removeprefix('/api/v2/changes/')
+        applied = request.method == 'POST'
+        calls.append((request.method, path, request.post_data_json if applied else None))
+        key = path.split('/')[0]
+        ticket = 'old' if len(calls) == 1 else 'current'
+        route.fulfill(headers={} if applied else {'X-Approval-Remaining-Ms': '61000'}, json={
+            'as_of': NOW, 'change_id': key, 'requester': 'manager', 'expires_at': '2026-12-15T23:15:00Z',
+            'status': 'APPLIED' if applied else 'PENDING', 'diff_hash': ticket, 'affected_count': 1,
+            'audit_id': 57 if applied else None, 'payload': {'action': 'ASSIGN', 'vrf': 'core', 'ip': '10.10.10.7',
+                'department_code': 'DEV', 'address_version': 7, 'policy_version': 2, 'purpose': '<b>시험</b>',
+                'reason': '영수증 확인', 'ticket': ticket}})
+
+    page.route('**/api/v2/changes/**', respond)
+    page.goto('http://127.0.0.1/')
+    page.locator('#actor').select_option('approver')
+    expect(page.locator('#ip')).to_have_text('10.10.10.2')
+    page.locator('#review').click()
+    page.evaluate('''() => {
+        const add = document.addEventListener, remove = document.removeEventListener;
+        window.clocks = new Set();
+        document.addEventListener = function(name, cb, ...rest) {
+            if (name === 'visibilitychange') clocks.add(cb);
+            return add.call(this, name, cb, ...rest);
+        };
+        document.removeEventListener = function(name, cb, ...rest) {
+            if (name === 'visibilitychange') clocks.delete(cb);
+            return remove.call(this, name, cb, ...rest);
+        };
+        const send = window.fetch, json = Response.prototype.json;
+        window.fetch = (url, options) => {
+            if (url.includes('/changes/') && !window.firstSignal) window.firstSignal = options.signal;
+            return send(url, options);
+        };
+        Response.prototype.json = async function() {
+            const data = await json.call(this);
+            if (data.diff_hash !== 'old' && data.status !== 'APPLIED') return data;
+            return new Promise(resolve => {
+                window.release = () => resolve(data);
+                document.body.dataset.held = data.status;
+            });
+        };
+    }''')
+    field, lookup = page.locator('#change-id'), page.locator('#lookup')
+    diff, approve = page.locator('#diff'), page.locator('#approve')
+    field.fill(first)
+    lookup.click()
+    expect(page.locator('body')).to_have_attribute('data-held', 'PENDING')
+    field.fill(second)
+    assert page.evaluate('firstSignal.aborted && clocks.size === 0')
+    lookup.click()
+    expect(page.locator('#receipt')).to_have_text(second)
+    assert page.evaluate('clocks.size === 1')
+    field.fill(first)
+    expect(diff).to_be_empty()
+    assert page.evaluate('clocks.size === 0')
+    lookup.click()
+    expect(page.locator('#receipt')).to_have_text(first)
+    expect(diff).to_be_focused()
+    expect(diff).to_contain_text('<b>시험</b>')
+    expect(diff.locator('b')).to_have_count(0)
+    page.evaluate('release()')
+    page.clock.run_for(1000)
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    expect(diff.get_by_role('timer')).to_contain_text('01:00')
+    expect(page.locator('#approval-time')).to_have_attribute('data-state', 'soon')
+    expect(diff).not_to_contain_text('old')
+    assert page.evaluate('clocks.size === 1')
+    expect(approve).to_be_visible()
+    approve.evaluate('button => { button.click(); button.click(); }')
+    expect(page.locator('body')).to_have_attribute('data-held', 'APPLIED')
+    assert page.evaluate('clocks.size === 0')
+    expect(page.locator('#approval-time, .change-next')).to_have_count(0)
+    expect(page.locator('#close')).to_be_disabled()
+    page.keyboard.press('Escape')
+    expect(page.locator('#change')).to_be_visible()
+    page.evaluate('release()')
+    expect(diff).to_contain_text('감사 번호 57')
+    expect(page.locator('#receipt')).to_have_text(first)
+    expect(approve).to_be_hidden()
+    page.clock.fast_forward(65000)
+    expect(diff).to_contain_text('적용 완료')
+    expect(page.locator('#approval-time')).to_have_count(0)
+    assert calls == [('GET', first, None), ('GET', second, None), ('GET', first, None),
+                     ('POST', first + '/approve', {'diff_hash': 'current'})], calls
+    assert not errors, errors
+    page.close()
+    print('PASS receipt owner: cancelled A → B → A, one clock, single approval, retained audit')
+
+
 def check_mobile(page, fixture):
     expect(page.locator("#map button")).to_have_count(256)
     expect(page.locator("#map tr")).to_have_count(16)
@@ -709,6 +812,7 @@ def main():
                 check_changes(page, not base, args.write_ip, args.preview_delegation)
                 if not base:
                     check_approval_time(browser)
+                    check_receipt_owner(browser)
                     check_inbox(browser)
             assert not errors, errors
             print("PASS", "real v2" if base else "route fixtures", "Chromium", browser.version)
