@@ -1,9 +1,324 @@
 """Upgrade an existing synthetic ledger without replacing grants or published evidence."""
+import json
 import os
+import subprocess
+import sys
 import unittest
 from datetime import timedelta
+from secrets import token_urlsafe
 
 from tests.test_live_read import CORE, Client
+
+
+@unittest.skipUnless(os.getenv('IPATLAS_TEST_DOCKER') == 'yes', 'requires private PostgreSQL')
+class Preflight(unittest.TestCase):
+    def setUp(self):
+        import psycopg
+
+        from ops import local, recovery
+
+        self.enterContext(local.private_engine())
+        self.config = self.enterContext(local.private_postgres())
+        recovery._private_container(self.config)
+        os.environ.update(self.config)
+        os.environ.pop('IPAM_DISPOSABLE')
+        self.db = self.enterContext(psycopg.connect(autocommit=True))
+
+    def check(self, profile='common', *, status=2, user=None):
+        from tests.test_observation_ops import operator_env
+
+        env = operator_env()
+        if user:
+            env['PGUSER'] = user
+        proc = subprocess.run([sys.executable, '-B', '-m', 'ops.preflight', '--profile', profile],
+                              env=env, capture_output=True, timeout=20, check=False)
+        self.assertEqual(proc.returncode, status, proc.stderr[:180])
+        if status == 1:
+            self.assertEqual((proc.stdout, proc.stderr), (b'', b'PREFLIGHT_FAILED\n'))
+            return
+        self.assertFalse(proc.stderr)
+        return json.loads(proc.stdout)
+
+    def bootstrap(self):
+        import psycopg
+
+        from ops import accounts
+
+        with psycopg.connect() as db:
+            accounts.bootstrap(db, token_urlsafe(24))
+
+    def test_committed_steps_and_retry_after_failed_021(self):
+        from ops import local
+
+        self.assertEqual(self.check()['status'], 'NO_SCHEMA')
+        first = local.MIGRATIONS.index('db/015_pools.sql')
+        local.install(self.config, local.MIGRATIONS[:first + 1])
+        self.db.execute("INSERT INTO ipam.vrf VALUES ('original')")
+        self.db.execute('INSERT INTO ipam.rollup_head(generation,as_of) VALUES (5,now())')
+        old = self.db.execute('TABLE ipam.rollup_head').fetchall()
+        for index in range(first, len(local.MIGRATIONS)):
+            version = local.MIGRATIONS[index][3:6]
+            step = local.MIGRATIONS[index + 1] if index + 1 < len(local.MIGRATIONS) else None
+            with self.subTest(version=version):
+                result = self.check(status=2 if step else 0)
+                self.assertEqual(result, {'postgres_major': 17, 'profile': 'common', 'common_version': version,
+                                          'options': [], 'status': 'UPGRADE_REQUIRED' if step else 'CURRENT',
+                                          'next_step': step})
+                if version == '020':
+                    # 020 committed. A non-owner cannot replace the bulk publisher in 021.
+                    assert step is not None
+                    self.db.execute('CREATE ROLE installer LOGIN')
+                    self.db.execute('GRANT USAGE,CREATE ON SCHEMA ipam TO installer')
+                    failed = subprocess.run(['psql', '-Xq', '-v', 'ON_ERROR_STOP=1', '-f', step],
+                                            cwd=local.ROOT, env=local.environment({**self.config, 'PGUSER': 'installer'}),
+                                            capture_output=True, timeout=15, check=False)
+                    self.assertEqual(failed.returncode, 3)
+                    self.assertIn(b'must be owner of function refresh_rollup_bulk', failed.stderr)
+                    self.assertEqual(self.check(), result)
+                if step:
+                    local.install(self.config, (step,))
+        self.assertEqual(self.db.execute('TABLE ipam.rollup_head').fetchall(), old)
+        self.assertEqual(self.db.execute('SELECT vrf,management_cidr::text FROM ipam.vrf').fetchall(),
+                         [('original', '10.10.0.0/16')])
+
+    def test_profiles_from_new_ledger_through_managed_replacement(self):
+        from ops import accounts, local
+        from tests.test_observation_ops import invoke
+
+        local.install(self.config)
+        self.assertEqual(self.check('accounts')['next_step'], 'ops.accounts install')
+        accounts.install(self.db)
+        self.assertEqual(self.check('observations')['next_step'], 'ops.accounts bootstrap')
+        self.bootstrap()
+        self.assertEqual(self.check('accounts', status=0)['options'], ['016'])
+        self.assertEqual(self.check('observations')['next_step'], 'ops.observations install')
+        invoke('install')
+        self.assertEqual(self.check('observations', status=0)['options'], ['016', '017'])
+        self.assertEqual(self.check('replacement')['next_step'], 'db/025_scope_replacement.sql')
+        local.install(self.config, ('db/025_scope_replacement.sql',))
+        for profile in ('common', 'accounts', 'observations', 'replacement'):
+            self.assertEqual(self.check(profile)['next_step'], 'db/027_replacement_network.sql')
+        local.install(self.config, ('db/027_replacement_network.sql',))
+        self.assertEqual(self.check('replacement', status=0), {
+            'postgres_major': 17, 'profile': 'replacement', 'common_version': '026',
+            'options': ['016', '017', '025', '027'], 'status': 'CURRENT', 'next_step': None})
+        self.assertEqual(self.db.execute('SELECT count(*) FROM ipam.observation_audit').fetchone(), (0,))
+
+    def test_existing_options_do_not_hide_partial_common_upgrade(self):
+        from ops import accounts, local
+        from tests.test_observation_ops import invoke
+
+        start = local.MIGRATIONS.index('db/018_evidence_replay.sql')
+        local.install(self.config, local.MIGRATIONS[:start])
+        accounts.install(self.db)
+        self.bootstrap()
+        invoke('install')
+        for path in local.MIGRATIONS[start:]:
+            if path == 'db/026_vrf_networks.sql':
+                local.install(self.config, ('db/025_scope_replacement.sql',))
+            self.assertEqual(self.check('observations')['next_step'], path)
+            local.install(self.config, (path,))
+        self.assertEqual(self.check('observations')['next_step'], 'db/027_replacement_network.sql')
+        local.install(self.config, ('db/027_replacement_network.sql',))
+        self.assertEqual(self.check('observations', status=0)['common_version'], '026')
+
+    def test_partial_and_changed_objects_are_not_an_upgrade_prefix(self):
+        from ops import local
+
+        end = local.MIGRATIONS.index('db/018_evidence_replay.sql')
+        local.install(self.config, local.MIGRATIONS[:end - 1])
+        incomplete = self.check()
+        self.assertIn('table:pool_leaf', incomplete['missing'])
+        self.assertIsNone(incomplete['next_step'])
+        local.install(self.config, local.MIGRATIONS[end - 1:])
+        self.db.execute('DROP INDEX ipam.address_requests_pending')
+        self.db.execute('ALTER FUNCTION ipam.evidence_at(bigint,timestamptz) VOLATILE')
+        self.db.execute('ALTER TABLE ipam.vrf DISABLE TRIGGER fixed_management_cidr')
+        self.db.execute('CREATE TABLE ipam.private_marker (note text)')
+        result = self.check()
+        self.assertEqual(result, {'postgres_major': 17, 'profile': 'common', 'common_version': None,
+                                  'options': [], 'status': 'SCHEMA_MISMATCH', 'next_step': None,
+                                  'missing': ['index:address_requests_pending'], 'unexpected_count': 1,
+                                  'changed': ['function:evidence_at', 'trigger:vrf.fixed_management_cidr']})
+        self.db.execute('CREATE INDEX address_requests_pending ON ipam.change_request(requester)')
+        self.assertIn('index:address_requests_pending', self.check()['changed'])
+        self.db.execute('CREATE FUNCTION ipam.evidence_at() RETURNS int LANGUAGE SQL RETURN 1')
+        self.check(status=1)  # A second signature must not overwrite the one being checked.
+
+    def test_colliding_replay_type_blocks_020(self):
+        from psycopg import sql
+
+        from ops import local, preflight
+
+        local.install(self.config, local.MIGRATIONS[:local.MIGRATIONS.index('db/020_mixed_replay.sql')])
+        self.db.execute("CREATE TYPE ipam.replay_fact AS ENUM ('private')")
+        collision = self.check()
+        self.assertEqual((collision['status'], collision['next_step']), ('SCHEMA_MISMATCH', None))
+        with self.db.transaction():
+            size = len(preflight._catalog(self.db))
+            self.db.execute(sql.SQL(';').join(sql.SQL('CREATE DOMAIN ipam.{} AS int').format(sql.Identifier(f'extra{i}'))
+                                             for i in range(512 - size)))
+        self.assertEqual(self.check()['unexpected_count'], 512 - size + 1)
+        self.db.execute('CREATE DOMAIN ipam.one_more AS int')
+        self.check(status=1)
+
+    def test_read_only_snapshot_ignores_session_format_and_concurrent_profile_change(self):
+        from unittest.mock import patch
+
+        import psycopg
+
+        from ops import accounts, local, preflight
+
+        local.install(self.config)
+        accounts.install(self.db)
+        self.bootstrap()
+        self.db.execute('SET quote_all_identifiers=on')
+        catalog = preflight._catalog
+
+        def after_catalog(db):
+            result = catalog(db)
+            flags = db.execute('''SELECT current_setting('transaction_read_only'),
+                current_setting('transaction_isolation'),current_schemas(false)::text[],
+                pg_current_xact_id_if_assigned()''').fetchone()
+            self.assertEqual(flags, ('on', 'repeatable read', ['pg_catalog'], None))
+            with psycopg.connect() as writer:
+                writer.execute('UPDATE ipam.login_profile SET local_only=true')
+            return result
+
+        with patch.object(preflight, '_catalog', after_catalog):
+            result = preflight.inspect(self.db, 'accounts')
+        self.assertEqual(result['status'], 'CURRENT')
+        self.assertEqual(self.db.info.transaction_status, psycopg.pq.TransactionStatus.IDLE)
+        self.assertEqual(self.db.execute('SHOW quote_all_identifiers').fetchone(), ('on',))
+        self.assertEqual(self.check()['status'], 'PROFILE_MISMATCH')
+        self.db.execute('DELETE FROM ipam.login_profile')
+        self.assertEqual(self.check()['status'], 'PROFILE_MISMATCH')
+
+    def test_explicit_target_only_and_no_disposable_profile(self):
+        from types import SimpleNamespace
+
+        from ops import preflight
+        from tests.test_observation_ops import operator_env
+
+        for args in ([], ['--prof', 'accounts'], ['--profile', 'demo'], ['--profile', 'common', '--apply'],
+                     ['--profile', 'common', '--profile', 'replacement'], ['--profile', 'common']):
+            with self.subTest(args=args):
+                proc = subprocess.run([sys.executable, '-B', '-m', 'ops.preflight', *args],
+                                      env={**operator_env(), 'IPAM_DISPOSABLE': 'yes'},
+                                      capture_output=True, timeout=15, check=False)
+                self.assertFalse(proc.stdout)
+                if args == ['--profile', 'common']:
+                    self.assertEqual((proc.returncode, proc.stderr), (1, b'PROFILE_REQUIRED\n'))
+                else:
+                    self.assertEqual(proc.returncode, 2)
+        for version in (160000, 180000):
+            stub = SimpleNamespace(info=SimpleNamespace(server_version=version))
+            result = preflight._inventory(stub, 'accounts')
+            self.assertEqual((result['status'], result['next_step']), ('UNSUPPORTED_POSTGRES', None))
+
+    def test_pg17_reference_matches_fresh_migrations(self):
+        from ops import accounts, local, preflight
+        from tests.test_observation_ops import invoke
+
+        # Rebuild only against a new private installation. Never learn the
+        # expected definitions from the database being checked by the CLI.
+        changes = {}
+        previous = {}
+
+        def record(step):
+            nonlocal previous
+            with self.db.transaction():
+                current = preflight._catalog(self.db)
+            changes[step] = {key: current.get(key) for key in current.keys() | previous.keys()
+                             if current.get(key) != previous.get(key)}
+            self.assertTrue(changes[step])
+            previous = current
+
+        split = local.MIGRATIONS.index('db/015_pools.sql') + 1
+        local.install(self.config, local.MIGRATIONS[:split])
+        record('015')
+        for path in local.MIGRATIONS[split:]:
+            local.install(self.config, (path,))
+            record(path[3:6])
+        accounts.install(self.db)
+        record('016')
+        self.bootstrap()
+        invoke('install')
+        record('017')
+        for path in ('db/025_scope_replacement.sql', 'db/027_replacement_network.sql'):
+            local.install(self.config, (path,))
+            record(path[3:6])
+        self.assertEqual(preflight.REFERENCE.read_bytes(), (json.dumps(changes, sort_keys=True, indent=2) + '\n').encode())
+
+    def test_restricted_reader_profile_and_scope_guards(self):
+        import psycopg
+
+        from ops import accounts, local
+
+        local.install(self.config)
+        db = self.db
+        db.execute('CREATE ROLE inventory_reader LOGIN')
+        db.execute('GRANT USAGE ON SCHEMA ipam TO inventory_reader')
+        self.assertEqual(self.check(user='inventory_reader', status=0)['status'], 'CURRENT')
+        db.execute("ALTER ROLE inventory_reader SET client_encoding='SQL_ASCII'")
+        with psycopg.connect(user='inventory_reader') as reader:
+            self.assertEqual(reader.execute('SHOW client_encoding').fetchone(), (b'SQL_ASCII',))
+        self.assertEqual(self.check(user='inventory_reader', status=0)['status'], 'CURRENT')
+        accounts.install(db)
+        self.bootstrap()
+        self.check('accounts', user='inventory_reader', status=1)
+        db.execute('GRANT SELECT(version,local_only) ON ipam.login_profile TO inventory_reader')
+        db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO inventory_reader')
+        self.assertEqual(self.check('accounts', user='inventory_reader', status=0)['status'], 'CURRENT')
+        self.check('observations', user='inventory_reader', status=1)
+        db.execute('GRANT SELECT(scope_id) ON ipam.observation_scope TO inventory_reader')
+        db.execute("INSERT INTO ipam.vrf VALUES ('old','10.10.0.0/16')")
+        db.execute('''INSERT INTO ipam.observation_scope(scope_id,source,vrf,network)
+            VALUES ('private-scope','source','old','10.10.10.0/24')''')
+        review = self.check('observations', user='inventory_reader')
+        self.assertEqual((review['status'], review['next_step']), ('REVIEW_SCOPES', None))
+        self.assertNotIn('private-scope', json.dumps(review))
+        db.execute('ALTER TABLE ipam.observation_scope ENABLE ROW LEVEL SECURITY')
+        self.check('observations', user='inventory_reader', status=1)
+        db.execute('ALTER TABLE ipam.login_user ENABLE ROW LEVEL SECURITY')
+        self.check('accounts', user='inventory_reader', status=1)
+        db.execute('UPDATE ipam.login_profile SET local_only=true')
+        self.assertEqual(self.check('accounts')['status'], 'PROFILE_MISMATCH')
+        db.execute('UPDATE ipam.login_profile SET local_only=false')
+        db.execute('CREATE SCHEMA ipam_demo')
+        self.assertEqual(self.check()['status'], 'PROFILE_MISMATCH')
+
+    def test_incomplete_optional_installations_do_not_suggest_a_file(self):
+        from ops import accounts, local
+
+        local.install(self.config)
+        local.install(self.config, ('db/017_observation_audit.sql',))
+        audit_only = self.check('observations')
+        self.assertEqual((audit_only['status'], audit_only['next_step']), ('SCHEMA_MISMATCH', None))
+        accounts.install(self.db)
+        incomplete = self.check('observations')
+        self.assertEqual((incomplete['status'], incomplete['next_step']), ('PROFILE_MISMATCH', None))
+        self.bootstrap()
+        self.assertEqual(self.check('observations', status=0)['status'], 'CURRENT')
+        self.db.execute('UPDATE ipam.login_user SET must_change=true')
+        invalid = self.check('observations')
+        self.assertEqual((invalid['status'], invalid['next_step']), ('PROFILE_MISMATCH', None))
+
+    def test_invalid_reference_stops_before_advising_an_upgrade(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+
+        from ops import local, preflight
+
+        local.install(self.config, local.MIGRATIONS[:local.MIGRATIONS.index('db/018_evidence_replay.sql')])
+        reference = json.loads(preflight.REFERENCE.read_text(encoding='utf-8'))
+        for bad in (None, [], {}, {'table:login_profile': 'broken'}):
+            with self.subTest(step=bad), patch.object(preflight, 'REFERENCE') as file:
+                file.read_text.return_value = json.dumps({**reference, '016': bad})
+                with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                    status = preflight.main(['--profile', 'observations'])
+                self.assertEqual((status, out.getvalue(), err.getvalue()), (1, '', 'PREFLIGHT_FAILED\n'))
 
 
 @unittest.skipUnless(os.getenv('IPATLAS_TEST_DOCKER') == 'yes', 'requires private PostgreSQL')

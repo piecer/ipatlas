@@ -5,7 +5,7 @@
 IPAtlas 자체 계정이다. C2Hunter의 계정·임시 암호·세션 종료 절차와 TraceDNS의 로그인 전 CSRF 확인·세션 만료 복귀 방식을 참고했다. 두 서비스와 계정, 암호, 쿠키를 공유하지 않는다. 사내 SSO, MFA, 비밀번호 찾기 메일이나 공개 가입 기능은 포함하지 않는다.
 
 1. Python 3.12 가상환경에 `python -m pip install -r requirements.txt`를 실행한다. PostgreSQL 17 **전용 DB**와 libpq 연결 설정을 준비한다. DB 암호는 운영 비밀 관리 수단을 사용한다. 명령행·로그에 쓰지 않는다. 체험 DB를 복제하거나 `IPAM_DISPOSABLE=yes`로 실행하지 않는다.
-2. 이미 원장 마이그레이션 015까지 적용한 경우 아래 초기 설치 명령은 건너뛰고 [기존 원장 갱신](#기존-원장-갱신)을 확인한다. **비어 있는 전용 DB에서만** `btree_gist` 설치 권한으로 다음 명령을 실행한다. `smoke.sql`, `ops.seed`, `ops.mixed`는 사용하지 않는다.
+2. [읽기 전용 사전 점검](#읽기-전용-사전-점검)으로 대상을 확인한다. 이미 원장 마이그레이션 015까지 적용한 경우 아래 초기 설치 명령은 건너뛰고 [기존 원장 갱신](#기존-원장-갱신)을 확인한다. **비어 있는 전용 DB에서만** `btree_gist` 설치 권한으로 다음 명령을 실행한다. `smoke.sql`, `ops.seed`, `ops.mixed`는 사용하지 않는다.
 
 ```sh
 psql -X -v ON_ERROR_STOP=1 -f db/001_init.sql -f commands/002_assign.sql \
@@ -29,6 +29,30 @@ python -m ops.accounts serve --origin https://atlas.example.internal:8443 \
 `--enable-writes` 생략 시 원장·권한 편집과 다른 사용자 비밀번호 초기화·세션 일괄 종료는 막지만 본인 비밀번호 변경, 세션 관리 및 인증 감사 기록은 계속 동작한다. 실행 DB 역할에 필요한 테이블·시퀀스 권한을 별도 부여한다. 인증 테이블과 백업은 공개하거나 일반 조회 사용자와 공유하지 않는다. 운영 데이터·조직·VRF·정책의 최초 등록, 관측 수집 및 집계 발행은 계정 설치와 별개다. 빈 DB에는 체험 부서나 대역 권한이 자동 생성되지 않는다.
 
 최초 로그인 후 **접근 권한 관리 → 운영 초기 설정**에서 [VRF·부서 등록부터 첫 대역 배정까지](Initial-Setup.md) 진행한다. 빈 DB에서는 별도 시연 데이터 적재가 필요 없다.
+
+### 읽기 전용 사전 점검
+
+접속할 전용 DB와 백업을 확인하고 다른 설치·DDL 작업을 멈춘다. 같은 libpq 설정으로 아래 **최소 목표** 중 하나만 지정한다. 예를 들어 계정 로그인까지 확인하려면 `python -m ops.preflight --profile accounts`를 실행한다. 점검은 `REPEATABLE READ READ ONLY`로 실행하며 설치·재시도·자료 수정은 하지 않는다.
+
+| `--profile` | 신규 설치 순서 | 기존 설치에서 주의할 점 |
+|---|---|---|
+| `common` | 위 초기 설치 명령의 001–015(002는 `commands/`) → 018 → 019 → 020 → 021 → 022 → 023 → 024 → 026 | 015부터 표에 적은 각 공통 단계의 커밋 직후를 구분한다. 015 다음은 018, 019 다음은 020, 022 다음은 023이다. |
+| `accounts` | 공통 → `python -m ops.accounts install`(016) → `python -m ops.accounts bootstrap` | 015부터 별도로 설치된 016을 인식한다. 이미 설치했다면 재설치하지 않는다. |
+| `observations` | 계정 초기 설정 → [관측 감사 설치](Observation-Intake.md#1-db-운영자-관측-이력-설치와-범위-등록) `python -m ops.observations install`(017) | 017 설치 직전에 기존 범위가 있으면 `REVIEW_SCOPES`에서 중단한다. 먼저 이관 계획을 확인한다. |
+| `replacement` | 관측 감사까지 갖춘 **격리 시험 원장만** → [025 → 027](Observation-Intake.md#필수-원천-교체-모의-승인) | 024에서 025를 설치한 원장은 026 → 027 순이다. 025와 026이 모두 있으면 낮은 목표로 점검해도 027을 요구한다. |
+
+JSON 한 건의 `common_version`은 공통 단계, `options`는 확인한 선택 스키마 번호다. `next_step`은 **수동으로 확인할 다음 한 단계**다. 먼저 공통 갱신을 마치고 필요한 선택 기능을 추가한다.
+
+중단 후에는 아래 명령 묶음을 반복하지 말고 파일 하나씩 적용해 다시 점검한다. 예를 들어 `common_version`이 `020`이고 `next_step`이 `db/021_bulk_mixed_replay.sql`이면 020을 다시 실행하지 않는다. 실패 원인을 바로잡고 아래 중지·소유자·권한 조건을 갖춘 뒤 `psql -X -v ON_ERROR_STOP=1 -f db/021_bulk_mixed_replay.sql`만 실행한다. 성공 후 같은 목표로 재점검해 022가 다음 단계인지 확인한다.
+
+- 종료 0 `CURRENT`: 요청한 최소 구조와 필요한 초기 설정 표시가 일치한다. `common`만으로 로그인 준비를 판정하지 않는다.
+- 종료 2와 JSON: `UPGRADE_REQUIRED`·`SETUP_REQUIRED`는 위 표와 `next_step`을 대조한다. `NO_SCHEMA`의 `VERIFY_EMPTY_DATABASE`는 `ipam`이 없다는 뜻이지 DB가 비었다는 보증이 아니다. 대상과 빈 DB 여부를 직접 확인한다.
+- 그 외 종료 2와 JSON: `UNSUPPORTED_POSTGRES`(17 외), `PROFILE_MISMATCH`(체험 스키마나 잘못된 계정 초기 상태), `REVIEW_SCOPES`, `SCHEMA_MISMATCH`에서는 재개 파일을 추정하지 않는다. 마지막 경우 `missing`·`changed`·`unexpected_count`는 **목표 최신 구조**와의 차이다. 015 미만·일부만 적용된 설치·별도 확장도 포함될 수 있다. 백업과 적용 기록을 대조하고 임의로 삭제하거나 재설치하지 않는다.
+- JSON 없음: 인수 오류는 종료 2, `IPAM_DISPOSABLE=yes`는 종료 1 `PROFILE_REQUIRED`, 접속·권한·시간 초과·기준 파일 불일치·판별 실패는 종료 1 `PREFLIGHT_FAILED`다. 연결 5초, 잠금 5초, SQL 문당 10초 제한을 둔다. 카탈로그 비교 시 해당 트랜잭션에서만 클라이언트 인코딩을 UTF-8로 고정한다.
+
+점검 역할에는 DB 접속과 `ipam` 스키마 사용, 시스템 카탈로그 조회가 필요하다. 016이 있으면 목표와 무관하게 `login_profile(version,local_only)`와 `login_user(subject,must_change)`를 조회한다. 017 설치 전 범위 확인에는 `observation_scope(scope_id)` 조회도 허용한다. 이 조회에 행 필터가 적용되면 불완전한 결과 대신 실패한다. 비밀번호 검증값·세션·관측 본문 조회나 DDL 권한은 필요 없다.
+
+별도 설치 이력표가 없으므로 PostgreSQL 17의 `ipam` 객체 이름과 정의를 `ops/preflight_pg17.json`에 대조한다. 열·제약, 인덱스 정의와 유효 상태, 뷰, 함수 본문, 사용자 트리거와 활성 상태 등을 확인한다. 이름이 같은 함수 교체도 구분하며 정의의 표기 차이로도 불일치할 수 있다. 객체가 512개를 넘거나 이름이 중복되어 구분할 수 없으면 실패한다. 기준 파일은 `tests/test_evidence_upgrade.py`의 `test_pg17_reference_matches_fresh_migrations`에서 격리된 새 DB로 재생성해 바이트 단위로 비교한다. 점검은 과거 SQL 실행 증명이나 데이터 정합성·관리자 권한·시퀀스 값·운영 준비 검사가 아니다.
 
 ### 기존 원장 갱신
 
