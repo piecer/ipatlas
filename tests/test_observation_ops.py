@@ -530,6 +530,27 @@ def event(at, key, ip='10.10.32.4'):
 
 
 @unittest.skipUnless(find_spec('psycopg'), 'observation CLI requires psycopg')
+class SourceDiagnostics(unittest.TestCase):
+    def test_sparse_block_limits_without_the_cli_or_a_database(self):
+        from collections import Counter
+        from ipaddress import IPv4Network
+
+        self.assertIsNotNone(find_spec('ops.source_diagnostics'))
+        from ops.source_diagnostics import block_limits
+
+        block = IPv4Network('10.10.32.0/24')
+        left, right = block[4], block[5]
+        # One inherited scope per ID, two occupied siblings and one inventory hole.
+        weights = Counter({block.supernet(): 31, IPv4Network(left): 1,
+                           IPv4Network(right): 1, IPv4Network(block[6]): 1})
+        report, depths = block_limits(block, [left, right], weights)
+        self.assertEqual(depths, {left: 32, right: 32})
+        self.assertEqual(report, {'cidr': str(block), 'address_count': 2, 'scope_count': 33,
+                                  'max_scopes_per_ip': 32, 'over_limit_ip_count': 0,
+                                  'status': 'NARROW_BLOCK', 'suggested_prefix': 32})
+
+
+@unittest.skipUnless(find_spec('psycopg'), 'observation CLI requires psycopg')
 class RepairBudget(unittest.TestCase):
     def test_every_budget_matches_all_subsets_on_sparse_nested_inventory(self):
         from collections import Counter
@@ -2781,6 +2802,42 @@ class Intake(unittest.TestCase):
             self.assertEqual(db.execute('''SELECT scope_id,quality FROM ipam.coverage_interval
                 WHERE scope_id IN (%s,%s) ORDER BY scope_id''', (target, other)).fetchall(),
                              [(other, 'INVALID'), (target, 'INVALID')])
+
+    def test_inspect_source_cli_keeps_exact_streams_and_exit_codes(self):
+        import psycopg
+
+        vrf, scope = 'sample-wire', 'wire-candidate'
+        with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as directory:
+            self.coverage_target(db, vrf)
+            path = Path(directory, 'sample.jsonl')
+            raw = json.dumps(interval(datetime(2025, 1, 1, tzinfo=UTC), scope, 'OUTAGE')).encode() + b'\r\n'
+            path.write_bytes(raw)
+            command = [sys.executable, '-B', '-m', 'ops.observations', 'inspect-source',
+                       *scope_options(scope, vrf=vrf), '--kind', 'coverage', str(path)]
+
+            def check(code, report=None, error=b''):
+                proc = subprocess.run(command, env=operator_env(), capture_output=True, timeout=30, check=False)
+                output = b'' if report is None else (json.dumps(report, sort_keys=True) + '\n').encode()
+                self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (code, output, error))
+
+            def expected(count):
+                block = {'cidr': '10.10.32.0/24', 'address_count': 1, 'scope_count': count,
+                         'max_scopes_per_ip': count, 'over_limit_ip_count': 0,
+                         'status': 'WITHIN_LIMIT', 'suggested_prefix': None}
+                limits = {'status': 'WITHIN_LIMIT', 'scope_limit': 32, 'address_count': 1,
+                          'max_scopes_per_ip': count, 'blocks': [block]}
+                return {'operation': 'inspect-source', 'kind': 'coverage', 'scope_id': scope,
+                        'vrf': vrf, 'source': 'branch-flow', 'cidr': '10.10.32.0/24', 'evidence_type': 'FLOW_SRC',
+                        'freshness_seconds': 300, 'sha256': sha256(raw).hexdigest(), 'diagnostic_limits': limits,
+                        'overlaps_mandatory': count > 1, 'rows': 1, 'would_accept': 1, 'would_duplicate': 0,
+                        'would_quarantine': 0, 'issues': {}, 'quality_counts': {'OUTAGE': 1}}
+
+            check(0, expected(1))  # A valid outage is not a sample error.
+            invoke(*registration('wire-existing', vrf=vrf))
+            check(2, expected(2))  # Mandatory overlap alone requires review, still with JSON.
+            invoke(*registration(scope, vrf=vrf))
+            path.unlink()
+            check(1, error=b'SCOPE_EXISTS\n')  # Refuse before opening the now absent file.
 
     def test_inspect_source_matches_registered_checks_without_binding_the_scope(self):
         import psycopg
