@@ -8,7 +8,61 @@ from time import monotonic, sleep
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from .test_accounts import DOCKER
 from .test_live_read import CORE, LIVE, SeededHTTP
+
+
+@unittest.skipUnless(DOCKER, 'requires private PostgreSQL')
+class WorkerRecovery(unittest.TestCase):
+    def test_two_workers_retry_audit_outage_once_per_job_and_stop(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        from psycopg_pool import ConnectionPool
+
+        from api import live
+        from tests.test_exports import queue_exports
+        from tests.test_observation_ops import invoke
+        from tests.test_rollup_schedule import DIAGNOSE, setup_database
+
+        db = setup_database(self)
+        invoke('install')
+        jobs = queue_exports(2)
+        stop, wake = Event(), Event()
+
+        def until(predicate):
+            deadline = monotonic() + 12
+            while not predicate():
+                self.assertLess(monotonic(), deadline)
+                sleep(.02)
+
+        options = {'options': '-c lock_timeout=1500 -c statement_timeout=5000'}
+        with ConnectionPool(min_size=2, max_size=2, kwargs=options, open=False) as pool, ThreadPoolExecutor(2) as threads:
+            pool.wait(timeout=10)
+            try:
+                with self.assertLogs(live.LOG, level='WARNING') as log, db.transaction():
+                    # Readers still see the committed queue; both claims must roll back on audit failure.
+                    db.execute('LOCK TABLE ipam.export_audit IN SHARE MODE')
+                    workers = [threads.submit(live.export_worker, pool, stop, wake) for _ in range(2)]
+                    until(lambda: db.execute('''SELECT count(*) FROM pg_locks
+                        WHERE relation='ipam.export_audit'::regclass AND mode='RowExclusiveLock'
+                        AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))''').fetchone() == (2,))
+                    until(lambda: len(log.records) >= 2)
+                    queued = invoke(*DIAGNOSE, '--exports')['exports']
+                    self.assertEqual((queued['queued'], queued['last_ready_at'], queued['last_failed_at']), (2, None, None))
+                self.assertTrue(all(r.getMessage() == 'export worker retry: LockNotAvailable' for r in log.records))
+                until(lambda: db.execute("SELECT count(*) FROM ipam.export_job WHERE status='READY'").fetchone() == (2,))
+                final = invoke(*DIAGNOSE, '--exports')['exports']
+                self.assertEqual((final['queued'], final['oldest_wait_seconds'], final['last_failed_at']), (0, None, None))
+                self.assertIsNotNone(final['last_ready_at'])
+            finally:
+                stop.set()
+                wake.set()
+            for worker in workers:
+                self.assertIsNone(worker.result(timeout=5))
+        for job in jobs:
+            self.assertEqual(db.execute('SELECT action FROM ipam.export_audit WHERE job_id=%s ORDER BY id',
+                                        (job,)).fetchall(), [('REQUESTED',), ('READY',)])
 
 
 @unittest.skipUnless(LIVE, 'requires isolated seeded v2 server')

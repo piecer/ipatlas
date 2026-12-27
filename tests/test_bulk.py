@@ -118,7 +118,10 @@ class BulkProjectionTest(test_projections.ProjectionTest):
                 peer.execute('SELECT ipam.refresh_rollup(%s)', (self.at,))
 
     def test_mixed_prefixes_scopes_history_and_member_masks(self):
-        at = self.at
+        # Keep all three instants in the past: the two SQL statements must
+        # agree on whether trailing coverage is allowed, even for the +1s probe.
+        self.db.execute('DELETE FROM ipam.rollup_head')  # Rolled back with this fixture.
+        at = self.at - timedelta(days=1)
         self.db.execute("""WITH hosts AS (
                 INSERT INTO ipam.address(vrf,ip)
                 SELECT %s,inet '10.1.255.0' + n FROM generate_series(0,520) n RETURNING id)
