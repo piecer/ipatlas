@@ -1,0 +1,2359 @@
+{
+  "parent": "d51f5680a3d6e0b09106b1ec37131f1735ee1342",
+  "benchmark_sha256": "2e3495c9834bf666a0b59b294311437ed64e2f57d070ce4d00eea0212d1d7ca5",
+  "command": "python -B -m benchmark.storage_growth",
+  "runs": [
+    {
+      "stdout_sha256": "ff014327fef8b6f81f545a1587c5837d676774bfff6ff413fa40cd41ce14e0da",
+      "result": {
+        "approvals_per_wave": 96,
+        "block_bytes": 8192,
+        "complete": true,
+        "edits_per_wave": 64,
+        "errors": 0,
+        "events_per_wave": 4096,
+        "faults_per_wave": 256,
+        "growth": {
+          "access_audit": {
+            "index_bytes": 16384,
+            "rows": 128,
+            "table_bytes": 65536,
+            "total_bytes": 81920
+          },
+          "audit": {
+            "index_bytes": 32768,
+            "rows": 192,
+            "table_bytes": 204800,
+            "total_bytes": 237568
+          },
+          "change_request": {
+            "index_bytes": 131072,
+            "rows": 192,
+            "table_bytes": 204800,
+            "total_bytes": 335872
+          },
+          "coverage_interval": {
+            "index_bytes": 16384,
+            "rows": 4,
+            "table_bytes": 8192,
+            "total_bytes": 24576
+          },
+          "export_audit": {
+            "index_bytes": 65536,
+            "rows": 576,
+            "table_bytes": 114688,
+            "total_bytes": 180224
+          },
+          "export_job": {
+            "index_bytes": 114688,
+            "rows": 192,
+            "table_bytes": 655360,
+            "total_bytes": 770048
+          },
+          "import_quarantine": {
+            "index_bytes": 73728,
+            "rows": 512,
+            "table_bytes": 98304,
+            "total_bytes": 172032
+          },
+          "last_observation": {
+            "index_bytes": 32768,
+            "rows": 256,
+            "table_bytes": 57344,
+            "total_bytes": 90112
+          },
+          "login_audit": {
+            "index_bytes": 0,
+            "rows": 128,
+            "table_bytes": 32768,
+            "total_bytes": 32768
+          },
+          "observation_audit": {
+            "index_bytes": 0,
+            "rows": 6,
+            "table_bytes": 0,
+            "total_bytes": 0
+          },
+          "observation_event": {
+            "index_bytes": 876544,
+            "rows": 8192,
+            "table_bytes": 794624,
+            "total_bytes": 1671168
+          },
+          "observation_quarantine": {
+            "index_bytes": 49152,
+            "rows": 512,
+            "table_bytes": 73728,
+            "total_bytes": 122880
+          },
+          "outbox": {
+            "index_bytes": 16384,
+            "rows": 192,
+            "table_bytes": 106496,
+            "total_bytes": 122880
+          }
+        },
+        "jobs_per_wave": 96,
+        "postgres": 170012,
+        "profile": "synthetic",
+        "samples": [
+          {
+            "csv": {
+              "content_bytes": 0,
+              "deadlines_sha256": null,
+              "denied": 0,
+              "due": 0,
+              "expired": 0,
+              "expired_tuple_bytes": 0,
+              "ready": 0,
+              "replayed": 0,
+              "retention_sha256": "6d9695b0f6f0de8c737c15a199b1658001af6e4ef0d756109efffbd0c69ad4c9"
+            },
+            "phase": "baseline",
+            "tables": {
+              "access_audit": {
+                "index_bytes": 16384,
+                "indexes": {
+                  "access_audit_pkey": 8192,
+                  "access_audit_request_id_key": 8192
+                },
+                "rows": 0,
+                "table_bytes": 8192,
+                "total_bytes": 24576
+              },
+              "audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "audit_address_id_version_key": 8192,
+                  "audit_by_address": 8192,
+                  "audit_pkey": 8192,
+                  "audit_policy_version": 8192
+                },
+                "rows": 0,
+                "table_bytes": 8192,
+                "total_bytes": 40960
+              },
+              "change_request": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "address_requests_by_owner": 8192,
+                  "address_requests_pending": 8192,
+                  "change_request_audit_id_key": 8192,
+                  "change_request_pkey": 8192,
+                  "change_request_requester_request_key_key": 8192,
+                  "pool_changes": 8192
+                },
+                "rows": 0,
+                "table_bytes": 8192,
+                "total_bytes": 57344
+              },
+              "coverage_interval": {
+                "index_bytes": 16384,
+                "indexes": {
+                  "coverage_interval_pkey": 8192,
+                  "coverage_window": 8192
+                },
+                "rows": 0,
+                "table_bytes": 8192,
+                "total_bytes": 24576
+              },
+              "export_audit": {
+                "index_bytes": 16384,
+                "indexes": {
+                  "export_audit_pkey": 8192,
+                  "export_events": 8192
+                },
+                "rows": 0,
+                "table_bytes": 8192,
+                "total_bytes": 24576
+              },
+              "export_job": {
+                "index_bytes": 40960,
+                "indexes": {
+                  "export_expiry": 8192,
+                  "export_job_owner_request_key_key": 8192,
+                  "export_job_pkey": 8192,
+                  "export_jobs_by_owner": 8192,
+                  "export_pending": 8192
+                },
+                "rows": 0,
+                "table_bytes": 8192,
+                "total_bytes": 49152
+              },
+              "import_quarantine": {
+                "index_bytes": 8192,
+                "indexes": {
+                  "import_quarantine_pkey": 8192
+                },
+                "rows": 0,
+                "table_bytes": 8192,
+                "total_bytes": 16384
+              },
+              "last_observation": {
+                "index_bytes": 8192,
+                "indexes": {
+                  "last_observation_pkey": 8192
+                },
+                "rows": 0,
+                "table_bytes": 8192,
+                "total_bytes": 16384
+              },
+              "login_audit": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "login_audit_actor": 16384,
+                  "login_audit_pkey": 16384,
+                  "login_audit_target": 16384
+                },
+                "rows": 1,
+                "table_bytes": 16384,
+                "total_bytes": 65536
+              },
+              "observation_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "observation_audit_pkey": 16384,
+                  "observation_registered": 16384
+                },
+                "rows": 2,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "observation_event": {
+                "index_bytes": 16384,
+                "indexes": {
+                  "observation_event_history": 8192,
+                  "observation_event_pkey": 8192
+                },
+                "rows": 0,
+                "table_bytes": 8192,
+                "total_bytes": 24576
+              },
+              "observation_quarantine": {
+                "index_bytes": 8192,
+                "indexes": {
+                  "observation_quarantine_pkey": 8192
+                },
+                "rows": 0,
+                "table_bytes": 8192,
+                "total_bytes": 16384
+              },
+              "outbox": {
+                "index_bytes": 16384,
+                "indexes": {
+                  "outbox_pending": 8192,
+                  "outbox_pkey": 8192
+                },
+                "rows": 0,
+                "table_bytes": 8192,
+                "total_bytes": 24576
+              }
+            },
+            "wave": 0
+          },
+          {
+            "csv": {
+              "content_bytes": 866112,
+              "deadlines_sha256": "b51164f5c46863e7e2c1892f5cecba2f42cac0dc4b3295ea288d064be3893f51",
+              "denied": 0,
+              "due": 0,
+              "expired": 0,
+              "expired_tuple_bytes": 0,
+              "ready": 96,
+              "replayed": 0,
+              "retention_sha256": "ca1a9f9180cc4ec36638e1208fa5fd49ae1c4cdbf59af49be89180fad0661558"
+            },
+            "phase": "ready",
+            "tables": {
+              "access_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "access_audit_pkey": 16384,
+                  "access_audit_request_id_key": 16384
+                },
+                "rows": 64,
+                "table_bytes": 57344,
+                "total_bytes": 90112
+              },
+              "audit": {
+                "index_bytes": 65536,
+                "indexes": {
+                  "audit_address_id_version_key": 16384,
+                  "audit_by_address": 16384,
+                  "audit_pkey": 16384,
+                  "audit_policy_version": 16384
+                },
+                "rows": 96,
+                "table_bytes": 122880,
+                "total_bytes": 188416
+              },
+              "change_request": {
+                "index_bytes": 90112,
+                "indexes": {
+                  "address_requests_by_owner": 16384,
+                  "address_requests_pending": 16384,
+                  "change_request_audit_id_key": 16384,
+                  "change_request_pkey": 16384,
+                  "change_request_requester_request_key_key": 16384,
+                  "pool_changes": 8192
+                },
+                "rows": 96,
+                "table_bytes": 122880,
+                "total_bytes": 212992
+              },
+              "coverage_interval": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "coverage_interval_pkey": 16384,
+                  "coverage_window": 16384
+                },
+                "rows": 2,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "export_audit": {
+                "index_bytes": 57344,
+                "indexes": {
+                  "export_audit_pkey": 16384,
+                  "export_events": 40960
+                },
+                "rows": 288,
+                "table_bytes": 81920,
+                "total_bytes": 139264
+              },
+              "export_job": {
+                "index_bytes": 81920,
+                "indexes": {
+                  "export_expiry": 16384,
+                  "export_job_owner_request_key_key": 16384,
+                  "export_job_pkey": 16384,
+                  "export_jobs_by_owner": 16384,
+                  "export_pending": 16384
+                },
+                "rows": 96,
+                "table_bytes": 196608,
+                "total_bytes": 278528
+              },
+              "import_quarantine": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "import_quarantine_pkey": 49152
+                },
+                "rows": 256,
+                "table_bytes": 73728,
+                "total_bytes": 122880
+              },
+              "last_observation": {
+                "index_bytes": 16384,
+                "indexes": {
+                  "last_observation_pkey": 16384
+                },
+                "rows": 256,
+                "table_bytes": 49152,
+                "total_bytes": 65536
+              },
+              "login_audit": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "login_audit_actor": 16384,
+                  "login_audit_pkey": 16384,
+                  "login_audit_target": 16384
+                },
+                "rows": 65,
+                "table_bytes": 16384,
+                "total_bytes": 65536
+              },
+              "observation_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "observation_audit_pkey": 16384,
+                  "observation_registered": 16384
+                },
+                "rows": 5,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "observation_event": {
+                "index_bytes": 434176,
+                "indexes": {
+                  "observation_event_history": 286720,
+                  "observation_event_pkey": 147456
+                },
+                "rows": 4096,
+                "table_bytes": 417792,
+                "total_bytes": 851968
+              },
+              "observation_quarantine": {
+                "index_bytes": 40960,
+                "indexes": {
+                  "observation_quarantine_pkey": 40960
+                },
+                "rows": 256,
+                "table_bytes": 57344,
+                "total_bytes": 98304
+              },
+              "outbox": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "outbox_pending": 16384,
+                  "outbox_pkey": 16384
+                },
+                "rows": 96,
+                "table_bytes": 73728,
+                "total_bytes": 106496
+              }
+            },
+            "wave": 1
+          },
+          {
+            "csv": {
+              "content_bytes": 866112,
+              "deadlines_sha256": "26b486ba1e4692496fb679c5246f2328645df3a74b565d2d11be60f2d3a81e3b",
+              "denied": 96,
+              "due": 96,
+              "expired": 0,
+              "expired_tuple_bytes": 0,
+              "ready": 96,
+              "replayed": 0,
+              "retention_sha256": "ca1a9f9180cc4ec36638e1208fa5fd49ae1c4cdbf59af49be89180fad0661558"
+            },
+            "phase": "due",
+            "tables": {
+              "access_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "access_audit_pkey": 16384,
+                  "access_audit_request_id_key": 16384
+                },
+                "rows": 64,
+                "table_bytes": 57344,
+                "total_bytes": 90112
+              },
+              "audit": {
+                "index_bytes": 65536,
+                "indexes": {
+                  "audit_address_id_version_key": 16384,
+                  "audit_by_address": 16384,
+                  "audit_pkey": 16384,
+                  "audit_policy_version": 16384
+                },
+                "rows": 96,
+                "table_bytes": 122880,
+                "total_bytes": 188416
+              },
+              "change_request": {
+                "index_bytes": 90112,
+                "indexes": {
+                  "address_requests_by_owner": 16384,
+                  "address_requests_pending": 16384,
+                  "change_request_audit_id_key": 16384,
+                  "change_request_pkey": 16384,
+                  "change_request_requester_request_key_key": 16384,
+                  "pool_changes": 8192
+                },
+                "rows": 96,
+                "table_bytes": 122880,
+                "total_bytes": 212992
+              },
+              "coverage_interval": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "coverage_interval_pkey": 16384,
+                  "coverage_window": 16384
+                },
+                "rows": 2,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "export_audit": {
+                "index_bytes": 57344,
+                "indexes": {
+                  "export_audit_pkey": 16384,
+                  "export_events": 40960
+                },
+                "rows": 288,
+                "table_bytes": 81920,
+                "total_bytes": 139264
+              },
+              "export_job": {
+                "index_bytes": 81920,
+                "indexes": {
+                  "export_expiry": 16384,
+                  "export_job_owner_request_key_key": 16384,
+                  "export_job_pkey": 16384,
+                  "export_jobs_by_owner": 16384,
+                  "export_pending": 16384
+                },
+                "rows": 96,
+                "table_bytes": 352256,
+                "total_bytes": 434176
+              },
+              "import_quarantine": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "import_quarantine_pkey": 49152
+                },
+                "rows": 256,
+                "table_bytes": 73728,
+                "total_bytes": 122880
+              },
+              "last_observation": {
+                "index_bytes": 16384,
+                "indexes": {
+                  "last_observation_pkey": 16384
+                },
+                "rows": 256,
+                "table_bytes": 49152,
+                "total_bytes": 65536
+              },
+              "login_audit": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "login_audit_actor": 16384,
+                  "login_audit_pkey": 16384,
+                  "login_audit_target": 16384
+                },
+                "rows": 65,
+                "table_bytes": 16384,
+                "total_bytes": 65536
+              },
+              "observation_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "observation_audit_pkey": 16384,
+                  "observation_registered": 16384
+                },
+                "rows": 5,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "observation_event": {
+                "index_bytes": 434176,
+                "indexes": {
+                  "observation_event_history": 286720,
+                  "observation_event_pkey": 147456
+                },
+                "rows": 4096,
+                "table_bytes": 417792,
+                "total_bytes": 851968
+              },
+              "observation_quarantine": {
+                "index_bytes": 40960,
+                "indexes": {
+                  "observation_quarantine_pkey": 40960
+                },
+                "rows": 256,
+                "table_bytes": 57344,
+                "total_bytes": 98304
+              },
+              "outbox": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "outbox_pending": 16384,
+                  "outbox_pkey": 16384
+                },
+                "rows": 96,
+                "table_bytes": 73728,
+                "total_bytes": 106496
+              }
+            },
+            "wave": 1
+          },
+          {
+            "csv": {
+              "content_bytes": 0,
+              "deadlines_sha256": "26b486ba1e4692496fb679c5246f2328645df3a74b565d2d11be60f2d3a81e3b",
+              "denied": 96,
+              "due": 0,
+              "expired": 96,
+              "expired_tuple_bytes": 15360,
+              "ready": 0,
+              "replayed": 96,
+              "retention_sha256": "ca1a9f9180cc4ec36638e1208fa5fd49ae1c4cdbf59af49be89180fad0661558"
+            },
+            "phase": "expired",
+            "tables": {
+              "access_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "access_audit_pkey": 16384,
+                  "access_audit_request_id_key": 16384
+                },
+                "rows": 64,
+                "table_bytes": 57344,
+                "total_bytes": 90112
+              },
+              "audit": {
+                "index_bytes": 65536,
+                "indexes": {
+                  "audit_address_id_version_key": 16384,
+                  "audit_by_address": 16384,
+                  "audit_pkey": 16384,
+                  "audit_policy_version": 16384
+                },
+                "rows": 96,
+                "table_bytes": 122880,
+                "total_bytes": 188416
+              },
+              "change_request": {
+                "index_bytes": 90112,
+                "indexes": {
+                  "address_requests_by_owner": 16384,
+                  "address_requests_pending": 16384,
+                  "change_request_audit_id_key": 16384,
+                  "change_request_pkey": 16384,
+                  "change_request_requester_request_key_key": 16384,
+                  "pool_changes": 8192
+                },
+                "rows": 96,
+                "table_bytes": 122880,
+                "total_bytes": 212992
+              },
+              "coverage_interval": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "coverage_interval_pkey": 16384,
+                  "coverage_window": 16384
+                },
+                "rows": 2,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "export_audit": {
+                "index_bytes": 57344,
+                "indexes": {
+                  "export_audit_pkey": 16384,
+                  "export_events": 40960
+                },
+                "rows": 288,
+                "table_bytes": 81920,
+                "total_bytes": 139264
+              },
+              "export_job": {
+                "index_bytes": 81920,
+                "indexes": {
+                  "export_expiry": 16384,
+                  "export_job_owner_request_key_key": 16384,
+                  "export_job_pkey": 16384,
+                  "export_jobs_by_owner": 16384,
+                  "export_pending": 16384
+                },
+                "rows": 96,
+                "table_bytes": 352256,
+                "total_bytes": 434176
+              },
+              "import_quarantine": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "import_quarantine_pkey": 49152
+                },
+                "rows": 256,
+                "table_bytes": 73728,
+                "total_bytes": 122880
+              },
+              "last_observation": {
+                "index_bytes": 16384,
+                "indexes": {
+                  "last_observation_pkey": 16384
+                },
+                "rows": 256,
+                "table_bytes": 49152,
+                "total_bytes": 65536
+              },
+              "login_audit": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "login_audit_actor": 16384,
+                  "login_audit_pkey": 16384,
+                  "login_audit_target": 16384
+                },
+                "rows": 65,
+                "table_bytes": 16384,
+                "total_bytes": 65536
+              },
+              "observation_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "observation_audit_pkey": 16384,
+                  "observation_registered": 16384
+                },
+                "rows": 5,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "observation_event": {
+                "index_bytes": 434176,
+                "indexes": {
+                  "observation_event_history": 286720,
+                  "observation_event_pkey": 147456
+                },
+                "rows": 4096,
+                "table_bytes": 417792,
+                "total_bytes": 851968
+              },
+              "observation_quarantine": {
+                "index_bytes": 40960,
+                "indexes": {
+                  "observation_quarantine_pkey": 40960
+                },
+                "rows": 256,
+                "table_bytes": 57344,
+                "total_bytes": 98304
+              },
+              "outbox": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "outbox_pending": 16384,
+                  "outbox_pkey": 16384
+                },
+                "rows": 96,
+                "table_bytes": 73728,
+                "total_bytes": 106496
+              }
+            },
+            "wave": 1
+          },
+          {
+            "csv": {
+              "content_bytes": 902976,
+              "deadlines_sha256": "78778d332c3b632af871eebccfb699f877089d151fc311195d5cc0f1eeb783f7",
+              "denied": 0,
+              "due": 0,
+              "expired": 96,
+              "expired_tuple_bytes": 15360,
+              "ready": 96,
+              "replayed": 0,
+              "retention_sha256": "302d20fdea750bf24dbe31be67daa146ff989bc2c5407a20db31f7a2d8423b69"
+            },
+            "phase": "ready",
+            "tables": {
+              "access_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "access_audit_pkey": 16384,
+                  "access_audit_request_id_key": 16384
+                },
+                "rows": 128,
+                "table_bytes": 73728,
+                "total_bytes": 106496
+              },
+              "audit": {
+                "index_bytes": 65536,
+                "indexes": {
+                  "audit_address_id_version_key": 16384,
+                  "audit_by_address": 16384,
+                  "audit_pkey": 16384,
+                  "audit_policy_version": 16384
+                },
+                "rows": 192,
+                "table_bytes": 212992,
+                "total_bytes": 278528
+              },
+              "change_request": {
+                "index_bytes": 180224,
+                "indexes": {
+                  "address_requests_by_owner": 40960,
+                  "address_requests_pending": 32768,
+                  "change_request_audit_id_key": 16384,
+                  "change_request_pkey": 40960,
+                  "change_request_requester_request_key_key": 40960,
+                  "pool_changes": 8192
+                },
+                "rows": 192,
+                "table_bytes": 212992,
+                "total_bytes": 393216
+              },
+              "coverage_interval": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "coverage_interval_pkey": 16384,
+                  "coverage_window": 16384
+                },
+                "rows": 4,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "export_audit": {
+                "index_bytes": 81920,
+                "indexes": {
+                  "export_audit_pkey": 32768,
+                  "export_events": 49152
+                },
+                "rows": 576,
+                "table_bytes": 122880,
+                "total_bytes": 204800
+              },
+              "export_job": {
+                "index_bytes": 131072,
+                "indexes": {
+                  "export_expiry": 16384,
+                  "export_job_owner_request_key_key": 40960,
+                  "export_job_pkey": 16384,
+                  "export_jobs_by_owner": 40960,
+                  "export_pending": 16384
+                },
+                "rows": 192,
+                "table_bytes": 507904,
+                "total_bytes": 638976
+              },
+              "import_quarantine": {
+                "index_bytes": 81920,
+                "indexes": {
+                  "import_quarantine_pkey": 81920
+                },
+                "rows": 512,
+                "table_bytes": 106496,
+                "total_bytes": 188416
+              },
+              "last_observation": {
+                "index_bytes": 40960,
+                "indexes": {
+                  "last_observation_pkey": 40960
+                },
+                "rows": 256,
+                "table_bytes": 65536,
+                "total_bytes": 106496
+              },
+              "login_audit": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "login_audit_actor": 16384,
+                  "login_audit_pkey": 16384,
+                  "login_audit_target": 16384
+                },
+                "rows": 129,
+                "table_bytes": 49152,
+                "total_bytes": 98304
+              },
+              "observation_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "observation_audit_pkey": 16384,
+                  "observation_registered": 16384
+                },
+                "rows": 8,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "observation_event": {
+                "index_bytes": 892928,
+                "indexes": {
+                  "observation_event_history": 614400,
+                  "observation_event_pkey": 278528
+                },
+                "rows": 8192,
+                "table_bytes": 802816,
+                "total_bytes": 1695744
+              },
+              "observation_quarantine": {
+                "index_bytes": 57344,
+                "indexes": {
+                  "observation_quarantine_pkey": 57344
+                },
+                "rows": 512,
+                "table_bytes": 81920,
+                "total_bytes": 139264
+              },
+              "outbox": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "outbox_pending": 16384,
+                  "outbox_pkey": 16384
+                },
+                "rows": 192,
+                "table_bytes": 114688,
+                "total_bytes": 147456
+              }
+            },
+            "wave": 2
+          },
+          {
+            "csv": {
+              "content_bytes": 902976,
+              "deadlines_sha256": "98ea52a145cb575b7ed5215a06f1fded0b8772df3a36e5290173f669954c5686",
+              "denied": 192,
+              "due": 96,
+              "expired": 96,
+              "expired_tuple_bytes": 15360,
+              "ready": 96,
+              "replayed": 0,
+              "retention_sha256": "302d20fdea750bf24dbe31be67daa146ff989bc2c5407a20db31f7a2d8423b69"
+            },
+            "phase": "due",
+            "tables": {
+              "access_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "access_audit_pkey": 16384,
+                  "access_audit_request_id_key": 16384
+                },
+                "rows": 128,
+                "table_bytes": 73728,
+                "total_bytes": 106496
+              },
+              "audit": {
+                "index_bytes": 65536,
+                "indexes": {
+                  "audit_address_id_version_key": 16384,
+                  "audit_by_address": 16384,
+                  "audit_pkey": 16384,
+                  "audit_policy_version": 16384
+                },
+                "rows": 192,
+                "table_bytes": 212992,
+                "total_bytes": 278528
+              },
+              "change_request": {
+                "index_bytes": 180224,
+                "indexes": {
+                  "address_requests_by_owner": 40960,
+                  "address_requests_pending": 32768,
+                  "change_request_audit_id_key": 16384,
+                  "change_request_pkey": 40960,
+                  "change_request_requester_request_key_key": 40960,
+                  "pool_changes": 8192
+                },
+                "rows": 192,
+                "table_bytes": 212992,
+                "total_bytes": 393216
+              },
+              "coverage_interval": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "coverage_interval_pkey": 16384,
+                  "coverage_window": 16384
+                },
+                "rows": 4,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "export_audit": {
+                "index_bytes": 81920,
+                "indexes": {
+                  "export_audit_pkey": 32768,
+                  "export_events": 49152
+                },
+                "rows": 576,
+                "table_bytes": 122880,
+                "total_bytes": 204800
+              },
+              "export_job": {
+                "index_bytes": 155648,
+                "indexes": {
+                  "export_expiry": 40960,
+                  "export_job_owner_request_key_key": 40960,
+                  "export_job_pkey": 16384,
+                  "export_jobs_by_owner": 40960,
+                  "export_pending": 16384
+                },
+                "rows": 192,
+                "table_bytes": 663552,
+                "total_bytes": 819200
+              },
+              "import_quarantine": {
+                "index_bytes": 81920,
+                "indexes": {
+                  "import_quarantine_pkey": 81920
+                },
+                "rows": 512,
+                "table_bytes": 106496,
+                "total_bytes": 188416
+              },
+              "last_observation": {
+                "index_bytes": 40960,
+                "indexes": {
+                  "last_observation_pkey": 40960
+                },
+                "rows": 256,
+                "table_bytes": 65536,
+                "total_bytes": 106496
+              },
+              "login_audit": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "login_audit_actor": 16384,
+                  "login_audit_pkey": 16384,
+                  "login_audit_target": 16384
+                },
+                "rows": 129,
+                "table_bytes": 49152,
+                "total_bytes": 98304
+              },
+              "observation_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "observation_audit_pkey": 16384,
+                  "observation_registered": 16384
+                },
+                "rows": 8,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "observation_event": {
+                "index_bytes": 892928,
+                "indexes": {
+                  "observation_event_history": 614400,
+                  "observation_event_pkey": 278528
+                },
+                "rows": 8192,
+                "table_bytes": 802816,
+                "total_bytes": 1695744
+              },
+              "observation_quarantine": {
+                "index_bytes": 57344,
+                "indexes": {
+                  "observation_quarantine_pkey": 57344
+                },
+                "rows": 512,
+                "table_bytes": 81920,
+                "total_bytes": 139264
+              },
+              "outbox": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "outbox_pending": 16384,
+                  "outbox_pkey": 16384
+                },
+                "rows": 192,
+                "table_bytes": 114688,
+                "total_bytes": 147456
+              }
+            },
+            "wave": 2
+          },
+          {
+            "csv": {
+              "content_bytes": 0,
+              "deadlines_sha256": "98ea52a145cb575b7ed5215a06f1fded0b8772df3a36e5290173f669954c5686",
+              "denied": 192,
+              "due": 0,
+              "expired": 192,
+              "expired_tuple_bytes": 30720,
+              "ready": 0,
+              "replayed": 192,
+              "retention_sha256": "302d20fdea750bf24dbe31be67daa146ff989bc2c5407a20db31f7a2d8423b69"
+            },
+            "phase": "expired",
+            "tables": {
+              "access_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "access_audit_pkey": 16384,
+                  "access_audit_request_id_key": 16384
+                },
+                "rows": 128,
+                "table_bytes": 73728,
+                "total_bytes": 106496
+              },
+              "audit": {
+                "index_bytes": 65536,
+                "indexes": {
+                  "audit_address_id_version_key": 16384,
+                  "audit_by_address": 16384,
+                  "audit_pkey": 16384,
+                  "audit_policy_version": 16384
+                },
+                "rows": 192,
+                "table_bytes": 212992,
+                "total_bytes": 278528
+              },
+              "change_request": {
+                "index_bytes": 180224,
+                "indexes": {
+                  "address_requests_by_owner": 40960,
+                  "address_requests_pending": 32768,
+                  "change_request_audit_id_key": 16384,
+                  "change_request_pkey": 40960,
+                  "change_request_requester_request_key_key": 40960,
+                  "pool_changes": 8192
+                },
+                "rows": 192,
+                "table_bytes": 212992,
+                "total_bytes": 393216
+              },
+              "coverage_interval": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "coverage_interval_pkey": 16384,
+                  "coverage_window": 16384
+                },
+                "rows": 4,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "export_audit": {
+                "index_bytes": 81920,
+                "indexes": {
+                  "export_audit_pkey": 32768,
+                  "export_events": 49152
+                },
+                "rows": 576,
+                "table_bytes": 122880,
+                "total_bytes": 204800
+              },
+              "export_job": {
+                "index_bytes": 155648,
+                "indexes": {
+                  "export_expiry": 40960,
+                  "export_job_owner_request_key_key": 40960,
+                  "export_job_pkey": 16384,
+                  "export_jobs_by_owner": 40960,
+                  "export_pending": 16384
+                },
+                "rows": 192,
+                "table_bytes": 663552,
+                "total_bytes": 819200
+              },
+              "import_quarantine": {
+                "index_bytes": 81920,
+                "indexes": {
+                  "import_quarantine_pkey": 81920
+                },
+                "rows": 512,
+                "table_bytes": 106496,
+                "total_bytes": 188416
+              },
+              "last_observation": {
+                "index_bytes": 40960,
+                "indexes": {
+                  "last_observation_pkey": 40960
+                },
+                "rows": 256,
+                "table_bytes": 65536,
+                "total_bytes": 106496
+              },
+              "login_audit": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "login_audit_actor": 16384,
+                  "login_audit_pkey": 16384,
+                  "login_audit_target": 16384
+                },
+                "rows": 129,
+                "table_bytes": 49152,
+                "total_bytes": 98304
+              },
+              "observation_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "observation_audit_pkey": 16384,
+                  "observation_registered": 16384
+                },
+                "rows": 8,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "observation_event": {
+                "index_bytes": 892928,
+                "indexes": {
+                  "observation_event_history": 614400,
+                  "observation_event_pkey": 278528
+                },
+                "rows": 8192,
+                "table_bytes": 802816,
+                "total_bytes": 1695744
+              },
+              "observation_quarantine": {
+                "index_bytes": 57344,
+                "indexes": {
+                  "observation_quarantine_pkey": 57344
+                },
+                "rows": 512,
+                "table_bytes": 81920,
+                "total_bytes": 139264
+              },
+              "outbox": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "outbox_pending": 16384,
+                  "outbox_pkey": 16384
+                },
+                "rows": 192,
+                "table_bytes": 114688,
+                "total_bytes": 147456
+              }
+            },
+            "wave": 2
+          }
+        ],
+        "waves": 2
+      }
+    },
+    {
+      "stdout_sha256": "288a497f3167267c67103f8f09b5c70bb0decef973a490aada70d611c8a6fde0",
+      "result": {
+        "approvals_per_wave": 96,
+        "block_bytes": 8192,
+        "complete": true,
+        "edits_per_wave": 64,
+        "errors": 0,
+        "events_per_wave": 4096,
+        "faults_per_wave": 256,
+        "growth": {
+          "access_audit": {
+            "index_bytes": 16384,
+            "rows": 128,
+            "table_bytes": 65536,
+            "total_bytes": 81920
+          },
+          "audit": {
+            "index_bytes": 32768,
+            "rows": 192,
+            "table_bytes": 204800,
+            "total_bytes": 237568
+          },
+          "change_request": {
+            "index_bytes": 131072,
+            "rows": 192,
+            "table_bytes": 204800,
+            "total_bytes": 335872
+          },
+          "coverage_interval": {
+            "index_bytes": 16384,
+            "rows": 4,
+            "table_bytes": 8192,
+            "total_bytes": 24576
+          },
+          "export_audit": {
+            "index_bytes": 65536,
+            "rows": 576,
+            "table_bytes": 114688,
+            "total_bytes": 180224
+          },
+          "export_job": {
+            "index_bytes": 122880,
+            "rows": 192,
+            "table_bytes": 655360,
+            "total_bytes": 778240
+          },
+          "import_quarantine": {
+            "index_bytes": 73728,
+            "rows": 512,
+            "table_bytes": 98304,
+            "total_bytes": 172032
+          },
+          "last_observation": {
+            "index_bytes": 32768,
+            "rows": 256,
+            "table_bytes": 57344,
+            "total_bytes": 90112
+          },
+          "login_audit": {
+            "index_bytes": 0,
+            "rows": 128,
+            "table_bytes": 32768,
+            "total_bytes": 32768
+          },
+          "observation_audit": {
+            "index_bytes": 0,
+            "rows": 6,
+            "table_bytes": 0,
+            "total_bytes": 0
+          },
+          "observation_event": {
+            "index_bytes": 876544,
+            "rows": 8192,
+            "table_bytes": 794624,
+            "total_bytes": 1671168
+          },
+          "observation_quarantine": {
+            "index_bytes": 57344,
+            "rows": 512,
+            "table_bytes": 73728,
+            "total_bytes": 131072
+          },
+          "outbox": {
+            "index_bytes": 16384,
+            "rows": 192,
+            "table_bytes": 106496,
+            "total_bytes": 122880
+          }
+        },
+        "jobs_per_wave": 96,
+        "postgres": 170012,
+        "profile": "synthetic",
+        "samples": [
+          {
+            "csv": {
+              "content_bytes": 0,
+              "deadlines_sha256": null,
+              "denied": 0,
+              "due": 0,
+              "expired": 0,
+              "expired_tuple_bytes": 0,
+              "ready": 0,
+              "replayed": 0,
+              "retention_sha256": "6d9695b0f6f0de8c737c15a199b1658001af6e4ef0d756109efffbd0c69ad4c9"
+            },
+            "phase": "baseline",
+            "tables": {
+              "access_audit": {
+                "index_bytes": 16384,
+                "indexes": {
+                  "access_audit_pkey": 8192,
+                  "access_audit_request_id_key": 8192
+                },
+                "rows": 0,
+                "table_bytes": 8192,
+                "total_bytes": 24576
+              },
+              "audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "audit_address_id_version_key": 8192,
+                  "audit_by_address": 8192,
+                  "audit_pkey": 8192,
+                  "audit_policy_version": 8192
+                },
+                "rows": 0,
+                "table_bytes": 8192,
+                "total_bytes": 40960
+              },
+              "change_request": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "address_requests_by_owner": 8192,
+                  "address_requests_pending": 8192,
+                  "change_request_audit_id_key": 8192,
+                  "change_request_pkey": 8192,
+                  "change_request_requester_request_key_key": 8192,
+                  "pool_changes": 8192
+                },
+                "rows": 0,
+                "table_bytes": 8192,
+                "total_bytes": 57344
+              },
+              "coverage_interval": {
+                "index_bytes": 16384,
+                "indexes": {
+                  "coverage_interval_pkey": 8192,
+                  "coverage_window": 8192
+                },
+                "rows": 0,
+                "table_bytes": 8192,
+                "total_bytes": 24576
+              },
+              "export_audit": {
+                "index_bytes": 16384,
+                "indexes": {
+                  "export_audit_pkey": 8192,
+                  "export_events": 8192
+                },
+                "rows": 0,
+                "table_bytes": 8192,
+                "total_bytes": 24576
+              },
+              "export_job": {
+                "index_bytes": 40960,
+                "indexes": {
+                  "export_expiry": 8192,
+                  "export_job_owner_request_key_key": 8192,
+                  "export_job_pkey": 8192,
+                  "export_jobs_by_owner": 8192,
+                  "export_pending": 8192
+                },
+                "rows": 0,
+                "table_bytes": 8192,
+                "total_bytes": 49152
+              },
+              "import_quarantine": {
+                "index_bytes": 8192,
+                "indexes": {
+                  "import_quarantine_pkey": 8192
+                },
+                "rows": 0,
+                "table_bytes": 8192,
+                "total_bytes": 16384
+              },
+              "last_observation": {
+                "index_bytes": 8192,
+                "indexes": {
+                  "last_observation_pkey": 8192
+                },
+                "rows": 0,
+                "table_bytes": 8192,
+                "total_bytes": 16384
+              },
+              "login_audit": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "login_audit_actor": 16384,
+                  "login_audit_pkey": 16384,
+                  "login_audit_target": 16384
+                },
+                "rows": 1,
+                "table_bytes": 16384,
+                "total_bytes": 65536
+              },
+              "observation_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "observation_audit_pkey": 16384,
+                  "observation_registered": 16384
+                },
+                "rows": 2,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "observation_event": {
+                "index_bytes": 16384,
+                "indexes": {
+                  "observation_event_history": 8192,
+                  "observation_event_pkey": 8192
+                },
+                "rows": 0,
+                "table_bytes": 8192,
+                "total_bytes": 24576
+              },
+              "observation_quarantine": {
+                "index_bytes": 8192,
+                "indexes": {
+                  "observation_quarantine_pkey": 8192
+                },
+                "rows": 0,
+                "table_bytes": 8192,
+                "total_bytes": 16384
+              },
+              "outbox": {
+                "index_bytes": 16384,
+                "indexes": {
+                  "outbox_pending": 8192,
+                  "outbox_pkey": 8192
+                },
+                "rows": 0,
+                "table_bytes": 8192,
+                "total_bytes": 24576
+              }
+            },
+            "wave": 0
+          },
+          {
+            "csv": {
+              "content_bytes": 866112,
+              "deadlines_sha256": "06dcc02d5412fa188287272d18e60e79491031d2f3e8937ed794d6c8b93e3379",
+              "denied": 0,
+              "due": 0,
+              "expired": 0,
+              "expired_tuple_bytes": 0,
+              "ready": 96,
+              "replayed": 0,
+              "retention_sha256": "44b38ad32e81ce5918cc3e940ce5528560e7c605ea093bb65b04ab92b432ab9b"
+            },
+            "phase": "ready",
+            "tables": {
+              "access_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "access_audit_pkey": 16384,
+                  "access_audit_request_id_key": 16384
+                },
+                "rows": 64,
+                "table_bytes": 57344,
+                "total_bytes": 90112
+              },
+              "audit": {
+                "index_bytes": 65536,
+                "indexes": {
+                  "audit_address_id_version_key": 16384,
+                  "audit_by_address": 16384,
+                  "audit_pkey": 16384,
+                  "audit_policy_version": 16384
+                },
+                "rows": 96,
+                "table_bytes": 122880,
+                "total_bytes": 188416
+              },
+              "change_request": {
+                "index_bytes": 90112,
+                "indexes": {
+                  "address_requests_by_owner": 16384,
+                  "address_requests_pending": 16384,
+                  "change_request_audit_id_key": 16384,
+                  "change_request_pkey": 16384,
+                  "change_request_requester_request_key_key": 16384,
+                  "pool_changes": 8192
+                },
+                "rows": 96,
+                "table_bytes": 122880,
+                "total_bytes": 212992
+              },
+              "coverage_interval": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "coverage_interval_pkey": 16384,
+                  "coverage_window": 16384
+                },
+                "rows": 2,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "export_audit": {
+                "index_bytes": 57344,
+                "indexes": {
+                  "export_audit_pkey": 16384,
+                  "export_events": 40960
+                },
+                "rows": 288,
+                "table_bytes": 81920,
+                "total_bytes": 139264
+              },
+              "export_job": {
+                "index_bytes": 81920,
+                "indexes": {
+                  "export_expiry": 16384,
+                  "export_job_owner_request_key_key": 16384,
+                  "export_job_pkey": 16384,
+                  "export_jobs_by_owner": 16384,
+                  "export_pending": 16384
+                },
+                "rows": 96,
+                "table_bytes": 196608,
+                "total_bytes": 278528
+              },
+              "import_quarantine": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "import_quarantine_pkey": 49152
+                },
+                "rows": 256,
+                "table_bytes": 73728,
+                "total_bytes": 122880
+              },
+              "last_observation": {
+                "index_bytes": 16384,
+                "indexes": {
+                  "last_observation_pkey": 16384
+                },
+                "rows": 256,
+                "table_bytes": 49152,
+                "total_bytes": 65536
+              },
+              "login_audit": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "login_audit_actor": 16384,
+                  "login_audit_pkey": 16384,
+                  "login_audit_target": 16384
+                },
+                "rows": 65,
+                "table_bytes": 16384,
+                "total_bytes": 65536
+              },
+              "observation_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "observation_audit_pkey": 16384,
+                  "observation_registered": 16384
+                },
+                "rows": 5,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "observation_event": {
+                "index_bytes": 434176,
+                "indexes": {
+                  "observation_event_history": 286720,
+                  "observation_event_pkey": 147456
+                },
+                "rows": 4096,
+                "table_bytes": 417792,
+                "total_bytes": 851968
+              },
+              "observation_quarantine": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "observation_quarantine_pkey": 49152
+                },
+                "rows": 256,
+                "table_bytes": 57344,
+                "total_bytes": 106496
+              },
+              "outbox": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "outbox_pending": 16384,
+                  "outbox_pkey": 16384
+                },
+                "rows": 96,
+                "table_bytes": 73728,
+                "total_bytes": 106496
+              }
+            },
+            "wave": 1
+          },
+          {
+            "csv": {
+              "content_bytes": 866112,
+              "deadlines_sha256": "c9dcf783f2a8fd2ebd2e8971cbf0804f3239a7bfffc890018dc9e4c6fd2ad0a7",
+              "denied": 96,
+              "due": 96,
+              "expired": 0,
+              "expired_tuple_bytes": 0,
+              "ready": 96,
+              "replayed": 0,
+              "retention_sha256": "44b38ad32e81ce5918cc3e940ce5528560e7c605ea093bb65b04ab92b432ab9b"
+            },
+            "phase": "due",
+            "tables": {
+              "access_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "access_audit_pkey": 16384,
+                  "access_audit_request_id_key": 16384
+                },
+                "rows": 64,
+                "table_bytes": 57344,
+                "total_bytes": 90112
+              },
+              "audit": {
+                "index_bytes": 65536,
+                "indexes": {
+                  "audit_address_id_version_key": 16384,
+                  "audit_by_address": 16384,
+                  "audit_pkey": 16384,
+                  "audit_policy_version": 16384
+                },
+                "rows": 96,
+                "table_bytes": 122880,
+                "total_bytes": 188416
+              },
+              "change_request": {
+                "index_bytes": 90112,
+                "indexes": {
+                  "address_requests_by_owner": 16384,
+                  "address_requests_pending": 16384,
+                  "change_request_audit_id_key": 16384,
+                  "change_request_pkey": 16384,
+                  "change_request_requester_request_key_key": 16384,
+                  "pool_changes": 8192
+                },
+                "rows": 96,
+                "table_bytes": 122880,
+                "total_bytes": 212992
+              },
+              "coverage_interval": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "coverage_interval_pkey": 16384,
+                  "coverage_window": 16384
+                },
+                "rows": 2,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "export_audit": {
+                "index_bytes": 57344,
+                "indexes": {
+                  "export_audit_pkey": 16384,
+                  "export_events": 40960
+                },
+                "rows": 288,
+                "table_bytes": 81920,
+                "total_bytes": 139264
+              },
+              "export_job": {
+                "index_bytes": 81920,
+                "indexes": {
+                  "export_expiry": 16384,
+                  "export_job_owner_request_key_key": 16384,
+                  "export_job_pkey": 16384,
+                  "export_jobs_by_owner": 16384,
+                  "export_pending": 16384
+                },
+                "rows": 96,
+                "table_bytes": 352256,
+                "total_bytes": 434176
+              },
+              "import_quarantine": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "import_quarantine_pkey": 49152
+                },
+                "rows": 256,
+                "table_bytes": 73728,
+                "total_bytes": 122880
+              },
+              "last_observation": {
+                "index_bytes": 16384,
+                "indexes": {
+                  "last_observation_pkey": 16384
+                },
+                "rows": 256,
+                "table_bytes": 49152,
+                "total_bytes": 65536
+              },
+              "login_audit": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "login_audit_actor": 16384,
+                  "login_audit_pkey": 16384,
+                  "login_audit_target": 16384
+                },
+                "rows": 65,
+                "table_bytes": 16384,
+                "total_bytes": 65536
+              },
+              "observation_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "observation_audit_pkey": 16384,
+                  "observation_registered": 16384
+                },
+                "rows": 5,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "observation_event": {
+                "index_bytes": 434176,
+                "indexes": {
+                  "observation_event_history": 286720,
+                  "observation_event_pkey": 147456
+                },
+                "rows": 4096,
+                "table_bytes": 417792,
+                "total_bytes": 851968
+              },
+              "observation_quarantine": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "observation_quarantine_pkey": 49152
+                },
+                "rows": 256,
+                "table_bytes": 57344,
+                "total_bytes": 106496
+              },
+              "outbox": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "outbox_pending": 16384,
+                  "outbox_pkey": 16384
+                },
+                "rows": 96,
+                "table_bytes": 73728,
+                "total_bytes": 106496
+              }
+            },
+            "wave": 1
+          },
+          {
+            "csv": {
+              "content_bytes": 0,
+              "deadlines_sha256": "c9dcf783f2a8fd2ebd2e8971cbf0804f3239a7bfffc890018dc9e4c6fd2ad0a7",
+              "denied": 96,
+              "due": 0,
+              "expired": 96,
+              "expired_tuple_bytes": 15360,
+              "ready": 0,
+              "replayed": 96,
+              "retention_sha256": "44b38ad32e81ce5918cc3e940ce5528560e7c605ea093bb65b04ab92b432ab9b"
+            },
+            "phase": "expired",
+            "tables": {
+              "access_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "access_audit_pkey": 16384,
+                  "access_audit_request_id_key": 16384
+                },
+                "rows": 64,
+                "table_bytes": 57344,
+                "total_bytes": 90112
+              },
+              "audit": {
+                "index_bytes": 65536,
+                "indexes": {
+                  "audit_address_id_version_key": 16384,
+                  "audit_by_address": 16384,
+                  "audit_pkey": 16384,
+                  "audit_policy_version": 16384
+                },
+                "rows": 96,
+                "table_bytes": 122880,
+                "total_bytes": 188416
+              },
+              "change_request": {
+                "index_bytes": 90112,
+                "indexes": {
+                  "address_requests_by_owner": 16384,
+                  "address_requests_pending": 16384,
+                  "change_request_audit_id_key": 16384,
+                  "change_request_pkey": 16384,
+                  "change_request_requester_request_key_key": 16384,
+                  "pool_changes": 8192
+                },
+                "rows": 96,
+                "table_bytes": 122880,
+                "total_bytes": 212992
+              },
+              "coverage_interval": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "coverage_interval_pkey": 16384,
+                  "coverage_window": 16384
+                },
+                "rows": 2,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "export_audit": {
+                "index_bytes": 57344,
+                "indexes": {
+                  "export_audit_pkey": 16384,
+                  "export_events": 40960
+                },
+                "rows": 288,
+                "table_bytes": 81920,
+                "total_bytes": 139264
+              },
+              "export_job": {
+                "index_bytes": 81920,
+                "indexes": {
+                  "export_expiry": 16384,
+                  "export_job_owner_request_key_key": 16384,
+                  "export_job_pkey": 16384,
+                  "export_jobs_by_owner": 16384,
+                  "export_pending": 16384
+                },
+                "rows": 96,
+                "table_bytes": 352256,
+                "total_bytes": 434176
+              },
+              "import_quarantine": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "import_quarantine_pkey": 49152
+                },
+                "rows": 256,
+                "table_bytes": 73728,
+                "total_bytes": 122880
+              },
+              "last_observation": {
+                "index_bytes": 16384,
+                "indexes": {
+                  "last_observation_pkey": 16384
+                },
+                "rows": 256,
+                "table_bytes": 49152,
+                "total_bytes": 65536
+              },
+              "login_audit": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "login_audit_actor": 16384,
+                  "login_audit_pkey": 16384,
+                  "login_audit_target": 16384
+                },
+                "rows": 65,
+                "table_bytes": 16384,
+                "total_bytes": 65536
+              },
+              "observation_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "observation_audit_pkey": 16384,
+                  "observation_registered": 16384
+                },
+                "rows": 5,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "observation_event": {
+                "index_bytes": 434176,
+                "indexes": {
+                  "observation_event_history": 286720,
+                  "observation_event_pkey": 147456
+                },
+                "rows": 4096,
+                "table_bytes": 417792,
+                "total_bytes": 851968
+              },
+              "observation_quarantine": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "observation_quarantine_pkey": 49152
+                },
+                "rows": 256,
+                "table_bytes": 57344,
+                "total_bytes": 106496
+              },
+              "outbox": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "outbox_pending": 16384,
+                  "outbox_pkey": 16384
+                },
+                "rows": 96,
+                "table_bytes": 73728,
+                "total_bytes": 106496
+              }
+            },
+            "wave": 1
+          },
+          {
+            "csv": {
+              "content_bytes": 902976,
+              "deadlines_sha256": "3ca7ad6201e66f9384706151fc4dfaa7374577c40d44cfadf2858a6577507962",
+              "denied": 0,
+              "due": 0,
+              "expired": 96,
+              "expired_tuple_bytes": 15360,
+              "ready": 96,
+              "replayed": 0,
+              "retention_sha256": "f5772d9c27a5385308106e9080b64e0901393ef738294edcb23b9b7e06dbae94"
+            },
+            "phase": "ready",
+            "tables": {
+              "access_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "access_audit_pkey": 16384,
+                  "access_audit_request_id_key": 16384
+                },
+                "rows": 128,
+                "table_bytes": 73728,
+                "total_bytes": 106496
+              },
+              "audit": {
+                "index_bytes": 65536,
+                "indexes": {
+                  "audit_address_id_version_key": 16384,
+                  "audit_by_address": 16384,
+                  "audit_pkey": 16384,
+                  "audit_policy_version": 16384
+                },
+                "rows": 192,
+                "table_bytes": 212992,
+                "total_bytes": 278528
+              },
+              "change_request": {
+                "index_bytes": 180224,
+                "indexes": {
+                  "address_requests_by_owner": 40960,
+                  "address_requests_pending": 32768,
+                  "change_request_audit_id_key": 16384,
+                  "change_request_pkey": 40960,
+                  "change_request_requester_request_key_key": 40960,
+                  "pool_changes": 8192
+                },
+                "rows": 192,
+                "table_bytes": 212992,
+                "total_bytes": 393216
+              },
+              "coverage_interval": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "coverage_interval_pkey": 16384,
+                  "coverage_window": 16384
+                },
+                "rows": 4,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "export_audit": {
+                "index_bytes": 81920,
+                "indexes": {
+                  "export_audit_pkey": 32768,
+                  "export_events": 49152
+                },
+                "rows": 576,
+                "table_bytes": 122880,
+                "total_bytes": 204800
+              },
+              "export_job": {
+                "index_bytes": 131072,
+                "indexes": {
+                  "export_expiry": 16384,
+                  "export_job_owner_request_key_key": 40960,
+                  "export_job_pkey": 16384,
+                  "export_jobs_by_owner": 40960,
+                  "export_pending": 16384
+                },
+                "rows": 192,
+                "table_bytes": 507904,
+                "total_bytes": 638976
+              },
+              "import_quarantine": {
+                "index_bytes": 81920,
+                "indexes": {
+                  "import_quarantine_pkey": 81920
+                },
+                "rows": 512,
+                "table_bytes": 106496,
+                "total_bytes": 188416
+              },
+              "last_observation": {
+                "index_bytes": 40960,
+                "indexes": {
+                  "last_observation_pkey": 40960
+                },
+                "rows": 256,
+                "table_bytes": 65536,
+                "total_bytes": 106496
+              },
+              "login_audit": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "login_audit_actor": 16384,
+                  "login_audit_pkey": 16384,
+                  "login_audit_target": 16384
+                },
+                "rows": 129,
+                "table_bytes": 49152,
+                "total_bytes": 98304
+              },
+              "observation_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "observation_audit_pkey": 16384,
+                  "observation_registered": 16384
+                },
+                "rows": 8,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "observation_event": {
+                "index_bytes": 892928,
+                "indexes": {
+                  "observation_event_history": 614400,
+                  "observation_event_pkey": 278528
+                },
+                "rows": 8192,
+                "table_bytes": 802816,
+                "total_bytes": 1695744
+              },
+              "observation_quarantine": {
+                "index_bytes": 65536,
+                "indexes": {
+                  "observation_quarantine_pkey": 65536
+                },
+                "rows": 512,
+                "table_bytes": 81920,
+                "total_bytes": 147456
+              },
+              "outbox": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "outbox_pending": 16384,
+                  "outbox_pkey": 16384
+                },
+                "rows": 192,
+                "table_bytes": 114688,
+                "total_bytes": 147456
+              }
+            },
+            "wave": 2
+          },
+          {
+            "csv": {
+              "content_bytes": 902976,
+              "deadlines_sha256": "fa5e4cea6bdcf3e4ade97160e8041254dd6a002c8113b2917017710fe262fe98",
+              "denied": 192,
+              "due": 96,
+              "expired": 96,
+              "expired_tuple_bytes": 15360,
+              "ready": 96,
+              "replayed": 0,
+              "retention_sha256": "f5772d9c27a5385308106e9080b64e0901393ef738294edcb23b9b7e06dbae94"
+            },
+            "phase": "due",
+            "tables": {
+              "access_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "access_audit_pkey": 16384,
+                  "access_audit_request_id_key": 16384
+                },
+                "rows": 128,
+                "table_bytes": 73728,
+                "total_bytes": 106496
+              },
+              "audit": {
+                "index_bytes": 65536,
+                "indexes": {
+                  "audit_address_id_version_key": 16384,
+                  "audit_by_address": 16384,
+                  "audit_pkey": 16384,
+                  "audit_policy_version": 16384
+                },
+                "rows": 192,
+                "table_bytes": 212992,
+                "total_bytes": 278528
+              },
+              "change_request": {
+                "index_bytes": 180224,
+                "indexes": {
+                  "address_requests_by_owner": 40960,
+                  "address_requests_pending": 32768,
+                  "change_request_audit_id_key": 16384,
+                  "change_request_pkey": 40960,
+                  "change_request_requester_request_key_key": 40960,
+                  "pool_changes": 8192
+                },
+                "rows": 192,
+                "table_bytes": 212992,
+                "total_bytes": 393216
+              },
+              "coverage_interval": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "coverage_interval_pkey": 16384,
+                  "coverage_window": 16384
+                },
+                "rows": 4,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "export_audit": {
+                "index_bytes": 81920,
+                "indexes": {
+                  "export_audit_pkey": 32768,
+                  "export_events": 49152
+                },
+                "rows": 576,
+                "table_bytes": 122880,
+                "total_bytes": 204800
+              },
+              "export_job": {
+                "index_bytes": 163840,
+                "indexes": {
+                  "export_expiry": 40960,
+                  "export_job_owner_request_key_key": 40960,
+                  "export_job_pkey": 16384,
+                  "export_jobs_by_owner": 49152,
+                  "export_pending": 16384
+                },
+                "rows": 192,
+                "table_bytes": 663552,
+                "total_bytes": 827392
+              },
+              "import_quarantine": {
+                "index_bytes": 81920,
+                "indexes": {
+                  "import_quarantine_pkey": 81920
+                },
+                "rows": 512,
+                "table_bytes": 106496,
+                "total_bytes": 188416
+              },
+              "last_observation": {
+                "index_bytes": 40960,
+                "indexes": {
+                  "last_observation_pkey": 40960
+                },
+                "rows": 256,
+                "table_bytes": 65536,
+                "total_bytes": 106496
+              },
+              "login_audit": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "login_audit_actor": 16384,
+                  "login_audit_pkey": 16384,
+                  "login_audit_target": 16384
+                },
+                "rows": 129,
+                "table_bytes": 49152,
+                "total_bytes": 98304
+              },
+              "observation_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "observation_audit_pkey": 16384,
+                  "observation_registered": 16384
+                },
+                "rows": 8,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "observation_event": {
+                "index_bytes": 892928,
+                "indexes": {
+                  "observation_event_history": 614400,
+                  "observation_event_pkey": 278528
+                },
+                "rows": 8192,
+                "table_bytes": 802816,
+                "total_bytes": 1695744
+              },
+              "observation_quarantine": {
+                "index_bytes": 65536,
+                "indexes": {
+                  "observation_quarantine_pkey": 65536
+                },
+                "rows": 512,
+                "table_bytes": 81920,
+                "total_bytes": 147456
+              },
+              "outbox": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "outbox_pending": 16384,
+                  "outbox_pkey": 16384
+                },
+                "rows": 192,
+                "table_bytes": 114688,
+                "total_bytes": 147456
+              }
+            },
+            "wave": 2
+          },
+          {
+            "csv": {
+              "content_bytes": 0,
+              "deadlines_sha256": "fa5e4cea6bdcf3e4ade97160e8041254dd6a002c8113b2917017710fe262fe98",
+              "denied": 192,
+              "due": 0,
+              "expired": 192,
+              "expired_tuple_bytes": 30720,
+              "ready": 0,
+              "replayed": 192,
+              "retention_sha256": "f5772d9c27a5385308106e9080b64e0901393ef738294edcb23b9b7e06dbae94"
+            },
+            "phase": "expired",
+            "tables": {
+              "access_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "access_audit_pkey": 16384,
+                  "access_audit_request_id_key": 16384
+                },
+                "rows": 128,
+                "table_bytes": 73728,
+                "total_bytes": 106496
+              },
+              "audit": {
+                "index_bytes": 65536,
+                "indexes": {
+                  "audit_address_id_version_key": 16384,
+                  "audit_by_address": 16384,
+                  "audit_pkey": 16384,
+                  "audit_policy_version": 16384
+                },
+                "rows": 192,
+                "table_bytes": 212992,
+                "total_bytes": 278528
+              },
+              "change_request": {
+                "index_bytes": 180224,
+                "indexes": {
+                  "address_requests_by_owner": 40960,
+                  "address_requests_pending": 32768,
+                  "change_request_audit_id_key": 16384,
+                  "change_request_pkey": 40960,
+                  "change_request_requester_request_key_key": 40960,
+                  "pool_changes": 8192
+                },
+                "rows": 192,
+                "table_bytes": 212992,
+                "total_bytes": 393216
+              },
+              "coverage_interval": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "coverage_interval_pkey": 16384,
+                  "coverage_window": 16384
+                },
+                "rows": 4,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "export_audit": {
+                "index_bytes": 81920,
+                "indexes": {
+                  "export_audit_pkey": 32768,
+                  "export_events": 49152
+                },
+                "rows": 576,
+                "table_bytes": 122880,
+                "total_bytes": 204800
+              },
+              "export_job": {
+                "index_bytes": 163840,
+                "indexes": {
+                  "export_expiry": 40960,
+                  "export_job_owner_request_key_key": 40960,
+                  "export_job_pkey": 16384,
+                  "export_jobs_by_owner": 49152,
+                  "export_pending": 16384
+                },
+                "rows": 192,
+                "table_bytes": 663552,
+                "total_bytes": 827392
+              },
+              "import_quarantine": {
+                "index_bytes": 81920,
+                "indexes": {
+                  "import_quarantine_pkey": 81920
+                },
+                "rows": 512,
+                "table_bytes": 106496,
+                "total_bytes": 188416
+              },
+              "last_observation": {
+                "index_bytes": 40960,
+                "indexes": {
+                  "last_observation_pkey": 40960
+                },
+                "rows": 256,
+                "table_bytes": 65536,
+                "total_bytes": 106496
+              },
+              "login_audit": {
+                "index_bytes": 49152,
+                "indexes": {
+                  "login_audit_actor": 16384,
+                  "login_audit_pkey": 16384,
+                  "login_audit_target": 16384
+                },
+                "rows": 129,
+                "table_bytes": 49152,
+                "total_bytes": 98304
+              },
+              "observation_audit": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "observation_audit_pkey": 16384,
+                  "observation_registered": 16384
+                },
+                "rows": 8,
+                "table_bytes": 16384,
+                "total_bytes": 49152
+              },
+              "observation_event": {
+                "index_bytes": 892928,
+                "indexes": {
+                  "observation_event_history": 614400,
+                  "observation_event_pkey": 278528
+                },
+                "rows": 8192,
+                "table_bytes": 802816,
+                "total_bytes": 1695744
+              },
+              "observation_quarantine": {
+                "index_bytes": 65536,
+                "indexes": {
+                  "observation_quarantine_pkey": 65536
+                },
+                "rows": 512,
+                "table_bytes": 81920,
+                "total_bytes": 147456
+              },
+              "outbox": {
+                "index_bytes": 32768,
+                "indexes": {
+                  "outbox_pending": 16384,
+                  "outbox_pkey": 16384
+                },
+                "rows": 192,
+                "table_bytes": 114688,
+                "total_bytes": 147456
+              }
+            },
+            "wave": 2
+          }
+        ],
+        "waves": 2
+      }
+    }
+  ]
+}
