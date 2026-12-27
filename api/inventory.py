@@ -64,9 +64,12 @@ WHERE (n.codes IS NULL OR n.codes ? r.department_code)
 # invalidate it. Hash fixed-size row digests in IP order, not one giant JSON.
 # Materialize the digest too: on the last page the planner can estimate only
 # one surviving IP and otherwise repeat the entire aggregate per returned row.
+# Keep every column, including NULLs, in PostgreSQL's typed binary record.
+# This avoids JSON construction and session-dependent timestamp formatting.
+# The revision is internal to the short-lived cursor store, not a wire format.
 PAGE_SQL = f"""
 WITH hits AS MATERIALIZED ({ADDRESS_SQL}), revision AS MATERIALIZED (
-    SELECT sha256(string_agg(sha256(convert_to(to_jsonb(h)::text, 'UTF8')),
+    SELECT sha256(string_agg(sha256(pg_catalog.record_send(h)),
                              ''::bytea ORDER BY h.ip)) AS fingerprint FROM hits h
 )
 SELECT h.*, revision.fingerprint FROM hits h CROSS JOIN revision

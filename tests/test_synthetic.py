@@ -49,6 +49,7 @@ class MixedDatabase(unittest.TestCase):
             at, = db.execute('SELECT as_of FROM ipam.rollup_head').fetchone()
             args = {'vrf': 'core', 'cidr': '10.10.0.0/16', 'as_of': at.isoformat(), 'limit': 500}
             first = client.call('addresses', args)
+            ordered = [row['ip'] for row in first['items']]
             previous = first
             for step in range(1, 5):
                 with self.subTest(page=step + 1):
@@ -56,8 +57,61 @@ class MixedDatabase(unittest.TestCase):
                     current = client.call('addresses', {**args, 'cursor': previous['next_cursor']})
                     self.assertEqual(f'10.10.{10 + offset}.{host}', current['items'][0]['ip'])
                     self.assertEqual(first['as_of'], current['as_of'])
+                    ordered.extend(row['ip'] for row in current['items'])
                     previous = current
             self.assertIsNone(previous['next_cursor'])
+            self.assertEqual([f'10.10.{block}.{host}' for block in range(10, 20)
+                              for host in range(37 if block == 19 else 256)], ordered)
+
+    def test_cursor_tracks_only_visible_rows_even_for_changes_beyond_the_next_page(self):
+        import psycopg
+
+        from api.inputs import Cursors, Problem
+        from api.inventory import addresses, utc
+        from auth.policy import resolve
+
+        with psycopg.connect() as db, db.transaction(force_rollback=True):
+            db.execute("""INSERT INTO ipam.access_grant(group_id,vrf,cidr,department_code,actions)
+                          VALUES ('observers','core','10.10.0.0/16','SEC',ARRAY['read','history'])""")
+            actor = resolve(db, 'viewer')
+            (at,), = db.execute('SELECT as_of FROM ipam.rollup_head').fetchall()
+            query = {'vrf': 'core', 'cidr': '10.10.0.0/16', 'as_of': utc(at), 'limit': '5'}
+            cursors = Cursors()
+            query['cursor'] = addresses(db, actor, query, cursors)['next_cursor']
+            second = addresses(db, actor, query, cursors)['items']
+            self.assertEqual(['SEC'] * 5, [row['department_code'] for row in second])
+            # The /32 is managed by SEC itself. The /24 and /25 owners are masked.
+            self.assertEqual([f'10.10.11.{host}' for host in (109, 116, 123, 129, 130)],
+                             [row['ip'] for row in second])
+            self.assertEqual([None, None, None, 'SEC', None], [row['managing_department_code'] for row in second])
+            with self.assertRaises(Problem) as stale:
+                addresses(db, actor, {**query, 'as_of': utc(at - timedelta(microseconds=1))}, cursors)
+            self.assertEqual((409, 'CURSOR_STALE'), (stale.exception.status, stale.exception.code))
+
+            full = resolve(db, 'manager')
+            filtered = {**query, 'department_code': 'SEC'}
+            del filtered['cursor']
+            filtered['cursor'] = addresses(db, full, filtered, cursors)['next_cursor']
+            visible = addresses(db, full, filtered, cursors)['items']
+            self.assertEqual([row['ip'] for row in second], [row['ip'] for row in visible])
+            self.assertEqual(['IDC', 'IDC', 'IDC', 'SEC', 'QA'], [row['managing_department_code'] for row in visible])
+
+            def correct(code):
+                # Target only an individual assignment in the tail, not the VRF policy.
+                return db.execute('''UPDATE ipam.allocation SET purpose=%s WHERE address_id=(
+                    SELECT a.id FROM ipam.address a JOIN ipam.allocation b ON b.address_id=a.id
+                    WHERE a.vrf='core' AND a.ip >= '10.10.18.0' AND b.department_code=%s
+                      AND b.valid_from <= %s AND b.valid_to IS NULL ORDER BY a.ip DESC LIMIT 1)
+                    AND valid_to IS NULL''', ('기록 보완', code, at)).rowcount
+
+            self.assertEqual(1, correct('DEV'))
+            self.assertEqual(second, addresses(db, actor, query, cursors)['items'])
+            self.assertEqual(visible, addresses(db, full, filtered, cursors)['items'])
+            self.assertEqual(1, correct('SEC'))
+            for reader, params in ((actor, query), (full, filtered)):
+                with self.assertRaises(Problem) as caught:
+                    addresses(db, reader, params, cursors)
+                self.assertEqual((409, 'CURSOR_STALE'), (caught.exception.status, caught.exception.code))
 
     def test_query_plan_restricts_hosts_before_observation_checks(self):
         from ipaddress import IPv4Network
