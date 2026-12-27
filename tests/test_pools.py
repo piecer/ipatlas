@@ -2,7 +2,7 @@
 import os
 import unittest
 from contextlib import contextmanager
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from tests.test_live_read import Client
 
@@ -26,6 +26,123 @@ def sandbox():
             (now,), = db.execute('SELECT clock_timestamp()').fetchall()
             refresh(db, now)
         yield config
+
+
+@unittest.skipUnless(os.getenv('IPATLAS_TEST_DOCKER') == 'yes', 'requires private Docker')
+class PoolHistory(Client):
+    @classmethod
+    def setUpClass(cls):
+        import psycopg
+
+        from ops.http_test import serve
+
+        cls.enterClassContext(sandbox())
+        with psycopg.connect() as db:
+            db.execute("UPDATE ipam.access_grant SET actions='{read,request}' WHERE group_id='managers'")
+            db.execute('''INSERT INTO ipam.change_request(change_id,requester,request_key,payload,
+                            original_departments,diff_hash,affected_count,requested_at,expires_at)
+                          SELECT lpad(to_hex(i),32,'0')::uuid, CASE WHEN i=22 THEN 'peer' ELSE 'manager' END,
+                                 gen_random_uuid(),jsonb_build_object('action','POOL_HOLD','cidr','10.10.128.0/24',
+                                 'vrf',CASE WHEN i=23 THEN 'lab' ELSE 'core' END,'policy_version',1,
+                                 'ticket','IP-'||i,'reason','대역 신청'),'{}',repeat('0',64),0,
+                                 '2024-01-01Z','2024-01-01 00:15Z' FROM generate_series(1,23) i''')
+        cls.url = cls.enterClassContext(serve())
+
+    def test_pages_preserve_visibility_and_ties(self):
+        for role, top in (('manager', 21), ('approver', 22)):
+            params = {'vrf': 'core'}
+            seen = []
+            for _ in range(2):
+                full = self.call('pools', params, role=role)
+                page = self.call('pools', dict(params, view='history'), role=role)
+                self.assertEqual('history', page.pop('view'))
+                del page['as_of']
+                self.assertEqual({k: full[k] for k in ('vrf', 'scope', 'departments', 'policy_version',
+                                                       'history', 'next_before')}, page)
+                seen.extend(UUID(r['change_id']).int for r in page['history'])
+                params['before'] = page['next_before']
+            self.assertIsNone(params['before'])
+            self.assertEqual(list(range(top, 0, -1)), seen)
+        for hidden in (22, 23):
+            page = self.call('pools', {'vrf': 'core', 'view': 'history', 'before': str(UUID(int=hidden))})
+            self.assertEqual(([], None), (page['history'], page['next_before']))
+
+    def test_view_does_not_expand_access_or_allow_demand(self):
+        params = {'vrf': 'core', 'view': 'history'}
+        for role in ('access', 'security', 'soc', 'viewer'):
+            self.call('pools', params, role=role, status=(403, 404))
+        for extra in ({'view': 'full'}, {'view': ''}, {'view': 'History'}, {'demand': 1}, {'root': AREA},
+                      {'before': 'abc'}, {'before': str(UUID(int=255)).upper()}, {'extra': 'value'}):
+            self.call('pools', params | extra, status=422)
+        self.call('pools', [*params.items(), ('view', 'history')], status=422)
+        self.assertIn('pools', self.call('pools', {'vrf': 'core', 'before': str(UUID(int=2)), 'demand': 1}))
+
+    def test_full_and_history_share_snapshot_without_capacity_queries(self):
+        import psycopg
+
+        from api.pools import report
+        from auth.policy import resolve
+
+        reads = []
+
+        class Capture(psycopg.Cursor):
+            def execute(self, query, params=None, **kwargs):
+                reads.append(query)
+                return super().execute(query, params, **kwargs)
+
+        with psycopg.connect() as db, db.transaction(force_rollback=True):
+            actor = resolve(db, 'manager')
+            db.execute("INSERT INTO ipam.pool VALUES ('core','10.10.128.0/17','서비스망')")
+            db.execute("UPDATE ipam.change_request SET requested_at=now()-interval '1 minute', expires_at=now()")
+            for count, bits in ((1, 17), (256, 25), (512, 26)):
+                db.execute("DELETE FROM ipam.pool_leaf WHERE vrf='core'")
+                db.execute('''INSERT INTO ipam.pool_leaf(vrf,root,cidr,state)
+                              SELECT vrf,cidr,network(set_masklen(cidr::inet+i*%s,%s)),'FREE'
+                              FROM ipam.pool CROSS JOIN generate_series(0,%s) i''', (32768 // count, bits, count - 1))
+                full = report(db, actor, {'vrf': 'core'})
+                self.assertEqual(count, len(full['pools'][0]['leaves']))
+                db.cursor_factory = Capture
+                reads.clear()
+                page = report(db, actor, {'vrf': 'core', 'view': 'history'})
+                db.cursor_factory = psycopg.Cursor
+                self.assertEqual(3, len(reads))
+                self.assertNotRegex(' '.join(reads), r'ipam\.(pool|address|allocation|prefix)')
+                self.assertEqual({'EXPIRED'}, {item['status'] for item in page['history']})
+                self.assertEqual({**{k: v for k, v in full.items() if k not in
+                                      ('pools', 'legacy', 'recommendation', 'demand')}, 'view': 'history'}, page)
+
+    def test_history_rechecks_policy_directory_and_hidden_extra_row(self):
+        import psycopg
+
+        from api.inputs import Problem
+        from api.pools import report
+        from auth.policy import resolve
+
+        with psycopg.connect() as db, db.transaction(force_rollback=True):
+            actor = resolve(db, 'manager')
+            params = {'vrf': 'core', 'view': 'history'}
+            with db.transaction(force_rollback=True):
+                db.execute('''UPDATE ipam.change_request SET payload=payload ||
+                             '{"action":"POOL_MOVE","from_department":"DEV","destination":"10.11.0.0/24"}'::jsonb
+                             WHERE change_id=%s''', (UUID(int=1),))
+                with self.assertRaisesRegex(Problem, 'HISTORY_INCOMPLETE'):
+                    report(db, actor, params)
+            with db.transaction(force_rollback=True):
+                db.execute("UPDATE ipam.policy_history SET valid_to=now() WHERE vrf='core'")
+                with self.assertRaisesRegex(Problem, 'HISTORY_INCOMPLETE'):
+                    report(db, actor, params)
+            db.execute("INSERT INTO ipam.department SELECT 'D'||i, '팀'||i FROM generate_series(1,250) i")
+            db.execute("""INSERT INTO ipam.department_history(code,name,valid_from)
+                          SELECT code,name,now() FROM ipam.department WHERE code ~ '^D[0-9]'""")
+            with self.assertRaisesRegex(Problem, 'POOL_LIMIT'):
+                report(db, actor, params)
+            db.execute("UPDATE ipam.department_history SET valid_to=now() WHERE code='DEV'")
+            page = report(db, actor, params)
+            self.assertEqual(256, len(page['departments']))
+            self.assertNotIn('DEV', [d['code'] for d in page['departments']])
+            db.execute("UPDATE ipam.access_grant SET department_code='DEV' WHERE group_id='managers'")
+            with self.assertRaisesRegex(Problem, 'NOT_FOUND'):
+                report(db, resolve(db, 'manager'), dict(params, before=page['next_before']))
 
 
 @unittest.skipUnless(os.getenv('IPATLAS_TEST_DOCKER') == 'yes', 'requires private Docker')
@@ -160,6 +277,7 @@ class Pools(Client):
                       ('managers','east','172.23.128.0/17',NULL,'{read,request}')""")
         self.assertNotIn(vrf, self.call('session')['pool_vrfs'])
         self.call('pools', {'vrf': vrf}, status=404)
+        self.call('pools', {'vrf': vrf, 'view': 'history'}, status=404)
         register = {'action': 'POOL_REGISTER', 'vrf': vrf, 'cidr': scope, 'policy_version': 1,
                     'ticket': 'IP-501', 'reason': '신규 관리망', 'name': '동부'}
         self.submit(register, status=404)
@@ -193,6 +311,9 @@ class Pools(Client):
         self.apply(move)
         applied = self.report(vrf)
         self.assertEqual(move, applied['history'][0]['payload'])
+        page = self.report(vrf, view='history')
+        self.assertEqual((scope, applied['policy_version'], applied['history']),
+                         (page['scope'], page['policy_version'], page['history']))
         leaf, = [l for l in applied['pools'][0]['leaves'] if l['state'] == 'DELEGATED']
         self.assertEqual((dst, 'DEV', 2), (leaf['cidr'], leaf['department_code'], leaf['registered']))
         rows = self.call('addresses', {'vrf': vrf, 'cidr': dst})['items']
