@@ -9,6 +9,34 @@ from tests.test_live_read import CORE, LIVE, Client
 
 @unittest.skipUnless(LIVE, 'requires isolated seeded v2 server')
 class DenseReads(Client):
+    def test_cursor_ignores_session_rendering_but_rechecks_the_entire_result(self):
+        import psycopg
+
+        from api.inputs import Cursors, Problem
+        from api.inventory import addresses
+        from auth.policy import resolve
+
+        with psycopg.connect() as db, db.transaction(force_rollback=True):
+            db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+            db.execute("SET LOCAL timezone='UTC'")
+            owner = resolve(db, 'manager')
+            cursors = Cursors()
+            first = addresses(db, owner, {**CORE, 'limit': '8'}, cursors)
+            query = {**CORE, 'limit': '8', 'cursor': first['next_cursor']}
+            page = addresses(db, owner, query, cursors)
+            db.execute("SET LOCAL timezone='Asia/Seoul'")
+            same = addresses(db, owner, query, cursors)
+            self.assertEqual((page['as_of'], page['items']), (same['as_of'], same['items']))
+            self.assertEqual([f'10.10.10.{i}' for i in range(8, 16)], [r['ip'] for r in same['items']])
+            # The changed assignment is on the already delivered page, not in the next eight rows.
+            changed = db.execute('''UPDATE ipam.allocation SET purpose=%s WHERE address_id=(
+                SELECT id FROM ipam.address WHERE vrf='core' AND ip='10.10.10.2') AND valid_to IS NULL''',
+                                 ('소급 정정 | , " · 새 용도',))
+            self.assertEqual(1, changed.rowcount)
+            with self.assertRaises(Problem) as caught:
+                addresses(db, owner, query, cursors)
+            self.assertEqual((409, 'CURSOR_STALE'), (caught.exception.status, caught.exception.code))
+
     def test_dead_cursor_owner_invalidates_an_otherwise_healthy_read_pool(self):
         from api import readers
         original = readers._Owner.__enter__

@@ -31,7 +31,7 @@ def _interrupt(sock):
         sock.shutdown(socket.SHUT_RDWR)
 
 
-def _get(port, deadline, role, route, params):
+def _get(port, deadline, role, route, params, *, raw=False):
     deadline = min(deadline, monotonic() + TIMEOUT)
     with closing(HTTPConnection('127.0.0.1', port, timeout=_remaining(deadline))) as conn:
         conn.connect()
@@ -47,7 +47,8 @@ def _get(port, deadline, role, route, params):
                 if (response.getheader('Transfer-Encoding') or response.getheader('Content-Encoding')
                         or not length.isdecimal() or not 0 < int(length) <= MAX_BYTES):
                     raise ValueError('invalid response size or encoding')
-                data = json.loads(response.read())
+                payload = response.read()
+                data = payload if raw else json.loads(payload)
         finally:
             timer.cancel()
             timer.join()
