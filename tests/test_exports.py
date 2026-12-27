@@ -4,7 +4,7 @@ import hashlib
 import io
 import os
 import unittest
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 from tests.test_live_read import CORE, LIVE
@@ -12,6 +12,118 @@ from tests.test_live_read import CORE, LIVE
 
 def uid():
     return str(uuid4())
+
+
+def queue_exports(count):
+    """Create a dedicated account fixture with real submissions, not a demo profile."""
+    import psycopg
+
+    from api import exports
+    from auth.policy import resolve
+
+    with psycopg.connect() as db:
+        db.execute("INSERT INTO ipam.access_group(id,name) VALUES ('team','export')")
+        db.execute("INSERT INTO ipam.access_user VALUES ('requester','one',true)")
+        db.execute("INSERT INTO ipam.access_member VALUES ('requester','team')")
+        db.execute('''INSERT INTO ipam.access_grant(group_id,vrf,cidr,actions)
+            VALUES ('team','west-hq','10.10.32.0/24',ARRAY['read','export'])''')
+        actor = resolve(db, 'requester')
+        payload = {'vrf': 'west-hq', 'cidr': '10.10.32.0/24', 'reason': 'private reason'}
+        return [exports.submit(db, actor, payload, uid(), uid())['job_id'] for _ in range(count)]
+
+
+@unittest.skipUnless(os.getenv('IPATLAS_TEST_DOCKER') == 'yes', 'requires private PostgreSQL')
+class ExportDiagnostics(unittest.TestCase):
+    def test_clock_skew_and_commits_between_status_queries(self):
+        from unittest.mock import patch
+
+        import psycopg
+
+        from api import exports
+        from ops import observations
+        from tests.test_observation_ops import invoke
+        from tests.test_rollup_schedule import DIAGNOSE, setup_database
+
+        db = setup_database(self)
+        invoke('install')
+        queue_exports(1)
+        db.execute("UPDATE ipam.export_job SET requested_at=now()+interval '5 minutes', expires_at=now()+interval '10 minutes'")
+        future = invoke(*DIAGNOSE, '--exports')['exports']
+        self.assertEqual((future['queued'], future['clock_skew'], future['oldest_wait_seconds']), (1, True, None))
+        db.execute('UPDATE ipam.export_job SET requested_at=now()')
+        read_exports = observations._export_status
+
+        def concurrent(reader, checked):
+            self.assertEqual(reader.execute('SHOW transaction_read_only').fetchone(), ('on',))
+            self.assertEqual(reader.execute('SHOW transaction_isolation').fetchone(), ('repeatable read',))
+            with psycopg.connect() as other:
+                self.assertTrue(exports.run_one(other))
+            return read_exports(reader, checked)
+
+        with db.transaction(), patch.object(observations, '_export_status', concurrent):
+            observations._begin(db, 'status')
+            before = observations._status(db, diagnose=True, exports=True)['exports']
+            self.assertEqual((before['queued'], before['last_ready_at']), (1, None))
+        after = invoke(*DIAGNOSE, '--exports')['exports']
+        self.assertEqual((after['queued'], after['clock_skew']), (0, False))
+        self.assertIsNotNone(after['last_ready_at'])
+
+    def test_aggregate_only_queue_and_outcomes_with_column_grants(self):
+        import psycopg
+
+        from api import exports
+        from tests.test_observation_ops import invoke
+        from tests.test_rollup_schedule import (
+            DIAGNOSE,
+            RECHECK,
+            reporter,
+            setup_database,
+        )
+
+        db = setup_database(self)
+        invoke('install')
+        report = reporter(db)
+        db.execute("ALTER ROLE reporter SET timezone TO 'America/New_York'")
+        self.assertEqual(invoke('status', '--exports', status=1), 'INVALID_INPUT')
+        self.assertNotIn('exports', report())
+        report('--exports', status=1)
+        db.execute('GRANT SELECT(status,requested_at,expires_at) ON ipam.export_job TO reporter')
+        report('--exports', status=1)
+        db.execute('GRANT SELECT(action,at) ON ipam.export_audit TO reporter')
+        empty = {'queued': 0, 'oldest_wait_seconds': None, 'expired_queued': 0,
+                 'last_ready_at': None, 'last_failed_at': None, 'clock_skew': False}
+        self.assertEqual(report('--exports')['exports'], empty)
+        first, second, third = queue_exports(3)
+        oldest, = db.execute('''UPDATE ipam.export_job SET requested_at=now()-interval '16 minutes',
+            expires_at=now()-interval '1 minute' WHERE job_id=%s RETURNING requested_at''', (first,)).fetchone()
+        queued = report('--exports')
+        wait = (datetime.fromisoformat(queued['checked_at']) - oldest) // timedelta(seconds=1)
+        self.assertEqual(queued['exports'], {**empty, 'queued': 3, 'expired_queued': 1, 'oldest_wait_seconds': wait})
+        self.assertEqual(queued['next_command'], [*RECHECK, '--exports'])
+        with psycopg.connect() as worker:
+            self.assertTrue(exports.run_one(worker))  # Expire, not FAILED.
+            self.assertTrue(exports.run_one(worker))
+            self.assertEqual(report('--exports')['exports']['queued'], 3)  # Still uncommitted.
+        self.assertEqual(db.execute('SELECT status FROM ipam.export_job WHERE job_id=%s', (second,)).fetchone(), ('READY',))
+        db.execute("UPDATE ipam.access_user SET enabled=false WHERE subject='requester'")
+        with psycopg.connect() as worker:
+            self.assertTrue(exports.run_one(worker))
+        self.assertEqual(db.execute('SELECT status FROM ipam.export_job WHERE job_id=%s', (third,)).fetchone(), ('FAILED',))
+        stamps = dict(db.execute("SELECT action,at FROM ipam.export_audit WHERE action IN ('READY','FAILED')"))
+        db.execute("UPDATE ipam.export_job SET expires_at=now() WHERE job_id=%s", (second,))
+        with psycopg.connect() as worker:
+            self.assertTrue(exports.run_one(worker))  # Retire the CSV without losing its success time.
+        invoke('publish', '--ticket', 'NOC-38')
+        final = report('--exports')
+        self.assertEqual(final['exports'], {**empty, 'last_ready_at': stamps['READY'].astimezone(UTC).isoformat(),
+                                            'last_failed_at': stamps['FAILED'].astimezone(UTC).isoformat()})
+        self.assertEqual(final['next_command'], [*RECHECK, '--after-generation', '1', '--exports'])
+        self.assertEqual(set(final), set(invoke(*DIAGNOSE)) | {'exports'})
+        for table in ('ipam.export_job', 'ipam.export_audit'):
+            with self.subTest(table=table):
+                db.execute('ALTER TABLE ' + table + ' ENABLE ROW LEVEL SECURITY')
+                report('--exports', status=1)
+                db.execute('ALTER TABLE ' + table + ' DISABLE ROW LEVEL SECURITY')
 
 
 @unittest.skipUnless(os.getenv('IPATLAS_TEST_DOCKER') == 'yes', 'requires private PostgreSQL')

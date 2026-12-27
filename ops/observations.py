@@ -27,6 +27,7 @@ from projections.worker import refresh
 MIGRATION = Path(__file__).resolve().parents[1] / 'db' / '017_observation_audit.sql'
 LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}')
 SCHEDULER_LOCK = (0x4950414D, 17)  # PostgreSQL two-int advisory key: IPAM, audited rollups
+LAG_LIMIT_SECONDS = 300
 INSPECTIONS = ('inspect-events', 'inspect-coverage')
 REPLACEMENT_WRITES = ('request-replacement', 'approve-replacement')
 COVERAGE_CHECKS = ('scope-status', 'address-coverage', 'block-coverage')
@@ -106,28 +107,87 @@ def _publish(db, bulk):
     return {'generation': generation, 'as_of': at.isoformat()}
 
 
-def _status(db):
+def _publication_state(checked_at, as_of):
+    if as_of is None:
+        return 'UNPUBLISHED'
+    if as_of > checked_at:
+        return 'CLOCK_SKEW'
+    if checked_at - as_of > timedelta(seconds=LAG_LIMIT_SECONDS):
+        return 'DELAYED'
+    return 'CURRENT'
+
+
+def _generation_arg(values):
+    if values is None:
+        return None
+    if (len(values) != 1 or not re.fullmatch(r'[1-9][0-9]{0,18}', values[0])
+            or int(values[0]) > 9223372036854775807):
+        raise Refused('INVALID_INPUT')
+    return int(values[0])
+
+
+def _recheck(generation):
+    command = ['python', '-m', 'ops.observations', 'status', '--diagnose']
+    if generation is not None:
+        command.extend(['--after-generation', str(generation)])
+    return command
+
+
+def _export_status(db, checked):
+    # A claim is invisible to this snapshot until the artifact and audit commit together.
+    queued, oldest, newest, expired = db.execute('''
+        SELECT count(*), min(requested_at), max(requested_at), count(*) FILTER (WHERE expires_at <= %s)
+        FROM ipam.export_job WHERE status='QUEUED' ''', (checked,)).fetchone()
+    ready, failed = db.execute('''
+        SELECT max(at) FILTER (WHERE action='READY'), max(at) FILTER (WHERE action='FAILED')
+        FROM ipam.export_audit WHERE action IN ('READY','FAILED')''').fetchone()
+    wait = (checked - oldest) // timedelta(seconds=1) if oldest and oldest <= checked else None
+    return {'queued': queued, 'oldest_wait_seconds': wait, 'expired_queued': expired,
+            'last_ready_at': ready.isoformat() if ready else None,
+            'last_failed_at': failed.isoformat() if failed else None,
+            'clock_skew': any(at > checked for at in (newest, ready, failed) if at is not None)}
+
+
+def _status(db, *, diagnose=False, after=None, exports=False):
+    if diagnose:
+        db.execute("SET LOCAL TIME ZONE 'UTC'")
+        # PostgreSQL must reject any query subject to row filtering, not report partial totals.
+        db.execute('SET LOCAL row_security = off')
     # One snapshot for the committed head and outbox. The lock is a live sample, not a health check.
-    generation, at, lag, pending, locked = db.execute('''
-        SELECT generation, as_of, floor(extract(epoch FROM statement_timestamp() - as_of))::bigint,
+    checked, generation, at, lag, pending, locked = db.execute('''
+        SELECT statement_timestamp(), generation, as_of, floor(extract(epoch FROM statement_timestamp() - as_of))::bigint,
                backlog.n, EXISTS (SELECT FROM pg_locks WHERE locktype='advisory' AND granted
                    AND mode='ExclusiveLock' AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
                    AND classid=%s AND objid=%s AND objsubid=2)
         FROM (SELECT count(*) AS n FROM (SELECT 1 FROM ipam.outbox
               WHERE published_at IS NULL ORDER BY audit_id LIMIT 1025) pending) backlog
         LEFT JOIN ipam.rollup_head ON true''', SCHEDULER_LOCK).fetchone()
-    return {'generation': generation, 'as_of': at.isoformat() if at else None, 'lag_seconds': lag,
-            'pending': min(pending, 1024), 'pending_more': pending > 1024, 'scheduler_locked': locked}
+    result = {'generation': generation, 'as_of': at.isoformat() if at else None, 'lag_seconds': lag,
+              'pending': min(pending, 1024), 'pending_more': pending > 1024, 'scheduler_locked': locked}
+    if not diagnose:
+        return result
+    reference = generation
+    if after is not None:
+        if generation is None or generation < after:
+            progress = 'MISSING' if generation is None else 'REGRESSED'
+            reference = after  # Do not silently lower a previous reading after a failover.
+        else:
+            progress = 'ADVANCED' if generation > after else 'UNCHANGED'
+        result.update(after_generation=after, progress=progress)
+    command = _recheck(reference)
+    if exports:
+        result['exports'] = _export_status(db, checked)
+        command.append('--exports')
+    return {**result, 'checked_at': checked.isoformat(), 'publication': _publication_state(checked, at),
+            'lag_limit_seconds': LAG_LIMIT_SECONDS, 'collection': 'NOT_CHECKED', 'next_command': command,
+            'backlog': 'OVER_LIMIT' if pending > 1024 else 'PENDING' if pending else 'EMPTY'}
 
 
 def _verify_rollup(db, args):
     from projections.verification import compare_block
 
     net = _block_network(args.cidr)
-    expected = args.expect_generation
-    if expected is not None and (len(expected) != 1 or not re.fullmatch(r'[1-9][0-9]{0,18}', expected[0])
-                                 or int(expected[0]) > 9223372036854775807):
-        raise Refused('INVALID_INPUT')
+    expected = _generation_arg(args.expect_generation)
     _managed_target(db, args.vrf, net, missing='INVALID_INPUT')
     db.execute("SET LOCAL TIME ZONE 'UTC'")
     # Re-evaluate the published instant, not the current clock. A later commit
@@ -136,7 +196,7 @@ def _verify_rollup(db, args):
         head = cur.execute('''SELECT generation, CASE WHEN as_of BETWEEN
             timestamptz '0001-01-01 00:00:00+00' + interval '720 hours' AND statement_timestamp()
             THEN as_of END FROM ipam.rollup_head''').fetchone()
-    if expected is not None and (not head or head[0] != int(expected[0])):
+    if expected is not None and (not head or head[0] != expected):
         raise Refused('GENERATION_MISMATCH')
     result = {'operation': args.operation, 'vrf': args.vrf, 'cidr': args.cidr}
     if not head:
@@ -1182,7 +1242,9 @@ def _execute(db, args):
         db.execute(MIGRATION.read_text(encoding='utf-8'))
         return {'installed': True}
     if args.operation == 'status':
-        return _status(db)
+        if (args.after_generation is not None or args.exports) and not args.diagnose:
+            raise Refused('INVALID_INPUT')
+        return _status(db, diagnose=args.diagnose, after=_generation_arg(args.after_generation), exports=args.exports)
     if args.operation == 'verify-rollup':
         return _verify_rollup(db, args)
     if args.operation == 'batch-status':
@@ -1255,17 +1317,25 @@ def _schedule(args):
                 if db.execute('SELECT pg_try_advisory_lock(%s,%s)', SCHEDULER_LOCK).fetchone() != (True,):
                     raise Refused('SCHEDULER_ACTIVE')
             busy = 0
+            last_success = None
             while not stopped:
                 try:
                     with db.transaction():
                         result = _execute(db, publish)
-                except psycopg.errors.LockNotAvailable as exc:
+                except psycopg.errors.LockNotAvailable:
                     busy += 1
+                    message = 'PUBLISH_BUSY_LIMIT' if busy >= 3 else 'PUBLISH_BUSY'
+                    if args.diagnose:
+                        generation = last_success['generation'] if last_success else None
+                        message = json.dumps({'operation': 'schedule', 'code': message, 'consecutive_busy': busy,
+                                              'last_success': last_success, 'next_command': _recheck(generation)},
+                                             sort_keys=True)
                     if busy >= 3:
-                        raise Refused('PUBLISH_BUSY_LIMIT') from exc
-                    print('PUBLISH_BUSY', file=sys.stderr, flush=True)
+                        return message  # Report the terminal event only after releasing the session.
+                    print(message, file=sys.stderr, flush=True)
                 else:
                     busy = 0
+                    last_success = {'generation': result['generation'], 'as_of': result['as_of']}
                     print(json.dumps(result, sort_keys=True), flush=True)
                 # Fixed delay: no backlog of timer ticks and no transaction held during the wait.
                 due = monotonic() + args.interval_seconds
@@ -1288,7 +1358,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest='operation', required=True)
     commands.add_parser('install', help='Install the operator receipt ledger once after account bootstrap')
-    commands.add_parser('status', help='Read the rollup head, scheduler lock and pending outbox count (up to 1024)')
+    status = commands.add_parser('status', allow_abbrev=False,
+                                 help='Read the rollup head, scheduler lock and pending outbox count (up to 1024)')
+    status.add_argument('--diagnose', action='store_true',
+                        help='Classify publication age and backlog independently; does not check collection')
+    status.add_argument('--after-generation', action='append', metavar='N',
+                        help='With --diagnose, compare the current generation with one earlier reading')
+    status.add_argument('--exports', action='store_true',
+                        help='With --diagnose, include the CSV queue and last READY and FAILED audit times')
     verify = commands.add_parser('verify-rollup', allow_abbrev=False,
                                  help='Compare published IP membership to the ledger at the generation instant (read only)')
     verify.add_argument('--vrf', required=True, action='append')
@@ -1367,6 +1444,8 @@ def main():
     publish = commands.add_parser('publish', allow_abbrev=False, help='Publish one generation for all VRFs')
     schedule = commands.add_parser('schedule', allow_abbrev=False, help='Publish periodically in the foreground')
     schedule.add_argument('--interval-seconds', required=True, type=int, help='Delay after each pass (1..86400)')
+    schedule.add_argument('--diagnose', action='store_true',
+                          help='Report lock contention on stderr as JSON with the last success of this process')
     events = commands.add_parser('events', allow_abbrev=False, help='Import verified positive observations (JSONL)')
     coverage = commands.add_parser('coverage', allow_abbrev=False, help='Import scoped collection intervals (JSONL)')
     for operation in INSPECTIONS:
@@ -1455,7 +1534,10 @@ def main():
             args.repair_budget = _planning_count(args.repair_budget, MAX_ADDRESS_SCOPES)
             args.repair_target = _planning_count(args.repair_target, 256)
         if args.operation == 'schedule':
-            _schedule(args)
+            failure = _schedule(args)
+            if failure:
+                print(failure, file=sys.stderr)
+                return 1
             return 0
         with psycopg.connect() as db:
             result = _execute(db, args)

@@ -555,6 +555,46 @@ python -m ops.observations status
 | `scheduler_locked` | 조회 시점의 주기 작업자 잠금이다. `true`만으로 정상 동작을 보장하지 않는다. 간격과 처리 시간을 고려해 세대가 실제로 전진하는지 확인한다. |
 | `pending`, `pending_more` | 전체 미발행 outbox 행 수를 1,024개까지 센다. 더 있으면 `pending_more=true`다. [집계 작업자](../projections/README.md)는 회차당 최대 1,024개를 처리한다. 잠긴 행이나 아직 발행 시각이 되지 않은 행도 대기에 포함된다. 0이어도 새 관측 반영이나 수집 완전성을 뜻하지 않는다. |
 
+### 발행 지연과 CSV 대기 점검
+
+**먼저 같은 주 DB에서 `status --diagnose`를 실행한다.** 기존 `status`의 여섯 필드를 유지하고 발행 시각, 대기열, 다음 확인 명령을 구분해 보여 준다. `--exports`는 전체 CSV 대기열을 조회하도록 승인받은 역할만 추가한다.
+
+```sh
+python -m ops.observations status --diagnose
+python -m ops.observations status --diagnose --exports
+```
+
+| 신호 | 의미와 다음 확인 |
+|---|---|
+| `publication=UNPUBLISHED` | 커밋된 세대가 없다. 최초 발행 전인지, 주 DB와 프로필이 맞는지 확인한다. 빈 원장이라는 뜻은 아니다. |
+| `CURRENT` | 마지막 성공 세대의 기준 시각(`as_of`)이 확인 시각(`checked_at`)보다 0~300초 전이다. 두 시각은 UTC이며 `as_of`는 커밋 완료 시각이 아니다. 잠금이 있어도 실제 세대 전진을 따로 확인한다. |
+| `DELAYED` | `lag_limit_seconds`(300초)를 초과했다. 초 단위 내림 전의 차이를 쓰므로 `lag_seconds=300`이어도 지연일 수 있다. 주기·처리 시간과 마지막 성공 영수증, 경합·오류 기록을 확인한다. |
+| `CLOCK_SKEW` | 기준 시각이 확인 시각보다 미래다. 지연이나 정상으로 간주하지 말고 DB 시계와 연결 대상을 확인한다. |
+| `backlog` | `EMPTY`는 0건, `PENDING`은 1~1,024건, `OVER_LIMIT`은 1,024건 초과다. 초과 시 `pending`은 하한이다. 후속 발행에서도 계속 쌓이는지 확인한다. |
+
+**발행과 수집은 별개다.** `collection=NOT_CHECKED`는 수집 상태를 검사하지 않았다는 뜻이다. 대기가 없어도 시간이 지나면 예약이 시작·종료되고 최근 관측과 수집 근거가 만료된다. 발행이 멎으면 대시보드는 이전 상태에 머문다. 수집 공백은 별도로 [범위별로 확인](#반입-후-범위별-수집-상태와-복구-확인)한다.
+
+발행 간격과 실행 시간을 고려해 `next_command`에 표시된 읽기 전용 명령을 다시 실행한다. 값은 명령과 인자의 배열이다. 셸로 자동 실행하지 않는다. 예를 들어 직전 세대가 42였다면 다음과 같다.
+
+```sh
+python -m ops.observations status --diagnose --after-generation 42 --exports
+```
+
+`after_generation`과 비교한 `progress`는 `ADVANCED`(증가), `UNCHANGED`(동일), `REGRESSED`(감소), `MISSING`(현재 세대 없음)이다. 수동 발행도 세대를 올리며, 한 번의 동일한 값만으로 장애를 확정하지 않는다. 감소·누락 시 기존 비교 번호를 유지하므로 DB 전환·복원 이력을 확인한다. 번호는 선행 0 없는 1~9223372036854775807의 십진수로 한 번만 지정한다. 첫 조회에 번호가 없으면 비교 필드도 없다.
+
+**경합으로 종료됐는지 확인하기.** 잠금이 없다고 해서 종료 이유를 추정하지 않는다. 주기 작업을 시작할 때 기존 `schedule` 명령에 `--diagnose`를 붙이면 잠금 경합 시에만 표준 오류의 한 줄 코드 대신 JSON을 받는다. 진단을 위해 두 번째 작업자를 띄우지 않는다.
+
+- `code=PUBLISH_BUSY`와 `consecutive_busy` 1·2는 재시도 대기다. 성공하면 연속 횟수가 초기화된다. 3회째 `PUBLISH_BUSY_LIMIT`과 종료 코드 1이면 **그 프로세스**가 연속 경합으로 종료한 것이다. 표준 출력의 발행 영수증과 그 밖의 오류 코드는 기존과 같다.
+- `last_success`는 이 프로세스에서 커밋한 마지막 `generation`과 `as_of`이며 첫 성공 전에는 `null`이다. stderr와 종료 코드를 보관한다. DB에 종료 사유를 쓰지 않으며 나중의 `status`만으로는 복원할 수 없다. `next_command`로 DB의 최신 세대를 대조하고, 경합 원인과 다른 작업자 유무를 확인한 뒤에만 기존 절차로 재시작한다.
+
+**CSV 처리 확인.** `--exports`를 지정하면 같은 스냅샷에서 다음 `exports` 항목도 조회한다. 작업 ID, 요청자, 사유, 대역, CSV 본문은 읽거나 출력하지 않는다.
+
+- `queued`는 아직 `QUEUED`로 보이는 건수다. 다른 작업자가 처리 중이지만 커밋하지 않은 건과 만료 후 정리 대기 중인 `expired_queued`도 포함한다. `oldest_wait_seconds`는 가장 오래된 요청부터의 초 수(내림)로 대기가 없거나 모든 요청이 미래면 `null`이다. 미래 대기 요청이나 미래 성공·실패 기록이 있으면 `clock_skew=true`다.
+- `last_ready_at`, `last_failed_at`은 각각 마지막 `READY`, `FAILED` 감사 시각(UTC)이다. 기록이 없으면 `null`이다. 이미 만료된 CSV의 생성 성공도 남는다. 다운로드나 만료만으로 갱신되지 않으며 성공 기록이 현재 다운로드 권한을 뜻하지 않는다.
+- DB 오류로 롤백된 시도는 `FAILED`가 아니다. 최장 대기가 늘어나면 쓰기 모드 서비스와 `export worker retry` 로그, DB 연결 및 감사 기록 가능 여부를 확인한다. 전환 훈련(`cutover`)에서는 쓰기 모드여도 CSV 작업자가 시작되지 않는다. 복구 뒤 대기 수와 감사 시각을 다시 비교한다. 진단은 재요청·재시작·파일 정리를 하지 않는다. 감사 시각 집계는 보관 이력을 스캔할 수 있으므로 상시 폴링하지 않는다.
+
+`status`의 종료 0은 **조회 성공**이지 운영 정상 판정이 아니다. `--diagnose` 없이 `--exports`나 `--after-generation`을 쓰거나 세대 번호가 잘못되면 `INVALID_INPUT`으로 종료 1이다. 권한 부족·행 필터 적용·조회 제한 시간 초과 등 진단을 완료할 수 없으면 일부 값을 0으로 대신하지 않고 JSON 없이 종료 1이다. 잘못된 명령 구문은 종료 2다.
+
 ### 발행 세대와 원장 대조
 
 웹에서는 [IP 할당 대시보드 → 발행 시점 대조](Allocation-Dashboard.md#발행-시점-대조)를 사용한다. 한 규칙이 부서 제한 없이 조회와 이력을 함께 허용한 범위만 검사하며 화면 세대를 반드시 지정한다. 아래 CLI는 웹 계정이 아닌 별도로 승인된 DB 역할로 실행한다.
@@ -622,6 +662,7 @@ python -m ops.observations verify-rollup --vrf west-hq --cidr 10.10.32.0/24 --ex
 
 `status`, `verify-rollup`, `batch-status`, `scope-status`, `address-coverage`, `block-coverage`, `inspect-source`, `inspect-events`, `inspect-coverage`, `inspect-replay`, `inspect-replacement`는 행 잠금용 수정 권한이 필요 없다. 수집 상태 조회와 **등록 후** 파일 검사 역할에는 프로필 조회 외에 등록 이력(`observation_audit.operation`, `scope_id`)과 `observation_scope` 조회가 필요하다.
 
+- `status --diagnose`는 기본 `status`처럼 프로필·017 설치 확인 외에 `rollup_head(generation,as_of)`, `outbox(audit_id,published_at)`만 조회한다. `--exports`를 추가하면 `export_job(status,requested_at,expires_at)`, `export_audit(action,at)` 조회 권한도 필요하다. 기존 프로필 확인 후 이들 진단 대상 테이블에 행 수준 보안이 적용되면 부분 집계 대신 조회를 거절한다. 정책을 우회하는 권한은 주지 않는다.
 - `verify-rollup`은 프로필과 017 설치 확인 외에 `rollup_head(generation,as_of)`, `rollup(generation,vrf,block,members,managing_department_code,using_department_code,department_code,allocation,activity)` 조회 및 [지도 조회 함수와 그 원장·관측 이력 접근 권한](Account-Login.md#기존-원장-갱신)이 필요하다. 발행 권한이나 outbox·감사 행 조회 권한은 필요 없다. 지정 대역 전체를 대조할 권한이 있는 DB 역할만 사용한다. 기본 출력에는 개별 IP 목록이 없지만 작은 대역의 건수로 개별 상태 차이를 알 수 있다. `--details`는 추가 DB 권한 없이 IP를 표시하므로 결과 공유 범위도 확인한다. 두 방식 모두 부서명·코드 값과 비트맵은 출력하지 않는다.
 - `batch-status`는 프로필 외에 `observation_audit(id,at,actor,ticket,operation,scope_id,sha256,accepted,duplicates,quarantined)` 조회가 필요하다. 명령은 `actor=session_user`로 제한한다. 역할 전환(`SET ROLE`)은 로그인 역할을 바꾸지 않는다. 이 조건은 직접 SQL에 대한 접근 제어가 아니다. 감사 열 조회가 승인된 담당자만 사용하며 공용 로그인 계정을 사용하지 않는다.
 - **등록 전** `inspect-source`는 프로필 외에 `pool_leaf(vrf,cidr,state)`, `observation_scope(scope_id,vrf,network,mandatory)` 및 파일 종류에 따른 아래 대조용 조회 권한을 사용한다. 감사 테이블 설치 여부는 확인하지만 감사 행은 읽지 않는다. 해당 `/24` 전체를 확인할 권한이 있는 담당자가 실행한다. 진단 상한은 `address`의 `vrf`, `ip` 중 한 열이라도 조회할 수 없거나 현재 역할에 `address` 또는 `observation_scope`의 행 수준 보안이 적용되면 `NOT_CHECKED`다. 구간 표본의 상한 계산에 이벤트 조회 권한은 필요 없다. 표본 대조 자체에 필요한 권한이 없으면 기존대로 검사에 실패한다.

@@ -6,7 +6,7 @@ import subprocess
 import sys
 import unittest
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from secrets import token_urlsafe
 from time import monotonic, sleep
 
@@ -14,13 +14,17 @@ from tests.test_accounts import DOCKER, private_db
 from tests.test_observation_ops import invoke, operator_env
 
 SCHEDULE = ('schedule', '--ticket', 'NOC-AUTO', '--interval-seconds')
+DIAGNOSE = ('status', '--diagnose')
+RECHECK = ['python', '-m', 'ops.observations', *DIAGNOSE]
 
 
 @contextmanager
-def scheduler(seconds=1, *, bulk=False, exit_code=0, stop=signal.SIGTERM):
+def scheduler(seconds=1, *, bulk=False, exit_code=0, stop=signal.SIGTERM, diagnose=False):
     command = [sys.executable, '-B', '-m', 'ops.observations', *SCHEDULE, str(seconds)]
     if bulk:
         command.append('--bulk')
+    if diagnose:
+        command.append('--diagnose')
     with subprocess.Popen(command, env=operator_env(), stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, bufsize=0) as worker:
         try:
@@ -74,6 +78,37 @@ def enqueue(db, count, start=1):
         INSERT INTO ipam.audit(policy_vrf,version,actor,reason,before_data,after_data)
         SELECT 'west-hq',n,'fixture','approval','{}','{}' FROM generate_series(%s::int,%s::int) n RETURNING id)
         INSERT INTO ipam.outbox(audit_id) SELECT id FROM changed''', (start, start + count - 1))
+
+
+def reporter(db):
+    db.execute('CREATE ROLE reporter LOGIN')
+    db.execute('GRANT USAGE ON SCHEMA ipam TO reporter')
+    db.execute('GRANT SELECT(version,local_only) ON ipam.login_profile TO reporter')
+    db.execute('GRANT SELECT(subject,must_change) ON ipam.login_user TO reporter')
+    db.execute('GRANT SELECT(audit_id,published_at) ON ipam.outbox TO reporter')
+    db.execute('GRANT SELECT(generation,as_of) ON ipam.rollup_head TO reporter')
+
+    def report(*extra, status=0):
+        # Validate the private cluster as its owner before selecting the restricted login.
+        proc = subprocess.run([sys.executable, '-B', '-m', 'ops.observations', *DIAGNOSE, *extra],
+                              env=dict(operator_env(), PGUSER='reporter'), capture_output=True, timeout=20, check=False)
+        assert proc.returncode == status, (proc.returncode, proc.stderr[:100])
+        if status:
+            assert not proc.stdout and proc.stderr == b'OPERATION_FAILED\n'
+        else:
+            assert not proc.stderr
+            return json.loads(proc.stdout)
+
+    return report
+
+
+class PublicationAge(unittest.TestCase):
+    def test_threshold_precedes_integer_display_rounding(self):
+        from ops.observations import _publication_state
+
+        at = datetime.fromisoformat('2026-01-01T00:00:00Z')
+        for micros, expected in ((-1, 'CLOCK_SKEW'), (0, 'CURRENT'), (300000000, 'CURRENT'), (300000001, 'DELAYED')):
+            self.assertEqual(_publication_state(at + timedelta(microseconds=micros), at), expected)
 
 
 @unittest.skipUnless(DOCKER, 'requires private PostgreSQL')
@@ -152,6 +187,40 @@ class RollupSchedule(unittest.TestCase):
             self.assertEqual(worker.wait(timeout=5), 1)
         self.assertFalse(invoke('status')['scheduler_locked'])
         self.assertEqual(db.execute('SELECT FROM ipam.rollup_head').fetchall(), [])
+
+    def test_diagnostic_reports_real_busy_exit_and_only_this_workers_success(self):
+        db = setup_database(self)
+        invoke('install')
+        invoke('publish', '--ticket', 'PREVIOUS')
+        lock = 'LOCK TABLE ipam.rollup_head IN SHARE ROW EXCLUSIVE MODE'
+
+        def contention(worker, attempts, last, command):
+            for i in range(1, attempts + 1):
+                stream, line = next_line(worker)
+                self.assertIs(stream, worker.stderr)
+                code = 'PUBLISH_BUSY_LIMIT' if i == 3 else 'PUBLISH_BUSY'
+                self.assertEqual(json.loads(line), {'operation': 'schedule', 'code': code, 'consecutive_busy': i,
+                                                    'last_success': last, 'next_command': command})
+
+        with db.transaction():
+            db.execute(lock)
+            worker = self.enterContext(scheduler(diagnose=True, exit_code=1))
+            contention(worker, 1, None, RECHECK)
+        first = publication(worker)
+        self.assertEqual(first['generation'], 2)
+        followup = [*RECHECK, '--after-generation', '2']
+        with db.transaction():
+            db.execute(lock)
+            enqueue(db, 1)
+            contention(worker, 3, {'generation': 2, 'as_of': first['as_of']}, followup)
+            self.assertEqual(worker.wait(timeout=5), 1)
+        current = invoke(*followup[3:])
+        self.assertEqual((current['scheduler_locked'], current['progress'], current['pending']), (False, 'UNCHANGED', 1))
+        with scheduler(86400, diagnose=True) as restarted:
+            self.assertEqual(publication(restarted)['generation'], 3)
+        recovered = invoke(*followup[3:])
+        self.assertEqual((recovered['progress'], recovered['pending']), ('ADVANCED', 0))
+        self.assertEqual(db.execute('SELECT count(*) FROM ipam.observation_audit').fetchone(), (3,))
 
     def test_peer_cannot_advance_the_head_after_the_publisher_samples_time(self):
         from unittest.mock import patch
@@ -334,6 +403,37 @@ class RollupSchedule(unittest.TestCase):
             self.assertEqual(db.execute('SELECT count(*) FROM ipam.coverage_interval').fetchone(), (1,))
             self.assertEqual(db.execute('SELECT count(*) FROM ipam.outbox').fetchone(), (0,))
 
+    def test_empty_queue_does_not_prove_publication_after_expiry(self):
+        from projections.worker import refresh
+
+        db = setup_database(self)
+        invoke('install')
+        with db.transaction():
+            db.execute('''INSERT INTO ipam.policy_history(vrf,version,valid_from)
+                VALUES ('west-hq',1,now()-interval '40 days')''')
+            db.execute('''WITH added AS (INSERT INTO ipam.address(vrf,ip) VALUES ('west-hq','10.10.32.8') RETURNING id)
+                INSERT INTO ipam.address_lifecycle(address_id,valid_from) SELECT id,now()-interval '40 days' FROM added''')
+            db.execute('''INSERT INTO ipam.allocation(address_id,state,valid_from,valid_to)
+                SELECT id,'RESERVED',now()-interval '1 hour',now()-interval '1 minute' FROM ipam.address''')
+            db.execute('''INSERT INTO ipam.observation_scope(scope_id,source,vrf,network,freshness_seconds)
+                VALUES ('test','fixture','west-hq','10.10.32.0/24',300)''')
+            db.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                VALUES ('test',now()-interval '31 days',now(),now(),'COMPLETE','OK')''')
+            db.execute('''INSERT INTO ipam.observation_event(address_id,source,event_id,observed_at,scope_id)
+                SELECT id,'fixture','one',now()-interval '720 hours 1 minute','test' FROM ipam.address''')
+            old, = db.execute("SELECT now()-interval '6 minutes'").fetchone()
+            refresh(db, old)
+        delayed = invoke(*DIAGNOSE)
+        self.assertEqual((delayed['publication'], delayed['backlog'], delayed['collection']),
+                         ('DELAYED', 'EMPTY', 'NOT_CHECKED'))
+        sql = 'SELECT allocation,activity FROM ipam.rollup'
+        self.assertEqual(db.execute(sql).fetchall(), [('RESERVED', 'SEEN')])
+        invoke('publish', '--bulk', '--ticket', 'NOC-39')
+        updated = invoke(*delayed['next_command'][3:])
+        self.assertEqual((updated['publication'], updated['backlog'], updated['progress']),
+                         ('CURRENT', 'EMPTY', 'ADVANCED'))
+        self.assertEqual(db.execute(sql).fetchall(), [('FREE', 'QUIET')])
+
     def test_status_reports_missing_head_and_bounded_pending_without_writes(self):
         db = setup_database(self)
         self.assertEqual(invoke('status', status=1), 'INSTALL_REQUIRED')
@@ -353,3 +453,73 @@ class RollupSchedule(unittest.TestCase):
         self.assertEqual(status, {**empty, 'generation': published['generation'], 'as_of': published['as_of'],
                                   'lag_seconds': lag, 'pending': 1})
         self.assertEqual(db.execute('SELECT id FROM ipam.observation_audit').fetchall(), [(published['audit_id'],)])
+
+    def test_diagnostic_separates_publication_backlog_and_lock(self):
+        from ops.observations import SCHEDULER_LOCK
+
+        db = setup_database(self)
+        invoke('install')
+        empty = invoke(*DIAGNOSE)
+        self.assertEqual(empty, {**invoke('status'), 'checked_at': empty['checked_at'],
+                                 'publication': 'UNPUBLISHED', 'lag_limit_seconds': 300, 'backlog': 'EMPTY',
+                                 'collection': 'NOT_CHECKED', 'next_command': RECHECK})
+        self.assertEqual(datetime.fromisoformat(empty['checked_at']).utcoffset(), timedelta())
+        enqueue(db, 1024)
+        self.assertEqual(invoke(*DIAGNOSE)['backlog'], 'PENDING')
+        enqueue(db, 1, start=1025)
+        queued = invoke(*DIAGNOSE)
+        self.assertEqual((queued['publication'], queued['backlog'], queued['pending'], queued['pending_more']),
+                         ('UNPUBLISHED', 'OVER_LIMIT', 1024, True))
+        first = invoke('publish', '--ticket', 'NOC-38')
+        db.execute('SELECT pg_advisory_lock(%s,%s)', SCHEDULER_LOCK)
+        fresh = invoke(*DIAGNOSE)
+        self.assertEqual((fresh['publication'], fresh['generation'], fresh['as_of'], fresh['backlog'],
+                          fresh['pending'], fresh['scheduler_locked']),
+                         ('CURRENT', 1, datetime.fromisoformat(first['as_of']).astimezone(UTC).isoformat(), 'PENDING', 1, True))
+        enqueued = db.execute('SELECT audit_id,published_at FROM ipam.outbox ORDER BY 1').fetchall()
+        for delta, expected in ((-301, 'DELAYED'), (60, 'CLOCK_SKEW')):
+            db.execute("UPDATE ipam.rollup_head SET as_of=now()+make_interval(secs => %s)", (delta,))
+            result = invoke(*DIAGNOSE)
+            self.assertEqual((result['publication'], result['scheduler_locked'], result['backlog']),
+                             (expected, True, 'PENDING'))
+            self.assertEqual(result['lag_seconds'], (datetime.fromisoformat(result['checked_at']) -
+                                                     datetime.fromisoformat(result['as_of'])) // timedelta(seconds=1))
+        self.assertEqual(db.execute('SELECT audit_id,published_at FROM ipam.outbox ORDER BY 1').fetchall(), enqueued)
+        self.assertEqual(db.execute('SELECT id FROM ipam.observation_audit').fetchall(), [(first['audit_id'],)])
+
+    def test_recheck_compares_generations_without_assuming_a_live_scheduler(self):
+        db = setup_database(self)
+        invoke('install')
+        after = '--after-generation'
+        bad = [('status', after, '1'), (*DIAGNOSE, after, '1', after, '2')]
+        bad.extend((*DIAGNOSE, after, value) for value in ('0', '01', '-2', '9223372036854775808', '1e1'))
+        for args in bad:
+            self.assertEqual(invoke(*args, status=1), 'INVALID_INPUT')
+        missing = invoke(*DIAGNOSE, after, '1')
+        self.assertEqual((missing['progress'], missing['next_command']), ('MISSING', [*RECHECK, after, '1']))
+        invoke('publish', '--ticket', 'NOC-38')
+        first = invoke(*DIAGNOSE)
+        self.assertEqual(first['next_command'], [*RECHECK, after, '1'])
+        maximum = '9223372036854775807'
+        older = invoke(*DIAGNOSE, after, maximum)
+        self.assertEqual((older['progress'], older['next_command']), ('REGRESSED', [*RECHECK, after, maximum]))
+        check = first['next_command'][3:]
+        self.assertEqual(invoke(*check)['progress'], 'UNCHANGED')
+        invoke('publish', '--ticket', 'NOC-39')
+        result = invoke(*check)
+        self.assertEqual((result['after_generation'], result['progress'], result['scheduler_locked'],
+                          result['next_command']), (1, 'ADVANCED', False, [*RECHECK, after, '2']))
+        self.assertEqual(db.execute('SELECT count(*) FROM ipam.observation_audit').fetchone(), (2,))
+
+    def test_diagnostic_requires_unfiltered_snapshot_not_a_write_grant(self):
+        db = setup_database(self)
+        invoke('install')
+        report = reporter(db)
+        invoke('publish', '--ticket', 'NOC-38')
+        enqueue(db, 1)
+        self.assertEqual(report()['publication'], 'CURRENT')
+        for table in ('ipam.outbox', 'ipam.rollup_head'):
+            with self.subTest(table=table):
+                db.execute('ALTER TABLE ' + table + ' ENABLE ROW LEVEL SECURITY')
+                report(status=1)
+                db.execute('ALTER TABLE ' + table + ' DISABLE ROW LEVEL SECURITY')
