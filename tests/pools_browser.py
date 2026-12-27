@@ -45,10 +45,13 @@ def check_directory_refresh(page, admin, apply):
     # Use the real history cursor, but shorten the first page to a single receipt.
     pools = '**/api/v2/pools?*'
     teams = 1
+    pages = []
 
     def directory(route):
         reply = route.fetch()
         data = reply.json()
+        if data.get('view') == 'history':
+            pages.append((route.request.method, route.request.url.split('?', 1)[1], set(data)))
         data['departments'] = data['departments'][:teams]
         if data['history']:
             data['next_before'] = data['history'][0]['change_id']
@@ -118,6 +121,7 @@ def check_directory_refresh(page, admin, apply):
     # The next read has the current revision and must not need another recheck.
     checks = []
     page.on('request', checks.append)
+    pages.clear()
     older.click()
     expect(page.locator('#pool-allocate')).to_be_disabled()
     page.remove_listener('request', checks.append)
@@ -128,6 +132,12 @@ def check_directory_refresh(page, admin, apply):
     teams = 1
     page.locator('#pool-first').click()
     expect(page.locator('#pool-allocate')).to_be_enabled()
+    assert len(pages) == 2, pages
+    assert re.fullmatch(r'vrf=core&view=history&before=[0-9a-f-]{36}', pages[0][1])
+    assert pages[1][1] == 'vrf=core&view=history'
+    for method, _, keys in pages:
+        assert method == 'GET' and keys == {'view', 'as_of', 'scope', 'vrf', 'policy_version',
+                                            'departments', 'history', 'next_before'}
     expect(adopt).to_be_visible()
     expect(ticket).to_have_value('IP-KEEP')
 

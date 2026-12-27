@@ -1,4 +1,5 @@
 import {renderTree, states} from './pool_tree.js';
+import {utc} from './metrics.js';
 
 const $ = id => document.getElementById(id);
 const el = id => $('pool-' + id);
@@ -27,18 +28,31 @@ function reveal(element) {
   element.scrollIntoView({block: 'nearest'});
 }
 
-// The tree splits at address midpoints. Verify exact partitioning and host
-// conservation before rendering or deriving a department change from it.
-function validateLedger({vrf, session, network, numericIP, intersects, requireData}, data) {
+const historyKeys = ['view', 'vrf', 'scope', 'as_of', 'policy_version', 'departments', 'history', 'next_before'];
+const changeId = value => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value);
+
+// The request (never a response field) determines whether a tree is required.
+function validatePage({vrf, session, network, numericIP, intersects, requireData, actions}, data, historyOnly) {
   const count = n => Number.isSafeInteger(n) && n >= 0;
   requireData(data.vrf === vrf && data.scope === session.vrf_scopes[vrf] && network(data.scope)?.bits === 16 &&
-    count(data.policy_version) && Array.isArray(data.pools) && Array.isArray(data.legacy) &&
-    data.pools.length <= 256 && data.legacy.length <= 256);
+    count(data.policy_version) && utc(data.as_of));
   requireData(Array.isArray(data.departments) && data.departments.length <= 256 &&
     data.departments.every(d => typeof d.code === 'string' && d.code.trim() &&
     typeof d.name === 'string' && d.name.trim()) && new Set(data.departments.map(d => d.code)).size === data.departments.length);
-  requireData(Array.isArray(data.history) && data.history.length <= 20 && data.history.every(({payload: p}) =>
-    p.vrf === vrf && intersects(data.scope, p.cidr) && (p.destination === undefined || intersects(data.scope, p.destination))));
+  requireData(Array.isArray(data.history) && data.history.length <= 20 && data.history.every(entry => {
+    const p = entry.payload;
+    return p.vrf === vrf && intersects(data.scope, p.cidr) && (p.destination === undefined || intersects(data.scope, p.destination)) &&
+      p.action.startsWith('POOL_') && Object.hasOwn(actions, p.action) && typeof entry.status === 'string' &&
+      Object.hasOwn(status, entry.status) && changeId(entry.change_id);
+  }));
+  if (historyOnly) {
+    requireData(data.view === 'history' && Object.keys(data).length === historyKeys.length &&
+      historyKeys.every(k => Object.hasOwn(data, k)) && (data.next_before === null || changeId(data.next_before)));
+    return;
+  }
+  // Verify exact partitioning and host conservation before using capacity.
+  requireData(!Object.hasOwn(data, 'view') && Array.isArray(data.pools) && Array.isArray(data.legacy) &&
+    data.pools.length <= 256 && data.legacy.length <= 256);
   let limit = 512, end = 0;
   for (const root of [...data.pools, ...data.legacy.map(l => ({cidr: l.cidr, leaves: [l], outside: true}))]
     .sort((a, b) => numericIP(network(a.cidr).ip) - numericIP(network(b.cidr).ip))) {
@@ -62,9 +76,9 @@ function validateLedger({vrf, session, network, numericIP, intersects, requireDa
   }
 }
 
-function acceptLedger(ctx, data) {
+function acceptPage(ctx, data, historyOnly = false) {
   try {
-    validateLedger(ctx, data);
+    validatePage(ctx, data, historyOnly);
     return true;
   } catch {
     ctx.retire();
@@ -73,28 +87,26 @@ function acceptLedger(ctx, data) {
   }
 }
 
-function samePolicy(ctx, data, page) {
-  if (!acceptLedger(ctx, page)) return false;
+function samePolicy(ctx, data, page, historyOnly) {
+  if (!acceptPage(ctx, page, historyOnly)) return false;
   if (page.policy_version === data.policy_version) return true;
   ctx.retire();
   $('message').textContent = '대역 구성이 바뀌었습니다. 새로고침 후 다시 확인하세요.';
   return false;
 }
 
-function poolReadError(ctx, data, target) {
+function poolReadError(ctx, data, target, historyOnly = false) {
   return (error, code, status, page) => {
-    if (code !== 'STALE_POOL_READ' || samePolicy(ctx, data, page)) target.textContent = error;
+    if (code !== 'STALE_POOL_READ' || samePolicy(ctx, data, page, historyOnly)) target.textContent = error;
   };
 }
 
 function historyPane(ctx, data, syncDirectory) {
-  const {api, vrf, actions, stamp, node, requireData, reviewPool} = ctx;
+  const {api, vrf, actions, stamp, node, reviewPool} = ctx;
   const log = el('history');
   function display(page, previous) {
     const rows = page.history.map(entry => {
       const p = entry.payload;
-      requireData(p.vrf === vrf && p.action.startsWith('POOL_') && Object.hasOwn(actions, p.action) &&
-        Object.hasOwn(status, entry.status) && /^[a-f0-9-]{36}$/.test(entry.change_id));
       const row = node('button');
       row.dataset.poolChange = entry.change_id;
       row.dataset.status = entry.status;
@@ -121,11 +133,13 @@ function historyPane(ctx, data, syncDirectory) {
   function load(before) {
     if (!log.isConnected) return;
     el('error').textContent = '';
-    api('pool-log', 'pools', before ? {vrf, before} : {vrf}, page => {
+    const params = {vrf, view: 'history'};
+    if (before) params.before = before;
+    api('pool-log', 'pools', params, page => {
       if (!syncDirectory(page)) return;
       display(page, Boolean(before));
       reveal(el('log'));
-    }, poolReadError(ctx, data, el('error')));
+    }, poolReadError(ctx, data, el('error'), true));
   }
   el('log-link').onclick = () => { if (log.isConnected) reveal(el('log')); };
   display(data, false);
@@ -393,9 +407,9 @@ function editor(ctx, data, canRequest) {
   // A recommendation or history page also carries a fresh directory. Merge only
   // changes that leave every displayed owner's identity and eligibility intact.
   let directoryAt = data.as_of;
-  function syncDirectory(page) {
-    if (!samePolicy(ctx, data, page)) return false;
-    if (!canRequest || ctx.timeKey(page.as_of) < ctx.timeKey(directoryAt)) return true;
+  function syncDirectory(page, historyOnly = false) {
+    if (!samePolicy(ctx, data, page, historyOnly)) return false;
+    if (ctx.timeKey(page.as_of) < ctx.timeKey(directoryAt)) return true;
     directoryAt = page.as_of;
     if (JSON.stringify(page.departments) === JSON.stringify(data.departments)) return true;
     const names = list => new Map(list.map(d => [d.code, d.name]));
@@ -406,6 +420,7 @@ function editor(ctx, data, canRequest) {
       return false;
     }
     data.departments = page.departments;
+    if (!canRequest) return true;
     if (el('free').options.length) {
       el('allocate').disabled = !after.size || !el('free').value;
       el('allocate-help').textContent = after.size ? '구간 전체 또는 일부를 관리할 부서에 맡깁니다.' : '권한 관리자에게 부서 등록을 요청하세요.';
@@ -478,7 +493,7 @@ export function mountPools(ctx) {
   const {vrf, canRequest, api, stamp} = ctx;
   const container = $('pools');
   api('pools', 'pools', {vrf}, data => {
-    if (!acceptLedger(ctx, data)) return;
+    if (!acceptPage(ctx, data)) return;
     container.replaceChildren(el('template').content.cloneNode(true));
     el('meta').textContent = `${vrf} · ${data.scope} · 정책 v${data.policy_version}`;
     $('as-of').textContent = `${stamp(data.as_of)} 원장 기준`;
@@ -507,7 +522,7 @@ export function mountPools(ctx) {
     }
     const syncAdopt = calculator(ctx, data, choose, canRequest, syncDirectory);
     historyPane(ctx, data, page => {
-      if (!syncDirectory(page)) return false;
+      if (!syncDirectory(page, true)) return false;
       syncAdopt();
       return true;
     });

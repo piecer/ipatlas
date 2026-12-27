@@ -28,6 +28,24 @@ ID = "19bf7aca-88aa-4825-b06e-b7f0a90c5454"
 
 
 class ContractTest(unittest.TestCase):
+    def test_pool_history_is_a_separate_closed_response(self):
+        path = '/api/v2/pools'
+        common = {'as_of': AT, 'vrf': 'core', 'scope': '10.10.0.0/16', 'policy_version': 1,
+                  'departments': [], 'history': [], 'next_before': None}
+        full = dict(common, pools=[], legacy=[], demand=None, recommendation=None)
+        page = dict(common, view='history')
+        for valid in (full, page):
+            validate(path, 'get', 200, valid)
+            for key in valid:
+                with self.subTest(missing=key), self.assertRaises(ValidationError):
+                    validate(path, 'get', 200, {k: v for k, v in valid.items() if k != key})
+        for invalid in (dict(full, view='history'), dict(page, pools=[]), dict(page, demand=1),
+                        dict(page, view='full'), dict(page, next_before='bad'), dict(page, scope='10.10.0.0/24'),
+                        dict(page, departments=[{'code': 'DEV', 'name': '팀', 'extra': True}]),
+                        dict(page, departments=[{'code': 'DEV', 'name': '팀'}] * 257)):
+            with self.subTest(fields=list(invalid)), self.assertRaises(ValidationError):
+                validate(path, 'get', 200, invalid)
+
     def test_authenticated_session(self):
         self.assertTrue(SPEC["openapi"].startswith("3.1."))
         self.assertEqual(SPEC["security"], [{"bearerAuth": []}, {"sessionCookie": []}])

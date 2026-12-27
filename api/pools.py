@@ -52,7 +52,8 @@ def _counts(db, vrf, at, nets):
 
 
 def report(db, actor, params):
-    check_keys(params, ('vrf',), ('demand', 'root', 'before'))
+    history_only = params.get('view') == 'history'
+    check_keys(params, ('vrf',), ('view', 'before') if history_only else ('demand', 'root', 'before'))
     vrf = params['vrf']
     scope = actor.management_scope(vrf)
     if scope is None or not eligible(actor, vrf):
@@ -82,6 +83,16 @@ def report(db, actor, params):
     at, version = policy
     departments = db.execute('''SELECT code,name FROM ipam.department_history
                                 WHERE tstzrange(valid_from,valid_to,'[)') @> %s ORDER BY code LIMIT 257''', (at,)).fetchall()
+    header = {'vrf': vrf, 'scope': str(scope), 'as_of': stamp(at), 'policy_version': version,
+              'departments': [{'code': code, 'name': name} for code, name in departments]}
+    if history_only:
+        # A history page cannot supply or refresh capacity. Recommendations still
+        # require the full partition, current host counts and legacy checks below.
+        if len(departments) > 256:
+            raise Problem(503, 'POOL_LIMIT')
+        history, cursor = _history(db, actor, vrf, at, before)
+        return {**header, 'view': 'history', 'history': history, 'next_before': cursor}
+
     roots: dict = {cidr: {'cidr': str(cidr), 'name': name, 'leaves': []} for cidr, name in db.execute(
         'SELECT cidr,name FROM ipam.pool WHERE vrf=%s ORDER BY cidr LIMIT 257', (vrf,))}
     if any(not root.subnet_of(scope) for root in roots):
@@ -125,7 +136,5 @@ def report(db, actor, params):
             if len(rows) + match.prefixlen - source.prefixlen <= LIMIT:
                 recommendation = {'cidr': str(match), 'root': str(parent), 'usable': usable(match)}
     history, cursor = _history(db, actor, vrf, at, before)
-    return {'vrf': vrf, 'scope': str(scope), 'as_of': stamp(at), 'policy_version': version,
-            'departments': [{'code': code, 'name': name} for code, name in departments],
-            'pools': list(roots.values()), 'legacy': [leaf(b, 'LEGACY', None) for b in outside],
+    return {**header, 'pools': list(roots.values()), 'legacy': [leaf(b, 'LEGACY', None) for b in outside],
             'demand': demand, 'recommendation': recommendation, 'history': history, 'next_before': cursor}

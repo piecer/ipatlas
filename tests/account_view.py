@@ -568,8 +568,11 @@ class AccountView(unittest.TestCase):
                   'departments': [{'name': '개발팀', 'code': 'DEV'}], 'legacy': [],
                   'pools': [pool(block, '연구망', [leaf(block, 'FREE')])], 'history': [], 'next_before': OTHER}
         p.route('**/api/v2/pools?vrf=core', lambda r: r.fulfill(json=ledger))
-        p.route('**/api/v2/pools?vrf=core&*', lambda r: r.fulfill(json=dict(
+        p.route('**/api/v2/pools?vrf=core&demand=*', lambda r: r.fulfill(json=dict(
             ledger, scope='10.10.0.0/16', demand=10, recommendation={'root': block, 'cidr': '172.20.0.0/28', 'usable': 14})))
+        page = {k: v for k, v in ledger.items() if k not in ('legacy', 'pools')}
+        p.route('**/api/v2/pools?vrf=core&view=history&*', lambda r: r.fulfill(
+            json=dict(page, view='history', scope='10.10.0.0/16', next_before=None)))
         p.goto(ORIGIN + '/?view=pools&vrf=core')
         p.locator('#pool-demand').fill('10')
         p.locator('#pool-suggest').click()
@@ -580,6 +583,83 @@ class AccountView(unittest.TestCase):
         p.locator('#pool-older').click()
         expect(p.locator('#message')).to_contain_text('대역 원장 응답')
         expect(p.locator('#pools')).to_be_empty()
+
+    def test_pool_history_paging_uses_only_history_and_never_revives_a_retired_view(self):
+        from tests.pool_tree_view import leaf, pool
+
+        scope, block = '172.20.0.0/16', '172.20.0.0/24'
+        p, session = self.scoped_page(core=scope, lab=scope)
+        session['pool_vrfs'] = ['core', 'lab']
+        shared = {'as_of': NOW, 'scope': scope, 'policy_version': 3, 'departments': [], 'history': []}
+        calls = []
+
+        def read(route):
+            query = urlsplit(route.request.url).query
+            calls.append((route.request.method, query))
+            fields = parse_qs(query)
+            if 'view' in fields:
+                reply = dict(shared, vrf='core', view='history', next_before=None if 'before' in fields else OTHER)
+            else:
+                reply = dict(shared, vrf=fields['vrf'][0], legacy=[], next_before=OTHER,
+                             pools=[pool(block, '연구망', [leaf(block, 'FREE')])])
+            route.fulfill(json=reply)
+
+        p.route('**/api/v2/pools?*', read)
+        p.goto(ORIGIN + '/?view=pools&vrf=core')
+        p.locator('#pool-ticket').fill('IP-KEEP')
+        older = p.locator('#pool-older')
+        old = older.element_handle()
+        older.press('Enter')
+        expect(p.locator('#pool-log')).to_be_focused()
+        expect(p.locator('#pool-first')).to_be_visible()
+        p.locator('#pool-first').press('Enter')
+        expect(older).to_be_visible()
+        expect(p.locator('#pool-ticket')).to_have_value('IP-KEEP')
+        p.evaluate('''() => {
+            const original = window.fetch;
+            window.fetch = (url, options) => {
+                if (url.includes('before=')) window.pendingSignal = options.signal;
+                return original(url, options);
+            };
+            const read = Response.prototype.json;
+            Response.prototype.json = async function() {
+                const body = await read.call(this);
+                if (!this.url.includes('before=')) return body;
+                return new Promise(resolve => { window.releaseHistory = () => resolve(body); });
+            };
+        }''')
+        older.click()
+        p.wait_for_function('typeof window.releaseHistory === "function"')
+        p.locator('#vrf').select_option('lab')
+        expect(p.locator('#pool-meta')).to_contain_text('lab · ' + scope)
+        self.assertTrue(p.evaluate('pendingSignal.aborted'))
+        p.evaluate('releaseHistory()')
+        old.evaluate('button => button.click()')
+        expect(p.locator('#pool-meta')).to_contain_text('lab · ' + scope)
+        expect(p.locator('#pool-first')).to_be_hidden()
+        self.assertEqual(calls, [('GET', q) for q in ('vrf=core', 'vrf=core&view=history&before=' + OTHER,
+                         'vrf=core&view=history', 'vrf=core&view=history&before=' + OTHER, 'vrf=lab')])
+
+    def test_pool_history_retires_a_renamed_owner_for_requester_and_approver(self):
+        from tests.pool_tree_view import leaf, pool
+
+        scope, block = '172.20.0.0/16', '172.20.0.0/24'
+        p, session = self.scoped_page(core=scope)
+        session['pool_vrfs'] = ['core']
+        shared = {'as_of': NOW, 'scope': scope, 'vrf': 'core', 'policy_version': 3, 'history': []}
+        original = dict(shared, departments=[{'code': 'DEV', 'name': '개발팀'}], next_before=OTHER,
+                        pools=[pool(block, '연구망', [leaf(block, 'DELEGATED', 256, code='DEV')])], legacy=[])
+        page = dict(shared, view='history', departments=[{'code': 'DEV', 'name': '개발실'}], next_before=None)
+        p.route('**/api/v2/pools?vrf=core', lambda r: r.fulfill(json=original))
+        p.route('**/api/v2/pools?vrf=core&view=history&*', lambda r: r.fulfill(json=page))
+        for action in ('request', 'approve'):
+            with self.subTest(action=action):
+                session['actions'] = session['grants'][0]['actions'] = ['read', action]
+                p.goto(ORIGIN + '/?view=pools&vrf=core')
+                expect(p.locator('#pool-tree')).to_contain_text('개발팀')
+                p.locator('#pool-older').click()
+                expect(p.locator('#message')).to_contain_text('배정된 부서 정보가 바뀌었습니다')
+                expect(p.locator('#pools')).to_be_empty()
 
     def pool_ledger_race(self, fault, *, stale=False, suggest=False, hold=None):
         from tests.pool_tree_view import leaf, pool
@@ -601,8 +681,10 @@ class AccountView(unittest.TestCase):
 
         p.route('**/api/v2/changes{,/preview}', change)
         p.route('**/api/v2/pools?vrf=core', lambda r: r.fulfill(json=ledger))
+        page = dict(ledger, demand=10, recommendation=None) if suggest else dict(
+            {k: v for k, v in ledger.items() if k not in ('legacy', 'pools')}, view='history', next_before=None)
         p.route('**/api/v2/pools?vrf=core&*', lambda r: r.fulfill(
-            json=dict(ledger, demand=10, recommendation=None) | fault,
+            json=page | fault,
             headers={'X-Access-Revision': '6' if stale else '7'}))
         p.goto(ORIGIN + '/?view=pools&vrf=core')
         p.locator('#pool-action').select_option('POOL_HOLD')
@@ -634,7 +716,9 @@ class AccountView(unittest.TestCase):
         return p, writes
 
     def test_pool_ledger_stale_reads_check_vrf_and_scope_before_preserving_drafts(self):
-        for fault, suggest in [({'vrf': 'lab'}, False), ({'scope': '10.10.0.0/16', 'pools': []}, True), ({}, False)]:
+        for fault, suggest in [({'vrf': 'lab'}, False), ({'scope': '10.10.0.0/16', 'pools': []}, True),
+                               ({'view': 'full'}, False), ({'pools': [], 'legacy': []}, False),
+                               ({'next_before': 'bad'}, False), ({}, False)]:
             with self.subTest(fault=fault):
                 p, writes = self.pool_ledger_race(fault, stale=True, suggest=suggest)
                 p.evaluate('releaseLedger()')
