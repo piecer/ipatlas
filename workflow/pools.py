@@ -4,6 +4,7 @@ from ipaddress import IPv4Network
 
 from auth import management_scope
 
+from . import space
 from ._plan import ChangeError, require
 
 FIELDS = {
@@ -13,11 +14,20 @@ FIELDS = {
     'POOL_RECLAIM': {'from_department'}, 'POOL_MOVE': {'from_department', 'destination'},
 }
 LIMIT = 512
+ROOT_LIMIT = 256
+LEGACY_LIMIT = 256
+
+
+def require_full_ledger(db):
+    # PostgreSQL must raise instead of silently omitting protected inventory.
+    # This does not grant access to any row, and lasts only for this transaction.
+    require(not db.autocommit, 503, 'UNSAFE_TRANSACTION')
+    db.execute('SET LOCAL row_security = off')
 
 
 def permitted(actor, vrf, action, *targets):
     scope = actor.management_scope(vrf)
-    if scope is None or scope.prefixlen != 16 or action not in actor.actions:
+    if scope is None or action not in actor.actions:
         return False
     # A collection of narrower or department-specific grants is not a pool grant.
     cidr = str(scope)
@@ -36,7 +46,9 @@ def validate(body):
         require(isinstance(value, str) and 0 < len(value) <= limit and value.isprintable() and value == value.strip())
     try:
         net = IPv4Network(body['cidr'])
-        require(str(net) == body['cidr'] and 16 <= net.prefixlen <= (24 if op == 'POOL_REGISTER' else 32))
+        require(str(net) == body['cidr'])
+        if op in space.DEPARTMENT_ACTIONS:
+            require(net.num_addresses <= space.MAX_ENROLLMENT)
         if 'destination' in body:
             dest = IPv4Network(body['destination'])
             require(str(dest) == body['destination'] and dest.prefixlen == net.prefixlen and dest != net)
@@ -46,29 +58,88 @@ def validate(body):
 
 
 def legacy(db, vrf, at):
-    """Protect a whole /24 even for a partial import or a scheduled delegation."""
+    """Protect occupied /24s, clipped to the VRF; never walk empty address space."""
     scope = management_scope(db, vrf)
     if scope is None:
         raise ChangeError(404, 'NOT_FOUND')
-    return {r[0] for r in db.execute('''
-        SELECT DISTINCT network(set_masklen(ip,24)) FROM ipam.address
-        WHERE vrf=%s AND pool_root IS NULL AND ip <<= %s::cidr
-        UNION
-        SELECT b FROM (SELECT network(set_masklen(%s::inet + (i * 256),24)) AS b
-                       FROM generate_series(0,255) i) blocks
-        WHERE EXISTS (SELECT FROM ipam.prefix p WHERE p.vrf=%s AND masklen(p.network)>=16
-          AND p.network && b AND (p.valid_to IS NULL OR p.valid_to>%s)
-          AND NOT EXISTS (SELECT FROM ipam.pool_leaf l WHERE l.vrf=p.vrf AND l.cidr=p.network
-                          AND l.state='DELEGATED' AND l.department_code=p.department_code))
-    ''', (vrf, scope, scope.network_address, vrf, at))}
+    # Keep the historical /16 detail boundary for narrow VRFs. In a wider
+    # VRF, delegations inside it are also local, not inherited supernets.
+    rows = db.execute('''
+        WITH occupied(net) AS (
+            SELECT ip FROM ipam.address
+            WHERE vrf=%(vrf)s AND pool_root IS NULL AND ip <<= %(scope)s::cidr
+            UNION ALL
+            SELECT CASE WHEN p.network >>= %(scope)s::cidr THEN %(scope)s::cidr ELSE p.network END
+            FROM ipam.prefix p
+            WHERE p.vrf=%(vrf)s AND p.network && %(scope)s::cidr AND masklen(p.network)>=%(detail)s
+              AND (p.valid_to IS NULL OR p.valid_to>%(at)s)
+              AND NOT EXISTS (SELECT FROM ipam.pool_leaf l WHERE l.vrf=p.vrf AND l.cidr=p.network
+                              AND l.state='DELEGATED' AND l.department_code=p.department_code)
+            UNION ALL
+            SELECT cidr FROM ipam.pool_leaf WHERE vrf=%(vrf)s AND state='LEGACY'
+        )
+        SELECT network(set_masklen(net,%(bits)s)) AS first_block, min(masklen(net))
+        FROM occupied GROUP BY first_block ORDER BY first_block LIMIT %(cap)s
+    ''', {'vrf': vrf, 'scope': scope, 'at': at, 'detail': min(16, scope.prefixlen),
+          'bits': max(24, scope.prefixlen), 'cap': LEGACY_LIMIT + 1})
+    return _legacy_blocks(rows)
 
 
-def check_owner(db, body, block):
-    row = db.execute('''SELECT state,department_code FROM ipam.pool_leaf
-                        WHERE vrf=%s AND cidr && %s AND state<>'LEGACY' LIMIT 1''',
-                     (body['vrf'], block)).fetchone()
-    if row:
-        require(body['action'] != 'DELEGATE' and row == ('DELEGATED', body['department_code']), 409, 'POOL_OWNER')
+def _legacy_blocks(rows):
+    """Expand only protected blocks, from distinct starts in address order."""
+    # The query keeps the widest prefix at each start. Later overlapping
+    # CIDRs are nested, and every distinct start is itself a protected block.
+    protected = set()
+    for first, bits in rows:
+        if first in protected:
+            continue
+        size = 1 << max(0, first.prefixlen - bits)
+        require(len(protected) + size <= LEGACY_LIMIT, 409, 'POOL_LIMIT')
+        if size == 1:
+            protected.add(first)
+        else:
+            protected.update(first.supernet(new_prefix=bits).subnets(new_prefix=first.prefixlen))
+    return protected
+
+
+def check_expansion(db, vrf, at):
+    """An enlarged protected block must not invalidate an existing root."""
+    # Recompute with the tentative management network. For example, a /25
+    # protected at creation can become a /24 that straddles its old root.
+    protected = legacy(db, vrf, at)
+    if protected:
+        conflict = db.execute('''
+            SELECT FROM unnest(%s::cidr[]) AS b(cidr)
+            JOIN ipam.pool p ON p.vrf=%s AND p.cidr && b.cidr
+            WHERE NOT EXISTS (SELECT FROM ipam.pool_leaf l WHERE l.vrf=p.vrf
+                              AND l.cidr=b.cidr AND l.state='LEGACY') LIMIT 1
+        ''', (sorted(protected), vrf)).fetchone()
+        require(conflict is None, 409, 'POOL_CONFLICT')
+
+
+def check_owner(db, body, block, at):
+    require_full_ledger(db)
+    # Check both directions: leaves protect even empty space, and an active
+    # pool host must not become a legacy host just because its leaf vanished.
+    conflict, = db.execute('''
+        WITH leaves AS (
+            SELECT root,cidr,state,department_code FROM ipam.pool_leaf
+            WHERE vrf=%(vrf)s AND cidr && %(block)s AND state<>'LEGACY'
+        )
+        SELECT EXISTS (
+            SELECT FROM leaves l WHERE %(delegate)s OR l.state<>'DELEGATED' OR l.department_code<>%(owner)s
+              OR NOT EXISTS (SELECT FROM ipam.prefix p WHERE p.vrf=%(vrf)s AND p.network=l.cidr
+                             AND p.department_code=l.department_code
+                             AND tstzrange(p.valid_from,p.valid_to,'[)') @> %(at)s)
+        ) OR EXISTS (
+            SELECT FROM ipam.address a JOIN ipam.address_lifecycle c ON c.address_id=a.id
+              AND tstzrange(c.valid_from,c.valid_to,'[)') @> %(at)s
+            LEFT JOIN leaves l ON a.ip <<= l.cidr
+            WHERE a.vrf=%(vrf)s AND a.ip BETWEEN %(lo)s AND %(hi)s AND a.pool_root IS DISTINCT FROM l.root
+        )
+    ''', {'vrf': body['vrf'], 'block': block, 'lo': block.network_address, 'hi': block.broadcast_address,
+          'delegate': body['action'] == 'DELEGATE', 'owner': body['department_code'], 'at': at}).fetchone()
+    require(not conflict, 409, 'POOL_OWNER')
 
 
 def _idle(db, vrf, root, net, at, enrolled):
@@ -119,25 +190,37 @@ class Transition:
 
 
 def prepare(db, body, net, at):
-    from . import space
-
+    require_full_ledger(db)
     vrf, op = body['vrf'], body['action']
     require(db.execute('''SELECT FROM ipam.policy_history WHERE vrf=%s AND version=%s
                           AND valid_from<%s AND valid_to IS NULL''',
                        (vrf, body['policy_version'], at)).fetchone() is not None, 409, 'VERSION_CONFLICT')
-    roots = db.execute('SELECT cidr FROM ipam.pool WHERE vrf=%s AND cidr && %s', (vrf, net)).fetchall()
+    roots = db.execute('''SELECT cidr,cidr <<= management_cidr FROM ipam.pool JOIN ipam.vrf USING(vrf)
+                          WHERE vrf=%s LIMIT %s''', (vrf, ROOT_LIMIT + 1)).fetchall()
+    require(len(roots) <= ROOT_LIMIT, 409, 'POOL_LIMIT')
+    require(all(inside for _, inside in roots), 409, 'POOL_CONFLICT')
+    matches = [cidr for cidr, _ in roots if net.overlaps(cidr)]
     if op == 'POOL_REGISTER':
-        require(not roots, 409, 'POOL_OVERLAP')
+        require(not matches, 409, 'POOL_OVERLAP')
+        require(len(roots) < ROOT_LIMIT, 409, 'POOL_LIMIT')
         root, before = net, []
-        after = space.partition(net, [b for b in legacy(db, vrf, at) if b.subnet_of(net)])
+        occupied = [b for b in legacy(db, vrf, at) if b.overlaps(net)]
+        # Never carve a smaller root out of a protected /24.
+        require(all(b.subnet_of(net) for b in occupied), 409, 'POOL_CONFLICT')
+        after = space.partition(net, occupied)
     else:
-        require(len(roots) == 1 and net.subnet_of(roots[0][0]), 409, 'POOL_CONFLICT')
-        root = roots[0][0]
+        require(len(matches) == 1 and net.subnet_of(matches[0]), 409, 'POOL_CONFLICT')
+        root = matches[0]
         before = db.execute('''SELECT cidr,state,department_code FROM ipam.pool_leaf
-                               WHERE vrf=%s AND root=%s ORDER BY cidr''', (vrf, root)).fetchall()
+                               WHERE vrf=%s AND root=%s ORDER BY cidr LIMIT %s''', (vrf, root, LIMIT + 1)).fetchall()
+        require(len(before) <= LIMIT, 409, 'POOL_LIMIT')
         dest = IPv4Network(body['destination']) if 'destination' in body else None
         if 'from_department' in body:
             require((net, 'DELEGATED', body['from_department']) in before, 409, 'POOL_OWNER')
+        # The exclusion constraint prevents overlap, but a missing sibling
+        # would not appear in the change diff. Verify the whole root first.
+        require(all(leaf.subnet_of(root) for leaf, _, _ in before)
+                and sum(leaf.num_addresses for leaf, _, _ in before) == root.num_addresses, 409, 'POOL_CONFLICT')
         try:
             after = space.mutate(before, op, net, body.get('department_code'), dest)
         except ValueError:
@@ -149,19 +232,22 @@ def prepare(db, body, net, at):
             if block is None:
                 continue
             enrolled = block == net and 'from_department' in body
+            # Pool-owned prefixes can only be /16 or narrower. The legacy
+            # check also covers independent wider delegations in this VRF.
             owners = db.execute('''SELECT network,department_code,valid_from<%s AND valid_to IS NULL
                                   FROM ipam.prefix WHERE vrf=%s AND masklen(network)>=16 AND network && %s
-                                    AND (valid_to IS NULL OR valid_to>%s)''', (at, vrf, block, at)).fetchall()
+                                    AND (valid_to IS NULL OR valid_to>%s) LIMIT 2''', (at, vrf, block, at)).fetchall()
             require(owners == ([(net, body['from_department'], True)] if enrolled else []), 409, 'POOL_CONFLICT')
             if enrolled or block == dest or op == 'POOL_ALLOCATE':
                 _idle(db, vrf, root, block, at, enrolled)
             require(not any(block.overlaps(b) for b in protected), 409, 'POOL_CONFLICT')
     count, = db.execute('SELECT count(*) FROM ipam.pool_leaf WHERE vrf=%s', (vrf,)).fetchone()
-    require(count + len(after) - len(before) <= LIMIT, 409, 'POOL_LIMIT')
+    require(count <= LIMIT and count + len(after) - len(before) <= LIMIT, 409, 'POOL_LIMIT')
     return Transition(root, before, after)
 
 
 def _enroll(db, vrf, root, net, at):
+    require(net.num_addresses <= space.MAX_ENROLLMENT)
     lo, hi = net.network_address, net.broadcast_address
     db.execute('''INSERT INTO ipam.address(vrf,ip,pool_root)
                   SELECT %s,%s::inet+i,%s FROM generate_series(0,%s) i ON CONFLICT (vrf,ip) DO NOTHING''',

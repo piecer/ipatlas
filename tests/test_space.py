@@ -2,8 +2,10 @@
 
 import unittest
 from ipaddress import IPv4Network, IPv6Network
+from unittest.mock import patch
 
-from workflow import space
+from auth import Grant, Principal
+from workflow import ChangeError, authorize, pools, space, validate
 
 ROOT = IPv4Network("10.0.0.0/24")
 LEFT, RIGHT = ROOT.subnets()
@@ -14,7 +16,68 @@ def free(*nets):
     return [(net, "FREE", None) for net in nets]
 
 
+class PoolRequests(unittest.TestCase):
+    def test_registration_requires_one_unrestricted_management_grant(self):
+        scope = "0.0.0.0/0"
+        body = {"action": "POOL_REGISTER", "vrf": "wide", "cidr": scope, "name": "IPv4",
+                "policy_version": 1, "ticket": "IP-1", "reason": "등록"}
+
+        def actor(*grants):
+            rules = tuple(Grant("team", "팀", "wide", net, dept, frozenset({"read", "request"}))
+                          for net, dept in grants)
+            return Principal("user", "사용자", (), rules, 1, (("wide", scope),))
+
+        full = actor((scope, None))
+        for cidr in (scope, "128.0.0.0/1", "255.255.255.254/31", "255.255.255.255/32"):
+            payload = dict(body, cidr=cidr)
+            self.assertEqual(validate(payload), IPv4Network(cidr))
+            authorize(full, "request", payload, validate(payload))
+        for restricted in (actor((scope, "DEV")), actor(("0.0.0.0/1", None), ("128.0.0.0/1", None))):
+            with self.assertRaisesRegex(ChangeError, "NOT_FOUND"):
+                authorize(restricted, "request", body, validate(body))
+        for cidr in ("0.0.0.1/0", "0.0.0.0/00", "::/0", "0.0.0.0/33"):
+            with self.assertRaisesRegex(ChangeError, "INVALID_INPUT"):
+                validate(dict(body, cidr=cidr))
+
+    def test_sparse_request_does_not_relax_enrollment_size(self):
+        body = {"action": "POOL_HOLD", "vrf": "wide", "cidr": "10.0.0.0/8",
+                "policy_version": 1, "ticket": "IP-2", "reason": "예비"}
+        self.assertEqual(validate(body), IPv4Network(body["cidr"]))
+        allocate = dict(body, action="POOL_ALLOCATE", department_code="DEV")
+        with self.assertRaisesRegex(ChangeError, "INVALID_INPUT"):
+            validate(dict(allocate, cidr="10.0.0.0/15"))
+        self.assertEqual(validate(dict(allocate, cidr="10.0.0.0/16")).num_addresses, 65536)
+        with self.assertRaisesRegex(ChangeError, "INVALID_INPUT"):
+            validate(dict(body, action="POOL_MOVE", from_department="DEV", destination="11.0.0.0/8"))
+
+
+class Legacy(unittest.TestCase):
+    def protected(self, *starts):
+        return pools._legacy_blocks((IPv4Network(first), bits) for first, bits in starts)
+
+    def test_distinct_starts_include_nested_coverage_only_once(self):
+        last = IPv4Network("255.255.0.0/16")
+        self.assertEqual(self.protected(("255.255.0.0/24", 16), ("255.255.128.0/24", 17),
+                                        ("255.255.255.0/24", 32)), set(last.subnets(new_prefix=24)))
+        with self.assertRaisesRegex(ChangeError, "POOL_LIMIT"):
+            self.protected(("0.0.0.0/24", 16), ("255.255.255.0/24", 32))
+
+    def test_oversized_prefix_is_refused_before_expansion(self):
+        with (patch.object(IPv4Network, "subnets", side_effect=AssertionError("unbounded expansion")),
+              self.assertRaisesRegex(ChangeError, "POOL_LIMIT")):
+            self.protected(("0.0.0.0/24", 0))
+
+
 class Partition(unittest.TestCase):
+    def test_full_ipv4_space_preserves_the_last_legacy_block(self):
+        root = IPv4Network("0.0.0.0/0")
+        last = IPv4Network("255.255.255.0/24")
+        leaves = space.partition(root, [last])
+        self.assertEqual((last, "LEGACY", None), leaves[-1])
+        self.assertEqual(25, len(leaves))
+        self.assertEqual(1 << 32, sum(net.num_addresses for net, _, _ in leaves))
+        self.assertEqual(IPv4Network("255.255.254.0/24"), space.recommend(leaves, 254))
+
     def test_minimal_gaps_preserve_adjacent_legacy_blocks(self):
         self.assertEqual(space.partition(ROOT, iter([D, C])), [
             (LEFT, "FREE", None), (C, "LEGACY", None), (D, "LEGACY", None),
@@ -31,12 +94,33 @@ class Partition(unittest.TestCase):
                        [IPv4Network("10.0.1.0/24")], [A, IPv6Network("::/128")], [str(A)]):
             with self.subTest(blocks=blocks), self.assertRaises(ValueError):
                 space.partition(ROOT, blocks)
-        for root in (IPv4Network("10.0.0.0/15"), IPv6Network("::/128"), str(ROOT)):
+        for root in (IPv6Network("::/128"), str(ROOT)):
             with self.subTest(root=root), self.assertRaises(ValueError):
                 space.partition(root, [])
 
 
 class Mutations(unittest.TestCase):
+    def test_sparse_operations_for_every_prefix_and_bounded_enrollment(self):
+        for bits in range(33):
+            root = IPv4Network((0, bits))
+            with self.subTest(root=root):
+                leaves = space.partition(root, [])
+                self.assertEqual(leaves, free(root))
+                held = space.mutate(leaves, "POOL_HOLD", root)
+                self.assertEqual(held, [(root, "HELD", None)])
+                self.assertEqual(space.mutate(held, "POOL_UNHOLD", root), leaves)
+                if bits < 32:
+                    split = space.mutate(leaves, "POOL_SPLIT", root)
+                    self.assertEqual(split, free(*root.subnets()))
+                    self.assertEqual(space.mutate(split, "POOL_MERGE", root), leaves)
+                if bits < 16:
+                    with self.assertRaises(ValueError):
+                        space.mutate(leaves, "POOL_ALLOCATE", root, "DEV")
+                    self.assertEqual(space.recommend(leaves, 65534), IPv4Network("0.0.0.0/16"))
+                else:
+                    self.assertEqual(space.mutate(leaves, "POOL_ALLOCATE", root, "DEV"),
+                                     [(root, "DELEGATED", "DEV")])
+
     def test_split_and_merge_only_exact_free_siblings(self):
         leaves = free(ROOT)
         halves = space.mutate(leaves, "POOL_SPLIT", ROOT)

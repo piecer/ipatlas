@@ -34,13 +34,13 @@ class ContractTest(unittest.TestCase):
                   'departments': [], 'history': [], 'next_before': None}
         full = dict(common, pools=[], legacy=[], demand=None, recommendation=None)
         page = dict(common, view='history')
-        for valid in (full, page):
+        for valid in (full, page, dict(page, scope='0.0.0.0/0'), dict(full, scope='192.0.2.1/32')):
             validate(path, 'get', 200, valid)
             for key in valid:
                 with self.subTest(missing=key), self.assertRaises(ValidationError):
                     validate(path, 'get', 200, {k: v for k, v in valid.items() if k != key})
         for invalid in (dict(full, view='history'), dict(page, pools=[]), dict(page, demand=1),
-                        dict(page, view='full'), dict(page, next_before='bad'), dict(page, scope='10.10.0.0/24'),
+                        dict(page, view='full'), dict(page, next_before='bad'), dict(page, scope='10.10.0.1/24'),
                         dict(page, departments=[{'code': 'DEV', 'name': '팀', 'extra': True}]),
                         dict(page, departments=[{'code': 'DEV', 'name': '팀'}] * 257)):
             with self.subTest(fields=list(invalid)), self.assertRaises(ValidationError):

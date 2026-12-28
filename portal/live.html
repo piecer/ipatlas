@@ -129,10 +129,10 @@
         <button data-basis="using">사용 부서</button>
       </div>
       <form id="find" role="search">
-        <input id="query" type="search" aria-label="IP, 끝자리 또는 CIDR" placeholder="IP, 끝자리 또는 CIDR" required maxlength="18" autocomplete="off">
+        <input id="query" type="search" aria-label="IP, 끝자리 또는 CIDR" placeholder="IP, 끝자리 또는 CIDR" required maxlength="19" autocomplete="off">
         <button class="primary">조회</button>
       </form>
-      <button id="up" hidden>/16 통계</button>
+      <button id="up" hidden>관리망 통계</button>
       <div class="updated"><span id="as-of"></span><span id="plan-time" hidden></span><button id="refresh">새로고침</button></div>
     </div>
     <p id="search-error" role="alert"></p>
@@ -203,10 +203,10 @@
             <form id="pool-edit" autocomplete="off">
               <p id="pool-form-help"></p>
               <label>변경 작업<select id="pool-action" required></select></label>
-              <label><span id="pool-cidr-label">대상 CIDR</span><input id="pool-cidr" class="mono" maxlength="18" required aria-describedby="pool-form-help pool-impact"></label>
+              <label><span id="pool-cidr-label">대상 CIDR</span><input id="pool-cidr" class="mono" maxlength="19" required aria-describedby="pool-form-help pool-impact"></label>
               <label>대역 이름<input id="pool-name" required maxlength="60" placeholder="예: 본사 서비스망"></label>
               <label>배정 부서<select id="pool-team" required></select></label>
-              <label>옮길 CIDR<input id="pool-destination" class="mono" required maxlength="18"></label>
+              <label>옮길 CIDR<input id="pool-destination" class="mono" required maxlength="19"></label>
               <p id="pool-impact" role="status"></p>
               <label>티켓 번호<input id="pool-ticket" required maxlength="100" placeholder="예: NET-500"></label>
               <label>변경 사유<input id="pool-reason" required maxlength="500" placeholder="예: 개발팀 서버 증설"></label>
@@ -458,7 +458,7 @@
             <option value="" disabled hidden>작업을 선택하세요</option>
           </select>
         </label>
-        <label>위임 대역 <input id="delegate" required maxlength="18" placeholder="선택 IP를 포함한 /24~32"></label>
+        <label>위임 대역 <input id="delegate" required maxlength="19" placeholder="선택 IP를 포함한 /24~32"></label>
         <label><span id="target-label">대상 부서 코드</span><input id="target-department" list="targets" required maxlength="40" placeholder="예: DEV"></label>
         <datalist id="targets"></datalist>
         <label>용도 <input id="purpose" required maxlength="200" placeholder="예: 사내 업무 포털 · 운영 서버 1호기" aria-describedby="purpose-help"></label>

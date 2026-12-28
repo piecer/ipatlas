@@ -8,7 +8,6 @@ const fmt = n => n.toLocaleString('ko-KR');
 const pct = (n, d) => d ? (100 * n / d).toFixed(1) + '%' : '—';
 const used = g => g.ASSIGNED + g.RESERVED;
 const occupancy = g => pct(used(g), g.total - g.BLOCKED);
-const region = cidr => cidr.split('.').slice(0, 2).join('.') + '.0.0/16';
 const host = row => Number(row.ip.split('.').at(-1));
 const inventory = {ASSIGNED: '할당', RESERVED: '예약', FREE: '미할당', BLOCKED: '제외'};
 const observed = {assignedSeen: '관측', assignedQuiet: '미관측', assignedUnknown: '판정 불가'};
@@ -1447,8 +1446,8 @@ const drafts = new WeakMap();
 export function mountDashboard(context, recheck = null) {
   const {state, session, node, api, stamp, save, navigate, cancel} = context;
   const {vrf} = state, root = $('dashboard'), selector = $('dash-range');
-  const ranges = new Set((session.grants || []).filter(g => g.vrf === vrf && g.actions.includes('read')).map(g => region(g.cidr)));
-  const current = region(state.cidr);
+  const {ranges} = context.reportWindows(vrf);
+  const current = context.region(state.cidr);
   const cidr = ranges.has(state.range) ? state.range : ranges.has(current) ? current : [...ranges][0];
   Object.assign(state, {basis: '', range: cidr || ''});
   save();

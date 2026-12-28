@@ -93,6 +93,13 @@ def validate(path: str, method: str, status: int, body) -> None:
             raise ValidationError("CSV 응답은 1~65,536바이트여야 합니다")
         return
     _validator(media["schema"]).validate(body)
+    if status == 200 and path == '/api/v2/access/history':
+        for item in body['items']:
+            if item['op'] == 'expand_vrf':
+                old, new = item['before'], item['after']
+                if (not old['vrf'] == new['vrf'] == item['target'] or old['policy_version'] + 1 != new['policy_version']
+                        or old['scope'] == new['scope'] or not IPv4Network(old['scope']).subnet_of(IPv4Network(new['scope']))):
+                    raise ValidationError('관리망 확장 이력이 일치하지 않습니다')
     # 동적 키 일치와 VRF별 대역 포함 관계는 응답 전체가 있어야 확인할 수 있다.
     if status == 200 and path in ("/api/v2/access", "/api/v2/session") and "vrf_scopes" in body:
         scopes, vrfs = body["vrf_scopes"], body["vrfs"]

@@ -26,7 +26,10 @@ def _possible_span(count, longest):
 def report(db, actor, params):
     check_keys(params, ('vrf', 'cidr'))
     vrf, cidr = params['vrf'], params['cidr']
-    parts = scope(actor, vrf, network(cidr, 16))
+    window = network(cidr)
+    if window.prefixlen != 16:
+        raise Problem()
+    parts = scope(actor, vrf, window)
     blocks = rollups(db, actor, {**params, 'group_by': 'block'})
     departments = rollups(db, actor, {**params, 'group_by': 'department', 'names': 'true'})
     meta = {key: blocks[key] for key in ('as_of', 'generation', 'lag_seconds', 'vrf', 'total')}

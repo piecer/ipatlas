@@ -26,10 +26,10 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
     admin.locator('#setup-vrf-add').click()
     admin.locator('#acl-id').fill('west-hq')
     expect(admin.locator('#acl-scope')).to_have_value('')
-    admin.locator('#acl-scope').fill('172.20.0.0/16')
+    admin.locator('#acl-scope').fill('172.20.0.0/15')
     save()
     expect(admin.locator('#setup-vrf')).to_have_value('west-hq')
-    assert admin.request.get(base + '/api/v2/access').json()['vrf_scopes'] == {'west-hq': '172.20.0.0/16'}
+    assert admin.request.get(base + '/api/v2/access').json()['vrf_scopes'] == {'west-hq': '172.20.0.0/15'}
     assert admin.request.get(base + '/api/v2/session').json()['vrf_scopes'] == {}
     admin.locator('#setup-department-add').click()
     admin.locator('#acl-id').fill('HQ-ENG')
@@ -96,7 +96,7 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
             admin.locator('#acl-actions [value=history]').check()
         else:
             admin.locator('#setup-' + role).click()
-            expect(admin.locator('#acl-cidr')).to_have_value('172.20.0.0/16')
+            expect(admin.locator('#acl-cidr')).to_have_value('172.20.0.0/15')
         expect(admin.locator('#acl-grant-vrf')).to_have_value('west-hq')
         expect(admin.locator('#acl-department')).to_have_value('')
         assert admin.locator('#acl-actions input:checked').evaluate_all('els=>els.map(e=>e.value)') == ['read', role]
@@ -119,7 +119,7 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
 
     applicant = provision('request', 'writers', 'dana')
     reviewer = provision('approve', 'reviewers', 'mina')
-    # Independent of the /16 request grant: permit history for just one observed host.
+    # Independent of the /15 request grant: permit history for just one observed host.
     admin.locator('#acl-groups').click()
     admin.locator('[data-group="writers"]').click()
     expect(admin.locator('#setup-group')).to_have_value('writers')
@@ -155,7 +155,7 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
         admin.keyboard.press('Tab')
         expect(admin.locator(f'.acl-directory [data-{row}]').first).to_be_focused()
     admin.set_viewport_size(size)
-    for invalid in ['172.20.21.0/20', '172.20.32.0/25', '172.21.0.0/16', '10.10.0.0/16']:
+    for invalid in ['172.20.21.0/20', '172.20.32.1/25', '172.20.0.0/14', '172.22.0.0/16', '10.10.0.0/16']:
         admin.locator('#setup-cidr').fill(invalid)
         expect(direct).to_be_disabled()
         expect(admin.locator('#setup-handoff')).to_have_value('')
@@ -181,16 +181,20 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
         page.goto(link if page is manager else base + '/?view=pools&vrf=west-hq')
         first_login(page, subject, temp)
         expect(page.locator('#pool-meta')).to_contain_text('west-hq')
-        assert page.request.get(base + '/api/v2/session').json()['vrf_scopes'] == {'west-hq': '172.20.0.0/16'}
+        assert page.request.get(base + '/api/v2/session').json()['vrf_scopes'] == {'west-hq': '172.20.0.0/15'}
         expect(page.locator('#acl-setup')).to_have_count(0)
         proof = page.request.get(base + '/api/v2/auth/me').json()['csrf_token']
         denied = page.request.post(base + '/api/v2/access', headers={'Origin': base, 'X-CSRF-Token': proof},
-                                   data={'op': 'create_vrf', 'vrf': 'extra', 'scope': '172.20.0.0/16',
+                                   data={'op': 'create_vrf', 'vrf': 'extra', 'scope': '172.20.0.0/15',
                                          'reason': '권한 확인', 'revision': 1})
         assert denied.status == 403 and denied.json()['code'] == 'FORBIDDEN'
         denied = page.request.post(base + '/api/v2/access', headers={'Origin': base, 'X-CSRF-Token': proof},
                                    data={'op': 'create_pool', 'vrf': 'west-hq', 'cidr': '172.20.32.0/20',
                                          'name': '업무망', 'ticket': 'HQ-201', 'policy_version': 2,
+                                         'reason': '권한 확인', 'revision': admin.request.get(base + '/api/v2/access').json()['revision']})
+        assert denied.status == 403 and denied.json()['code'] == 'FORBIDDEN'
+        denied = page.request.post(base + '/api/v2/access', headers={'Origin': base, 'X-CSRF-Token': proof},
+                                   data={'op': 'expand_vrf', 'vrf': 'west-hq', 'scope': '0.0.0.0/0', 'policy_version': 2,
                                          'reason': '권한 확인', 'revision': admin.request.get(base + '/api/v2/access').json()['revision']})
         assert denied.status == 403 and denied.json()['code'] == 'FORBIDDEN'
         ledger = page.request.get(base + '/api/v2/pools?vrf=west-hq').json()
@@ -393,5 +397,35 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
         expect(record).to_contain_text(f'HQ-{octet}')
         assert writes == ['POST']
     print('PASS HTTPS admin: pool policy conflict, lost committed response → history without resubmission')
+
+    old = admin.request.get(base + '/api/v2/access').json()
+    admin.locator('#setup-vrf-expand').click()
+    admin.locator('#acl-scope').fill('0.0.0.0/0')
+    admin.once('dialog', lambda prompt: prompt.accept())
+    save()
+    expect(status).to_contain_text('관리망 확장 완료')
+    expect(admin.locator('#setup-vrf-expand')).to_be_disabled()
+    current = admin.request.get(base + '/api/v2/access').json()
+    assert current['vrf_scopes']['west-hq'] == '0.0.0.0/0' and current['grants'] == old['grants']
+    assert current['pool_versions']['west-hq'] == old['pool_versions']['west-hq'] + 1
+    # The previous /15 remains a read grant, but no longer covers the whole management network.
+    session = manager.request.get(base + '/api/v2/session').json()
+    assert session['vrf_scopes']['west-hq'] == '0.0.0.0/0' and not session.get('pool_vrfs')
+    assert manager.request.get(base + '/api/v2/pools?vrf=west-hq').status == 404
+    assert manager.request.get(base + '/api/v2/addresses?vrf=west-hq&ip=172.20.32.8').status == 200
+    admin.locator('#setup-cidr').fill('255.255.255.255/32')
+    direct.click()
+    dialog.get_by_label('대역 이름').fill('단일 주소')
+    dialog.get_by_label('티켓 번호').fill('HQ-255')
+    admin.once('dialog', lambda prompt: prompt.accept())
+    save()
+    expect(status).to_contain_text('255.255.255.255/32')
+    with admin.expect_response('**/api/v2/access/history*') as history:
+        admin.locator('#acl-history-open').click()
+    assert history.value.status == 200
+    saved, expanded = history.value.json()['items'][:2]
+    assert saved['after']['cidr'] == '255.255.255.255/32' and expanded['op'] == 'expand_vrf'
+    assert expanded['before']['scope'] == '172.20.0.0/15' and expanded['after']['scope'] == '0.0.0.0/0'
+    print('PASS HTTPS expansion: /15 → /0 → /32 root, grants unchanged, history verified')
     assert not errors, errors
-    print('PASS HTTPS setup: empty directory → west-hq 172.20.0.0/16 → separate roles → /20 registration → /24 delegation')
+    print('PASS HTTPS setup: empty directory → west-hq 172.20.0.0/15 → separate roles → /20 registration → /24 delegation')
