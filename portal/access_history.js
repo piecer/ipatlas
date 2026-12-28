@@ -4,11 +4,12 @@ import {utc} from './metrics.js';
 
 const labels = {id: 'ID', name: '이름', parent_id: '상위 그룹', subject: '사용자 ID', enabled: '계정 상태',
   groups: '직접 소속', group_id: '그룹 ID', vrf: 'VRF', cidr: '대역', department_code: '담당 부서',
-  actions: '허용 작업', code: '부서 코드', policy_version: 'VRF 정책 버전', scope: '관리 대역'};
+  actions: '허용 작업', code: '부서 코드', policy_version: 'VRF 정책 버전', scope: '관리 대역', ticket: '티켓 번호'};
 const fields = {
   group: ['id', 'name', 'parent_id'], user: ['subject', 'name', 'enabled', 'groups'],
   grant: ['id', 'group_id', 'vrf', 'cidr', 'department_code', 'actions'],
   department: ['code', 'name'], vrf: ['vrf', 'policy_version'],
+  pool: ['vrf', 'cidr', 'name', 'ticket', 'policy_version'],
 };
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const text = value => typeof value === 'string' && value.length > 0;
@@ -68,6 +69,10 @@ export function accessHistory(model, read, {el, stamp, actions, operations, pars
     for (const [item, absent] of [[before, verb === 'create' || verb === 'add'], [after, verb === 'delete' || verb === 'revoke']]) {
       requireValue(absent ? item === null : item && String(item[keys[0]]) === row.target);
       if (item && kind === 'grant') requireValue(parseNetwork(item.cidr));
+    }
+    if (kind === 'pool') {
+      requireValue(parseNetwork(after.cidr)?.prefix <= 24 && positive(after.policy_version) &&
+        Object.keys(after).length === keys.length);
     }
     if (kind === 'vrf') {
       // Legacy registrations did not record a scope. Never substitute today's value.

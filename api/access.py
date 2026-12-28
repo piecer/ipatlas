@@ -12,6 +12,7 @@ from .inventory import utc
 
 FIELDS = {
     'create_vrf': {'vrf', 'scope'}, 'create_department': {'code', 'name'},
+    'create_pool': {'vrf', 'cidr', 'name', 'ticket', 'policy_version'},
     'create_group': {'id', 'name', 'parent_id'}, 'update_group': {'id', 'name', 'parent_id'},
     'delete_group': {'id'},
     'create_user': {'subject', 'name', 'enabled', 'groups'},
@@ -83,6 +84,7 @@ _SNAPSHOTS = {
     'grant': ('id', 'group_id', 'vrf', 'cidr', 'department_code', 'actions'),
     'department': ('code', 'name'),
     'vrf': ('vrf', 'policy_version'),
+    'pool': ('vrf', 'cidr', 'name', 'ticket', 'policy_version'),
 }
 
 
@@ -111,7 +113,12 @@ def _snapshot(kind, target, stored):
         _check(isinstance(key, str) and re.fullmatch('[A-Za-z][A-Za-z0-9_-]{0,31}', key))
     else:
         _identifier(key)
-        if kind == 'group':
+        if kind == 'pool':
+            _check(type(data['cidr']) is str)
+            network(data['cidr'], 24)
+            _text(data['ticket'], 100)
+            _check(type(data['policy_version']) is int and 1 <= data['policy_version'] < 2**53)
+        elif kind == 'group':
             _check(key != ADMIN_GROUP and data['protected'] is False)
             if data['parent_id'] is not None:
                 _identifier(data['parent_id'])
@@ -162,6 +169,13 @@ def history(db, actor, params):
         raise Problem(503, 'UNAVAILABLE') from exc
     return {'revision': actor.revision, 'as_of': utc(at), 'items': items,
             'next_before': items[-1]['revision'] if len(rows) > 20 else None}
+
+
+def pool_versions(db, data):
+    """Account setup needs the current policy token, not the address ledger."""
+    return dict(db.execute('''SELECT vrf, version FROM ipam.policy_history
+                              WHERE vrf=ANY(%s) AND valid_from<=%s AND valid_to IS NULL
+                                AND version<=9007199254740991''', (data['vrfs'], data['as_of'])))
 
 
 def login_status(db, data):
@@ -328,7 +342,7 @@ def _register(db, data, payload):
 def update(db, actor, payload, request_id, *, setup=False):
     """Called after exclusive resolution. Any failed write, including audit, aborts the edit."""
     op = payload.get('op')
-    if op == 'create_vrf' and not setup:
+    if op in ('create_vrf', 'create_pool') and not setup:
         raise Problem(403, 'FORBIDDEN')
     _check(type(op) is str and op in FIELDS and payload.keys() == FIELDS[op] | {'op', 'revision', 'reason'})
     _text(payload['reason'], 200)
@@ -336,7 +350,16 @@ def update(db, actor, payload, request_id, *, setup=False):
     if payload['revision'] != actor.revision:
         raise Problem(409, 'POLICY_STALE')
     data = catalog(db, True)
-    if op in ('create_vrf', 'create_department'):
+    if op == 'create_pool':
+        from workflow._apply import register_pool
+
+        target = payload['vrf']
+        _identifier(target)
+        _check(target in data['vrfs'])
+        before = None
+        after = register_pool(db, actor, request_id, vrf=target, cidr=payload['cidr'], name=payload['name'],
+                              ticket=payload['ticket'], reason=payload['reason'], version=payload['policy_version'])
+    elif op in ('create_vrf', 'create_department'):
         if not setup or 'manage_access' not in actor.actions:
             raise Problem(403, 'FORBIDDEN')
         before = None
@@ -365,4 +388,7 @@ def update(db, actor, payload, request_id, *, setup=False):
              Jsonb(before) if before else None, Jsonb(after) if after else None)).fetchone()
     if receipt != changed:
         raise Problem(503, 'AUDIT_UNAVAILABLE')
-    return catalog(db, True)
+    result = catalog(db, True)
+    if op == 'create_pool':
+        result['registered_pool'] = after
+    return result

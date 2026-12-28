@@ -46,6 +46,10 @@ class PracticeHTTP(Client):
                         self.assertEqual(b'data-practice="true"' in response.read(), practice)
                     state = self.call('access', role='access')
                     self.assertNotIn('logins', state)
+                    self.assertNotIn('pool_versions', state)
+                    self.call('access', role='access', status=403, body={
+                        'op': 'create_pool', 'vrf': 'lab', 'cidr': '10.10.64.0/20', 'name': '연습망',
+                        'policy_version': 1, 'revision': state['revision'], 'ticket': 'QA', 'reason': '등록 확인'})
                     data = {'op': 'create_department', 'code': 'OPS2', 'name': '시험 운영팀',
                             'revision': state['revision'], 'reason': '등록 확인'}
                     self.call('access', role='manager', body=data, status=403)

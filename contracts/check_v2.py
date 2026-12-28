@@ -98,6 +98,15 @@ def validate(path: str, method: str, status: int, body) -> None:
         scopes, vrfs = body["vrf_scopes"], body["vrfs"]
         if len(scopes) != len(vrfs) or scopes.keys() != set(vrfs):
             raise ValidationError("vrf_scopes 키와 vrfs는 중복 없이 정확히 일치해야 합니다")
+        versions = body.get('pool_versions', {})
+        if not versions.keys() <= scopes.keys():
+            raise ValidationError('미등록 VRF의 정책 버전입니다')
+        if 'registered_pool' in body:
+            saved = body['registered_pool']
+            vrf = saved['vrf']
+            if (method != 'post' or versions.get(vrf) != saved['policy_version']
+                    or not IPv4Network(saved['cidr']).subnet_of(IPv4Network(scopes[vrf]))):
+                raise ValidationError('등록 결과와 VRF 정책이 일치하지 않습니다')
         for grant in body.get("grants", []):
             scope = scopes.get(grant["vrf"])
             if scope is None or not IPv4Network(grant["cidr"]).subnet_of(IPv4Network(scope)):

@@ -32,6 +32,145 @@ class Setup(unittest.TestCase):
         user.login('access', self.secret)
         return user
 
+    def pool_draft(self, admin, vrf):
+        state = admin.api('access', {'op': 'create_vrf', 'vrf': vrf, 'scope': '172.20.0.0/16',
+                                     'reason': '구축', 'revision': admin.api('access')['revision']})
+        self.assertEqual(1, state.get('pool_versions', {}).get(vrf))
+        return {'op': 'create_pool', 'revision': state['revision'], 'vrf': vrf,
+                'policy_version': state['pool_versions'][vrf], 'cidr': '172.20.32.0/20',
+                'name': '본사 개발망', 'ticket': 'HQ-201', 'reason': '최초 구축'}
+
+    def test_direct_pool_is_audited_without_approval_or_address_rights(self):
+        import psycopg
+
+        from contracts.check_v2 import validate, validate_request
+
+        admin = self.admin()
+        vrf = 'direct'
+        body = self.pool_draft(admin, vrf)
+        result = admin.api('access', body)
+        validate_request('/api/v2/access', body)
+        validate('/api/v2/access', 'post', 200, result)
+        expected = {k: body[k] for k in ('vrf', 'cidr', 'name', 'ticket')} | {'policy_version': 2}
+        self.assertEqual(result['registered_pool'], expected)
+        self.assertEqual(result['revision'], body['revision'] + 1)
+        state = admin.api('access')
+        self.assertEqual(state['pool_versions'][vrf], 2)
+        self.assertNotIn('registered_pool', state)
+        self.assertEqual(state['grants'], result['grants'])
+        self.assertEqual(admin.api('session')['actions'], ['manage_access'])
+        admin.api('pools?vrf=direct', status=403)
+        history = admin.api('access/history?op=create_pool&target=direct')
+        validate('/api/v2/access/history', 'get', 200, history)
+        event, = history['items']
+        self.assertEqual((event['before'], event['after'], event['actor'], event['reason']),
+                         (None, expected, 'access', body['reason']))
+        with psycopg.connect() as db:
+            self.assertEqual(db.execute('''SELECT p.cidr::text,p.name,l.cidr::text,l.state,l.department_code
+                FROM ipam.pool p JOIN ipam.pool_leaf l ON l.vrf=p.vrf AND l.root=p.cidr
+                WHERE p.vrf=%s''', (vrf,)).fetchall(), [(body['cidr'], body['name'], body['cidr'], 'FREE', None)])
+            self.assertEqual(db.execute('''SELECT (SELECT count(*) FROM ipam.address WHERE vrf=%(v)s),
+                (SELECT count(*) FROM ipam.prefix WHERE vrf=%(v)s),
+                (SELECT count(*) FROM ipam.change_request WHERE payload->>'vrf'=%(v)s)''', {'v': vrf}).fetchone(),
+                             (0, 0, 0))
+            row, = db.execute('''SELECT a.actor,a.version,a.after_data,o.event,l.action FROM ipam.audit a
+                JOIN ipam.outbox o ON o.audit_id=a.id JOIN ipam.login_audit l ON l.request_id::text=o.event->>'trace_id'
+                JOIN ipam.policy_history p ON p.vrf=a.policy_vrf AND p.version=a.version AND p.valid_from=a.changed_at
+                WHERE a.policy_vrf=%s''', (vrf,)).fetchall()
+            actor, version, after, envelope, action = row
+            self.assertEqual((actor, version, action), ('access', 2, 'access'))
+            self.assertEqual((after['action'], after['ticket'], after['request_id']),
+                             ('POOL_REGISTER', body['ticket'], event['request_id']))
+            self.assertEqual(after['mode'], 'ADMIN_DIRECT')
+            self.assertEqual(envelope['trace_id'], event['request_id'])
+            self.assertNotIn('approver', after)
+            self.assertNotIn('requester', after)
+            self.assertEqual((envelope['subject_type'], envelope['subject_id'], envelope['affected_cidr']),
+                             ('policy', vrf, body['cidr']))
+
+    def test_pool_registration_requires_current_versions_and_canonical_scope(self):
+        from jsonschema import ValidationError
+
+        from contracts.check_v2 import validate_request
+
+        admin = self.admin()
+        body = self.pool_draft(admin, 'bounds')
+        for change in ({'action': 'POOL_ALLOCATE'}, {'department_code': 'QA'}, {'scope': '172.21.0.0/16'},
+                       {'cidr': '172.20.1.0/20'}, {'cidr': '172.20.0.0/25'}, {'cidr': '172.20.0.0/15'},
+                       {'cidr': '172.20.00.0/16'}, {'cidr': '::/16'}, {'cidr': None}, {'name': '가' * 61},
+                       {'ticket': ''}, {'ticket': 'a' * 101}, {'policy_version': True}, {'policy_version': 2**53 - 1}):
+            with self.subTest(change=change):
+                with self.assertRaises(ValidationError):
+                    validate_request('/api/v2/access', body | change)
+                admin.api('access', body | change, 422)
+        for change in ({'vrf': 'absent'}, {'cidr': '172.21.0.0/16'}, {'name': ' 팀'}, {'ticket': 'a\nb'}):
+            admin.api('access', body | change, 422)
+        with server(writes=False, tls=self.tls) as url, closing(Browser(url, verify=self.context)) as reader:
+            reader.login('access', self.secret)
+            reader.api('access', body, 403)
+        self.assertEqual(403, admin.client.post('/api/v2/access', json=body, headers={'Origin': self.base}).status_code)
+        saved = admin.api('access', body)
+        self.assertEqual('POLICY_STALE', admin.api('access', body, 409)['code'])
+        body['revision'] = saved['revision']
+        self.assertEqual('VERSION_CONFLICT', admin.api('access', body, 409)['code'])
+        body['policy_version'] = 2
+        for cidr in (body['cidr'], '172.20.0.0/16', '172.20.47.0/24'):
+            self.assertEqual('POOL_OVERLAP', admin.api('access', body | {'cidr': cidr}, 409)['code'])
+        self.assertEqual(saved['revision'], admin.api('access')['revision'])
+        self.assertEqual(3, admin.api('access', body | {'cidr': '172.20.48.0/24'})['pool_versions']['bounds'])
+
+    def test_direct_registration_protects_legacy_and_serializes_edits(self):
+        import psycopg
+
+        first, second = self.admin(), self.admin()
+        body = self.pool_draft(first, 'legacy')
+        with psycopg.connect() as db:
+            db.execute("INSERT INTO ipam.address(vrf,ip) VALUES ('legacy','172.20.32.36')")
+        gate = Barrier(2)
+
+        def save(client):
+            gate.wait(timeout=5)
+            return client.client.post('/api/v2/access', headers=client.headers, json=body)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            replies = list(pool.map(save, [first, second]))
+        self.assertEqual([200, 409], sorted(r.status_code for r in replies))
+        with psycopg.connect() as db:
+            self.assertEqual(db.execute("""SELECT cidr::text FROM ipam.pool_leaf WHERE vrf='legacy'
+                              AND state='LEGACY'""").fetchall(), [('172.20.32.0/24',)])
+            self.assertEqual(db.execute("SELECT count(*) FROM ipam.audit WHERE policy_vrf='legacy'").fetchone(), (1,))
+            self.assertEqual(db.execute("SELECT pool_root FROM ipam.address WHERE vrf='legacy'").fetchall(), [(None,)])
+
+    def test_direct_pool_write_failures_roll_back_both_policies(self):
+        import psycopg
+        from psycopg import sql
+
+        admin = self.admin()
+        body = self.pool_draft(admin, 'atomic')
+        with psycopg.connect(autocommit=True) as db:
+            db.execute('''CREATE FUNCTION ipam.skip_direct() RETURNS trigger LANGUAGE plpgsql AS
+                          $$ BEGIN RETURN NULL; END $$''')
+            try:
+                for table, code in [('policy_history', 'WRITE_FAILED'), ('pool_leaf', 'WRITE_FAILED'),
+                                    ('audit', 'WRITE_FAILED'), ('outbox', 'WRITE_FAILED'),
+                                    ('access_audit', 'AUDIT_UNAVAILABLE'), ('login_audit', 'UNAVAILABLE')]:
+                    with self.subTest(table=table):
+                        target = sql.Identifier('ipam', table)
+                        db.execute(sql.SQL('CREATE TRIGGER blocked BEFORE INSERT ON {} FOR EACH ROW '
+                                           'EXECUTE FUNCTION ipam.skip_direct()').format(target))
+                        try:
+                            self.assertEqual(code, admin.api('access', body, 503)['code'])
+                        finally:
+                            db.execute(sql.SQL('DROP TRIGGER blocked ON {}').format(target))
+                        state = admin.api('access')
+                        self.assertEqual((body['revision'], 1), (state['revision'], state['pool_versions']['atomic']))
+                        self.assertEqual(db.execute('''SELECT (SELECT count(*) FROM ipam.pool WHERE vrf='atomic'),
+                            (SELECT count(*) FROM ipam.audit WHERE policy_vrf='atomic'),
+                            (SELECT count(*) FROM ipam.access_audit WHERE target='atomic' AND op='create_pool')
+                            ''').fetchone(), (0, 0, 0))
+            finally:
+                db.execute('DROP FUNCTION ipam.skip_direct()')
+
     def test_department_history_and_duplicate_guard(self):
         import psycopg
 
