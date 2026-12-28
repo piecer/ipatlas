@@ -175,10 +175,9 @@ function describe(node, label, g) {
 }
 
 export function mountPlanning(context) {
-  const {state, session, api, cancel, navigate, save, node, stamp} = context;
+  const {state, api, cancel, navigate, save, node, stamp} = context;
   const {vrf} = state, root = $('planning'), clock = $('plan-time'), dropdown = $('plan-range');
-  const regions = new Set((session.grants || []).filter(g => g.vrf === vrf && g.actions.includes('read'))
-    .map(g => g.cidr.split('.').slice(0, 2).join('.') + '.0.0/16'));
+  const {ranges: regions, wide} = context.reportWindows(vrf);
   if (!regions.has(state.range)) state.range = '';
   if (!Object.hasOwn(basisNotes, state.basis)) state.basis = 'department';
   const {range, basis} = state;
@@ -211,7 +210,7 @@ export function mountPlanning(context) {
     const drafts = new Map();
     compare({node, basis}, model, (key, label, group) => {
       const detail = describe(node, label, group);
-      const region = range || (regions.size === 1 ? [...regions][0] : '');
+      const region = range || (!wide && regions.size === 1 ? [...regions][0] : '');
       if (region && key !== '-') {
         const inspect = node('button', '검토 IP 보기 →', 'primary');
         inspect.id = 'inspect-plan';

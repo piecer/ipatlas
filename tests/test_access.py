@@ -39,6 +39,45 @@ class AccessPolicy(unittest.TestCase):
         self.db.execute('ALTER TABLE ipam.vrf ENABLE ROW LEVEL SECURITY')
         self.db.execute('SET LOCAL ROLE scoped_reader')
 
+    def test_pool_capacity_requires_an_unfiltered_ledger_even_at_approval(self):
+        from functools import partial
+
+        import psycopg
+
+        import workflow
+        from api.pools import report
+        from auth.policy import resolve
+
+        db = self.db
+        manager, reviewer = resolve(db, 'manager'), resolve(db, 'approver')
+        params = {'vrf': 'lab'}
+        body = {'action': 'POOL_REGISTER', 'vrf': 'lab', 'cidr': '10.10.192.128/25', 'name': '지점',
+                'policy_version': report(db, manager, params)['policy_version'], 'reason': '신규 등록', 'ticket': 'LAB-01'}
+        pending = workflow.submit(db, manager, body, str(uuid4()))
+        db.execute("INSERT INTO ipam.address(vrf,ip) VALUES ('lab','10.10.192.1')")
+        with self.assertRaisesRegex(workflow.ChangeError, 'POOL_CONFLICT'):
+            workflow.preview(db, manager, body)
+        db.execute('CREATE ROLE pool_reader')
+        db.execute('GRANT USAGE ON SCHEMA ipam TO pool_reader')
+        db.execute('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ipam TO pool_reader')
+        db.execute('GRANT USAGE ON ALL SEQUENCES IN SCHEMA ipam TO pool_reader')
+        db.execute('ALTER TABLE ipam.address ENABLE ROW LEVEL SECURITY')
+        db.execute('SET LOCAL ROLE pool_reader')
+        db.execute('SET LOCAL row_security = on')
+        self.assertEqual(db.execute("SELECT row_security_active('ipam.address')").fetchone(), (True,))
+        operations = [partial(report, db, manager, params), partial(workflow.preview, db, manager, body),
+                      partial(workflow.submit, db, manager, body, str(uuid4())),
+                      partial(workflow.approve, db, reviewer, pending['change_id'], pending['diff_hash'])]
+        for operation in operations:
+            with self.subTest(operation=operation.func.__name__), db.transaction(force_rollback=True):
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege) as denied:
+                    operation()
+                self.assertIn('row-level security', denied.exception.diag.message_primary or '')
+        db.execute('RESET ROLE')
+        self.assertEqual(db.execute('SELECT audit_id FROM ipam.change_request WHERE change_id=%s',
+                                    (pending['change_id'],)).fetchone(), (None,))
+        self.assertIsNone(db.execute("SELECT 1 FROM ipam.pool WHERE vrf='lab' AND cidr=%s", (body['cidr'],)).fetchone())
+
     def test_catalog_rejects_hidden_vrf_without_grants(self):
         from api.access import catalog
         from api.inputs import Problem

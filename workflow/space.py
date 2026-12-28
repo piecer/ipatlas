@@ -2,6 +2,10 @@
 
 from ipaddress import IPv4Address, IPv4Network, summarize_address_range
 
+DEPARTMENT_ACTIONS = ("POOL_ALLOCATE", "POOL_TRANSFER", "POOL_RECLAIM", "POOL_MOVE")
+MAX_ENROLLMENT = 65536
+MAX_DEMAND = MAX_ENROLLMENT - 2
+
 
 def _gap(start, stop):
     if start < stop:
@@ -10,9 +14,9 @@ def _gap(start, stop):
 
 
 def _block(net):
-    if not isinstance(net, IPv4Network) or net.prefixlen < 16:
-        raise ValueError("expected an IPv4 block of /16 or narrower")
-    return net
+    if isinstance(net, IPv4Network):
+        return net
+    raise ValueError("expected an IPv4 block")
 
 
 def partition(root, occupied):
@@ -50,6 +54,8 @@ def _carve(result, target):
 def mutate(leaves, action, target, department=None, destination=None):
     """Apply one transition to a copy of a valid, single-root partition."""
     _block(target)
+    if action in DEPARTMENT_ACTIONS and target.num_addresses > MAX_ENROLLMENT:
+        raise ValueError("department blocks must be /16 or narrower")
     if action in ("POOL_ALLOCATE", "POOL_TRANSFER"):
         if not isinstance(department, str) or not department.strip():
             raise ValueError("department required")
@@ -99,8 +105,8 @@ def usable(net):
 
 def recommend(leaves, demand):
     """Return the first aligned subnet of the smallest fitting free leaf."""
-    if type(demand) is not int or not 1 <= demand <= 65534:
-        raise ValueError("demand must be an integer from 1 to 65534")
+    if type(demand) is not int or not 1 <= demand <= MAX_DEMAND:
+        raise ValueError(f"demand must be an integer from 1 to {MAX_DEMAND}")
     fits = (net for net, state, _ in leaves if state == "FREE" and usable(net) >= demand)
     best = min(fits, key=lambda net: (-net.prefixlen, net.network_address), default=None)
     if best is None:

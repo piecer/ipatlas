@@ -41,11 +41,13 @@ def host(text):
 
 
 def network(text, max_prefix=32):
+    if not isinstance(text, str):
+        raise Problem()
     try:
         net = IPv4Network(text)
     except ValueError as exc:
         raise Problem() from exc
-    if str(net) != text or not 16 <= net.prefixlen <= max_prefix:
+    if str(net) != text or net.prefixlen > max_prefix:
         raise Problem()
     return net
 

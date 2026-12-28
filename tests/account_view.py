@@ -473,6 +473,227 @@ class AccountView(unittest.TestCase):
                 expect(p.locator('#pools')).to_be_empty()
                 self.assertEqual(reads, [])
 
+    def test_small_management_scope_never_widens_to_the_containing_block(self):
+        from tests.portal_browser import address
+
+        host, scope = '255.255.255.255', '255.255.255.255/32'
+        p, _ = self.scoped_page(tiny=scope)
+        reads = []
+
+        def read(route):
+            reads.append(parse_qs(urlsplit(route.request.url).query))
+            row = dict(address('tiny', 255), ip=host, matched_prefix=scope)
+            route.fulfill(json={'vrf': 'tiny', 'as_of': NOW, 'items': [row], 'next_cursor': None, 'restrictions': []})
+
+        p.route('**/api/v2/addresses?*', read)
+        p.goto(ORIGIN + '/')
+        expect(p.locator('#scope')).to_have_text(scope)
+        expect(p.locator('#map button:enabled')).to_have_count(1)
+        expect(p.locator('#up')).to_be_hidden()
+        for value in ['255.255.255.0/24', '0.0.0.0/0', '255.255.255.254']:
+            p.locator('#query').fill(value)
+            p.locator('#query').press('Enter')
+            expect(p.locator('#search-error')).to_contain_text(scope)
+        self.assertEqual([q.get('cidr') for q in reads], [[scope]])
+        p.goto(ORIGIN + '/?vrf=tiny&ip=' + host)
+        expect(p.locator('#scope')).to_have_text(scope)
+        self.assertEqual(reads[-1]['cidr'], [scope])
+
+    def wide_page(self, wide_vrf, **scopes):
+        p, session = self.scoped_page(**{wide_vrf: '0.0.0.0/0'}, **scopes)
+        reads = []
+
+        def read(route):
+            url = urlsplit(route.request.url)
+            query = parse_qs(url.query)
+            reads.append((url.path, query))
+            vrf = query['vrf'][0]
+            if url.path.endswith('addresses'):
+                return route.fulfill(json={'vrf': vrf, 'as_of': NOW, 'items': [], 'next_cursor': None, 'restrictions': []})
+            meta = {'as_of': NOW, 'vrf': vrf, 'total': 0, 'generation': 3, 'lag_seconds': 0, 'department_names': []}
+            if url.path.endswith('dashboard'):
+                route.fulfill(json=dict(meta, cidr=query['cidr'][0], blocks=[], departments=[], spans=[]))
+            else:
+                route.fulfill(json=dict(meta, groups=[], group_by=query['group_by'][0]))
+
+        p.route('**/api/v2/{addresses,dashboard,rollups}?*', read)
+        return p, session, reads
+
+    def test_wide_management_scope_selects_any_authorized_dashboard_and_plan_window(self):
+        p, _, reads = self.wide_page('wide')
+        with p.expect_response('**/rollups?*') as landing:
+            p.goto(ORIGIN + '/')
+        self.assertEqual(parse_qs(urlsplit(landing.value.url).query),
+                         {'vrf': ['wide'], 'cidr': ['0.0.0.0/0'], 'group_by': ['department']})
+        reads.clear()
+        p.goto(ORIGIN + '/?vrf=wide&view=dashboard&range=255.255.0.0/16')
+        expect(p.locator('#dash-range')).to_have_value('255.255.0.0/16')
+        self.assertLessEqual(p.locator('#dash-range option').count(), 3)
+        p.locator('#query').fill('172.20.32.8')
+        with p.expect_response('**/dashboard?*'):
+            p.locator('#query').press('Enter')
+        expect(p.locator('#dash-range')).to_have_value('172.20.0.0/16')
+        p.goto(ORIGIN + '/?vrf=wide&view=plan&range=192.0.0.0/16')
+        expect(p.locator('#plan-range')).to_have_value('192.0.0.0/16')
+        p.locator('#query').fill('0.0.0.0/16')
+        with p.expect_response('**/rollups?*'):
+            p.locator('#query').press('Enter')
+        expect(p.locator('#plan-range')).to_have_value('0.0.0.0/16')
+        self.assertEqual([q.get('cidr') for _, q in reads],
+                         [['255.255.0.0/16'], ['172.20.0.0/16'], ['192.0.0.0/16'], ['0.0.0.0/16']])
+
+    def test_report_bookmarks_require_one_visible_vrf_when_specified(self):
+        p, _, reads = self.wide_page('core')
+        for view in ('dashboard', 'plan'):
+            for vrf in ('west', '', 'core&vrf=west', 'core&vrf=core'):
+                with self.subTest(view=view, vrf=vrf):
+                    reads.clear()
+                    bookmark = ORIGIN + f'/?view={view}&vrf={vrf}&range=172.20.0.0/16'
+                    p.goto(bookmark)
+                    expect(p.locator('#vrf option')).to_have_text(['core'])
+                    self.assertEqual(reads, [])
+                    self.assertEqual(p.url, bookmark)
+                    expect(p.locator('#search-error')).to_contain_text('링크의 VRF')
+                    expect(p.locator('#query')).to_have_value('')
+                    expect(p.locator('#dashboard')).to_be_hidden()
+                    expect(p.locator('#planning')).to_be_hidden()
+                    expect(p.locator('#stats')).to_be_hidden()
+                    expect(p.locator('#workspace')).to_be_hidden()
+                    p.locator('#query').fill('192.0.0.0/16')
+                    with p.expect_response('**/rollups?*'):
+                        p.locator('#find button').click()
+                    self.assertEqual(reads, [('/api/v2/rollups', {
+                        'vrf': ['core'], 'cidr': ['192.0.0.0/16'], 'group_by': ['block']})])
+                    expect(p.locator('#search-error')).to_be_empty()
+                    p.go_back()
+                    expect(p.locator('#search-error')).to_contain_text('링크의 VRF')
+                    self.assertEqual(p.url, bookmark)
+                    self.assertEqual(len(reads), 1)
+
+    def test_wide_pool_links_and_menu_never_seed_the_demo_block(self):
+        p, session, reads = self.wide_page('core')
+        session['pool_vrfs'] = ['core']
+        scope = '0.0.0.0/0'
+        ledger = {'as_of': NOW, 'vrf': 'core', 'scope': scope, 'policy_version': 1, 'departments': [],
+                  'pools': [], 'legacy': [], 'history': [], 'demand': None, 'recommendation': None, 'next_before': None}
+        p.route('**/api/v2/pools?vrf=core', lambda r: r.fulfill(json=ledger))
+        for entry in ('link', 'menu'):
+            for view in ('map', 'dashboard'):
+                with self.subTest(entry=entry, view=view):
+                    if entry == 'link':
+                        p.goto(ORIGIN + '/?view=pools&vrf=core')
+                    else:
+                        with p.expect_response('**/rollups?*'):
+                            p.goto(ORIGIN + '/')
+                        p.locator('#show-pools').click()
+                    expect(p.locator('#pool-meta')).to_contain_text('core · ' + scope)
+                    reads.clear()
+                    with p.expect_response('**/api/v2/{addresses,dashboard,rollups}?*'):
+                        p.locator('#show-' + view).click()
+                    if view == 'map':
+                        self.assertEqual(reads, [('/api/v2/rollups', {
+                            'vrf': ['core'], 'cidr': [scope], 'group_by': ['department']})])
+                        expect(p.locator('#query')).to_have_value(scope)
+                    else:
+                        self.assertEqual(reads, [('/api/v2/dashboard', {'vrf': ['core'], 'cidr': ['0.0.0.0/16']})])
+                        expect(p.locator('#dash-range')).to_have_value('0.0.0.0/16')
+
+    def pool_vrf_page(self, lab_scope):
+        p, session, reads = self.wide_page('wide', lab=lab_scope)
+        scopes = session['vrf_scopes']
+
+        def ledger(route):
+            vrf = parse_qs(urlsplit(route.request.url).query)['vrf'][0]
+            route.fulfill(json={'as_of': NOW, 'vrf': vrf, 'scope': scopes[vrf], 'policy_version': 1,
+                                'departments': [], 'pools': [], 'legacy': [], 'history': []})
+
+        p.route('**/api/v2/pools?*', ledger)
+        return p, session, reads
+
+    def test_pool_vrf_switch_uses_the_destination_grant(self):
+        p, session, reads = self.pool_vrf_page('172.20.0.0/16')
+        scopes = session['vrf_scopes']
+        for view in ('map', 'dashboard', 'fallback'):
+            with self.subTest(view=view):
+                session['pool_vrfs'] = ['lab'] if view == 'fallback' else ['lab', 'wide']
+                p.goto(ORIGIN + '/?view=pools&vrf=lab')
+                expect(p.locator('#pool-meta')).to_contain_text('lab · ' + scopes['lab'])
+                reads.clear()
+                with p.expect_response('**/api/v2/{addresses,dashboard,rollups}?*'):
+                    p.locator('#vrf').select_option('wide')
+                    if view != 'fallback':
+                        expect(p.locator('#pool-meta')).to_contain_text('wide · ' + scopes['wide'])
+                        p.locator('#show-' + view).click()
+                if view == 'dashboard':
+                    self.assertEqual(reads, [('/api/v2/dashboard', {'vrf': ['wide'], 'cidr': ['0.0.0.0/16']})])
+                    expect(p.locator('#dash-range')).to_have_value('0.0.0.0/16')
+                else:
+                    self.assertEqual(reads, [('/api/v2/rollups', {
+                        'vrf': ['wide'], 'cidr': [scopes['wide']], 'group_by': ['department']})])
+                    expect(p.locator('#query')).to_have_value(scopes['wide'])
+
+    def test_pool_navigation_does_not_select_demo_block_inside_narrow_grant(self):
+        scope = '10.10.8.0/21'
+        p, session, reads = self.pool_vrf_page(scope)
+        lab = next(g for g in session['grants'] if g['vrf'] == 'lab')
+        for entry in ('fallback', 'switch', 'link'):
+            with self.subTest(entry=entry):
+                lab['actions'] = ['read'] if entry == 'fallback' else session['actions']
+                session['pool_vrfs'] = ['wide'] if entry == 'fallback' else ['wide', 'lab']
+                start = 'lab' if entry == 'link' else 'wide'
+                reads.clear()
+                p.goto(ORIGIN + '/?view=pools&vrf=' + start)
+                expect(p.locator('#pool-meta')).to_contain_text(start + ' · ' + session['vrf_scopes'][start])
+                with p.expect_response('**/api/v2/{addresses,rollups}?*'):
+                    if start == 'wide':
+                        p.locator('#vrf').select_option('lab')
+                    if entry != 'fallback':
+                        expect(p.locator('#pool-meta')).to_contain_text('lab · ' + scope)
+                        p.locator('#show-map').click()
+                self.assertEqual(reads, [('/api/v2/rollups', {
+                    'vrf': ['lab'], 'cidr': [scope], 'group_by': ['block']})])
+                expect(p.locator('#query')).to_have_value(scope)
+                expect(p.locator('#stats-title')).to_contain_text('lab · ' + scope)
+
+    def test_report_vrf_switch_resets_windows_but_preserves_plan_basis(self):
+        p, _, reads = self.wide_page('wide', lab='172.20.0.0/16')
+        for view in ('dashboard', 'plan'):
+            with self.subTest(view=view):
+                with p.expect_response('**/api/v2/{dashboard,rollups}?*'):
+                    p.goto(ORIGIN + f'/?view={view}&vrf=lab&range=172.20.0.0/16&basis=managing')
+                reads.clear()
+                with p.expect_response('**/api/v2/{dashboard,rollups}?*'):
+                    p.locator('#vrf').select_option('wide')
+                if view == 'plan':
+                    self.assertEqual(reads, [('/api/v2/rollups', {
+                        'vrf': ['wide'], 'group_by': ['managing'], 'names': ['true']})])
+                    self.assertEqual(p.locator('#plan-range option').all_text_contents(), ['VRF 전체', '0.0.0.0/16'])
+                else:
+                    self.assertEqual(reads, [('/api/v2/dashboard', {'vrf': ['wide'], 'cidr': ['0.0.0.0/16']})])
+                reads.clear()
+                with p.expect_response('**/api/v2/{addresses,rollups}?*'):
+                    p.locator('#show-map').click()
+                self.assertEqual(reads, [('/api/v2/rollups', {
+                    'vrf': ['wide'], 'cidr': ['0.0.0.0/0'], 'group_by': ['department']})])
+
+    def test_registration_link_respects_both_ends_of_ipv4_space(self):
+        for scope in ['0.0.0.0/0', '255.255.255.255/32']:
+            p, session = self.scoped_page(edge=scope)
+            session['pool_vrfs'] = ['edge']
+            page = {'as_of': NOW, 'vrf': 'edge', 'scope': scope, 'policy_version': 1, 'departments': [],
+                    'pools': [], 'legacy': [], 'history': [], 'demand': None, 'recommendation': None, 'next_before': None}
+            p.route('**/api/v2/pools?vrf=edge', lambda r, *, data=page: r.fulfill(json=data))
+            link = ORIGIN + '/?view=pools&vrf=edge&register='
+            p.goto(link + scope)
+            expect(p.locator('#pool-cidr')).to_have_value(scope)
+            expect(p.locator('#pool-preview')).to_be_enabled()
+            p.locator('#pool-cidr').fill('255.255.255.255/320')
+            expect(p.locator('#pool-preview')).to_be_disabled()
+            if scope.endswith('/32'):
+                p.goto(link + '0.0.0.0/0')
+                expect(p.locator('#message')).to_contain_text('등록 링크')
+                expect(p.locator('#pools')).to_be_empty()
+
     def test_pool_link_and_editor_bind_the_selected_vrf_and_protect_legacy_blocks(self):
         from tests.pool_tree_view import leaf
 
@@ -5121,8 +5342,9 @@ class AccountView(unittest.TestCase):
         from tests.portal_browser import address
 
         scope, block = '10.10.0.0/16', '10.10.10.0/24'
-        for endpoint, target in [('addresses', 'ip=10.10.10.2'), ('rollups', 'cidr=' + scope)]:
-            with self.subTest(endpoint=endpoint):
+        for endpoint, target in [('addresses', 'ip=10.10.10.2'), ('rollups', 'cidr=' + scope),
+                                 ('dashboard', 'view=dashboard&range=' + scope), ('rollups', 'view=plan&range=' + scope)]:
+            with self.subTest(endpoint=endpoint, target=target):
                 p, session = self.scoped_page(core=scope, lab=scope)
                 reads = []
 
@@ -5136,7 +5358,7 @@ class AccountView(unittest.TestCase):
                     route.fulfill(json={'vrf': vrf, 'as_of': NOW, 'items': [address(vrf, 2)],
                                         'restrictions': [], 'next_cursor': None})
 
-                p.route('**/api/v2/{addresses,rollups}?*', read)
+                p.route('**/api/v2/{addresses,rollups,dashboard}?*', read)
                 p.goto(ORIGIN + '/?vrf=core&' + target)
                 expect(p.locator('#vrf option')).to_have_text(['lab'])
                 self.assertEqual(reads[0][:2], ('/api/v2/' + endpoint, 'core'))

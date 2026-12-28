@@ -55,6 +55,8 @@ class PracticeHTTP(Client):
                     self.call('access', role='manager', body=data, status=403)
                     self.call('access', role='access', body={'op': 'create_vrf', 'vrf': 'north',
                               'revision': state['revision'], 'reason': '등록 확인'}, status=403)
+                    self.call('access', role='access', body={'op': 'expand_vrf', 'vrf': 'lab', 'scope': '10.0.0.0/8',
+                              'revision': state['revision'], 'policy_version': 1, 'reason': '확장 확인'}, status=403)
                     result = self.call('access', role='access', body=data, status=200 if practice else 403)
                     if practice:
                         self.assertIn({'code': 'OPS2', 'name': '시험 운영팀'}, result['departments'])

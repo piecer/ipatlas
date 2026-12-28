@@ -12,6 +12,7 @@ from .inventory import utc
 
 FIELDS = {
     'create_vrf': {'vrf', 'scope'}, 'create_department': {'code', 'name'},
+    'expand_vrf': {'vrf', 'scope', 'policy_version'},
     'create_pool': {'vrf', 'cidr', 'name', 'ticket', 'policy_version'},
     'create_group': {'id', 'name', 'parent_id'}, 'update_group': {'id', 'name', 'parent_id'},
     'delete_group': {'id'},
@@ -37,9 +38,11 @@ def session(actor, writes, integrated, timestamp):
     return info
 
 
-def catalog(db, writes):
+def catalog(db, writes, *, as_of=None):
     with db.cursor(row_factory=dict_row) as cur:
-        result = cur.execute('SELECT revision, clock_timestamp() AS as_of FROM ipam.access_state').fetchone()
+        # Writes need a fresh clock to include policy versions just created in this transaction.
+        result = cur.execute('''SELECT revision, COALESCE(%s::timestamptz, clock_timestamp()) AS as_of
+                                FROM ipam.access_state''', (as_of,)).fetchone()
         result['as_of'] = utc(result['as_of'])
         result['write_enabled'] = writes
         result['groups'] = cur.execute('''SELECT id,name,parent_id,id=%s AS protected
@@ -58,7 +61,7 @@ def catalog(db, writes):
         if rows[0]['filtered']:
             raise Problem(503, 'UNAVAILABLE')
         scopes = {r['vrf']: r['management_cidr'] for r in rows if r['vrf'] is not None}
-        if any(not isinstance(s, IPv4Network) or s.prefixlen != 16 for s in scopes.values()):
+        if any(not isinstance(s, IPv4Network) for s in scopes.values()):
             raise Problem(503, 'UNAVAILABLE')
         result['vrfs'] = list(scopes)
         result['vrf_scopes'] = {v: str(net) for v, net in scopes.items()}
@@ -88,7 +91,7 @@ _SNAPSHOTS = {
 }
 
 
-def _snapshot(kind, target, stored):
+def _snapshot(kind, target, stored, *, expansion=False):
     if stored is None:
         return None
     fields = _SNAPSHOTS[kind]
@@ -115,7 +118,7 @@ def _snapshot(kind, target, stored):
         _identifier(key)
         if kind == 'pool':
             _check(type(data['cidr']) is str)
-            network(data['cidr'], 24)
+            network(data['cidr'])
             _text(data['ticket'], 100)
             _check(type(data['policy_version']) is int and 1 <= data['policy_version'] < 2**53)
         elif kind == 'group':
@@ -130,11 +133,13 @@ def _snapshot(kind, target, stored):
                 _identifier(group)
                 _check(group != ADMIN_GROUP)
         else:
-            _check(type(data['policy_version']) is int and data['policy_version'] == 1)
+            version = data['policy_version']
+            _check(type(version) is int and 0 <= version < 2**53)
+            _check('scope' in stored if expansion else version == 1)
             # Older receipts have no scope. Never invent a historical value.
             if 'scope' in stored:
                 _check(type(stored['scope']) is str)
-                data['scope'] = str(network(stored['scope'], 16))
+                data['scope'] = str(network(stored['scope']))
     return data
 
 
@@ -160,9 +165,13 @@ def history(db, actor, params):
             _text(row['reason'], 200)
             verb, kind = row['op'].split('_', 1)
             for side, exists in [('before', verb not in ('create', 'add')), ('after', verb not in ('delete', 'revoke'))]:
-                row[side] = _snapshot(kind, row['target'], row.pop(side + '_data'))
+                row[side] = _snapshot(kind, row['target'], row.pop(side + '_data'), expansion=verb == 'expand')
                 _check((row[side] is not None) == exists)
             _check(row['before'] != row['after'])
+            if verb == 'expand':
+                old, new = row['before'], row['after']
+                _check(new['policy_version'] == old['policy_version'] + 1 and old['scope'] != new['scope']
+                       and IPv4Network(old['scope']).subnet_of(IPv4Network(new['scope'])))
             row['at'] = utc(row['at'])
     except Problem as exc:
         # Invalid saved evidence is not a bad query. Do not return a partial page.
@@ -323,7 +332,7 @@ def _register(db, data, payload):
     vrf = payload['vrf']
     _identifier(vrf)
     _check(type(payload['scope']) is str)
-    scope = network(payload['scope'], 16)
+    scope = network(payload['scope'])
     if len(data['vrfs']) >= 128:
         raise Problem(409, 'POLICY_LIMIT')
     saved = db.execute('''INSERT INTO ipam.vrf(vrf,management_cidr) VALUES (%s,%s)
@@ -342,7 +351,7 @@ def _register(db, data, payload):
 def update(db, actor, payload, request_id, *, setup=False):
     """Called after exclusive resolution. Any failed write, including audit, aborts the edit."""
     op = payload.get('op')
-    if op in ('create_vrf', 'create_pool') and not setup:
+    if op in ('create_vrf', 'expand_vrf', 'create_pool') and not setup:
         raise Problem(403, 'FORBIDDEN')
     _check(type(op) is str and op in FIELDS and payload.keys() == FIELDS[op] | {'op', 'revision', 'reason'})
     _text(payload['reason'], 200)
@@ -359,6 +368,13 @@ def update(db, actor, payload, request_id, *, setup=False):
         before = None
         after = register_pool(db, actor, request_id, vrf=target, cidr=payload['cidr'], name=payload['name'],
                               ticket=payload['ticket'], reason=payload['reason'], version=payload['policy_version'])
+    elif op == 'expand_vrf':
+        from workflow._apply import expand_vrf
+
+        target = payload['vrf']
+        _identifier(target)
+        _check(target in data['vrfs'] and type(payload['scope']) is str)
+        before, after = expand_vrf(db, actor, request_id, payload, network(payload['scope']))
     elif op in ('create_vrf', 'create_department'):
         if not setup or 'manage_access' not in actor.actions:
             raise Problem(403, 'FORBIDDEN')
@@ -391,4 +407,7 @@ def update(db, actor, payload, request_id, *, setup=False):
     result = catalog(db, True)
     if op == 'create_pool':
         result['registered_pool'] = after
+    elif op == 'expand_vrf' and (result['vrf_scopes'].get(target) != after['scope']
+                                 or pool_versions(db, result).get(target) != after['policy_version']):
+        raise Problem(503, 'WRITE_FAILED')
     return result

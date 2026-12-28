@@ -44,11 +44,12 @@ def public(row, departments):
 # Scope and optional predicates are applied before LIMIT, including to partial /24s.
 # Preserve the correlated range scan. Flattening this lateral query lets PG
 # evaluate evidence over an entire VRF before applying the IP range as a join filter.
-ADDRESS_SQL = """
+_ADDRESSES = """
 SELECT r.*, n.codes AS allowed_codes, h.release_id, h.eligible_at
 FROM unnest(%(nets)s::cidr[], %(departments)s::jsonb[]) AS n(cidr, codes)
+{batches}
 CROSS JOIN LATERAL (
-    SELECT * FROM ipam.inventory_at(%(vrf)s, n.cidr, %(instant)s) OFFSET 0
+    SELECT * FROM ipam.inventory_at(%(vrf)s, {network}, %(instant)s) OFFSET 0
 ) AS r
 LEFT JOIN ipam.release_hold h ON r.allocation='BLOCKED' AND h.address_id=r.id AND h.released_at=r.valid_from
 WHERE (n.codes IS NULL OR n.codes ? r.department_code)
@@ -59,6 +60,36 @@ WHERE (n.codes IS NULL OR n.codes ? r.department_code)
         AND (%(activity)s::text IS NULL OR r.activity = %(activity)s)))
 """
 
+ADDRESS_SQL = _ADDRESSES.format(batches='', network='n.cidr')
+
+# inventory_at materializes host evidence before applying result filters.
+# Walk the (vrf, ip) index to the next occupied /16 within each disjoint
+# grant partition. Pass smaller partitions through without rounding up.
+_PAGE_BATCHES = """
+CROSS JOIN LATERAL (
+    WITH RECURSIVE occupied(cidr) AS (
+        (SELECT network(set_masklen(a.ip, 16)) FROM ipam.address a
+         WHERE masklen(n.cidr) < 16 AND a.vrf=%(vrf)s
+           AND a.ip BETWEEN host(n.cidr)::inet AND host(broadcast(n.cidr))::inet
+         ORDER BY a.ip LIMIT 1)
+        UNION ALL
+        SELECT next_block.cidr FROM occupied o CROSS JOIN LATERAL (
+            SELECT network(set_masklen(a.ip, 16)) AS cidr FROM ipam.address a
+            WHERE a.vrf=%(vrf)s AND a.ip > host(broadcast(o.cidr))::inet
+              AND a.ip <= host(broadcast(n.cidr))::inet
+            ORDER BY a.ip LIMIT 1
+        ) next_block
+    )
+    SELECT n.cidr WHERE masklen(n.cidr) >= 16
+    UNION ALL SELECT cidr FROM occupied
+) AS batch(cidr)
+"""
+_PAGED_ADDRESSES = _ADDRESSES.format(batches=_PAGE_BATCHES, network='batch.cidr')
+
+# A broader management CIDR need not be dense. Bound the authorized,
+# filtered rows used for cursor hashing, not the size of the address space.
+MAX_SNAPSHOT_ROWS = 65_536
+
 # Compare only this authorized result at the original instant. Changes to
 # unrelated VRFs, rollup publication and unrelated transactions must not
 # invalidate it. Hash fixed-size row digests in IP order, not one giant JSON.
@@ -68,11 +99,11 @@ WHERE (n.codes IS NULL OR n.codes ? r.department_code)
 # This avoids JSON construction and session-dependent timestamp formatting.
 # The revision is internal to the short-lived cursor store, not a wire format.
 PAGE_SQL = f"""
-WITH hits AS MATERIALIZED ({ADDRESS_SQL}), revision AS MATERIALIZED (
+WITH hits AS MATERIALIZED ({_PAGED_ADDRESSES} LIMIT {MAX_SNAPSHOT_ROWS + 1}), revision AS MATERIALIZED (
     SELECT sha256(string_agg(sha256(pg_catalog.record_send(h)),
-                             ''::bytea ORDER BY h.ip)) AS fingerprint FROM hits h
+                             ''::bytea ORDER BY h.ip)) AS fingerprint, count(*) AS snapshot_rows FROM hits h
 )
-SELECT h.*, revision.fingerprint FROM hits h CROSS JOIN revision
+SELECT h.*, revision.fingerprint, revision.snapshot_rows FROM hits h CROSS JOIN revision
 WHERE %(after)s::inet IS NULL OR h.ip > %(after)s::inet
 ORDER BY h.ip LIMIT %(limit)s
 """
@@ -122,6 +153,8 @@ def addresses(db, actor, params, cursors):
     revision = None
     if paged:
         for row in rows:
+            if row.pop('snapshot_rows') > MAX_SNAPSHOT_ROWS:
+                raise Problem(429, 'RANGE_TOO_DENSE')
             revision = row.pop('fingerprint')
         if token is not None:
             cursors.resume(token, binding, q, revision)
@@ -289,7 +322,7 @@ def rollups(db, actor, params):
     if filter_role is not None and (group != 'block' or 'department_code' not in params
                                     or filter_role not in _DEPARTMENT_ROLES):
         raise Problem()
-    parts = scope(actor, vrf, network(params['cidr'], 24) if 'cidr' in params else None)
+    parts = scope(actor, vrf, network(params['cidr']) if 'cidr' in params else None)
     head = db.execute('SELECT generation, as_of, transaction_timestamp() FROM ipam.rollup_head').fetchone()
     if not head:
         raise Problem(503, 'ROLLUP_NOT_READY')

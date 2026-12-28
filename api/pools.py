@@ -3,7 +3,8 @@ import re
 from uuid import UUID
 
 from workflow._plan import ChangeError, authorize, stamp, validate
-from workflow.pools import LIMIT, legacy, permitted
+from workflow.pools import LIMIT, ROOT_LIMIT, legacy, permitted, require_full_ledger
+from workflow.space import MAX_DEMAND, recommend, usable
 
 from .inputs import Problem, check_keys, network
 
@@ -36,19 +37,25 @@ def _history(db, actor, vrf, at, before):
     return items, items[-1]['change_id'] if len(rows) > 20 else None
 
 
-def _counts(db, vrf, at, nets):
-    if not nets:
+def _counts(db, vrf, at, owners):
+    if not owners:
         return {}
     rows = db.execute('''
         SELECT n.cidr, count(*), count(*) FILTER (WHERE l.state='ASSIGNED'),
-               count(*) FILTER (WHERE l.state='RESERVED'), count(*) FILTER (WHERE l.state='BLOCKED')
-        FROM unnest(%s::cidr[]) AS n(cidr)
+               count(*) FILTER (WHERE l.state='RESERVED'), count(*) FILTER (WHERE l.state='BLOCKED'),
+               bool_and(a.pool_root IS NOT DISTINCT FROM n.root)
+        FROM unnest(%s::cidr[],%s::cidr[]) AS n(cidr,root)
         JOIN ipam.address a ON a.vrf=%s AND a.ip BETWEEN host(n.cidr)::inet AND host(broadcast(n.cidr))::inet
         JOIN ipam.address_lifecycle c ON c.address_id=a.id AND tstzrange(c.valid_from,c.valid_to,'[)') @> %s
         LEFT JOIN ipam.allocation l ON l.address_id=a.id AND tstzrange(l.valid_from,l.valid_to,'[)') @> %s
         GROUP BY n.cidr
-    ''', (nets, vrf, at, at))
-    return {r[0]: r[1:] for r in rows}
+    ''', (list(owners), list(owners.values()), vrf, at, at))
+    counts = {}
+    for net, *values, owned in rows:
+        if not owned:
+            raise Problem(409, 'HISTORY_INCOMPLETE')
+        counts[net] = values
+    return counts
 
 
 def report(db, actor, params):
@@ -67,14 +74,16 @@ def report(db, actor, params):
             raise Problem() from exc
     demand = params.get('demand')
     if demand is not None:
-        if not re.fullmatch('[1-9][0-9]{0,4}', demand) or int(demand) > 65534:
+        if not re.fullmatch('[1-9][0-9]{0,4}', demand) or int(demand) > MAX_DEMAND:
             raise Problem()
         demand = int(demand)
-    selected = network(params['root'], 24) if 'root' in params else None
+    selected = network(params['root']) if 'root' in params else None
     if selected and not demand:
         raise Problem()
     if selected and not selected.subnet_of(scope):
         raise Problem(404, 'NOT_FOUND')
+    if not history_only:
+        require_full_ledger(db)
     policy = db.execute('''SELECT transaction_timestamp(),version FROM ipam.policy_history
                            WHERE vrf=%s AND tstzrange(valid_from,valid_to,'[)') @> transaction_timestamp()''',
                         (vrf,)).fetchone()
@@ -94,21 +103,35 @@ def report(db, actor, params):
         return {**header, 'view': 'history', 'history': history, 'next_before': cursor}
 
     roots: dict = {cidr: {'cidr': str(cidr), 'name': name, 'leaves': []} for cidr, name in db.execute(
-        'SELECT cidr,name FROM ipam.pool WHERE vrf=%s ORDER BY cidr LIMIT 257', (vrf,))}
+        'SELECT cidr,name FROM ipam.pool WHERE vrf=%s ORDER BY cidr LIMIT %s', (vrf, ROOT_LIMIT + 1))}
+    if len(roots) > ROOT_LIMIT:
+        raise Problem(503, 'POOL_LIMIT')
     if any(not root.subnet_of(scope) for root in roots):
         raise Problem(409, 'HISTORY_INCOMPLETE')
     if selected and selected not in roots:
         raise Problem(404, 'NOT_FOUND')
-    rows = db.execute('''SELECT root,cidr,state,department_code FROM ipam.pool_leaf WHERE vrf=%s
-                         ORDER BY cidr LIMIT %s''', (vrf, LIMIT + 1)).fetchall()
+    # An expired department may still own a block. Require its exact current
+    # delegation, not a directory entry or an inherited parent prefix.
+    rows = db.execute('''
+        SELECT l.root,l.cidr,l.state,p.department_code FROM ipam.pool_leaf l
+        LEFT JOIN ipam.prefix p ON p.vrf=l.vrf AND p.network=l.cidr AND p.department_code=l.department_code
+          AND tstzrange(p.valid_from,p.valid_to,'[)') @> %s
+        WHERE l.vrf=%s ORDER BY l.cidr LIMIT %s
+    ''', (at, vrf, LIMIT + 1)).fetchall()
     if len(rows) > LIMIT or len(departments) > 256:
         raise Problem(503, 'POOL_LIMIT')
-    recorded = {n for _, n, state, _ in rows if state == 'LEGACY'}
-    outside = sorted(legacy(db, vrf, at) - recorded)
-    # Never report capacity from a partition contradicted by a new protected /24.
-    if any(not b.subnet_of(scope) or any(b.subnet_of(r) for r in roots) for b in outside):
+    if any(state == 'DELEGATED' and code is None for _, _, state, code in rows):
         raise Problem(409, 'HISTORY_INCOMPLETE')
-    counts = _counts(db, vrf, at, outside + [n for _, n, _, _ in rows])
+    recorded = {n for _, n, state, _ in rows if state == 'LEGACY'}
+    try:
+        outside = sorted(legacy(db, vrf, at) - recorded)
+    except ChangeError as exc:
+        raise Problem(503 if exc.code == 'POOL_LIMIT' else exc.status, exc.code) from exc
+    # Never report capacity from a partition contradicted by a new protected /24.
+    if any(not b.subnet_of(scope) or any(b.overlaps(r) for r in roots) for b in outside):
+        raise Problem(409, 'HISTORY_INCOMPLETE')
+    owners = {net: root if state == 'DELEGATED' else None for root, net, state, _ in rows}
+    counts = _counts(db, vrf, at, owners | dict.fromkeys(outside))
 
     def leaf(net, state, code):
         registered, assigned, reserved, blocked = counts.get(net, (0, 0, 0, 0))
@@ -128,7 +151,6 @@ def report(db, actor, params):
         raise Problem(409, 'HISTORY_INCOMPLETE')
     recommendation = None
     if demand and candidates:
-        from workflow.space import recommend, usable
         match = recommend(candidates, demand)
         if match:
             # Each split adds one leaf. The budget is shared across roots.

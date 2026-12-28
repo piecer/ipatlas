@@ -32,11 +32,12 @@ function display(key, value, actions) {
     requireValue(value.includes('read') && value.every(a => Object.hasOwn(actions, a)));
     return value.map(a => actions[a]).join(', ');
   }
-  requireValue(text(value) || ((key === 'id' || key === 'policy_version') && positive(value)));
+  requireValue(text(value) || (key === 'id' && positive(value)) ||
+    (key === 'policy_version' && Number.isSafeInteger(value) && value >= 0));
   return String(value);
 }
 
-export function accessHistory(model, read, {el, stamp, actions, operations, parseNetwork}) {
+export function accessHistory(model, read, {el, stamp, actions, operations, parseNetwork, expands}) {
   const heading = el('h2', {tabIndex: -1}, '최근 변경 기록');
   const op = el('select', {id: 'acl-history-op'}, new Option('모든 작업', ''),
     ...Object.entries(operations).map(([key, label]) => new Option(label, key)));
@@ -71,13 +72,19 @@ export function accessHistory(model, read, {el, stamp, actions, operations, pars
       if (item && kind === 'grant') requireValue(parseNetwork(item.cidr));
     }
     if (kind === 'pool') {
-      requireValue(parseNetwork(after.cidr)?.prefix <= 24 && positive(after.policy_version) &&
+      requireValue(parseNetwork(after.cidr) && positive(after.policy_version) &&
         Object.keys(after).length === keys.length);
     }
-    if (kind === 'vrf') {
+    if (row.op === 'expand_vrf') {
+      keys.push('scope');
+      requireValue([before, after].every(item => item.vrf === row.target && Object.keys(item).length === keys.length) &&
+        Number.isSafeInteger(before.policy_version) && before.policy_version >= 0 &&
+        positive(after.policy_version) && after.policy_version === before.policy_version + 1 &&
+        expands(before.scope, after.scope));
+    } else if (kind === 'vrf') {
       // Legacy registrations did not record a scope. Never substitute today's value.
       if (Object.hasOwn(after, 'scope')) {
-        requireValue(parseNetwork(after.scope)?.prefix === 16);
+        requireValue(parseNetwork(after.scope));
         keys.push('scope');
       }
       requireValue(after.policy_version === 1 && Object.keys(after).length === keys.length);

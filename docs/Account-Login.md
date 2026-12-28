@@ -15,7 +15,7 @@ psql -X -v ON_ERROR_STOP=1 -f db/001_init.sql -f commands/002_assign.sql \
   -f db/012_bounded_reads.sql -f db/013_bulk.sql -f db/014_regions.sql -f db/015_pools.sql \
   -f db/018_evidence_replay.sql -f db/019_bulk_replay.sql \
   -f db/020_mixed_replay.sql -f db/021_bulk_mixed_replay.sql -f db/022_inventory_replay.sql \
-  -f db/023_change_inbox.sql -f db/024_export_jobs.sql -f db/026_vrf_networks.sql
+  -f db/023_change_inbox.sql -f db/024_export_jobs.sql -f db/026_vrf_networks.sql -f db/028_flexible_ipv4.sql
 ```
 
 3. 접속 대상과 백업을 확인하고 `python -m ops.accounts install`로 016 계정 스키마를 한 번 설치한다. 이어서 관리 터미널에서 `python -m ops.accounts bootstrap`을 실행하고 처음 사용할 관리자 비밀번호를 두 번 입력한다. 계정 ID는 기존 권한 원장의 보호된 `access`다. 관리자 비밀번호는 실행 인수나 환경 변수로 전달할 수 없다. 설치·최초 설정 재실행은 거부된다.
@@ -36,7 +36,7 @@ python -m ops.accounts serve --origin https://atlas.example.internal:8443 \
 
 | `--profile` | 신규 설치 순서 | 기존 설치에서 주의할 점 |
 |---|---|---|
-| `common` | 위 초기 설치 명령의 001–015(002는 `commands/`) → 018 → 019 → 020 → 021 → 022 → 023 → 024 → 026 | 015부터 표에 적은 각 공통 단계의 커밋 직후를 구분한다. 015 다음은 018, 019 다음은 020, 022 다음은 023이다. |
+| `common` | 위 초기 설치 명령의 001–015(002는 `commands/`) → 018 → 019 → 020 → 021 → 022 → 023 → 024 → 026 → 028 | 015부터 표에 적은 각 공통 단계의 커밋 직후를 구분한다. 015 다음은 018, 019 다음은 020, 022 다음은 023이다. |
 | `accounts` | 공통 → `python -m ops.accounts install`(016) → `python -m ops.accounts bootstrap` | 015부터 별도로 설치된 016을 인식한다. 이미 설치했다면 재설치하지 않는다. |
 | `observations` | 계정 초기 설정 → [관측 감사 설치](Observation-Intake.md#1-db-운영자-관측-이력-설치와-범위-등록) `python -m ops.observations install`(017) | 017 설치 직전에 기존 범위가 있으면 `REVIEW_SCOPES`에서 중단한다. 먼저 이관 계획을 확인한다. |
 | `replacement` | 관측 감사까지 갖춘 **격리 시험 원장만** → [025 → 027](Observation-Intake.md#필수-원천-교체-모의-승인) | 024에서 025를 설치한 원장은 026 → 027 순이다. 025와 026이 모두 있으면 낮은 목표로 점검해도 027을 요구한다. |
@@ -56,7 +56,7 @@ JSON 한 건의 `common_version`은 공통 단계, `options`는 확인한 선택
 
 ### 기존 원장 갱신
 
-015까지 설치한 원장은 아래 다섯 명령을 순서대로 실행한다. **019까지 적용했다면 두 번째부터, 022까지는 세 번째부터, 023까지는 네 번째부터, 024까지는 마지막 명령만** 실행한다. 018·019는 주소 판정과 대량 집계에서 완료 구간을 재사용한다. 020은 부분 복구 판정과 `ipam.evidence_at`, 021은 `ipam.refresh_rollup_bulk`, 022는 `ipam.inventory_at`을 갱신한다. 023은 개별 IP 신청 목록용 인덱스 두 개를, 024는 본인 CSV 작업 조회용 인덱스 하나를 추가한다. 026은 VRF별 관리망을 저장한다. **계정(016)·관측 감사(017) 설치와 독립적**이다. 신규 설치 명령에 이미 포함된 경우에는 다시 실행하지 않는다.
+015까지 설치한 원장은 아래 여섯 명령을 순서대로 실행한다. **019까지 적용했다면 두 번째부터, 022까지는 세 번째부터, 023까지는 네 번째부터, 024까지는 다섯 번째부터, 026까지는 마지막 명령만** 실행한다. 018·019는 주소 판정과 대량 집계에서 완료 구간을 재사용한다. 020은 부분 복구 판정과 `ipam.evidence_at`, 021은 `ipam.refresh_rollup_bulk`, 022는 `ipam.inventory_at`을 갱신한다. 023은 개별 IP 신청 목록용 인덱스 두 개를, 024는 본인 CSV 작업 조회용 인덱스 하나를 추가한다. 026은 VRF별 관리망을 저장하고 028은 IPv4 접두 길이 제한을 해제한다. **계정(016)·관측 감사(017) 설치와 독립적**이다. 신규 설치 명령에 이미 포함된 경우에는 다시 실행하지 않는다.
 
 대상 DB와 백업을 확인하고 반입·발행을 중지한 뒤 변경 시간에 기존 함수 소유자 권한으로 실행한다. 각 파일을 실행하는 역할에는 기존 함수를 교체할 때도 `ipam` 스키마의 `CREATE` 권한이 필요하다. 023은 `ipam.change_request` 소유자 권한으로 신청·승인 쓰기를 중지한 상태에서 실행한다. 024는 CSV 신청·처리·다운로드를 중지한 상태에서 `ipam.export_job` 소유자 권한으로 실행한다. 각 파일은 별도 트랜잭션이다. 실패 시 원인을 해결하고 실패한 파일부터 재개한다. 예를 들어 021에서 실패했다면 020의 자료형과 함수는 이미 생성됐으므로 021부터 재개한다. 기존 초기 설치 SQL이나 계정·감사 설치 명령을 다시 실행하지 않는다.
 
@@ -66,11 +66,16 @@ psql -X -v ON_ERROR_STOP=1 -f db/020_mixed_replay.sql -f db/021_bulk_mixed_repla
 psql -X -v ON_ERROR_STOP=1 -f db/023_change_inbox.sql
 psql -X -v ON_ERROR_STOP=1 -f db/024_export_jobs.sql
 psql -X -v ON_ERROR_STOP=1 -f db/026_vrf_networks.sql
+psql -X -v ON_ERROR_STOP=1 -f db/028_flexible_ipv4.sql
 ```
 
-026은 웹·작업자를 중지하고 `ipam.vrf` 소유자로 적용한다. 기존 VRF에만 종전 관리망 `10.10.0.0/16`을 기록하고 기본값을 제거한다. 원장 주소·규칙·감사 행은 바꾸지 않는다. 새 VRF에는 정렬된 IPv4 `/16`이 필수이며 등록 후 바꿀 수 없다. 과거 VRF 등록 이력에는 `scope`를 소급해서 표시하지 않는다. 적용 전 그룹 규칙과 관리 대역이 종전 관리망 안에 있는지 대조한다. 관리망과 맞지 않는 권한은 임의로 확대하거나 보정하지 않는다.
+026은 웹·작업자를 중지하고 `ipam.vrf` 소유자로 적용한다. 기존 VRF에만 종전 관리망 `10.10.0.0/16`을 기록하고 기본값을 제거한다. 원장 주소·규칙·감사 행은 바꾸지 않는다. 과거 VRF 등록 이력에는 `scope`를 소급해서 표시하지 않는다. 적용 전 그룹 규칙과 관리 대역이 종전 관리망 안에 있는지 대조한다. 관리망과 맞지 않는 권한은 임의로 확대하거나 보정하지 않는다.
+
+028은 웹과 작업자가 중지된 상태에서 `ipam.vrf`, `ipam.pool`, `ipam.access_grant`, `ipam.change_request` 및 관리망 트리거 함수 소유자로 적용한다. 영향 수를 `bigint`로 바꾸므로 테이블 잠금과 재작성 공간을 확보한다. 기존 관리망과 권한은 유지된다. 새 VRF에는 정렬된 IPv4 CIDR(`/0`~`/32`)을 명시한다. 기존 VRF는 [관리망 확장](Initial-Setup.md)으로만 넓힐 수 있다. 웹의 확장 처리에는 `ipam.vrf`의 `UPDATE (management_cidr)` 권한도 필요하다. DB 사용자 정의 설정은 애플리케이션의 실수 방지용이지 권한 검사 수단이 아니다. 사람이나 읽기 전용 계정에 이 쓰기 권한을 부여하지 않는다.
 
 웹·권한 판정·CSV 작업자에는 `ipam.vrf(vrf,management_cidr)` 조회 권한, VRF 등록 역할에는 두 열의 `INSERT` 권한이 필요하다. 관리자 목록은 권한 규칙이 없는 VRF도 포함해야 한다. DB 역할에 `ipam.vrf` 행 수준 보안이 적용되면 일부만 목록으로 제공하지 않고 `503 UNAVAILABLE`로 중단한다. 일반 사용자 세션은 여전히 해당 사용자의 권한으로 제한된다.
+
+대역의 사용 가능 공간을 계산할 때는 기존 주소와 세부 위임을 빠짐없이 확인해야 한다. DB의 행 수준 보안으로 원장의 일부만 보일 경우 미배정으로 간주하지 않고 대역 구성 조회, 미리보기, 신청 및 승인을 중단한다. 애플리케이션의 VRF·부서별 권한 검사는 별도로 적용한다.
 
 포털과 API를 같은 버전으로 교체한다. 관리망 정보가 없거나 다른 원장 응답이 오면 기존 화면으로 계속 신청하지 말고 설치 상태와 역할을 확인한 뒤 다시 로그인한다. 주소 링크의 VRF에 더는 접근할 수 없으면 다른 VRF의 같은 IP로 이동하지 않는다. 조회할 VRF를 확인하고 주소를 다시 입력한다.
 

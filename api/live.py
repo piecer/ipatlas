@@ -280,11 +280,15 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
         return FileResponse(PORTAL / asset)
 
     @contextmanager
-    def authorized(request, action=None, *, mutate=False, query=False):
+    def authorized(request, action=None, *, mutate=False, query=False, snapshot=False):
         with pool.connection() as db:
-            if query:
+            if query or snapshot:
                 # Row-share policy lock and inventory read live in this same snapshot.
                 db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+            if snapshot:
+                # Pin the clock on the first SELECT of each attempt: BEGIN can
+                # precede a visible approval, while catalog() can follow a hidden one.
+                (request.state.directory_as_of,), = db.execute('SELECT clock_timestamp()').fetchall()
             edit = mutate and action == 'manage_access'
             if accounts:
                 from auth.accounts import locked
@@ -344,10 +348,22 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
                 raise Problem(503, 'WRITE_FAILED')
         return JSONResponse(data)
 
+    def retry_read(load):
+        # A writer can commit while the REPEATABLE READ snapshot waits for
+        # access_state. Retry the entire read once, including identity lookup.
+        try:
+            return load()
+        except SerializationFailure:
+            return load()
+
     @app.get('/api/v2/access')
     def directory(request: Request):
-        with authorized(request, 'manage_access') as (db, _):
-            return directory_response(db, access.catalog(db, request.state.write_enabled))
+        def load():
+            # Ordinary approvals can advance pool versions under the shared access lock.
+            with authorized(request, 'manage_access', snapshot=accounts is not None) as (db, _):
+                at = request.state.directory_as_of if accounts is not None else None
+                return directory_response(db, access.catalog(db, request.state.write_enabled, as_of=at))
+        return retry_read(load) if accounts else load()
 
     @app.post('/api/v2/access')
     def edit_directory(request: Request):
@@ -363,15 +379,10 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
             return directory_response(db, data)
 
     def read(request, action, operation, *args):
-        # A writer can commit while the REPEATABLE READ snapshot waits for
-        # access_state. Retry the entire read once, including identity lookup.
-        for attempt in range(2):
-            try:
-                with authorized(request, action, query=True) as (db, actor):
-                    return JSONResponse(operation(db, actor, request.state.params, *args))
-            except SerializationFailure:
-                if attempt:
-                    raise
+        def load():
+            with authorized(request, action, query=True) as (db, actor):
+                return JSONResponse(operation(db, actor, request.state.params, *args))
+        return retry_read(load)
 
     @app.get('/api/v2/access/history')
     def access_history(request: Request):

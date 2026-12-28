@@ -3,7 +3,7 @@ import {accessHistory} from './access_history.js';
 
 const actions = {read: '조회·통계', history: '이력', request: '변경 요청', approve: '승인', audit: '감사', export: '내보내기'};
 const operations = {
-  create_vrf: 'VRF 등록', create_department: '부서 등록', create_pool: 'CIDR 직접 등록',
+  create_vrf: 'VRF 등록', expand_vrf: '관리망 확장', create_department: '부서 등록', create_pool: 'CIDR 직접 등록',
   create_group: '그룹 생성', update_group: '그룹 수정', delete_group: '그룹 삭제',
   create_user: '사용자 생성', update_user: '사용자 수정', add_grant: '권한 추가', revoke_grant: '권한 회수',
 };
@@ -57,18 +57,37 @@ function parseNetwork(cidr) {
   if (typeof cidr !== 'string') return null;
   const [ip, bits, ...extra] = cidr.split('/');
   const parts = ip.split('.');
-  if (extra.length || !/^(1[6-9]|2\d|3[0-2])$/.test(bits) || parts.length !== 4 ||
+  if (extra.length || !/^([0-9]|[12]\d|3[0-2])$/.test(bits) || parts.length !== 4 ||
       !parts.every(p => /^(0|[1-9]\d{0,2})$/.test(p) && Number(p) < 256)) return null;
   const start = parts.reduce((n, p) => n * 256 + Number(p), 0);
   const prefix = Number(bits), size = 2 ** (32 - prefix);
   if (start % size) return null;
-  return {scope: `${parts[0]}.${parts[1]}.0.0/16`, prefix, start, end: start + size};
+  return {prefix, start, end: start + size};
 }
 
-function inScope(cidr, scope, maxPrefix = 32) {
-  const net = parseNetwork(cidr);
-  return net !== null && net.scope === scope && net.prefix <= maxPrefix;
+function inScope(cidr, scope) {
+  const net = parseNetwork(cidr), bounds = parseNetwork(scope);
+  return net !== null && bounds !== null && bounds.start <= net.start && net.end <= bounds.end;
 }
+
+const expands = (current, proposed) => current !== proposed && inScope(current, proposed);
+const scopeLabel = scope => scope === '0.0.0.0/0' ? `${scope} (IPv4 전체)` : scope;
+
+function cidrHelp(scope) {
+  const {prefix} = parseNetwork(scope);
+  return prefix === 32 ? `이 관리망의 CIDR은 ${scope}만 가능합니다.` :
+    `${scopeLabel(scope)} 안에서 네트워크 시작 주소로 정렬한 CIDR(/${prefix}~32)을 입력하세요.`;
+}
+
+// The directory lists rules by ID. An expansion must not rewrite even a whole-scope grant.
+function unchangedGrants(previous, next) {
+  return previous.length === next.length && previous.every((g, i) =>
+    ['id', 'group_id', 'vrf', 'cidr', 'department_code'].every(key => g[key] === next[i][key]) &&
+    sameSet(g.actions, next[i].actions));
+}
+
+// Keep one extra character so a pasted /320 can't be truncated into a valid /32.
+const cidrInput = (id, props) => el('input', {id, maxLength: 19, required: true, ...props});
 
 function poolVersion(model, vrf) {
   const versions = model.pool_versions;
@@ -81,7 +100,7 @@ function scopeIndex({vrfs, vrf_scopes: values, grants}) {
   if (!Array.isArray(vrfs) || !values || typeof values !== 'object' || Array.isArray(values)) throw Error('Missing VRF scopes');
   const scopes = new Map(Object.entries(values));
   if (scopes.size !== vrfs.length || new Set(vrfs).size !== vrfs.length ||
-      !vrfs.every(v => typeof v === 'string' && v && parseNetwork(scopes.get(v))?.prefix === 16) ||
+      !vrfs.every(v => typeof v === 'string' && v && parseNetwork(scopes.get(v))) ||
       !grants.every(g => inScope(g.cidr, scopes.get(g.vrf)))) throw Error('Invalid VRF scopes');
   return scopes;
 }
@@ -174,7 +193,7 @@ function departmentNames(model, codes) {
   return codes.length === 1 ? '전체 부서' : `전체 부서(미지정 포함) 중 ${codes.slice(1).map(name).join(', ')} 제외`;
 }
 
-// Slice the /16 only at rule boundaries, independently for each VRF/action.
+// Slice only at rule boundaries, independently for each VRF/action, even for /0.
 // Merge adjacent runs even if a redundant grant introduced another boundary.
 function scopeChanges(removed, added, other) {
   const changes = {gain: [], loss: [], kept: []};
@@ -335,20 +354,25 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       sequence++;
       pending = reload.disabled = false;
       refreshPending = false;
-      const accountSetup = switchUser === null && ['create_pool', 'create_vrf', 'create_department'].includes(payload?.op);
+      const accountSetup = switchUser === null && ['create_pool', 'create_vrf', 'expand_vrf', 'create_department'].includes(payload?.op);
       const stale = code === 'POLICY_STALE' && (!accountSetup || httpStatus === 409);
       if (accountSetup) {
         // A gateway can return a coded error even after the registration committed.
         const conflict = httpStatus === 409 && ['POLICY_STALE', 'VERSION_CONFLICT', 'POOL_LIMIT',
-          'POOL_OVERLAP', 'ALREADY_EXISTS', 'POLICY_LIMIT'].includes(code);
+          'POOL_OVERLAP', 'POOL_CONFLICT', 'ALREADY_EXISTS', 'POLICY_LIMIT'].includes(code);
         const rejected = conflict || httpStatus === 401 || httpStatus === 403 ||
           (httpStatus === 404 && code === 'NOT_FOUND') || (httpStatus === 422 && code === 'INVALID_INPUT');
         if (payload.op === 'create_pool' && !stale) setupCidr = '';
         if (!rejected) {
           const check = payload.op === 'create_pool' ? '새로고침 → 변경 이력에서 CIDR과 티켓 번호를' : '새로고침 후 목록과 변경 이력을';
-          message = `등록 결과를 확인하지 못했습니다. 다시 제출하지 말고 ${check} 확인하세요.`;
+          const action = payload.op === 'expand_vrf' ? '관리망 확장' : '등록';
+          message = `${action} 결과를 확인하지 못했습니다. 다시 제출하지 말고 ${check} 확인하세요.`;
         } else if (conflict && code === 'VERSION_CONFLICT') {
           message += ' 대역 정책이 변경됐습니다.';
+        } else if (conflict && code === 'POOL_CONFLICT') {
+          message = '기존 원장 보호 구간과 상위 대역 경계가 충돌합니다. 등록 대역과 기존 위임을 확인하세요.';
+        } else if (conflict && code === 'POOL_LIMIT') {
+          message = '상위 대역, 말단 구간 또는 기존 원장 보호 구간 수가 한도를 초과합니다.';
         }
       }
       // Only an explicit CAS refusal proves the edit did not commit. Never
@@ -382,12 +406,15 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
         if (payload?.op === 'create_vrf' && next.scopes.get(payload.vrf) !== payload.scope) {
           return fail('등록한 VRF의 관리 대역을 확인할 수 없습니다.');
         }
+        if (payload?.op === 'expand_vrf' && (data.revision !== payload.revision + 1 ||
+            next.scopes.get(payload.vrf) !== payload.scope || data.pool_versions?.[payload.vrf] !== payload.policy_version + 1 ||
+            !unchangedGrants(model.grants, next.grants))) return fail();
         if (payload?.op === 'create_pool') {
           const saved = data.registered_pool;
           if (!saved || data.revision !== payload.revision + 1 ||
               !['vrf', 'cidr', 'name', 'ticket'].every(k => saved[k] === payload[k]) ||
               saved.policy_version !== payload.policy_version + 1 || data.pool_versions?.[payload.vrf] !== saved.policy_version ||
-              !inScope(saved.cidr, next.scopes.get(saved.vrf), 24)) {
+              !inScope(saved.cidr, next.scopes.get(saved.vrf))) {
             return fail();
           }
           setupCidr = '';
@@ -426,6 +453,11 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       if (payload) directory.querySelector('[aria-current=true]')?.focus({preventScroll: true});
       status.textContent = payload ? `${operations[payload.op]} 완료 · 버전 ${data.revision}` :
         draft ? '최신 정책입니다. 충돌한 초안을 다시 검토하거나 다른 편집을 시작하세요.' : '';
+      if (payload?.op === 'expand_vrf') {
+        status.textContent += ` · ${payload.vrf} · ${payload.scope} · 대역 정책 버전 ${data.pool_versions[payload.vrf]}` +
+          ' — 기존 권한은 그대로입니다. 대역 관리에 필요한 새 관리망 전체 권한을 확인하세요.';
+        setup.querySelector('#setup-vrf').focus();
+      }
       if (payload?.op === 'create_pool') {
         const guidance = model.departments.size ? '신청자는 IP 자원 관리에서 미배정 구간과 활성 부서를 확인하세요.' :
           '부서 등록을 먼저 완료한 뒤 신청자에게 안내하세요.';
@@ -440,7 +472,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
 
   function targetOf(p) {
     if (p.op === 'create_vrf') return model.vrfs.find(v => v === p.vrf);
-    if (p.op === 'create_pool') return [model.scopes.get(p.vrf), poolVersion(model, p.vrf)];
+    if (p.op === 'create_pool' || p.op === 'expand_vrf') return poolVersion(model, p.vrf);
     if (p.op === 'create_department') return model.departments.get(p.code);
     if (p.op.endsWith('_user')) return model.users.find(u => u.subject === p.subject);
     if (p.op === 'revoke_grant') return model.grants.find(g => g.id === p.id);
@@ -472,7 +504,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       }
       people = members.map(u => [u.subject, u.groups, u.enabled]);
     }
-    return JSON.stringify([target, model.groups.filter(g => sources.has(g.id)), [...alternatePaths],
+    return JSON.stringify([target, model.scopes.get(p.vrf), model.groups.filter(g => sources.has(g.id)), [...alternatePaths],
       model.grants.filter(g => sources.has(g.group_id) || alternatePaths.has(g.group_id)), people]);
   }
 
@@ -480,8 +512,9 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     if (!draft || dialog || pending || retired || !model.write_enabled) return;
     const {payload: p, original} = draft;
     const target = targetOf(p);
-    if (p.op === 'create_pool' && (setupVrf !== p.vrf || setupCidr !== p.cidr || draftContext(p) !== original)) {
-      status.textContent = '선택한 VRF·CIDR 또는 대역 정책이 변경되어 복원할 수 없습니다. 등록 대역을 다시 확인하세요.';
+    if ((p.op === 'create_pool' || p.op === 'expand_vrf') && (setupVrf !== p.vrf ||
+        (p.op === 'create_pool' && setupCidr !== p.cidr) || draftContext(p) !== original)) {
+      status.textContent = '선택한 VRF·CIDR 또는 대역 정책이 변경되어 복원할 수 없습니다. 관리망과 대상 대역을 다시 확인하세요.';
       return;
     }
     if (draft.team && model.grants.length >= 128) {
@@ -496,7 +529,10 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       return;
     }
     const field = id => dialog.querySelector('#acl-' + id);
-    if (p.op === 'create_pool') {
+    if (p.op === 'expand_vrf') {
+      expandVrf(p.vrf);
+      field('scope').value = p.scope;
+    } else if (p.op === 'create_pool') {
       registerPool(p.vrf, p.cidr);
       field('name').value = p.name;
       field('ticket').value = p.ticket;
@@ -572,7 +608,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     const fallback = practice ? `기능 검증 · ${operations[op]}` : '';
     const reason = el('textarea', {id: 'acl-reason', required: !practice, maxLength: 200, rows: 2, placeholder: fallback});
     const error = el('p', {id: 'acl-error', role: 'alert'});
-    const destructive = ['delete_group', 'revoke_grant'].includes(op);
+    const destructive = ['delete_group', 'revoke_grant', 'expand_vrf'].includes(op);
     const save = el('button', {type: 'submit', id: 'acl-save', className: destructive ? 'acl-danger' : 'primary'},
       destructive || op === 'create_pool' ? operations[op] : '저장');
     const form = el('form', {method: 'post', autocomplete: 'off'}, el('fieldset', {},
@@ -621,11 +657,11 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
   function register(op) {
     const vrf = op === 'create_vrf';
     const id = el('input', {id: 'acl-id', required: true, maxLength: 32, placeholder: vrf ? '예: west-hq' : '예: HQ-ENG'});
-    const input = vrf ? el('input', {id: 'acl-scope', required: true, maxLength: 18, placeholder: '10.10.0.0/16'}) :
+    const input = vrf ? cidrInput('acl-scope', {placeholder: '10.10.0.0/16'}) :
       el('input', {id: 'acl-name', required: true, maxLength: 60});
     const fields = [el('label', {}, vrf ? 'VRF ID' : '부서 코드', id),
       hint(`${vrf ? '영문 소문자' : '영문자'}로 시작 · ${vrf ? '소문자' : '대소문자'}, 숫자, - 및 _ 사용 · 최대 32자`),
-      el('label', {}, vrf ? '관리 대역 (IPv4 /16)' : '부서 이름', input),
+      el('label', {}, vrf ? '관리 대역 (IPv4 /0~32)' : '부서 이름', input),
       hint(vrf ? '주소 공간과 최초 정책만 만듭니다. IP 대역이나 권한을 자동 등록하지 않습니다.' :
         '모든 VRF에서 사용할 공통 부서입니다. 저장 시점부터 부서 이력이 시작됩니다.')];
     editor(op, fields, () => {
@@ -633,7 +669,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       if (!(vrf ? /^[a-z][a-z0-9_-]{0,31}$/ : /^[A-Za-z][A-Za-z0-9_-]{0,31}$/).test(key)) return 'ID 형식을 확인하세요.';
       if (vrf ? model.vrfs.includes(key) : model.departments.has(key)) return '이미 등록된 항목입니다.';
       if (vrf) {
-        if (parseNetwork(input.value)?.prefix !== 16) return '관리 대역은 IPv4 네트워크 시작 주소와 /16으로 입력하세요.';
+        if (!parseNetwork(input.value)) return '관리 대역은 IPv4 네트워크 시작 주소와 접두사 길이(/0~32)로 입력하세요.';
         return {vrf: key, scope: input.value};
       }
       if (!input.value.trim()) return '부서 이름을 입력하세요.';
@@ -641,9 +677,30 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     });
   }
 
+  function canExpand(vrf) {
+    return logins && !practice && model.write_enabled === true && vrf === setupVrf &&
+      poolVersion(model, vrf) !== null && parseNetwork(model.scopes.get(vrf))?.prefix > 0;
+  }
+
+  function expandVrf(vrf) {
+    if (!canExpand(vrf)) return;
+    const current = model.scopes.get(vrf), version = poolVersion(model, vrf);
+    const scope = cidrInput('acl-scope');
+    editor('expand_vrf', [
+      el('p', {}, el('strong', {}, `${vrf} · 현재 관리망 ${current}`), hint(` · 대역 정책 버전 ${version}`)),
+      el('label', {}, '새 관리망 (IPv4 CIDR)', scope),
+      hint('현재 관리망 전체를 포함하는 더 넓은 상위망만 입력하세요. 확장 후 축소할 수 없습니다.'),
+      el('p', {}, '기존 권한은 자동으로 확대되지 않습니다. 대역 관리에는 부서 제한 없이 새 관리망 전체에 대한 권한이 필요합니다.'),
+      el('p', {}, '이 VRF에서 승인 대기 중인 변경은 다시 신청해야 합니다.'),
+    ], () => {
+      if (!expands(current, scope.value)) return `${current} 전체를 포함하는 더 넓은 IPv4 상위망을 입력하세요.`;
+      return {vrf, scope: scope.value, policy_version: version};
+    }, body => `${vrf} 관리망을 확장할까요?\n${current} → ${scopeLabel(body.scope)}\n확장 후 축소할 수 없으며 기존 권한은 그대로입니다.`);
+  }
+
   function registerPool(vrf, cidr) {
     const version = poolVersion(model, vrf);
-    if (!logins || version === null || !inScope(cidr, model.scopes.get(vrf), 24)) return;
+    if (!logins || version === null || !inScope(cidr, model.scopes.get(vrf))) return;
     const name = el('input', {id: 'acl-name', required: true, maxLength: 60});
     const ticket = el('input', {id: 'acl-ticket', required: true, maxLength: 100});
     editor('create_pool', [
@@ -765,14 +822,14 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       if (filteredVrf || setupVrf) vrf.value = filteredVrf || setupVrf;
       if (model.departments.has(filteredDepartment)) department.value = filteredDepartment;
     }
-    const cidr = el('input', {id: 'acl-cidr', required: true, maxLength: 18});
+    const cidr = cidrInput('acl-cidr');
     const guidance = el('small', {ariaLive: 'polite'});
     vrf.onchange = () => {
       const scope = model.scopes.get(vrf.value);
       vrf.form?.querySelector('#acl-error')?.replaceChildren();
       cidr.value = '';
       cidr.placeholder = scope ?? '';
-      guidance.textContent = scope ? `${scope} 내의 네트워크 주소 · /16~32` : '먼저 VRF를 선택하세요.';
+      guidance.textContent = scope ? cidrHelp(scope) : '먼저 VRF를 선택하세요.';
     };
     vrf.onchange();
     const choices = el('fieldset', {id: 'acl-actions'}, el('legend', {}, '허용 작업'),
@@ -788,7 +845,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       const target = group ?? model.byId.get(picker.value);
       if (!target || !model.vrfs.includes(vrf.value)) return '대상 그룹과 VRF를 선택하세요.';
       const network = cidr.value, scope = model.scopes.get(vrf.value);
-      if (!inScope(network, scope)) return `${scope} 안에서 대역 시작 주소로 정렬한 CIDR(/16~32)을 입력하세요.`;
+      if (!inScope(network, scope)) return cidrHelp(scope);
       const selected = Array.from(choices.querySelectorAll('input:checked'), input => input.value);
       const code = fromTeam ? filteredDepartment : department.value || null;
       if (model.grants.some(g => g.group_id === target.id && g.vrf === vrf.value && g.cidr === network &&
@@ -930,7 +987,9 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       addGrant(model.byId.get(groupId), {preset: action});
     }, !setupVrf || !groupId || model.grants.length >= 128);
     const ready = el('p', {id: 'setup-readiness', role: 'status'});
-    const cidr = el('input', {id: 'setup-cidr', value: setupCidr, maxLength: 18, className: 'mono', disabled: !setupVrf});
+    const current = hint('');
+    const expand = add('vrf-expand', operations.expand_vrf, () => expandVrf(vrfs.value));
+    const cidr = cidrInput('setup-cidr', {value: setupCidr, className: 'mono', disabled: !setupVrf, required: false});
     const direct = add('pool-add', operations.create_pool, () => registerPool(vrfs.value, cidr.value));
     const guidance = el('small', {id: 'setup-guidance'});
     cidr.setAttribute('aria-describedby', guidance.id);
@@ -949,12 +1008,12 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     });
     function updateRegistration() {
       const scope = model.scopes.get(setupVrf);
-      const valid = inScope(cidr.value, scope, 24);
+      const valid = inScope(cidr.value, scope);
       const unavailable = poolVersion(model, setupVrf) === null;
       direct.disabled = !valid || unavailable || model.write_enabled !== true;
       guidance.textContent = !scope ? '먼저 VRF를 등록하세요.' : !model.write_enabled ? '읽기 전용입니다.' :
         unavailable ? '대역 정책을 확인할 수 없어 직접 등록할 수 없습니다.' :
-        valid ? `${setupVrf} · 직접 등록하면 별도 승인 없이 적용됩니다.` : `${scope} 안의 /16~24 네트워크 시작 주소를 입력하세요.`;
+        valid ? `${setupVrf} · 직접 등록하면 별도 승인 없이 적용됩니다.` : cidrHelp(scope);
       setupCidr = cidr.value;
       link.value = valid ? `${location.origin}/?` + new URLSearchParams({view: 'pools', vrf: setupVrf, register: setupCidr}) : '';
       copy.disabled = !valid;
@@ -964,7 +1023,10 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     function selectVrf() {
       if (setupVrf !== vrfs.value) cidr.value = '';
       setupVrf = vrfs.value;
-      cidr.placeholder = model.scopes.get(setupVrf) ?? '';
+      const scope = model.scopes.get(setupVrf);
+      cidr.placeholder = scope ?? '';
+      current.textContent = scope ? `현재 관리망 ${scopeLabel(scope)}` : '';
+      expand.disabled = !canExpand(setupVrf);
       ready.textContent = readiness(model, logins, setupVrf);
       updateRegistration();
     }
@@ -973,6 +1035,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     const counts = `VRF ${model.vrfs.length}개 · 부서 ${model.departments.size}개 · 그룹 ${model.groups.length}개`;
     setup.replaceChildren(el('summary', {}, '운영 초기 설정', hint(counts)), box('setup-grid',
       step('01  주소 공간과 부서', row(vrfs, add('vrf-add', 'VRF 등록', () => register('create_vrf'), model.vrfs.length >= 128)),
+        row(current, expand),
         row(depts, add('department-add', '부서 등록', () => register('create_department'), model.departments.size >= 256), teamRights),
         hint('부서는 모든 VRF에서 공유합니다. 등록만으로 IP가 배정되지는 않습니다.')),
       step('02  상위 대역 등록', el('label', {}, '등록할 CIDR', cidr), guidance, direct,
@@ -981,7 +1044,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
         mode = 'groups'; browse(); editGroup(null, true);
       }, model.groupCount >= 64)), row(role('request', '신청 권한'), role('approve', '승인 권한'),
         add('user-add', '사용자 생성', () => { mode = 'users'; browse(); editUser(null, groupId); }, !groupId || model.userCount >= 128)),
-        hint('두 그룹에 각각 전체 부서 · /16 권한을 설정하세요. 사용자 생성 후 로그인 관리에서 임시 비밀번호를 발급하세요.'))), ready);
+        hint('두 그룹에 각각 전체 부서 · 관리망 전체 권한을 설정하세요. 사용자 생성 후 로그인 관리에서 임시 비밀번호를 발급하세요.'))), ready);
   }
 
   function render() {
@@ -989,14 +1052,14 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     // read. An audit page never replaces the editor's revision or draft.
     const history = accessHistory(model, (params, done, fail) => {
       if (!pending && !retired) api('access', 'access/history', params, done, fail);
-    }, {el, stamp, actions, operations, parseNetwork});
+    }, {el, stamp, actions, operations, parseNetwork, expands});
     content.replaceChildren(box('acl-workspace', sidebar, detail), history.panel);
     navigation?.replaceChildren(el('span', {className: 'nav-label'}, '접근 권한'), groupTab, userTab, teamTab);
     if (logins) {
       loginOverview();
       renderSetup();
       content.prepend(setup, overview);
-    }
+    } else content.prepend(hint('시연에서는 기존 VRF를 사용합니다. VRF 등록과 관리망 확장은 계정 모드의 권한 관리자만 할 수 있습니다.'));
     browse();
     openHistory.onclick = history.open;
     openHistory.hidden = false;
