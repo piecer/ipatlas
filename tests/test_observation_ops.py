@@ -627,7 +627,7 @@ class Intake(unittest.TestCase):
         at = datetime(2025, 6, 1, tzinfo=UTC)
         with psycopg.connect(autocommit=True) as db, TemporaryDirectory() as folder:
             db.execute("""INSERT INTO ipam.vrf(vrf,management_cidr) VALUES
-                ('managed-east','172.20.0.0/16'), ('managed-twin','172.20.0.0/16')""")
+                ('managed-east','172.16.0.0/12'), ('managed-twin','172.20.255.255/32')""")
             db.execute("INSERT INTO ipam.pool VALUES (%s,'172.20.255.0/24','test')", (vrf,))
             db.execute('''INSERT INTO ipam.pool_leaf VALUES
                 (%s,'172.20.255.0/24','172.20.255.0/24','DELEGATED','HQ-ENG')''', (vrf,))

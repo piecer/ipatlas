@@ -75,9 +75,16 @@ def get_change(db, actor, change_id):
     change = _record(db.execute("SELECT * FROM ipam.change_request WHERE change_id = %s",
                                 (_uuid(change_id),)))
     require(change, 404, "NOT_FOUND")
+    payload = change["payload"]
     action = "request" if actor.subject == change["requester"] else "approve"
+    op = payload.get("action")
+    if action == "request" and isinstance(op, str) and op.startswith("POOL_"):
+        from .pools import permitted
+        # Pool reviewers can also see their own history after a scope change.
+        if permitted(actor, payload.get("vrf"), "approve"):
+            action = "approve"
     require(action in actor.actions, 404, "NOT_FOUND")
-    snapshot(db, actor, action, change["payload"], change["original_departments"])
+    snapshot(db, actor, action, payload, change["original_departments"])
     return _result(change)
 
 

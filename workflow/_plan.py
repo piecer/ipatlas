@@ -233,7 +233,7 @@ def plan(db, requester, payload, current):
     exact = None
     if payload['action'] in ('ASSIGN', 'RESERVE', 'DELEGATE'):
         from . import pools
-        pools.check_owner(db, payload, block)
+        pools.check_owner(db, payload, block, at)
     if payload['action'].startswith('POOL_'):
         from . import pools
         current.pool = pools.prepare(db, payload, block, at)

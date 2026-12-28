@@ -69,8 +69,6 @@ def resolve(db, subject, *, edit=False):
             raise RuntimeError('missing management scope')
         if root is not None:
             scope = IPv4Network(root)
-            if scope.prefixlen != 16:
-                raise RuntimeError('invalid management scope')
             if not net.subnet_of(scope) and not (dense and set(actions) <= {'read', 'history'}):
                 raise RuntimeError('grant outside management scope')
             scopes[vrf] = root

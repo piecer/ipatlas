@@ -33,7 +33,7 @@ def _targets(scopes):
         except ValueError:
             raise ValueError('INVALID_SCOPE') from None
         size += net.num_addresses
-        if (not IDENTIFIER.fullmatch(vrf) or str(net) != cidr or net.prefixlen < 16
+        if (not IDENTIFIER.fullmatch(vrf) or str(net) != cidr
                 or size > MAX_ADDRESSES or any(net.overlaps(other) for other in targets[vrf])):
             raise ValueError('INVALID_SCOPE')
         targets[vrf].append(net)
@@ -74,7 +74,7 @@ def _inventory(cur, targets, when, rows):
     pairs = [(vrf, net) for vrf, nets in targets.items() for net in nets]
     for vrf, net in pairs:
         root = roots.get(vrf)
-        if not isinstance(root, IPv4Network) or root.prefixlen != 16 or not net.subnet_of(root):
+        if not isinstance(root, IPv4Network) or not net.subnet_of(root):
             raise ValueError('INVALID_SCOPE')
     codes = {r['department_code'] for r in rows if r['department_code'] and IDENTIFIER.fullmatch(r['department_code'])}
     departments = {code for code, in cur.execute('''SELECT code FROM ipam.department_history

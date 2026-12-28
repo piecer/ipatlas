@@ -48,7 +48,7 @@ class Dashboard(SeededHTTP):
         self.call('dashboard', AREA, role='access', status=403)
 
     def test_closed_scope(self):
-        for query in [CORE, {'vrf': 'core'}, {**AREA, 'cidr': '10.10.1.0/16'},
+        for query in [CORE, {'vrf': 'core'}, {**AREA, 'cidr': '0.0.0.0/0'}, {**AREA, 'cidr': '10.10.1.0/16'},
                       {**AREA, 'group_by': 'using'}, {**AREA, 'department_code': 'DEV'}]:
             self.call('dashboard', query, status=422)
         self.call('dashboard', {**AREA, 'vrf': 'other'}, status=404)
@@ -176,6 +176,36 @@ class Dashboard(SeededHTTP):
 
 @unittest.skipUnless(DOCKER, 'requires private PostgreSQL')
 class VerificationSnapshot(Client):
+    def test_full_ipv4_grant_reads_sparse_endpoints_and_masked_rollups(self):
+        import psycopg
+
+        from ops.http_test import serve
+        from projections.worker import refresh
+        from tests.test_pools import sandbox
+
+        self.enterContext(sandbox())
+        db = self.enterContext(psycopg.connect(autocommit=True))
+        db.execute("INSERT INTO ipam.vrf(vrf,management_cidr) VALUES ('wide','0.0.0.0/0')")
+        db.execute("INSERT INTO ipam.policy_history(vrf,version,valid_from) VALUES ('wide',1,'2024-01-01Z')")
+        db.execute("""INSERT INTO ipam.access_grant(group_id,vrf,cidr,actions) VALUES
+            ('managers','wide','0.0.0.0/0',ARRAY['read','history']),
+            ('security-team','wide','255.255.255.255/32',ARRAY['read'])""")
+        db.execute("""WITH added AS (INSERT INTO ipam.address(vrf,ip) VALUES
+            ('wide','0.0.0.0'), ('wide','255.255.255.254'), ('wide','255.255.255.255') RETURNING id)
+            INSERT INTO ipam.address_lifecycle(address_id,valid_from) SELECT id,'2024-01-01Z' FROM added""")
+        refresh(db, db.execute('SELECT clock_timestamp()').fetchone()[0], bulk=True)
+        self.url = self.enterContext(serve())
+        query = {'vrf': 'wide', 'cidr': '0.0.0.0/0'}
+        first = self.call('addresses', dict(query, limit=2))
+        second = self.call('addresses', dict(query, limit=2, cursor=first['next_cursor']))
+        self.assertEqual([r['ip'] for r in first['items'] + second['items']],
+                         ['0.0.0.0', '255.255.255.254', '255.255.255.255'])
+        for role, whole, last in [('manager', 3, 2), ('security', 1, 1)]:
+            for axis in ['total', 'department', 'block']:
+                self.assertEqual(self.call('rollups', dict(query, group_by=axis), role=role)['total'], whole)
+            self.assertEqual(self.call('rollups', dict(query, cidr='255.255.255.255/32'), role=role)['total'], 1)
+            self.assertEqual(self.call('dashboard', dict(query, cidr='255.255.0.0/16'), role=role)['total'], last)
+
     def test_timeline_includes_last_tick_and_reversions_but_never_bridges_a_gap(self):
         from datetime import timedelta
 

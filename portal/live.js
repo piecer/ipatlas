@@ -112,9 +112,8 @@ const present = obj => Object.fromEntries(Object.entries(obj).filter(([, value])
 function network(value) {
   if (typeof value !== 'string') return null;
   const [ip, size, ...rest] = value.split('/');
-  if (rest.length || !validIP(ip) || !/^(1[6-9]|2\d|3[0-2])$/.test(size)) return null;
-  const [, , third, fourth] = ip.split('.').map(Number);
-  if ((third * 256 + fourth) % (2 ** (32 - Number(size)))) return null;
+  if (rest.length || !validIP(ip) || !/^(?:[0-9]|[12]\d|3[0-2])$/.test(size)) return null;
+  if (numericIP(ip) % (2 ** (32 - Number(size)))) return null;
   return {ip, bits: Number(size)};
 }
 
@@ -133,15 +132,40 @@ function intersects(left, right) {
   return Math.floor(numericIP(a.ip) / size) === Math.floor(numericIP(b.ip) / size);
 }
 
-// A management network bounds the grants; it never replaces one. All networks
-// accepted by network() are /16 or narrower, so intersection means containment here.
+// Intersection is sufficient for masked reads, not for registration or grants.
+function contains(scope, cidr) {
+  return network(scope)?.bits <= network(cidr)?.bits && intersects(scope, cidr);
+}
+
+function mapBlock(vrf, ip) {
+  const scope = session.vrf_scopes[vrf];
+  return inside(ip, scope) ? scope : prefix(ip) + '0/24';
+}
+
+const defaultGroup = cidr => network(cidr).bits < 16 ? 'department' : 'block';
+const region = cidr => cidr.split('.').slice(0, 2).join('.') + '.0.0/16';
+
+// Dashboard and planning detail are /16 windows. Keep one option per grant
+// plus the active selection, even for a /0; never enumerate every window.
+function reportWindows(vrf) {
+  const grants = (session.grants || []).filter(g => g.vrf === vrf && g.actions.includes('read'));
+  const ranges = new Set(grants.map(g => region(g.cidr)));
+  const wide = grants.some(g => network(g.cidr).bits < 16);
+  const visible = cidr => network(cidr)?.bits === 16 && grants.some(g => intersects(g.cidr, cidr));
+  if (wide) {
+    if (visible(state.range)) ranges.add(state.range);
+    if (network(state.cidr) && visible(region(state.cidr))) ranges.add(region(state.cidr));
+  }
+  return {ranges, wide, visible};
+}
+
 function validScopes({vrfs, vrf_scopes: scopes, grants, pool_vrfs: pools = []}) {
   if (!Array.isArray(vrfs) || vrfs.length > 128 || new Set(vrfs).size !== vrfs.length ||
       !scopes || typeof scopes !== 'object' || Array.isArray(scopes) || Object.keys(scopes).length !== vrfs.length ||
-      !vrfs.every(v => typeof v === 'string' && v && Object.hasOwn(scopes, v) && network(scopes[v])?.bits === 16) ||
+      !vrfs.every(v => typeof v === 'string' && v && Object.hasOwn(scopes, v) && network(scopes[v])) ||
       !Array.isArray(pools) || !pools.every(v => vrfs.includes(v))) return false;
   if (grants === undefined) return !accountMode && !pools.length;
-  return Array.isArray(grants) && grants.every(g => g && vrfs.includes(g.vrf) && intersects(scopes[g.vrf], g.cidr) &&
+  return Array.isArray(grants) && grants.every(g => g && vrfs.includes(g.vrf) && contains(scopes[g.vrf], g.cidr) &&
     Array.isArray(g.actions) && g.actions.includes('read')) && vrfs.every(v => grants.some(g => g.vrf === v));
 }
 
@@ -206,17 +230,24 @@ function coverageHold(code) {
 function initialBlock(vrf, current) {
   const scope = session.vrf_scopes[vrf];
   const rules = session.grants?.filter(g => g.vrf === vrf && g.actions.includes('read'));
-  if (!rules?.length) return intersects(scope, current) ? current : scope;
-  if (rules.some(g => intersects(g.cidr, current))) return current;
+  if (!rules?.length) return contains(scope, current) ? current : scope;
+  if (contains(scope, current) && rules.some(g => intersects(g.cidr, current))) return current;
   const net = network(rules[0].cidr);
-  return net.bits < 24 ? rules[0].cidr : prefix(net.ip) + '0/24';
+  return net.bits < 24 ? rules[0].cidr : mapBlock(vrf, net.ip);
+}
+
+// Without an address selection, even a narrow account grant can contain
+// the demo block by coincidence. Start from the grant instead.
+function initialView(vrf, view) {
+  const useGrant = accountMode || network(session.vrf_scopes[vrf]).bits < 16;
+  return {...initial, vrf, view, cidr: useGrant ? initialBlock(vrf, '') : initial.cidr, ip: ''};
 }
 
 // Changing VRFs may change both the visible address and the kind of read:
-// /16–23 is a rollup, never an address-map query.
+// /0–23 is a rollup, never an address-map query.
 function mapSelection(vrf, current, ip = '', group = '') {
   const cidr = initialBlock(vrf, current);
-  return {vrf, cidr, ip: inside(ip, cidr) ? ip : '', group_by: network(cidr).bits < 24 ? group || 'block' : ''};
+  return {vrf, cidr, ip: inside(ip, cidr) ? ip : '', group_by: network(cidr).bits < 24 ? group || defaultGroup(cidr) : ''};
 }
 
 function scopeError() {
@@ -239,7 +270,7 @@ function myAccess() {
     jump.onclick = () => {
       el.open = false;
       navigate({...initial, vrf: g.vrf, cidr: g.cidr, ip: '', department_code: g.department_code ?? '',
-        group_by: network(g.cidr).bits < 24 ? 'block' : ''});
+        group_by: network(g.cidr).bits < 24 ? defaultGroup(g.cidr) : ''});
     };
     card.append(node('b', `${source} · ${g.group_name} (${g.group_id})`), jump,
       node('p', `${g.department_code ?? '모든 부서'}  /  ${Object.keys(rights).filter(k => g.actions.includes(k)).map(k => rights[k]).join(' · ')}`));
@@ -256,7 +287,7 @@ function save(push = false) {
   if (query !== location.search) history[push ? 'pushState' : 'replaceState'](null, '', query);
 }
 
-function restore(deferMap = false) {
+function restore({deferMap = false, resetReport = false} = {}) {
   if (!allowed('read') || !session.vrfs.length) return;
   $('search-error').textContent = '';
   const params = new URLSearchParams(pilotMode ? pilot.restore(session) : location.search);
@@ -265,22 +296,28 @@ function restore(deferMap = false) {
     if (params.has(key)) state[key] = params.get(key);
   }
   // A setup link is only a draft. Never substitute another visible VRF or
-  // the entire /16 when the requested network is invalid or out of scope.
+  // the entire management network when the requested network is invalid or out of scope.
+  const requested = params.getAll('vrf');
   const registration = accountMode ? params.get('register') : null;
   if (state.view === 'pools' || registration !== null) {
-    const eligible = state.view === 'pools' && params.getAll('vrf').length === 1 && canViewPools(state.vrf);
-    const draft = params.size === 3 && poolGrant(state.vrf, 'request') && network(registration)?.bits <= 24 &&
-      intersects(session.vrf_scopes[state.vrf], registration);
+    const eligible = state.view === 'pools' && requested.length === 1 && canViewPools(state.vrf);
+    const draft = params.size === 3 && poolGrant(state.vrf, 'request') &&
+      contains(session.vrf_scopes[state.vrf], registration);
     if (!eligible || (registration !== null && !draft)) {
-      Object.assign(state, initial, {vrf: session.vrfs[0], view: 'invalid', ip: ''});
+      Object.assign(state, initialView(session.vrfs[0], 'invalid'));
       return load();
     }
-    Object.assign(state, initial, {vrf: state.vrf, view: 'pools', ip: ''});
+    Object.assign(state, initialView(state.vrf, 'pools'));
     // Keep the original scope through reloads until a request is accepted.
     if (!registration) save();
     return load({registration});
   }
+  // A default VRF can seed the controls, but no view may inherit another VRF's target.
   if (!session.vrfs.includes(state.vrf)) state.vrf = session.vrfs.includes('core') ? 'core' : session.vrfs[0];
+  if (requested.length > 1 || (requested.length === 1 && requested[0] !== state.vrf)) {
+    Object.assign(state, initial, {vrf: state.vrf, cidr: '', ip: ''});
+    return load({invalidVrf: true});
+  }
   if (state.view === 'followup') {
     const permitted = session.followup === true && state.vrf === 'lab';
     Object.assign(state, initial, permitted ? {...handoverRange, view: 'followup'} :
@@ -288,21 +325,23 @@ function restore(deferMap = false) {
     save();
     return load();
   }
-  if (state.view === 'plan' || (!pilotMode && state.view === 'dashboard')) {
+  // Policy changes retire reports. Return to the map only after validating its VRF.
+  if (!resetReport && (state.view === 'plan' || (!pilotMode && state.view === 'dashboard'))) {
     const {vrf, view, basis, range} = state;
-    Object.assign(state, initial, {vrf, view, basis, range});
+    Object.assign(state, initialView(vrf, view), {basis, range});
     return load();
   }
+  if (network(session.vrf_scopes[state.vrf]).bits < 16 && !params.has('cidr') && !params.has('ip')) {
+    state.cidr = initialBlock(state.vrf, '');
+    state.ip = '';
+  }
   Object.assign(state, mapView);
-  // A default VRF can seed the controls, but must not inherit another VRF's target.
-  const requested = params.getAll('vrf');
-  const invalidVrf = requested.length > 1 || (requested.length === 1 && requested[0] !== state.vrf);
   if (state.mode !== 'activity') state.mode = 'allocation';
-  if (!params.has('cidr')) state.cidr = params.has('ip') ? prefix(state.ip) + '0/24' : initialBlock(state.vrf, state.cidr);
-  if (invalidVrf || !intersects(session.vrf_scopes[state.vrf], state.cidr) ||
+  if (!params.has('cidr')) state.cidr = params.has('ip') ? mapBlock(state.vrf, state.ip) : initialBlock(state.vrf, state.cidr);
+  if (!contains(session.vrf_scopes[state.vrf], state.cidr) ||
       (params.has('ip') && (!validIP(state.ip) || !inside(state.ip, state.cidr)))) {
     Object.assign(state, initial, {vrf: state.vrf, cidr: '', ip: ''});
-    return load({invalidVrf});
+    return load();
   }
   if (!permits('history')) state.as_of = '';
   if (!validIP(state.ip) || !inside(state.ip, state.cidr)) state.ip = '';
@@ -313,7 +352,7 @@ function restore(deferMap = false) {
     $('search-error').textContent = '지원하지 않는 URL입니다. 기본 대역을 표시합니다.';
   }
   if (network(state.cidr).bits < 24) {
-    if (![...$('group-by').options].some(o => o.value === state.group_by)) state.group_by = 'block';
+    if (![...$('group-by').options].some(o => o.value === state.group_by)) state.group_by = defaultGroup(state.cidr);
     Object.assign(state, {ip: '', as_of: '', allocation: '', activity: ''});
   } else state.group_by = '';
   if (deferMap) {
@@ -346,7 +385,10 @@ function showControls() {
   if (state.view === 'pools') document.querySelector('h1').textContent = 'IP 자원 관리';
   document.title = document.querySelector('h1').textContent + ' · IPAtlas';
   $('plan-scope').hidden = $('plan-basis').hidden = $('plan-time').hidden = !plan;
-  $('find').hidden = Boolean(state.view);
+  const pickRegion = (plan || dashboard) && reportWindows(state.vrf).wide;
+  $('find').hidden = Boolean(state.view) && !pickRegion;
+  $('query').placeholder = pickRegion ? '조회할 IP 또는 /16' : 'IP, 끝자리 또는 CIDR';
+  $('query').setAttribute('aria-label', $('query').placeholder);
   if (state.view) {
     $('up').hidden = $('filters').hidden = true;
     $('find').reset();
@@ -359,8 +401,9 @@ function showControls() {
   $('activity').value = state.activity;
   $('time-filter').hidden = !permits('history') || Boolean(state.group_by);
   $('activity').parentElement.hidden = $('allocation').parentElement.hidden = Boolean(state.group_by);
-  $('up').hidden = Boolean(state.group_by);
-  $('up').textContent = state.as_of ? '현재 /16 통계' : '/16 통계';
+  const bits = network(session.vrf_scopes[state.vrf])?.bits;
+  $('up').hidden = Boolean(state.group_by) || bits >= 24;
+  $('up').textContent = `${state.as_of ? '현재 ' : ''}/${bits} 통계`;
   $('as-of-input').value = state.as_of ? localTime(state.as_of) : '';
   timeEdited = false;
   $('now').hidden = !state.as_of;
@@ -498,6 +541,8 @@ async function api(channel, path, params, done, onError, payload, key) {
       code = body.code;
       const message = path === 'history' && code === 'RANGE_TOO_DENSE' ?
         '이력 경계가 500개를 초과합니다. 조회 기간을 줄여 다시 확인하세요.' :
+        code === 'RANGE_TOO_DENSE' && (path === 'rollups' || path === 'addresses') ?
+        '조회 결과가 많습니다. 더 작은 CIDR을 입력하세요.' :
         Object.hasOwn(labels, code) ? labels[code] : labels[status] || error;
       error = message + ` (${code} · 요청 ${body.request_id})`;
       throw new Error('API error');
@@ -615,7 +660,7 @@ function operatorScope(vrf) {
 }
 
 function appendVerificationHandoff(target, {vrf, cidr, generation}) {
-  if (!intersects(operatorScope(vrf), cidr) ||
+  if (!contains(operatorScope(vrf), cidr) ||
       !(network(cidr)?.bits >= 24) || !integer(generation) || generation < 1) return;
   const label = '운영자에게 전달할 대조 조건', panel = node('details', '', 'coverage-handoff');
   panel.id = 'verify-handoff';
@@ -633,7 +678,7 @@ function appendCoverageHandoff(target, vrf, mapAt, {ip, cidr, ips}) {
   if (!scope || !utc(mapAt) || mapAt.slice(0, 10) < '0001-01-31') return;
   const block = cidr !== undefined;
   if (block) {
-    if (network(cidr)?.bits !== 24 || !intersects(scope, cidr)) return;
+    if (network(cidr)?.bits !== 24 || !contains(scope, cidr)) return;
   } else if (!(ips ?? [ip]).every(value => validIP(value) && intersects(scope, `${value}/32`))) return;
   const label = block ? '운영자에게 전달할 대역 조회 조건' : ips ? '운영자에게 전달할 IP 조회 조건' : '운영자에게 전달할 조회 조건';
   const panel = node('details', '', 'coverage-handoff');
@@ -1084,10 +1129,12 @@ function load({registration = null, appliedPool = null, appliedIp = null, rechec
   if (state.view === 'dashboard') {
     clearBlocks();
     const openMap = (cidr, allocation = '', activity = '', ip = '', as_of = '') => {
+      if (network(cidr)?.bits === 24 && intersects(session.vrf_scopes[state.vrf], cidr) &&
+          !contains(session.vrf_scopes[state.vrf], cidr)) cidr = session.vrf_scopes[state.vrf];
       navigate({...initial, vrf: state.vrf, cidr, allocation, activity, ip, as_of});
       $('query').focus();
     };
-    unmountDashboard = mountDashboard({state, session, api, cancel, navigate, save, stamp, node, inside, validateRow,
+    unmountDashboard = mountDashboard({state, session, reportWindows, region, api, cancel, navigate, save, stamp, node, inside, validateRow,
       network, intersects, numericIP, exactStamp, timeKey, validateHistory, rehearsal, appendVerificationHandoff,
       appendCoverageHandoff, openMap, inspect: ip => openMap(`${ip}/32`, '', '', ip),
       openTimelinePoint: (ip, as_of) => navigate({...initial, vrf: state.vrf, ip, cidr: `${ip}/32`, as_of},
@@ -1117,7 +1164,7 @@ function load({registration = null, appliedPool = null, appliedIp = null, rechec
   }
   if (state.view === 'plan') {
     clearBlocks();
-    unmountPlanning = mountPlanning({state, session, api, cancel, navigate, save, stamp, node, inside, validateRow,
+    unmountPlanning = mountPlanning({state, session, reportWindows, api, cancel, navigate, save, stamp, node, inside, validateRow,
       appendCoverageHandoff,
       inspect: ip => {
         navigate({...initial, vrf: state.vrf, cidr: `${ip}/32`, ip});
@@ -1125,7 +1172,7 @@ function load({registration = null, appliedPool = null, appliedIp = null, rechec
       }});
     return;
   }
-  if (!intersects(session.vrf_scopes[state.vrf], state.cidr)) {
+  if (!contains(session.vrf_scopes[state.vrf], state.cidr)) {
     clearBlocks();
     $('filters').hidden = $('up').hidden = true;
     $('message').textContent = '';
@@ -1227,8 +1274,9 @@ function reconnect(status, channel) {
     });
   }
   // Retire drafts and export jobs, but revalidate the same user's explicit
-  // address or rollup link against the new session before selecting anything.
-  const keepLink = status !== 401 && !pilotMode && !state.view && new URLSearchParams(location.search).has('vrf');
+  // map or report link against the new session before selecting anything.
+  const keepLink = status !== 401 && !pilotMode && ['', 'dashboard', 'plan'].includes(state.view) &&
+    new URLSearchParams(location.search).has('vrf');
   connect(true, null, {keepLink});
 }
 
@@ -1294,7 +1342,7 @@ function connect(reset = false, afterConnect, {keepLink = false} = {}) {
     pilot?.status();
     // Guided navigation owns the first read. A concurrent default map could
     // retire the receipt or silently replace an inaccessible return target.
-    restore(Boolean(afterConnect || practiceTransfer));
+    restore({deferMap: Boolean(afterConnect || practiceTransfer), resetReport: reset && keepLink});
     if (practiceTransfer) {
       const own = actor === practiceTransfer.requester;
       if (allowed(own ? 'request' : 'approve')) reviewPool(practiceTransfer.id, true);
@@ -1340,7 +1388,7 @@ if (!accountMode) {
 }
 $('show-pools').onclick = () => {
   if (canViewPools(state.vrf) && state.view !== 'pools') {
-    navigate({...initial, view: 'pools', vrf: state.vrf, ip: ''});
+    navigate(initialView(state.vrf, 'pools'));
   }
 };
 $('show-dashboard').onclick = () => {
@@ -1367,7 +1415,9 @@ window.addEventListener('popstate', () => {
 $('vrf').onchange = () => {
   const vrf = $('vrf').value;
   if (!session?.vrfs.includes(vrf)) return;
-  const selection = mapSelection(vrf, state.cidr, state.view ? '' : state.ip, state.group_by);
+  // Only address exploration has a visible map or rollup to carry across VRFs.
+  const {cidr, ip, group_by} = state.view ? initialView(vrf, state.view) : state;
+  const selection = mapSelection(vrf, cidr, ip, group_by);
   if (state.view === 'pools') return navigate({...initial, ...selection, view: canViewPools(vrf) ? 'pools' : ''});
   if (state.view === 'dashboard') return navigate({...initial, ...selection, view: 'dashboard'});
   if (state.view === 'plan') return navigate({...initial, ...selection, view: 'plan', basis: state.basis});
@@ -1414,12 +1464,20 @@ $('find').onsubmit = event => {
   const value = $('query').value.trim();
   const net = network(value);
   const scope = session.vrf_scopes[state.vrf];
-  if (net && !intersects(scope, value)) return scopeError();
+  if (state.view === 'dashboard' || state.view === 'plan') {
+    const range = validIP(value) ? region(value) : value;
+    if (!reportWindows(state.vrf).visible(range)) {
+      $('search-error').textContent = '조회 권한이 있는 IPv4 주소 또는 정렬된 /16 분석 범위를 입력하세요.';
+      return;
+    }
+    return navigate({range});
+  }
+  if (net && !contains(scope, value)) return scopeError();
   if (net?.bits >= 24) return navigate({cidr: value, ip: inside(state.ip, value) ? state.ip : '', group_by: ''});
   if (net) return openStats(value);
   const ip = /^\d+$/.test(value) ? prefix(state.cidr) + value : value;
   if (!validIP(ip)) {
-    $('search-error').textContent = 'IPv4, 끝자리(0~255) 또는 정렬된 CIDR(/16~23 통계, /24~32 지도)을 입력하세요.';
+    $('search-error').textContent = 'IPv4, 끝자리(0~255) 또는 정렬된 CIDR(/0~23 통계, /24~32 지도)을 입력하세요.';
     return;
   }
   if (!intersects(scope, `${ip}/32`)) return scopeError();
@@ -1430,12 +1488,12 @@ $('find').onsubmit = event => {
   api('find', 'addresses', present({vrf: state.vrf, ip, as_of: state.as_of}), data => {
     requireData(data.vrf === state.vrf && data.items.length === 1 && data.items[0].ip === ip);
     validateRow(data.items[0], state.vrf);
-    navigate({ip, cidr: prefix(ip) + '0/24', group_by: '', ...noFilter});
+    navigate({ip, cidr: mapBlock(state.vrf, ip), group_by: '', ...noFilter});
   }, error => { clearBlocks(); $('message').textContent = error; });
 };
 
 function openStats(cidr) {
-  navigate({cidr, group_by: 'block', ip: '', as_of: '', allocation: '', activity: ''});
+  navigate({cidr, group_by: defaultGroup(cidr), ip: '', as_of: '', allocation: '', activity: ''});
 }
 $('up').onclick = () => openStats(session.vrf_scopes[state.vrf]);
 $('group-by').onchange = () => navigate({group_by: $('group-by').value});
@@ -1464,7 +1522,7 @@ function statsRow(key, totals, footer = false) {
 }
 
 // Keep the native selector (and keyboard focus) across map reads within one VRF.
-let blockVrf, stopBlockClock, stopStatsClock;
+let blockVrf, blockRange, stopBlockClock, stopStatsClock;
 function clearBlocks() {
   cancel('blocks');
   stopBlockClock?.();
@@ -1479,20 +1537,23 @@ function syncBlocks() {
   if (session.integrated !== true || state.group_by || state.as_of) {
     return clearBlocks();
   }
-  if (blockVrf === state.vrf) {
+  const {vrf} = state, scope = session.vrf_scopes[vrf];
+  const cidr = network(scope).bits < 16 ? region(state.cidr) : scope;
+  if (blockVrf === vrf && blockRange === cidr) {
     $('block').value = state.cidr;
     return;
   }
   clearBlocks();
-  const {vrf} = state, cidr = session.vrf_scopes[vrf];
   blockVrf = vrf;
+  blockRange = cidr;
   api('blocks', 'rollups', {vrf, cidr, group_by: 'block'}, (data, receivedAt) => {
     const {keys, groups} = aggregate(data, vrf, 'block');
     requireData(keys.length);
     const options = keys.map(key => {
       const count = groups.get(key).total;
       requireData(intersects(cidr, key) && count <= 256);
-      return new Option(`${key} · 관리 ${count}개`, key);
+      const target = contains(scope, key) ? key : scope;
+      return new Option(`${target} · 관리 ${count}개`, target);
     });
     $('block').replaceChildren(...options);
     $('block').value = state.cidr;
@@ -1897,8 +1958,8 @@ function returnToRequester(requester, payload, pool) {
   const {vrf, ip, cidr} = payload;
   switchUser(requester, () => {
     if (pool ? canViewPools(vrf) : session.vrfs.includes(vrf)) {
-      if (pool) navigate({...initial, view: 'pools', vrf, ip: ''}, {appliedPool: payload});
-      else navigate({...initial, vrf, cidr: cidr || prefix(ip) + '0/24', ip: ip || ''}, {appliedIp: ip});
+      if (pool) navigate(initialView(vrf, 'pools'), {appliedPool: payload});
+      else navigate({...initial, vrf, cidr: cidr || mapBlock(vrf, ip), ip: ip || ''}, {appliedIp: ip});
       $('main').focus();
     } else $('search-error').textContent = '신청자의 현재 조회 권한을 확인하세요.';
   });

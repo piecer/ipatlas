@@ -100,7 +100,7 @@ class Preflight(unittest.TestCase):
             self.assertEqual(self.check(profile)['next_step'], 'db/027_replacement_network.sql')
         local.install(self.config, ('db/027_replacement_network.sql',))
         self.assertEqual(self.check('replacement', status=0), {
-            'postgres_major': 17, 'profile': 'replacement', 'common_version': '026',
+            'postgres_major': 17, 'profile': 'replacement', 'common_version': '028',
             'options': ['016', '017', '025', '027'], 'status': 'CURRENT', 'next_step': None})
         self.assertEqual(self.db.execute('SELECT count(*) FROM ipam.observation_audit').fetchone(), (0,))
 
@@ -120,7 +120,106 @@ class Preflight(unittest.TestCase):
             local.install(self.config, (path,))
         self.assertEqual(self.check('observations')['next_step'], 'db/027_replacement_network.sql')
         local.install(self.config, ('db/027_replacement_network.sql',))
-        self.assertEqual(self.check('observations', status=0)['common_version'], '026')
+        self.assertEqual(self.check('observations', status=0)['common_version'], '028')
+
+    def test_flexible_ipv4_upgrade_with_existing_replacement(self):
+        from ops import accounts, local
+        from tests.test_observation_ops import invoke
+
+        end = local.MIGRATIONS.index('db/026_vrf_networks.sql') + 1
+        local.install(self.config, local.MIGRATIONS[:end])
+        db = self.db
+        accounts.install(db)
+        self.bootstrap()
+        invoke('install')
+        local.install(self.config, ('db/025_scope_replacement.sql', 'db/027_replacement_network.sql'))
+        db.execute("INSERT INTO ipam.vrf VALUES ('east','172.20.0.0/16')")
+        db.execute("INSERT INTO ipam.access_group(id,name) VALUES ('east','East')")
+        db.execute("""INSERT INTO ipam.access_grant(group_id,vrf,cidr,actions)
+                      VALUES ('east','east','172.20.0.0/16','{read}')""")
+        db.execute("INSERT INTO ipam.pool VALUES ('east','172.20.0.0/16','East')")
+        self.insert_change('POOL_REGISTER', 65536)
+
+        def snapshot():
+            return (db.execute('TABLE ipam.vrf').fetchall(), db.execute('TABLE ipam.access_grant').fetchall(),
+                    db.execute('TABLE ipam.pool').fetchall(), db.execute('TABLE ipam.change_request').fetchall(),
+                    db.execute("""SELECT oid,tgfoid FROM pg_trigger WHERE tgrelid='ipam.vrf'::regclass
+                                  AND tgname='fixed_management_cidr'""").fetchone())
+
+        before = snapshot()
+        self.assertIsNotNone(before[-1])
+        self.assertEqual(self.check('replacement')['next_step'], 'db/028_flexible_ipv4.sql')
+        local.install(self.config, local.MIGRATIONS[end:])
+        self.assertEqual(snapshot(), before)
+        result = self.check('replacement', status=0)
+        self.assertEqual((result['common_version'], result['options']), ('028', ['016', '017', '025', '027']))
+
+    def test_flexible_ipv4_prefixes(self):
+        import psycopg
+
+        from ops import local
+
+        local.install(self.config)
+        db = self.db
+        db.execute("INSERT INTO ipam.access_group(id,name) VALUES ('east','East')")
+        vrf = 'INSERT INTO ipam.vrf(vrf,management_cidr) VALUES (%s,%s)'
+        grant = "INSERT INTO ipam.access_grant(group_id,vrf,cidr,actions) VALUES ('east',%s,%s,'{read}')"
+        pool = "INSERT INTO ipam.pool(vrf,cidr,name) VALUES (%s,%s,'East')"
+        for length in range(33):
+            args = (f'east-{length}', f'0.0.0.0/{length}')
+            for statement in (vrf, grant, pool):
+                db.execute(statement, args)
+        with self.assertRaises(psycopg.errors.NotNullViolation):
+            db.execute("INSERT INTO ipam.vrf(vrf) VALUES ('missing')")
+        for statement, name in ((vrf, 'v6'), (grant, 'east-0'), (pool, 'east-0')):
+            with self.subTest(statement=statement), self.assertRaises(psycopg.errors.CheckViolation):
+                db.execute(statement, (name, '::/0'))
+
+    def test_vrf_requires_explicit_strict_expansion(self):
+        import psycopg
+
+        from ops import local
+
+        local.install(self.config)
+        db = self.db
+        db.execute("INSERT INTO ipam.vrf VALUES ('east','172.20.0.0/16')")
+        update = "UPDATE ipam.vrf SET management_cidr=%s WHERE vrf='east' RETURNING management_cidr::text"
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            db.execute(update, ('172.16.0.0/12',))
+        with db.transaction():
+            db.execute("SET LOCAL ipam.expand_vrf = 'no'")
+            with self.assertRaises(psycopg.errors.CheckViolation), db.transaction():
+                db.execute(update, ('172.16.0.0/12',))
+            db.execute("SET LOCAL ipam.expand_vrf = 'yes'")
+            for invalid in ('172.20.0.0/17', '172.21.0.0/16', '10.0.0.0/8', '::/0'):
+                with self.subTest(cidr=invalid), self.assertRaises(psycopg.errors.CheckViolation), db.transaction():
+                    db.execute(update, (invalid,))
+            self.assertEqual(db.execute(update, ('172.16.0.0/12',)).fetchone(), ('172.16.0.0/12',))
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            db.execute(update, ('0.0.0.0/0',))
+
+    def insert_change(self, action, count):
+        return self.db.execute("""INSERT INTO ipam.change_request
+            (requester,request_key,payload,original_departments,diff_hash,affected_count,requested_at,expires_at)
+            VALUES ('east',gen_random_uuid(),jsonb_build_object('action',%s::text),'{}',repeat('0',64),%s,
+                    now(),now()+interval '1 hour') RETURNING affected_count""", (action, count)).fetchone()
+
+    def test_flexible_ipv4_change_count_boundaries(self):
+        import psycopg
+
+        from ops import local
+
+        local.install(self.config)
+        self.assertEqual(self.insert_change('POOL_REGISTER', 65537), (65537,))
+        for action, limit in (('POOL_REGISTER', 4294967296), ('ASSIGN', 256), ('POOLX', 256), (None, 256)):
+            with self.subTest(action=action):
+                for count in (0, limit):
+                    self.assertEqual(self.insert_change(action, count), (count,))
+                for count in (-1, limit + 1):
+                    with self.assertRaises(psycopg.errors.CheckViolation):
+                        self.insert_change(action, count)
+        self.assertEqual(self.db.execute('SELECT pg_typeof(affected_count)::text FROM ipam.change_request LIMIT 1')
+                         .fetchone(), ('bigint',))
 
     def test_partial_and_changed_objects_are_not_an_upgrade_prefix(self):
         from ops import local
@@ -248,7 +347,12 @@ class Preflight(unittest.TestCase):
         for path in ('db/025_scope_replacement.sql', 'db/027_replacement_network.sql'):
             local.install(self.config, (path,))
             record(path[3:6])
-        self.assertEqual(preflight.REFERENCE.read_bytes(), (json.dumps(changes, sort_keys=True, indent=2) + '\n').encode())
+        reference = preflight.REFERENCE.read_bytes()
+        expected = json.loads(reference)
+        for step, signatures in changes.items():
+            with self.subTest(step=step):
+                self.assertEqual(expected.get(step, {}), signatures)
+        self.assertEqual(reference, (json.dumps(changes, sort_keys=True, indent=2) + '\n').encode())
 
     def test_restricted_reader_profile_and_scope_guards(self):
         import psycopg
