@@ -3,7 +3,6 @@ import argparse
 import json
 import os
 import re
-import signal
 import sys
 from collections import Counter
 from datetime import timedelta
@@ -11,7 +10,6 @@ from hashlib import sha256
 from ipaddress import IPv4Address, IPv4Network
 from itertools import pairwise
 from pathlib import Path
-from time import monotonic, sleep
 from uuid import UUID
 
 import psycopg
@@ -20,7 +18,7 @@ from psycopg.rows import dict_row, tuple_row
 
 from auth import IDENTIFIER, management_scope
 from observation import _time
-from ops import accounts, source_diagnostics
+from ops import accounts, rollup_schedule, source_diagnostics
 from ops.source_diagnostics import MAX_ADDRESS_SCOPES
 from projections.worker import refresh
 
@@ -1202,54 +1200,20 @@ def _execute(db, args):
 
 
 def _schedule(args):
-    """One dedicated session owns the lock; each publication owns a fresh transaction."""
     if not LABEL.fullmatch(args.ticket):
         raise Refused('INVALID_INPUT')
-    publish = argparse.Namespace(operation='publish', ticket=args.ticket, bulk=args.bulk)
-    stopped = False
+    request = argparse.Namespace(operation='publish', ticket=args.ticket, bulk=args.bulk)
 
-    def stop(signum, frame):
-        nonlocal stopped
-        stopped = True
+    def acquire(db):
+        _begin(db, 'schedule')
+        if db.execute('SELECT pg_try_advisory_lock(%s,%s)', SCHEDULER_LOCK).fetchone() != (True,):
+            raise Refused('SCHEDULER_ACTIVE')
 
-    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
-    try:
-        for sig in previous:
-            signal.signal(sig, stop)
-        with psycopg.connect(autocommit=True, connect_timeout=5, application_name='ipatlas-rollup-scheduler') as db:
-            db.execute("SET statement_timeout='5min'")
-            with db.transaction():
-                _begin(db, 'schedule')
-                if db.execute('SELECT pg_try_advisory_lock(%s,%s)', SCHEDULER_LOCK).fetchone() != (True,):
-                    raise Refused('SCHEDULER_ACTIVE')
-            busy = 0
-            last_success = None
-            while not stopped:
-                try:
-                    with db.transaction():
-                        result = _execute(db, publish)
-                except psycopg.errors.LockNotAvailable:
-                    busy += 1
-                    message = 'PUBLISH_BUSY_LIMIT' if busy >= 3 else 'PUBLISH_BUSY'
-                    if args.diagnose:
-                        generation = last_success['generation'] if last_success else None
-                        message = json.dumps({'operation': 'schedule', 'code': message, 'consecutive_busy': busy,
-                                              'last_success': last_success, 'next_command': _recheck(generation)},
-                                             sort_keys=True)
-                    if busy >= 3:
-                        return message  # Report the terminal event only after releasing the session.
-                    print(message, file=sys.stderr, flush=True)
-                else:
-                    busy = 0
-                    last_success = {'generation': result['generation'], 'as_of': result['as_of']}
-                    print(json.dumps(result, sort_keys=True), flush=True)
-                # Fixed delay: no backlog of timer ticks and no transaction held during the wait.
-                due = monotonic() + args.interval_seconds
-                while not stopped and (remaining := due - monotonic()) > 0:
-                    sleep(min(remaining, 0.2))
-    finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
+    def publish(db):
+        return _execute(db, request)
+
+    return rollup_schedule.run(interval_seconds=args.interval_seconds, acquire=acquire, publish=publish,
+                               recheck=_recheck if args.diagnose else None)
 
 
 def _planning_count(values, maximum):
