@@ -1,4 +1,4 @@
-"""Short, serialized approval-time writes. No commit in this module."""
+"""Short, serialized ledger writes. No commit in this module."""
 
 import json
 
@@ -138,6 +138,34 @@ def _address(db, body, at, row, change_id):
     return address_id, None, before, after
 
 
+def register_pool(db, actor, request_id, *, vrf, cidr, name, ticket, reason, version):
+    """Account setup only. Never accept an operation or a pending change ID here."""
+    from auth import management_scope
+
+    from . import pools
+    from ._plan import Snapshot
+
+    require(actor.subject == 'access' and 'manage_access' in actor.actions, 403, 'FORBIDDEN')
+    body = {'action': 'POOL_REGISTER', 'vrf': vrf, 'cidr': cidr, 'name': name,
+            'ticket': ticket, 'reason': reason, 'policy_version': version}
+    block = pools.validate(body)
+    require(not db.autocommit and db.execute('SHOW transaction_isolation').fetchone() == ('read committed',),
+            503, 'UNSAFE_TRANSACTION')
+    # A filtered address or prefix must never be mistaken for free space.
+    db.execute('SET LOCAL row_security = off')
+    scope = management_scope(db, vrf)
+    require(scope and block.subnet_of(scope))
+    lock_sources(db, body)
+    at, = db.execute('SELECT clock_timestamp()').fetchone()
+    current = Snapshot(at, block, [], set(), None, pools.prepare(db, body, block, at))
+    _advance_policy(db, body, at)
+    address_id, policy_vrf, before, after = pools.apply(db, body, current)
+    after.update(action=body['action'], vrf=vrf, ticket=ticket, expected_policy_version=version,
+                 affected_count=block.num_addresses, request_id=request_id, result='APPLIED', mode='ADMIN_DIRECT')
+    _record_event(db, actor, body, at, block, address_id, policy_vrf, before, after, request_id)
+    return {'vrf': vrf, 'cidr': cidr, 'name': name, 'ticket': ticket, 'policy_version': after['version']}
+
+
 def apply(db, change, actor, current):
     at, block, rows = current.at, current.block, current.rows
     body = change["payload"]
@@ -158,6 +186,10 @@ def apply(db, change, actor, current):
                  action=body["action"], expected_policy_version=body["policy_version"],
                  diff_hash=change["diff_hash"], affected_count=change["affected_count"],
                  change_id=trace, result="APPLIED")
+    return _record_event(db, actor, body, at, block, address_id, policy_vrf, before, after, trace)
+
+
+def _record_event(db, actor, body, at, block, address_id, policy_vrf, before, after, trace):
     audit_id, recorded = _insert(db, """
         INSERT INTO ipam.audit(address_id, policy_vrf, version, actor, reason, changed_at,
                                before_data, after_data)

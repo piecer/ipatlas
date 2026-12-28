@@ -27,7 +27,7 @@ IPAtlas는 관리 부서·사용 부서·할당 이력과 관측 근거를 구�
 
 설치 전이나 업그레이드 중단 후에는 `python -m ops.preflight --profile accounts`로 [설치 상태와 다음 절차](docs/Account-Login.md#읽기-전용-사전-점검)를 확인한다. 전용 PostgreSQL 17에서만 사용하며 변경을 적용하지 않는다.
 
-빈 DB에서는 `access`로 로그인해 **접근 권한 관리 → 운영 초기 설정**에서 VRF와 부서를 등록하고 신청자와 승인자를 준비한다. 새 VRF를 등록할 때 관리할 IPv4 `/16` 하나를 직접 입력한다. 이 설정만으로 권한이나 주소가 생기지 않는다. [첫 대역 등록과 부서 배정](docs/Initial-Setup.md)은 두 업무 계정이 별도로 진행한다. 기존 VRF는 [026 적용](docs/Account-Login.md#기존-원장-갱신) 후에도 `10.10.0.0/16`을 유지한다.
+빈 DB에서는 `access`로 로그인해 **접근 권한 관리 → 운영 초기 설정 → VRF 등록 → 부서 등록 → CIDR 직접 등록** 순으로 진행한다. 신청자·승인자 계정을 먼저 만들 필요가 없다. VRF별 IPv4 `/16` 안에서 `/16`~`/24` 상위 대역을 등록하며, 사용자 권한이나 개별 IP는 생기지 않는다. 일반 사용자의 대역 등록은 기존처럼 신청·승인을 거친다. [부서 배정과 IP 사용 등록](docs/Initial-Setup.md)은 항상 별도 승인이 필요하다. 기존 VRF는 [026 적용](docs/Account-Login.md#기존-원장-갱신) 후에도 `10.10.0.0/16`을 유지한다.
 
 부서 배정 후에는 [관측 근거 반입과 첫 IP 할당](docs/Observation-Intake.md)을 따른다. 등록 전 `python -m ops.observations inspect-source`로 비식별 JSONL 표본과 기존 범위 중첩을 읽기 전용으로 검사한다. [진단 상한 사전 점검](docs/Observation-Intake.md#진단-상한-사전-점검)에서 새 범위를 포함해 한 IP 또는 한 `/24`의 필수 범위가 32개를 넘는지 확인한다. 미검사는 통과가 아니다.
 

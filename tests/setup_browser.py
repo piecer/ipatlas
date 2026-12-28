@@ -17,6 +17,8 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
     setup = admin.locator('#acl-setup')
     expect(setup).to_be_visible()
     expect(admin.locator('#setup-vrf-add')).to_be_enabled()
+    direct = setup.get_by_role('button', name='CIDR 직접 등록', exact=True)
+    expect(direct).to_be_disabled()
     expect(admin.locator('#setup-team-rights')).to_be_disabled()
     expect(admin.locator('#setup-request')).to_be_disabled()
     expect(admin.locator('#setup-handoff')).to_have_value('')
@@ -49,6 +51,35 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
     admin.locator('#acl-save').click()
     expect(admin.locator('#acl-error')).to_contain_text('이미')
     admin.keyboard.press('Escape')
+
+    # No users, groups or ordinary change requests are needed to register a root.
+    cidr = '172.20.64.0/20'
+    admin.locator('#setup-cidr').fill(cidr)
+    direct.press('Enter')
+    dialog = admin.get_by_role('dialog', name='CIDR 직접 등록')
+    expect(dialog).to_contain_text('west-hq')
+    expect(dialog).to_contain_text(cidr)
+    expect(dialog).to_contain_text('별도 승인 없이')
+    dialog.get_by_label('대역 이름').fill('본사 예비망')
+    dialog.get_by_label('티켓 번호').fill('HQ-200')
+    admin.once('dialog', lambda prompt: prompt.accept())
+    save()
+    expect(admin.locator('#acl-status')).to_contain_text(cidr)
+    expect(admin.locator('#acl-status')).to_contain_text('신청자')
+    expect(admin.locator('#acl-status')).to_contain_text('미배정 구간')
+    expect(admin.locator('#acl-status')).to_contain_text('활성 부서')
+    expect(admin.locator('#setup-cidr')).to_have_value('')
+    expect(admin.locator('#setup-handoff')).to_have_value('')
+    expect(admin.locator('#setup-request')).to_be_disabled()
+    expect(admin.locator('#show-pools')).to_be_hidden()
+    admin.reload()
+    with admin.expect_response('**/api/v2/access/history*'):
+        admin.locator('#acl-history-open').click()
+    record.locator('summary').click()
+    for text in ['CIDR 직접 등록', 'west-hq', cidr, '본사 예비망', 'HQ-200']:
+        expect(record).to_contain_text(text)
+    admin.locator('#acl-setup summary').click()
+    print('PASS HTTPS admin: direct CIDR before provisioning any users, reload and audit')
 
     def provision(role, group, subject):
         admin.locator('#setup-group-add').click()
@@ -126,6 +157,7 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
     admin.set_viewport_size(size)
     for invalid in ['172.20.21.0/20', '172.20.32.0/25', '172.21.0.0/16', '10.10.0.0/16']:
         admin.locator('#setup-cidr').fill(invalid)
+        expect(direct).to_be_disabled()
         expect(admin.locator('#setup-handoff')).to_have_value('')
         expect(admin.locator('#setup-copy')).to_be_disabled()
     admin.locator('#setup-cidr').fill('172.20.32.0/20')
@@ -156,6 +188,15 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
                                    data={'op': 'create_vrf', 'vrf': 'extra', 'scope': '172.20.0.0/16',
                                          'reason': '권한 확인', 'revision': 1})
         assert denied.status == 403 and denied.json()['code'] == 'FORBIDDEN'
+        denied = page.request.post(base + '/api/v2/access', headers={'Origin': base, 'X-CSRF-Token': proof},
+                                   data={'op': 'create_pool', 'vrf': 'west-hq', 'cidr': '172.20.32.0/20',
+                                         'name': '업무망', 'ticket': 'HQ-201', 'policy_version': 2,
+                                         'reason': '권한 확인', 'revision': admin.request.get(base + '/api/v2/access').json()['revision']})
+        assert denied.status == 403 and denied.json()['code'] == 'FORBIDDEN'
+        ledger = page.request.get(base + '/api/v2/pools?vrf=west-hq').json()
+        assert ledger['history'] == [] and ledger['policy_version'] == 2
+        root, = ledger['pools']
+        assert (root['cidr'], root['name'], root['leaves'][0]['state']) == (cidr, '본사 예비망', 'FREE')
     admin.locator('#acl-reload').click()
     expect(admin.locator('#setup-readiness')).to_contain_text('신청 1명 · 승인 1명')
     expect(admin.locator('#setup-readiness')).to_contain_text('서로 다른 계정')
@@ -189,6 +230,13 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
         expect(manager.locator('#practice-review')).to_have_count(0)
         key = manager.locator('#receipt').inner_text()
         manager.locator('#close').click()
+        pending = manager.request.get(base + f'/api/v2/changes/{key}').json()
+        assert pending['status'] == 'PENDING'
+        proof = admin.request.get(base + '/api/v2/auth/me').json()['csrf_token']
+        denied = admin.request.post(base + f'/api/v2/changes/{key}/approve',
+                                    headers={'Origin': base, 'X-CSRF-Token': proof}, data={'diff_hash': pending['diff_hash']})
+        assert denied.status == 403 and denied.json()['code'] == 'FORBIDDEN'
+        assert manager.request.get(base + f'/api/v2/changes/{key}').json()['status'] == 'PENDING'
         approver.reload()
         approver.locator(f'[data-pool-change="{key}"]').click()
         expect(approver.locator('#diff')).to_contain_text(label)
@@ -281,5 +329,69 @@ def exercise(admin, browser, base, errors, first_login, screenshots):
     manager.goto(link)
     expect(manager.locator('#pool-impact')).to_contain_text('겹칩니다')
     expect(manager.locator('#pool-preview')).to_be_disabled()
+    # The directly registered root also needs a normal allocation and a different approver.
+    for page in (manager, approver):
+        page.goto(base + '/?view=pools&vrf=west-hq')
+        expect(page.locator('#pool-meta')).to_contain_text('west-hq')
+    manager.get_by_role('combobox', name='미배정 구간', exact=True).select_option(cidr)
+    manager.get_by_role('button', name='부서 배정', exact=True).click()
+    manager.locator('#pool-cidr').fill('172.20.64.0/24')
+    manager.locator('#pool-team').select_option('HQ-OPS')
+    submit_and_approve('부서 배정')
+    assigned.select_option('172.20.64.0/24')
+    expect(manager.locator('#pool-owner')).to_contain_text('본사 운영팀 · HQ-OPS')
+    print('PASS HTTPS admin root → ordinary request → separate approval → department readback')
+
+    # The last approval advanced the pool policy, not the administrator directory.
+    def submit_root(octet):
+        admin.locator('#setup-cidr').fill(f'172.20.{octet}.0/24')
+        direct.click()
+        dialog.get_by_label('대역 이름').fill('추가 예비망')
+        dialog.get_by_label('티켓 번호').fill(f'HQ-{octet}')
+        admin.locator('#acl-reason').fill('추가 구축')
+        admin.once('dialog', lambda prompt: prompt.accept())
+        admin.locator('#acl-save').click()
+
+    status = admin.locator('#acl-status')
+    with admin.expect_response('**/api/v2/access') as stale:
+        submit_root(240)
+    assert stale.value.status == 409 and stale.value.json()['code'] == 'VERSION_CONFLICT'
+    expect(status).to_contain_text('대역 정책')
+    admin.locator('#acl-reload').click()
+    expect(admin.locator('#setup-cidr')).to_have_value('')
+    expect(admin.locator('#acl-restore')).to_be_hidden()
+
+    # Lose the actual committed response. Recovery is read-only, not a second registration.
+    writes = []
+    admin.on('request', lambda request: writes.append(request.method)
+             if request.url == base + '/api/v2/access' and request.method == 'POST' else None)
+
+    for octet, gateway_error in [(240, False), (241, True)]:
+        def lose_receipt(route, *, replace=gateway_error):
+            result = route.fetch()
+            assert route.request.method == 'POST' and result.status == 200
+            if replace:
+                route.fulfill(status=503, json={'code': 'UPSTREAM_TIMEOUT'})
+            else:
+                route.abort()
+
+        writes.clear()
+        admin.route('**/api/v2/access', lose_receipt, times=1)
+        submit_root(octet)
+        for text in ['새로고침', '변경 이력', '티켓']:
+            expect(status).to_contain_text(text)
+        expect(status).not_to_contain_text('다시 시도')
+        admin.locator('#acl-reload').click()
+        expect(admin.locator('#setup-cidr')).to_have_value('')
+        expect(direct).to_be_disabled()
+        expect(admin.locator('#acl-restore')).to_be_hidden()
+        with admin.expect_response('**/api/v2/access/history*') as history:
+            admin.locator('#acl-history-open').click()
+        assert history.value.request.method == 'GET'
+        record.locator('summary').click()
+        expect(record).to_contain_text(f'172.20.{octet}.0/24')
+        expect(record).to_contain_text(f'HQ-{octet}')
+        assert writes == ['POST']
+    print('PASS HTTPS admin: pool policy conflict, lost committed response → history without resubmission')
     assert not errors, errors
     print('PASS HTTPS setup: empty directory → west-hq 172.20.0.0/16 → separate roles → /20 registration → /24 delegation')
