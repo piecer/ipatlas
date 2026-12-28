@@ -158,6 +158,8 @@ class AccessContractTest(unittest.TestCase):
         group = GROUP | dict(parent_id=None)
         user = dict(subject="user_1", name="사용자", enabled=True, groups=[GROUP["id"]])
         cases = {"create_vrf": {"vrf": "west-hq", "scope": "172.20.0.0/16"},
+                 "create_pool": {"vrf": "west-hq", "cidr": "172.20.32.0/20", "name": "본사망",
+                                 "policy_version": 1, "ticket": "HQ-201"},
                  "create_department": {"code": "HQ-ENG", "name": "개발팀"},
                  "create_group": group, "update_group": group | dict(parent_id="ops"),
                  "delete_group": dict(id=GROUP["id"]), "create_user": user,
@@ -175,6 +177,22 @@ class AccessContractTest(unittest.TestCase):
                     validate_request(ACCESS, body | {key: next(r[key] for r in cases.values() if key in r)})
         with self.assertRaises(ValidationError):
             validate_request(ACCESS, common | dict(op="delete_user", subject="alice"))
+
+    def test_direct_pool_receipt_matches_directory(self):
+        saved = {'vrf': 'west', 'cidr': '172.20.32.0/20', 'name': '서부', 'ticket': 'HQ-201', 'policy_version': 2}
+        state = {'as_of': AT, 'revision': 3, 'write_enabled': True, 'groups': [], 'users': [], 'grants': [],
+                 'vrfs': ['west'], 'vrf_scopes': {'west': '172.20.0.0/16'}, 'departments': [], 'audit': [],
+                 'pool_versions': {'west': 2}, 'registered_pool': saved}
+        validate(ACCESS, 'post', 200, state)
+        with self.assertRaises(ValidationError):
+            validate(ACCESS, 'get', 200, state)
+        for versions in ({}, {'west': 1}, {'west': 2, 'extra': 1}, {'west': True}):
+            with self.subTest(versions=versions), self.assertRaises(ValidationError):
+                validate(ACCESS, 'post', 200, state | {'pool_versions': versions})
+        for bad in [*invalid_shapes(saved), saved | {'vrf': 'east'}, saved | {'cidr': '172.21.0.0/16'},
+                    saved | {'cidr': '172.20.0.0/25'}, saved | {'cidr': '172.20.1.0/20'}, saved | {'ticket': ''}]:
+            with self.subTest(row=bad), self.assertRaises(ValidationError):
+                validate(ACCESS, 'post', 200, state | {'registered_pool': bad})
 
     def test_create_vrf_scope_required_except_in_legacy_history(self):
         body = {"op": "create_vrf", "revision": 1, "reason": "신규 망", "vrf": "west-hq"}

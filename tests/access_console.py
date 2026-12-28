@@ -1061,7 +1061,7 @@ def inspect_vrf_registration(page):
     network = '192.0.0.0/16'
     scope.fill(network)
     submit(page, data, 'create_vrf', vrf='west', scope=network)
-    page.evaluate("calls.at(-1).fail('다른 변경이 먼저 저장됐습니다.', 'POLICY_STALE')")
+    page.evaluate("calls.at(-1).fail('다른 변경이 먼저 저장됐습니다.', 'POLICY_STALE', 409)")
     page.locator('#acl-reload').click()
     data['revision'] += 1
     reply(page, data)
@@ -1100,6 +1100,118 @@ def inspect_vrf_registration(page):
     page.evaluate('dispose()')
 
 
+def inspect_pool_registration(page):
+    data = account_directory(page)
+    data['pool_versions'] = {'core': 1, 'lab': 4}
+    reply(page, data)
+    page.set_viewport_size({'width': 320, 'height': 720})
+    page.locator('#acl-setup summary').click()
+    page.locator('#setup-vrf').select_option('lab')
+    direct = page.get_by_role('button', name='CIDR 직접 등록', exact=True)
+    assert direct.count() == 1 and direct.is_disabled()
+    cidr = '10.10.224.0/20'
+    fields = {'vrf': 'lab', 'cidr': cidr, 'name': '관리망', 'ticket': 'QA-2', 'policy_version': 4}
+    page.locator('#setup-cidr').fill(cidr)
+    direct.click()
+    assert '대기 중' in page.locator('#acl-dialog').inner_text()
+    assert page.locator('#acl-name').evaluate('e=>e.required && e.validity.valueMissing')
+    page.locator('#acl-name').fill(fields['name'])
+    page.locator('#acl-ticket').fill(fields['ticket'])
+    no_overflow(page)
+    submit(page, data, 'create_pool', confirm=True, **fields)
+    page.evaluate("calls.at(-1).fail('다른 변경이 먼저 저장됐습니다.', 'POLICY_STALE', 409)")
+    page.locator('#acl-reload').click()
+    data['revision'] += 1
+    reply(page, data)
+    page.locator('#acl-restore').click()
+    assert page.locator('#acl-ticket').input_value() == fields['ticket']
+    assert page.locator('#acl-name').input_value() == fields['name']
+    submit(page, data, 'create_pool', confirm=True, **fields)
+    page.evaluate("calls.at(-1).fail('동시 수정', 'POLICY_STALE', 409)")
+    page.locator('#acl-reload').click()
+    data['revision'] += 1
+    data['pool_versions']['lab'] = 5
+    reply(page, data)
+    page.locator('#acl-restore').click()
+    assert not page.locator('#acl-dialog').count() and '복원할 수 없습니다' in page.locator('#acl-status').inner_text()
+    direct.click()
+    page.locator('#acl-name').fill(fields['name'])
+    page.locator('#acl-ticket').fill(fields['ticket'])
+    fields['policy_version'] = 5
+    submit(page, data, 'create_pool', confirm=True, **fields)
+    data['pool_versions']['lab'] = 6
+    reply(page, data | {'revision': data['revision'] + 1, 'registered_pool': fields | {
+        'policy_version': 6, 'cidr': '10.10.240.0/20'}})
+    assert '새로고침' in page.locator('#acl-status').inner_text() and not page.locator('#acl-setup').count()
+    page.evaluate('dispose()')
+
+
+def inspect_setup_failure(page, op):
+    data = account_directory(page)
+    reply(page, data)
+    page.locator('#acl-setup summary').click()
+    if op == 'create_vrf':
+        page.locator('#setup-vrf-add').click()
+        page.locator('#acl-id').fill('west')
+        page.locator('#acl-scope').fill('192.0.0.0/16')
+        submit(page, data, op, vrf='west', scope='192.0.0.0/16')
+    else:
+        page.locator('#setup-department-add').click()
+        page.locator('#acl-id').fill('OPS')
+        page.locator('#acl-name').fill('운영팀')
+        submit(page, data, op, code='OPS', name='운영팀')
+    page.evaluate("calls.at(-1).fail('다시 시도하세요.', 'UPSTREAM_TIMEOUT', 503)")
+    notice = page.locator('#acl-status').inner_text()
+    assert '다시 시도' not in notice and '변경 이력' in notice and '목록' in notice, notice
+    page.evaluate('dispose()')
+
+
+def inspect_registration_feedback(page, case):
+    data = account_directory(page)
+    data.update(departments=[], grants=[], pool_versions={'core': 1})
+    reply(page, data)
+    direct = page.locator('#setup-pool-add')
+    cidr = page.locator('#setup-cidr')
+    assert direct.is_disabled() and not cidr.input_value(), '전체 /16이 직접 등록 기본값입니다.'
+    fields = {'vrf': 'core', 'cidr': '10.10.0.0/16', 'name': '예비망', 'ticket': 'QA-3', 'policy_version': 1}
+    cidr.fill(fields['cidr'])
+    direct.click()
+    page.locator('#acl-name').fill(fields['name'])
+    page.locator('#acl-ticket').fill(fields['ticket'])
+    submit(page, data, 'create_pool', confirm=True, **fields)
+    status = page.locator('#acl-status')
+    if case == 'no-department':
+        data['pool_versions']['core'] = 2
+        publish(page, dict(data, registered_pool=dict(fields, policy_version=2)))
+        notice = status.inner_text()
+        assert 'CIDR 직접 등록 완료' in notice
+        assert '부서 등록' in notice and '신청할 수 있습니다' not in notice, notice
+    else:
+        count = page.evaluate('calls.length')
+        if case == 'conflict':
+            page.evaluate("calls.at(-1).fail('충돌 (VERSION_CONFLICT)', 'VERSION_CONFLICT', 409)")
+            assert '대역 정책' in status.inner_text() and 'VERSION_CONFLICT' in status.inner_text()
+        elif case == 'overlap':
+            page.evaluate("calls.at(-1).fail('겹칩니다. (POOL_OVERLAP)', 'POOL_OVERLAP', 409)")
+            assert '겹칩니다' in status.inner_text() and '변경 이력' not in status.inner_text()
+        else:
+            if case == 'lost':
+                page.evaluate("calls.at(-1).fail('연결 상태를 확인하고 다시 시도하세요.')")
+            else:
+                page.evaluate("pair => calls.at(-1).fail('다시 시도하세요.', ...pair)", case)
+            notice = status.inner_text()
+            assert '다시 시도' not in notice and '변경 이력' in notice and '티켓' in notice, notice
+        assert '새로고침' in status.inner_text() and not page.locator('#acl-setup').count()
+        page.locator('#acl-reload').click()
+        assert page.evaluate('calls.length') == count + 1 and page.evaluate('!calls.at(-1).payload')
+        data['pool_versions']['core'] = 2
+        reply(page, data)
+        assert page.locator('#acl-restore').is_hidden()
+        assert not cidr.input_value() and direct.is_disabled()
+    no_overflow(page)
+    page.evaluate('dispose()')
+
+
 def inspect_scope_setup(page):
     data = account_directory(page)
     scope = '172.20.0.0/16'
@@ -1111,7 +1223,10 @@ def inspect_scope_setup(page):
     page.locator('#acl-setup summary').click()
     setup_cidr = page.locator('#setup-cidr')
     handoff = page.locator('#setup-handoff')
-    assert setup_cidr.input_value() == scope and scope in page.locator('#acl-setup').inner_text()
+    assert not setup_cidr.input_value() and setup_cidr.get_attribute('placeholder') == scope
+    assert scope in page.locator('#acl-setup').inner_text() and not handoff.input_value()
+    setup_cidr.fill(scope)
+    assert parse_qs(urlsplit(handoff.input_value()).query)['register'] == [scope]
     assert '신청 1명 · 승인 0명' in page.locator('#setup-readiness').inner_text()
     before = page.evaluate('calls.length')
     for invalid in ['10.10.0.0/16', '172.21.0.0/16', '172.20.32.0/25', '172.20.1.0/20']:
@@ -1158,12 +1273,15 @@ def inspect_scope_setup(page):
 
 def inspect_setup(page):
     data = account_directory(page)
+    data['pool_versions'] = {'core': 1, 'lab': 1}
     data['write_enabled'] = False
     data['grants'][0]['actions'] = ['read', 'request', 'approve']
     reply(page, data)
     page.locator('#acl-setup summary').click()
     ready = page.locator('#setup-readiness')
     assert '신청 1명 · 승인 1명' in ready.inner_text() and '별도 승인자' in ready.inner_text()
+    assert not page.locator('#setup-cidr').input_value() and page.locator('#setup-copy').is_disabled()
+    page.locator('#setup-cidr').fill(data['vrf_scopes']['core'])
     assert page.locator('#acl-setup button:enabled').evaluate_all('els => els.map(e=>e.id)') == [
         'setup-team-rights', 'setup-copy']
     before = page.evaluate('calls.length')
@@ -1266,6 +1384,12 @@ def main():
         reply(page, data)
         assert not page.locator('#access-console > *').count()
         inspect_vrf_registration(page)
+        inspect_pool_registration(page)
+        for op in ('create_vrf', 'create_department'):
+            inspect_setup_failure(page, op)
+        for case in ('lost', 'no-department', 'conflict', 'overlap', ['UPSTREAM_TIMEOUT', 503],
+                     ['POLICY_STALE', 503], ['UNKNOWN', 409]):
+            inspect_registration_feedback(page, case)
         inspect_scope_setup(page)
         inspect_setup(page)
         preview_revoke(page)

@@ -18,7 +18,9 @@
 #acl-setup h3 { color: var(--teal); font-size: 15px; margin-bottom: 2px; }
 #acl-setup input, #acl-setup select { flex: 1 1 120px; }
 #acl-setup button { color: var(--blue); padding-inline: 10px; font-size: 13px; }
-#acl-setup #setup-copy:enabled { background: var(--teal); color: white; border-color: var(--teal); }
+#acl-setup #setup-pool-add:enabled { background: var(--teal); color: white; border-color: var(--teal); }
+#acl-setup #setup-pool-add:enabled:hover { background: #00584f; }
+#acl-setup .setup-step > small:empty { display: none; }
 #setup-handoff { font-size: 12px; color: var(--dim); }
 #setup-readiness { font-weight: 600; color: var(--navy); }
 @media (max-width: 1050px) {

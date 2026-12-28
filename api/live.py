@@ -338,6 +338,10 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
     def directory_response(db, data):
         if accounts:
             data['logins'] = access.login_status(db, data)
+            data['pool_versions'] = access.pool_versions(db, data)
+            saved = data.get('registered_pool')
+            if saved and data['pool_versions'].get(saved['vrf']) != saved['policy_version']:
+                raise Problem(503, 'WRITE_FAILED')
         return JSONResponse(data)
 
     @app.get('/api/v2/access')
