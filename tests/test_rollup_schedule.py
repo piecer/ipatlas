@@ -58,6 +58,7 @@ def publication(worker):
     assert stream is worker.stdout, line[:200]
     receipt = json.loads(line)
     assert receipt['operation'] == 'publish'
+    assert line == (json.dumps(receipt, sort_keys=True) + '\n').encode()
     return receipt
 
 
@@ -100,6 +101,35 @@ def reporter(db):
             return json.loads(proc.stdout)
 
     return report
+
+
+class ScheduleBoundary(unittest.TestCase):
+    def test_connection_failure_restores_both_signal_handlers(self):
+        from importlib.util import find_spec
+        from unittest.mock import patch
+
+        import psycopg
+
+        self.assertIsNotNone(find_spec('ops.rollup_schedule'))
+        from ops.rollup_schedule import run
+
+        previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        for sig, handler in previous.items():
+            self.addCleanup(signal.signal, sig, handler)
+        failure = psycopg.OperationalError('connection refused')
+
+        def refuse(**kwargs):
+            for sig, handler in previous.items():
+                self.assertIsNot(signal.getsignal(sig), handler)
+            raise failure
+
+        with (patch.object(psycopg, 'connect', side_effect=refuse) as connect,
+              self.assertRaises(psycopg.OperationalError) as caught):
+            run(interval_seconds=1, acquire=self.fail, publish=self.fail)
+        connect.assert_called_once_with(autocommit=True, connect_timeout=5, application_name='ipatlas-rollup-scheduler')
+        self.assertIs(caught.exception, failure)
+        for sig, handler in previous.items():
+            self.assertIs(signal.getsignal(sig), handler)
 
 
 class PublicationAge(unittest.TestCase):
@@ -187,6 +217,33 @@ class RollupSchedule(unittest.TestCase):
             self.assertEqual(worker.wait(timeout=5), 1)
         self.assertFalse(invoke('status')['scheduler_locked'])
         self.assertEqual(db.execute('SELECT FROM ipam.rollup_head').fetchall(), [])
+
+    def test_diagnostic_cli_streams_before_first_commit_and_after_restart(self):
+        db = setup_database(self)
+        invoke('install')
+
+        def attempt():
+            return subprocess.run([sys.executable, '-B', '-m', 'ops.observations', *SCHEDULE, '1', '--diagnose'],
+                                  env=operator_env(), capture_output=True, timeout=15, check=False)
+
+        with db.transaction():
+            db.execute('LOCK TABLE ipam.rollup_head IN SHARE ROW EXCLUSIVE MODE')
+            busy = attempt()
+        messages = [{'operation': 'schedule', 'code': code, 'consecutive_busy': n,
+                     'last_success': None, 'next_command': RECHECK}
+                    for n, code in enumerate(('PUBLISH_BUSY', 'PUBLISH_BUSY', 'PUBLISH_BUSY_LIMIT'), 1)]
+        expected = b''.join((json.dumps(m, sort_keys=True) + '\n').encode() for m in messages)
+        self.assertEqual((busy.returncode, busy.stdout, busy.stderr), (1, b'', expected))
+        self.assertEqual(db.execute('SELECT count(*) FROM ipam.observation_audit').fetchone(), (0,))
+
+        with scheduler(86400, diagnose=True, stop=signal.SIGINT) as worker:
+            first = publication(worker)
+            row, = db.execute('SELECT id, generation, as_of FROM ipam.observation_audit').fetchall()
+            self.assertEqual(first, {'operation': 'publish', 'audit_id': row[0],
+                                     'generation': row[1], 'as_of': row[2].isoformat()})
+            other = attempt()
+            self.assertEqual((other.returncode, other.stdout, other.stderr), (1, b'', b'SCHEDULER_ACTIVE\n'))
+        self.assertFalse(invoke('status')['scheduler_locked'])
 
     def test_diagnostic_reports_real_busy_exit_and_only_this_workers_success(self):
         db = setup_database(self)
