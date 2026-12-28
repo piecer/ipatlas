@@ -88,6 +88,142 @@ class Setup(unittest.TestCase):
             self.assertEqual((envelope['subject_type'], envelope['subject_id'], envelope['affected_cidr']),
                              ('policy', vrf, body['cidr']))
 
+    def pending_pool_approval(self, admin, vrf):
+        draft = self.pool_draft(admin, vrf)
+
+        def operator(action):
+            subject = vrf + '-' + action
+            for edit in ({'op': 'create_group', 'id': subject, 'name': subject, 'parent_id': None},
+                         {'op': 'add_grant', 'group_id': subject, 'actions': ['read', action], 'vrf': vrf,
+                          'cidr': '172.20.0.0/16', 'department_code': None},
+                         {'op': 'create_user', 'subject': subject, 'name': subject, 'enabled': True, 'groups': [subject]}):
+                admin.api('access', dict(edit, revision=admin.api('access')['revision'], reason='승인 시험'))
+            user = self.enterContext(closing(Browser(self.base, verify=self.context)))
+            temp, password = token_urlsafe(24), token_urlsafe(24)
+            admin.api('auth/admin/reset', {'subject': subject, 'password': temp})
+            user.login(subject, temp)
+            user.api('auth/password', {'current_password': temp, 'new_password': password})
+            user.login(subject, password)
+            return user
+
+        requester, approver = operator('request'), operator('approve')
+        requester.headers['Idempotency-Key'] = str(uuid4())
+        body = {k: v for k, v in draft.items() if k not in ('op', 'revision')}
+        pending = requester.api('changes', dict(body, action='POOL_REGISTER'), 202)
+
+        def approve():
+            return approver.api('changes/' + pending['change_id'] + '/approve', {'diff_hash': pending['diff_hash']})
+
+        return approve
+
+    def test_directory_as_of_tracks_first_snapshot_query(self):
+        from datetime import datetime
+        from unittest.mock import patch
+
+        import psycopg
+
+        from api import access
+
+        admin = self.admin()
+        early = self.pending_pool_approval(admin, 'early')
+        late = self.pending_pool_approval(admin, 'late')
+        execute, catalog = psycopg.Connection.execute, access.catalog
+        receipts = []
+
+        # Complete real HTTPS approvals on other connections on either side
+        # of the snapshot. Neither the database clock nor the reads are stubbed.
+        def after_begin(db, query, *args, **kwargs):
+            result = execute(db, query, *args, **kwargs)
+            if query == 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ':
+                receipts.append(early())
+            return result
+
+        def before_catalog(*args, **kwargs):
+            receipts.append(late())
+            return catalog(*args, **kwargs)
+
+        with patch.object(psycopg.Connection, 'execute', after_begin), patch.object(access, 'catalog', before_catalog):
+            snapshot = admin.api('access')
+        self.assertEqual([r['status'] for r in receipts], ['APPLIED', 'APPLIED'])
+        self.assertEqual(snapshot['pool_versions'].get('early'), 2)
+        self.assertEqual(snapshot['pool_versions'].get('late'), 1)
+        fresh = admin.api('access')
+        self.assertEqual(fresh['pool_versions']['late'], 2)
+        at = datetime.fromisoformat(snapshot['as_of'])
+        self.assertLess(datetime.fromisoformat(receipts[0]['as_of']), at)
+        self.assertLess(at, datetime.fromisoformat(receipts[1]['as_of']))
+
+    def test_directory_snapshot_during_pool_approval(self):
+        from datetime import datetime
+        from time import monotonic, sleep
+
+        import psycopg
+
+        admin = self.admin()
+        vrf = 'snapshot'
+        approve = self.pending_pool_approval(admin, vrf)
+        # Block the catalog after its clock read, before it fetches pool versions.
+        with ThreadPoolExecutor(1) as worker, psycopg.connect() as db:
+            db.execute('LOCK TABLE ipam.access_audit IN ACCESS EXCLUSIVE MODE')
+            reading = worker.submit(admin.api, 'access')
+            deadline = monotonic() + 2
+            while not db.execute('''SELECT 1 FROM pg_locks WHERE relation='ipam.access_audit'::regclass
+                                    AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))''').fetchone():
+                self.assertLess(monotonic(), deadline, 'catalog did not reach audit read')
+                sleep(.01)
+            applied = approve()
+            db.commit()
+            snapshot = reading.result(timeout=5)
+        self.assertEqual(applied['status'], 'APPLIED')
+        self.assertLess(datetime.fromisoformat(snapshot['as_of']), datetime.fromisoformat(applied['as_of']))
+        self.assertEqual(snapshot['pool_versions'].get(vrf), 1)
+        self.assertEqual(admin.api('access')['pool_versions'][vrf], 2)
+
+    def test_directory_retry_refreshes_authorization_and_clock(self):
+        from datetime import datetime
+        from time import monotonic, sleep
+
+        import psycopg
+
+        from api.access import update
+        from auth.policy import resolve
+
+        admin = self.admin()
+        with ThreadPoolExecutor(1) as worker, psycopg.connect() as db:
+            actor = resolve(db, 'access', edit=True)
+            reading = worker.submit(admin.client.get, '/api/v2/access', headers=admin.headers)
+            deadline = monotonic() + 2
+            while not db.execute('''SELECT 1 FROM pg_locks WHERE NOT granted
+                                    AND pg_backend_pid()=ANY(pg_blocking_pids(pid))''').fetchone():
+                self.assertLess(monotonic(), deadline, 'directory did not reach policy lock')
+                sleep(.01)
+            # Force a serialization failure. A reused first-attempt clock would
+            # hide this new version even if the retry saw the new directory.
+            saved = update(db, actor, {'op': 'create_vrf', 'vrf': 'retry', 'scope': '172.20.0.0/16',
+                                       'reason': '재조회', 'revision': actor.revision}, uuid4(), setup=True)
+            db.commit()
+            reply = reading.result(timeout=5)
+        self.assertEqual(reply.status_code, 200)
+        self.assertEqual(reply.headers['X-Access-Revision'], str(saved['revision']))
+        snapshot = reply.json()
+        self.assertEqual(snapshot['pool_versions'].get('retry'), 1)
+        self.assertGreaterEqual(datetime.fromisoformat(snapshot['as_of']), datetime.fromisoformat(saved['as_of']))
+
+    def test_directory_excludes_closed_and_future_versions(self):
+        import psycopg
+
+        admin = self.admin()
+        self.pool_draft(admin, 'scheduled')
+        with psycopg.connect() as db:
+            inserted = db.execute('''WITH ending AS (
+                UPDATE ipam.policy_history SET valid_to=clock_timestamp()+interval '1 day'
+                WHERE vrf='scheduled' RETURNING vrf,valid_to)
+                INSERT INTO ipam.policy_history(vrf,version,valid_from) SELECT vrf,2,valid_to FROM ending''')
+            self.assertEqual(inserted.rowcount, 1)
+        snapshot = admin.api('access')
+        self.assertIn('scheduled', snapshot['vrfs'])
+        self.assertNotIn('scheduled', snapshot['pool_versions'])
+
     def test_pool_registration_requires_current_versions_and_canonical_scope(self):
         from jsonschema import ValidationError
 
@@ -96,14 +232,15 @@ class Setup(unittest.TestCase):
         admin = self.admin()
         body = self.pool_draft(admin, 'bounds')
         for change in ({'action': 'POOL_ALLOCATE'}, {'department_code': 'QA'}, {'scope': '172.21.0.0/16'},
-                       {'cidr': '172.20.1.0/20'}, {'cidr': '172.20.0.0/25'}, {'cidr': '172.20.0.0/15'},
+                       {'cidr': '172.20.1.0/20'}, {'cidr': '172.20.0.1/25'}, {'cidr': '172.21.0.0/15'},
                        {'cidr': '172.20.00.0/16'}, {'cidr': '::/16'}, {'cidr': None}, {'name': '가' * 61},
                        {'ticket': ''}, {'ticket': 'a' * 101}, {'policy_version': True}, {'policy_version': 2**53 - 1}):
             with self.subTest(change=change):
                 with self.assertRaises(ValidationError):
                     validate_request('/api/v2/access', body | change)
                 admin.api('access', body | change, 422)
-        for change in ({'vrf': 'absent'}, {'cidr': '172.21.0.0/16'}, {'name': ' 팀'}, {'ticket': 'a\nb'}):
+        for change in ({'vrf': 'absent'}, {'cidr': '172.21.0.0/16'}, {'cidr': '172.20.0.0/15'},
+                       {'name': ' 팀'}, {'ticket': 'a\nb'}):
             admin.api('access', body | change, 422)
         with server(writes=False, tls=self.tls) as url, closing(Browser(url, verify=self.context)) as reader:
             reader.login('access', self.secret)
@@ -160,10 +297,15 @@ class Setup(unittest.TestCase):
                                            'EXECUTE FUNCTION ipam.skip_direct()').format(target))
                         try:
                             self.assertEqual(code, admin.api('access', body, 503)['code'])
+                            if table != 'pool_leaf':
+                                change = {'op': 'expand_vrf', 'vrf': 'atomic', 'revision': body['revision'],
+                                          'policy_version': 1, 'scope': '0.0.0.0/0', 'reason': '주소 공간 확장'}
+                                self.assertEqual(code, admin.api('access', change, 503)['code'])
                         finally:
                             db.execute(sql.SQL('DROP TRIGGER blocked ON {}').format(target))
                         state = admin.api('access')
                         self.assertEqual((body['revision'], 1), (state['revision'], state['pool_versions']['atomic']))
+                        self.assertEqual(state['vrf_scopes']['atomic'], '172.20.0.0/16')
                         self.assertEqual(db.execute('''SELECT (SELECT count(*) FROM ipam.pool WHERE vrf='atomic'),
                             (SELECT count(*) FROM ipam.audit WHERE policy_vrf='atomic'),
                             (SELECT count(*) FROM ipam.access_audit WHERE target='atomic' AND op='create_pool')
@@ -204,8 +346,8 @@ class Setup(unittest.TestCase):
         dept = {**common, 'op': 'create_department', 'code': 'D_01', 'name': '개발팀'}
         for valid in (vrf, dept):
             validate_request('/api/v2/access', valid)
-        for bad in ({k: v for k, v in vrf.items() if k != 'scope'}, {**vrf, 'scope': '172.20.0.0/15'},
-                    {**vrf, 'scope': None}, {**vrf, 'scope': '172.20.0.0/17'},
+        for bad in ({k: v for k, v in vrf.items() if k != 'scope'}, {**vrf, 'scope': '172.21.0.0/15'},
+                    {**vrf, 'scope': None}, {**vrf, 'scope': '172.20.1.0/17'},
                     {**vrf, 'vrf': 'UPPER'}, {**vrf, 'vrf': 'new\n'}, {**vrf, 'vrf': 'x' * 33},
                     {**vrf, 'policy_version': 0}, {**dept, 'name': ''}, {**dept, 'code': '-'},
                     {**dept, 'code': 'a/b'}, {**dept, 'code': '0'}, {**dept, 'code': None},
@@ -249,6 +391,75 @@ class Setup(unittest.TestCase):
         self.assertEqual(admin.api('session')['vrf_scopes'], {})
         saved = admin.api('access/history?op=add_grant')['items'][0]['after']
         self.assertEqual((saved['vrf'], saved['cidr']), ('delta', '172.20.255.255/32'))
+
+    def test_ipv4_extremes_register_without_materializing_hosts(self):
+        import psycopg
+
+        from contracts.check_v2 import validate
+        admin = self.admin()
+        for vrf, net in [('all-v4', '0.0.0.0/0'), ('last-ip', '255.255.255.255/32'), ('branch', '192.0.2.128/25')]:
+            with self.subTest(vrf=vrf):
+                state = admin.api('access', {'op': 'create_vrf', 'vrf': vrf, 'scope': net, 'reason': '신규',
+                                             'revision': admin.api('access')['revision']})
+                saved = admin.api('access', {'op': 'create_pool', 'vrf': vrf, 'cidr': net, 'name': '대역', 'ticket': 'NEW',
+                                             'reason': '구축', 'revision': state['revision'], 'policy_version': 1})
+                validate('/api/v2/access', 'post', 200, saved)
+                self.assertEqual(saved['registered_pool']['cidr'], net)
+                history = admin.api('access/history?target=' + vrf)
+                validate('/api/v2/access/history', 'get', 200, history)
+                self.assertEqual(history['items'][0]['after'], saved['registered_pool'])
+                with psycopg.connect() as db:
+                    self.assertEqual(db.execute('SELECT count(*) FROM ipam.address WHERE vrf=%s', (vrf,)).fetchone(), (0,))
+                    self.assertEqual(db.execute('SELECT cidr::text FROM ipam.pool_leaf WHERE vrf=%s', (vrf,)).fetchall(), [(net,)])
+
+    def test_expansion_preserves_grants_and_existing_pools_and_requires_both_versions(self):
+        import psycopg
+
+        from contracts.check_v2 import validate
+        admin = self.admin()
+        pool = self.pool_draft(admin, 'grow')
+        state = admin.api('access', pool)
+        state = admin.api('access', {'op': 'create_group', 'id': 'old-net', 'name': '기존망', 'parent_id': None,
+                                     'reason': '구축', 'revision': state['revision']})
+        state = admin.api('access', {'op': 'add_grant', 'group_id': 'old-net', 'vrf': 'grow', 'cidr': '172.20.0.0/16',
+                                     'actions': ['read'], 'department_code': None, 'reason': '조회', 'revision': state['revision']})
+        expand = {'op': 'expand_vrf', 'vrf': 'grow', 'scope': '0.0.0.0/0', 'policy_version': 2,
+                  'reason': '신규 지점 추가', 'revision': state['revision']}
+        for invalid in ('172.20.0.0/16', '172.20.0.0/17', '192.168.0.0/16', '172.20.0.0/12', '::/0'):
+            admin.api('access', dict(expand, scope=invalid), 422)
+        for key, code in [('revision', 'POLICY_STALE'), ('policy_version', 'VERSION_CONFLICT')]:
+            self.assertEqual(code, admin.api('access', expand | {key: 1}, 409)['code'])
+        saved = admin.api('access', expand)
+        validate('/api/v2/access', 'post', 200, saved)
+        self.assertEqual(saved['grants'], state['grants'])
+        self.assertEqual((saved['vrf_scopes']['grow'], saved['pool_versions']['grow']), (expand['scope'], 3))
+        history = admin.api('access/history?op=expand_vrf&target=grow')
+        validate('/api/v2/access/history', 'get', 200, history)
+        event, = history['items']
+        self.assertEqual(event['before'], {'vrf': 'grow', 'scope': '172.20.0.0/16', 'policy_version': 2})
+        self.assertEqual(event['after'], {'vrf': 'grow', 'scope': expand['scope'], 'policy_version': 3})
+        admin.api('access', dict(pool, revision=saved['revision'], policy_version=3, cidr='192.0.2.0/31'))
+        with psycopg.connect() as db:
+            self.assertEqual(db.execute("SELECT cidr::text FROM ipam.pool WHERE vrf='grow' ORDER BY cidr").fetchall(),
+                             [(pool['cidr'],), ('192.0.2.0/31',)])
+
+    def test_expansion_cannot_invalidate_an_existing_protected_partition(self):
+        import psycopg
+
+        admin = self.admin()
+        vrf, scope = 'historical', '192.0.2.128/25'
+        state = admin.api('access', {'op': 'create_vrf', 'vrf': vrf, 'scope': scope, 'reason': '기존 지점',
+                                     'revision': admin.api('access')['revision']})
+        with psycopg.connect() as db:
+            db.execute("INSERT INTO ipam.address(vrf,ip) VALUES (%s,'192.0.2.140')", (vrf,))
+        state = admin.api('access', {'op': 'create_pool', 'vrf': vrf, 'cidr': scope, 'policy_version': 1,
+                                     'revision': state['revision'], 'ticket': 'T', 'name': '지점', 'reason': '보호'})
+        change = {'op': 'expand_vrf', 'vrf': vrf, 'scope': '0.0.0.0/0', 'reason': '확장',
+                  'revision': state['revision'], 'policy_version': 2}
+        self.assertEqual('POOL_CONFLICT', admin.api('access', change, 409)['code'])
+        current = admin.api('access')
+        self.assertEqual((current['vrf_scopes'][vrf], current['revision'], current['pool_versions'][vrf]),
+                         (scope, state['revision'], 2))
 
     def test_policy_writer_serializes_competing_registrations(self):
         first, second = self.admin(), self.admin()

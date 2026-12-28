@@ -170,7 +170,7 @@ class Compare(unittest.TestCase):
         from importers.reconcile import compare
 
         db = self.db
-        db.execute("INSERT INTO ipam.vrf(vrf,management_cidr) VALUES ('branch','172.20.0.0/16')")
+        db.execute("INSERT INTO ipam.vrf(vrf,management_cidr) VALUES ('branch','172.16.0.0/12')")
         db.execute("INSERT INTO ipam.policy_history(vrf,version,valid_from) VALUES ('branch',1,'2020-01-01Z')")
         ids = dict(db.execute("INSERT INTO ipam.address(vrf,ip) SELECT 'branch', "
                               "'172.20.0.0'::inet+i FROM generate_series(0,3) i RETURNING ip-'172.20.0.0'::inet,id"))

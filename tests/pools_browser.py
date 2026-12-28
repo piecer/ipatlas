@@ -1,8 +1,285 @@
-"""Exercise the actual manager and reviewer UI on an isolated synthetic database."""
+"""Offline pool boundary checks and manager/reviewer UI on an isolated database."""
 import os
 import re
+import unittest
+from ipaddress import IPv4Network
 
+from tests.pool_tree_view import PORTAL, leaf, pool
 from tests.test_pools import AREA, sandbox
+
+
+class PoolScopes(unittest.TestCase):
+    """Mount the shipped pool module with the parent callbacks, without a server."""
+
+    @classmethod
+    def setUpClass(cls):
+        from playwright.sync_api import sync_playwright
+
+        pw = sync_playwright().start()
+        cls.addClassCleanup(pw.stop)
+        browser = pw.chromium.launch(executable_path=os.getenv('IPATLAS_CHROMIUM'))
+        cls.addClassCleanup(browser.close)
+        page = cls.page = browser.new_page(offline=True, service_workers='block')
+        page.set_default_timeout(2000)
+        cls.errors = []
+        page.on('pageerror', lambda error: cls.errors.append(error.name))
+        origin = 'https://atlas.invalid'
+        page.route(origin + '/', lambda r: r.fulfill(path=PORTAL / 'live.html'))
+        page.route(origin + '/*.{css,js}', lambda r: r.fulfill(path=PORTAL / r.request.url.rsplit('/', 1)[-1]))
+        page.route(origin + '/live.js', lambda r: r.fulfill(content_type='text/javascript', body=''))
+        page.goto(origin + '/')
+        page.evaluate(r'''async () => {
+            const {mountPools} = await import('/pools.js');
+            const {actions} = await import('/change_receipt.js');
+            const {timeKey} = await import('/metrics.js');
+            const numericIP = ip => ip.split('.').reduce((v, n) => v * 256 + Number(n), 0);
+            function network(cidr) {
+                if (typeof cidr !== 'string' || !/^(?:\d+\.){3}\d+\/(?:[0-9]|[12]\d|3[012])$/.test(cidr)) return null;
+                const [ip, suffix] = cidr.split('/'), bits = Number(suffix);
+                if (!ip.split('.').every(n => +n < 256 && String(+n) === n) || numericIP(ip) % 2 ** (32 - bits)) return null;
+                return {ip, bits};
+            }
+            const intersects = (a, b) => {
+                const x = network(a), y = network(b);
+                return !!x && !!y && numericIP(x.ip) < numericIP(y.ip) + 2 ** (32 - y.bits) &&
+                    numericIP(y.ip) < numericIP(x.ip) + 2 ** (32 - x.bits);
+            };
+            window.draw = ({data, scope, registration, appliedPool}) => {
+                window.previews = []; window.reads = []; window.reply = null;
+                mountPools({vrf: 'core', session: {vrf_scopes: {core: scope}, write_enabled: true},
+                    actions, registration, appliedPool, network, numericIP, intersects, timeKey, canRequest: true,
+                    node: (tag, text = '', className = '') => Object.assign(document.createElement(tag), {textContent: text, className}),
+                    requireData: ok => { if (!ok) throw new Error('Invalid response'); },
+                    retire: () => document.getElementById('pools').replaceChildren(),
+                    stamp: s => s, cancel: () => {}, changeNotes: () => ({ticket: 'NET-1', reason: '시험'}),
+                    previewPool: body => previews.push(body),
+                    api: (channel, path, params, done) => { reads.push(params); done(structuredClone(reply ?? data)); }
+                });
+            };
+        }''')
+
+    def tearDown(self):
+        self.assertEqual(self.errors, [])
+
+    def draw(self, scope, pools=(), *, registration=None, applied=None, **changes):
+        data = {'vrf': 'core', 'scope': scope, 'as_of': '2026-12-17T16:00:00Z', 'policy_version': 3,
+                'pools': pools, 'history': [], 'legacy': [], 'departments': [{'code': 'DEV', 'name': '개발팀'}]} | changes
+        self.page.evaluate('draw', {'scope': scope, 'registration': registration, 'appliedPool': applied, 'data': data})
+        return data
+
+    def rejected(self):
+        self.assertIn('대역 원장 응답', self.page.locator('#message').text_content())
+        self.assertEqual(self.page.locator('#pools > *').count(), 0)
+        self.assertEqual(self.page.evaluate('previews'), [])
+
+    def test_canonical_scope_and_root_at_every_prefix(self):
+        p = self.page
+        for bits in range(33):
+            net = IPv4Network(('255.255.255.255', bits), strict=False)
+            cidr = str(net)
+            with self.subTest(cidr=cidr):
+                self.draw(cidr)
+                self.assertEqual(p.locator('#message').text_content(), '')
+                self.assertEqual(p.locator('#pool-cidr').input_value(), cidr)
+                self.assertTrue(p.locator('#pool-preview').is_enabled())
+                self.assertTrue(IPv4Network(p.locator('#pool-cidr').get_attribute('placeholder')).subnet_of(net))
+                self.assertIn('개별 IP를 만들지 않습니다', p.locator('#pool-impact').text_content())
+                self.draw(cidr, [pool(cidr, '경계', [leaf(cidr, 'FREE')])])
+                self.assertEqual(p.locator('#message').text_content(), '')
+                self.assertIn(f'{net.num_addresses:,}개 주소', p.locator('.ptree-hero').text_content())
+                self.assertEqual(p.locator('#pool-free').input_value(), cidr)
+                self.assertEqual(p.locator('#pool-preview').is_enabled(), bits >= 16)
+                self.assertEqual(p.locator('#pool-block option').count(), 0)
+                self.assertEqual(p.locator('#pool-action option[value=POOL_SPLIT]').count(), int(bits != 32))
+                self.assertEqual(p.locator('#pool-action option[value=POOL_MERGE]').count(), 0)
+
+    def test_small_root_and_protected_import(self):
+        p = self.page
+        cidr = '10.10.0.128/25'
+        self.draw(AREA, registration=cidr)
+        self.assertTrue(p.locator('#pool-preview').is_enabled())
+        self.draw(AREA, registration=cidr, legacy=[leaf('10.10.0.0/24', 'LEGACY', 1)])
+        self.assertTrue(p.locator('#pool-preview').is_disabled())
+        self.assertIn('10.10.0.0/24', p.locator('#pool-impact').text_content())
+        p.locator('#pool-cidr').fill('10.10.0.0/23')
+        self.assertIn('기존 원장 256개 보호 · 미배정 256개', p.locator('#pool-impact').text_content())
+        for scope in (cidr, '255.255.255.254/31', '255.255.255.255/32'):
+            with self.subTest(scope=scope):
+                old = leaf(scope, 'LEGACY', 1)
+                self.draw(scope, legacy=[old])
+                self.assertEqual(p.locator('#message').text_content(), '')
+                count = IPv4Network(scope).num_addresses
+                self.assertIn(f'기존 원장 {count}개 보호 · 미배정 0개', p.locator('#pool-impact').text_content())
+                self.assertNotIn('/24 전체', p.locator('#pool-tree').text_content())
+                self.draw(scope, [pool(scope, '기존', [old])])
+                self.assertEqual(p.locator('#pool-block').input_value(), scope)
+                self.assertTrue(p.locator('#pool-edit').is_hidden())
+
+    def test_scope_rejects_ancestors_and_impossible_partitions(self):
+        scope = '10.10.0.0/25'
+        for changes in ({'registration': '10.10.0.0/24'}, {'registration': '10.10.0.7/25'},
+                        {'pools': [pool(AREA, '역포함', [leaf(AREA, 'FREE')])]},
+                        {'pools': [pool(scope, '역포함', [leaf(AREA, 'FREE')])]},
+                        {'pools': [pool(scope, '누락', [leaf('10.10.0.0/26', 'FREE')])]},
+                        {'legacy': [leaf('10.10.0.0/24', 'LEGACY', 1)]},
+                        {'legacy': [leaf('10.10.0.0/26', 'LEGACY', 1)]},
+                        {'policy_version': 2**53}, {'next_before': 'not-a-cursor'}):
+            with self.subTest(changes=changes):
+                self.draw(scope, **changes)
+                self.rejected()
+        for state, n in [('DELEGATED', 131072), ('HELD', 1), ('FREE', 1)]:
+            with self.subTest(state=state):
+                cidr = '255.254.0.0/15'
+                block = leaf(cidr, state, n, code='DEV' if state == 'DELEGATED' else None)
+                self.draw('0.0.0.0/0', [pool(cidr, '범위', [block])])
+                self.rejected()
+
+    def test_history_and_return_bind_the_operation_and_both_endpoints(self):
+        p = self.page
+        scope = '128.0.0.0/1'
+        change = '10000000-0000-4000-9000-000000000001'
+        payload = {'action': 'POOL_HOLD', 'policy_version': 2, 'vrf': 'core', 'cidr': scope, 'ticket': 'T', 'reason': '예비'}
+        entry = {'status': 'APPLIED', 'change_id': change, 'audit_id': 1, 'payload': payload,
+                 'requested_at': '2026-12-17T15:59:00Z', 'approved_at': '2026-12-17T16:00:00Z',
+                 'requester': '담당자', 'approver': '승인자'}
+        page = self.draw(scope, history=[entry], next_before=change)
+        self.assertIn(scope, p.locator('#pool-history').text_content())
+        history = {k: v for k, v in page.items() if k not in ('legacy', 'pools')}
+        move = dict(payload, action='POOL_MOVE', cidr='128.0.0.0/16', destination='255.255.0.0/16', from_department='DEV')
+        p.evaluate('v => window.reply = v', dict(history, view='history', history=[dict(entry, payload=move)]))
+        p.locator('#pool-older').click()
+        self.assertIn(move['destination'], p.locator('#pool-history').text_content())
+        for bad in (dict(payload, cidr='0.0.0.0/0'), dict(payload, action='POOL_ALLOCATE', department_code='DEV'),
+                    dict(move, destination='0.0.0.0/0'), dict(move, destination='128.1.0.0/17'),
+                    dict(move, destination=move['cidr']), dict(move, policy_version=-1), dict(move, vrf='lab')):
+            with self.subTest(payload=bad):
+                bad_history = [dict(entry, payload=bad)]
+                self.draw(scope, history=bad_history)
+                self.rejected()
+                self.draw(scope, applied=bad)
+                self.rejected()
+                self.draw(scope, next_before=change)
+                p.evaluate('v => window.reply = v', dict(history, view='history', history=bad_history))
+                p.locator('#pool-older').click()
+                self.rejected()
+
+    def test_recommendation_cannot_expand_the_allocation_limit_or_free_leaf(self):
+        p = self.page
+        scope = '0.0.0.0/0'
+        left, right = '0.0.0.0/1', '128.0.0.0/1'
+        roots = [pool(scope, '전체', [leaf(left, 'HELD'), leaf(right, 'FREE')])]
+        request = {'root': scope, 'cidr': '128.0.0.0/16', 'usable': 65534}
+        for changes in ({'recommendation': dict(request, cidr='128.0.0.0/15', usable=131070)},
+                        {'recommendation': dict(request, cidr='0.0.0.0/16')},
+                        {'recommendation': dict(request, usable=65536)}, {'demand': 1},
+                        {'pools': [pool(scope, '전체', [leaf(scope, 'HELD')])]}):
+            with self.subTest(changes=changes):
+                data = self.draw(scope, roots)
+                p.evaluate('v => window.reply = v', dict(data, demand=65534, recommendation=request) | changes)
+                p.locator('#pool-demand').fill('65534')
+                p.locator('#pool-suggest').click()
+                self.rejected()
+
+    def test_max_demand_adoption_and_draft_are_bounded(self):
+        p = self.page
+        scope, target = '0.0.0.0/0', '0.0.0.0/16'
+        data = self.draw(scope, [pool(scope, '전체', [leaf(scope, 'FREE')])])
+        self.assertIn('65,536', p.locator('#pool-impact').text_content())
+        self.assertIn('/16', p.locator('#pool-allocate-help').text_content())
+        p.locator('#pool-demand').fill('65535')
+        p.locator('#pool-fit').dispatch_event('submit')
+        self.assertEqual(p.evaluate('reads'), [{'vrf': 'core'}])
+        recommendation = {'root': scope, 'cidr': target, 'usable': 65534}
+        p.evaluate('v => window.reply = v', dict(data, demand=65534, recommendation=recommendation))
+        p.locator('#pool-demand').fill('65534')
+        p.locator('#pool-suggest').click()
+        self.assertEqual(p.evaluate('reads.at(-1)'), {'vrf': 'core', 'demand': 65534})
+        p.locator('#pool-adopt').click()
+        self.assertEqual(p.locator('#pool-cidr').input_value(), target)
+        p.locator('#pool-team').select_option('DEV')
+        p.locator('#pool-ticket').fill('NET-1')
+        p.locator('#pool-reason').fill('시험')
+        p.locator('#pool-preview').click()
+        self.assertEqual(p.evaluate('previews'), [{'action': 'POOL_ALLOCATE', 'cidr': target, 'department_code': 'DEV',
+                                                  'vrf': 'core', 'policy_version': 3, 'ticket': 'NET-1', 'reason': '시험'}])
+        for invalid in ('0.0.0.0/15', '255.255.255.255/16', '0.0.0.0/00'):
+            p.locator('#pool-cidr').fill(invalid)
+            self.assertTrue(p.locator('#pool-preview').is_disabled())
+            p.locator('#pool-edit').dispatch_event('submit')
+        self.assertEqual(p.evaluate('previews.length'), 1)
+        p.locator('#pool-action').select_option('POOL_SPLIT')
+        self.assertIn('2,147,483,648개', p.locator('#pool-impact').text_content())
+        p.locator('#pool-action').select_option('POOL_HOLD')
+        p.locator('#pool-cidr').fill(scope)
+        self.assertTrue(p.locator('#pool-preview').is_enabled())
+        self.assertIn('4,294,967,296개', p.locator('#pool-impact').text_content())
+
+    def test_tiny_scopes_use_both_endpoints_and_bind_the_selected_root(self):
+        p = self.page
+        last = '255.255.255.255/32'
+        for scope, n in ((last, 1), ('255.255.255.254/31', 2)):
+            with self.subTest(scope=scope):
+                data = self.draw(scope, [pool(scope, '끝', [leaf(scope, 'FREE')])])
+                self.assertEqual(p.locator('#pool-demand').input_value(), str(n))
+                match = {'root': scope, 'cidr': scope, 'usable': n}
+                p.evaluate('v => window.reply = v', dict(data, demand=n, recommendation=match))
+                p.locator('#pool-suggest').click()
+                p.locator('#pool-adopt').click()
+                self.assertEqual(p.locator('#pool-cidr').input_value(), scope)
+                self.assertIn(f'호스트 {n}개 · 경계 보호 0개', p.locator('#pool-impact').text_content())
+        first = '0.0.0.0/32'
+        data = self.draw('0.0.0.0/0', [pool(c, '끝', [leaf(c, 'FREE')]) for c in (first, last)])
+        p.locator('#pool-root').select_option(last)
+        p.locator('#pool-demand').fill('1')
+        match = {'root': first, 'cidr': first, 'usable': 1}
+        p.evaluate('v => window.reply = v', dict(data, demand=1, recommendation=match))
+        p.locator('#pool-suggest').click()
+        self.assertEqual(p.evaluate('reads.at(-1)'), {'vrf': 'core', 'demand': 1, 'root': last})
+        self.rejected()
+
+    def test_deep_tree_retains_all_parents_and_fits_mobile(self):
+        p = self.page
+        scope, last = IPv4Network('0.0.0.0/0'), IPv4Network('255.255.255.255/32')
+        blocks = [leaf(str(n), 'FREE') for n in scope.address_exclude(last)]
+        blocks.append(leaf(str(last), 'DELEGATED', 1, code='DEV'))
+        self.draw(str(scope), [pool(str(scope), '전체', blocks)])
+        self.assertEqual(p.locator('#pool-block').input_value(), str(last))
+        self.assertEqual(p.locator('#pool-tree summary code').all_text_contents(),
+                         [str(last.supernet(new_prefix=bits)) for bits in range(32)])
+        self.assertLessEqual(p.locator('#pool-tree [data-pool-cidr]').count(), 12)
+        self.assertIn('4,294,967,295', p.locator('.ptree-legend').text_content())
+        for width in (320, 360, 390, 440, 510, 560, 660, 768, 1024, 1366):
+            with self.subTest(width=width):
+                p.set_viewport_size({'width': width, 'height': 840})
+                overflow = p.locator('#pool-tree').evaluate('''tree => {
+                    const rows = tree.querySelectorAll('section,summary,button,code,select,dd');
+                    return [...rows].filter(e => e.scrollWidth > e.clientWidth ||
+                        e.getBoundingClientRect().right > innerWidth || (e.tagName === 'CODE' && e.offsetHeight > 25))
+                        .map(e => [e.tagName, e.textContent.slice(0, 20)]).slice(0, 2);
+                }''')
+                self.assertEqual(overflow, [])
+                self.assertTrue(p.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+        p.locator('#pool-tree [aria-pressed=true]').click()
+        self.assertIn(str(last), p.locator('#pool-selected').text_content())
+
+    def test_merge_zero_and_top_allocation_drill_down(self):
+        p = self.page
+        scope = '0.0.0.0/0'
+        blocks = [leaf('0.0.0.0/1', 'FREE'), leaf('128.0.0.0/1', 'FREE')]
+        self.draw(scope, [pool(scope, '전체', blocks)])
+        p.locator('#pool-free').select_option('128.0.0.0/1')
+        p.locator('#pool-action').select_option('POOL_MERGE')
+        self.assertEqual(p.locator('#pool-cidr').input_value(), scope)
+        self.assertTrue(p.locator('#pool-preview').is_enabled())
+        p.locator('#pool-cidr').evaluate("input => input.value = '0.0.0.0/2'")
+        p.locator('#pool-edit').dispatch_event('submit')
+        self.assertEqual(p.evaluate('previews'), [])
+        self.assertTrue(p.locator('#pool-preview').is_disabled())
+        last = '255.255.0.0/16'
+        self.draw(scope, [pool(last, '끝', [leaf(last, 'DELEGATED', 65536, code='DEV')])])
+        options = p.locator('#pool-block option')
+        self.assertEqual(options.count(), 256)
+        self.assertEqual(options.last.text_content(), '255.255.255.0/24')
 
 
 def check_pool_styles(page):
@@ -487,6 +764,9 @@ if __name__ == '__main__':
     import psycopg
 
     from ops.http_test import serve
+
+    if not unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(PoolScopes)).wasSuccessful():
+        raise SystemExit(1)
 
     with sandbox():
         # Newly delegated addresses need evidence too, just like the integrated demo.

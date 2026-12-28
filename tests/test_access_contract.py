@@ -44,7 +44,7 @@ class AccessContractTest(unittest.TestCase):
         for op, side in (("add_grant", "after"), ("revoke_grant", "before")):
             event = row | {"op": op, "target": "1", "after": None} | {side: grant}
             validate(path, "get", 200, page | {"items": [event]})
-            for change in ({"scope": "172.20.0.0/16"}, {"cidr": "172.20.0.0/15"}, {"cidr": "172.20.8.1/24"}):
+            for change in ({"scope": "172.20.0.0/16"}, {"cidr": "172.21.0.0/15"}, {"cidr": "172.20.8.1/24"}):
                 with self.subTest(op=op, change=change), self.assertRaises(ValidationError):
                     validate(path, "get", 200, page | {"items": [event | {side: grant | change}]})
         with self.assertRaises(ValidationError):
@@ -93,7 +93,7 @@ class AccessContractTest(unittest.TestCase):
                                  ([""], {"": scope}), (list(overflow), overflow)):
                 with self.subTest(path=path, method=method, vrfs=vrfs), self.assertRaises(ValidationError):
                     validate(path, method, 200, base | {"vrfs": vrfs, "vrf_scopes": scopes})
-            for bad in (None, [scope], {"core": None}, {"core": {"scope": scope}}, {"core": "172.20.0.0/24"},
+            for bad in (None, [scope], {"core": None}, {"core": {"scope": scope}}, {"core": "172.20.0.1/24"},
                         {"core": "172.20.0.1/16"}, {"core": "::/16"}):
                 with self.subTest(path=path, method=method, scopes=bad), self.assertRaises(ValidationError):
                     validate(path, method, 200, base | {"vrfs": ["core"], "vrf_scopes": bad})
@@ -158,6 +158,7 @@ class AccessContractTest(unittest.TestCase):
         group = GROUP | dict(parent_id=None)
         user = dict(subject="user_1", name="사용자", enabled=True, groups=[GROUP["id"]])
         cases = {"create_vrf": {"vrf": "west-hq", "scope": "172.20.0.0/16"},
+                 "expand_vrf": {"vrf": "west-hq", "scope": "172.16.0.0/12", "policy_version": 1},
                  "create_pool": {"vrf": "west-hq", "cidr": "172.20.32.0/20", "name": "본사망",
                                  "policy_version": 1, "ticket": "HQ-201"},
                  "create_department": {"code": "HQ-ENG", "name": "개발팀"},
@@ -190,7 +191,7 @@ class AccessContractTest(unittest.TestCase):
             with self.subTest(versions=versions), self.assertRaises(ValidationError):
                 validate(ACCESS, 'post', 200, state | {'pool_versions': versions})
         for bad in [*invalid_shapes(saved), saved | {'vrf': 'east'}, saved | {'cidr': '172.21.0.0/16'},
-                    saved | {'cidr': '172.20.0.0/25'}, saved | {'cidr': '172.20.1.0/20'}, saved | {'ticket': ''}]:
+                    saved | {'cidr': '172.20.0.0/15'}, saved | {'cidr': '172.20.1.0/20'}, saved | {'ticket': ''}]:
             with self.subTest(row=bad), self.assertRaises(ValidationError):
                 validate(ACCESS, 'post', 200, state | {'registered_pool': bad})
 
@@ -208,10 +209,12 @@ class AccessContractTest(unittest.TestCase):
         validate(path, "get", 200, page)
         with self.assertRaises(ValidationError):
             validate_request(ACCESS, body)
-        for scope in ("10.10.0.0/16", "172.20.0.0/16", "8.8.0.0/16", "0.0.0.0/16", "255.255.0.0/16"):
+        for scope in ("10.10.0.0/16", "172.20.0.0/16", "8.8.0.0/16", "0.0.0.0/16", "255.255.0.0/16",
+                      "0.0.0.0/0", "10.0.0.0/8", "172.20.0.0/15", "172.20.0.0/17", "255.255.255.255/32"):
             validate_request(ACCESS, body | {"scope": scope})
+            validate_request(ACCESS, dict(body, op='create_pool', cidr=scope, policy_version=1, name='망', ticket='T'))
             check_history(legacy | {"scope": scope})
-        for scope in (None, 16, "::/16", "172.20.0.0/15", "172.20.0.0/17", "172.20.1.0/16", "172.20.0.1/16",
+        for scope in (None, 16, "::/16", "172.21.0.0/15", "172.20.0.0/0", "172.20.1.0/16", "172.20.0.1/16",
                       "172.020.0.0/16", "256.20.0.0/16", "172.20.0.0/255.255.0.0", "172.20.0.0/16\n"):
             with self.subTest(scope=scope), self.assertRaises(ValidationError):
                 validate_request(ACCESS, body | {"scope": scope})
@@ -221,6 +224,19 @@ class AccessContractTest(unittest.TestCase):
                       {"vrf": "west-hq", "scope": "8.8.0.0/16"}):
             with self.subTest(after=after), self.assertRaises(ValidationError):
                 check_history(after)
+
+    def test_expansion_history_is_bound_to_the_same_vrf_and_a_strict_parent(self):
+        before = {'vrf': 'core', 'scope': '10.10.0.0/16', 'policy_version': 1}
+        after = dict(before, scope='10.0.0.0/8', policy_version=2)
+        row = {'revision': 4, 'actor': 'access', 'op': 'expand_vrf', 'target': 'core', 'reason': '확장',
+               'at': AT, 'request_id': 'aa2555a8-8775-4cd4-b118-92c8604b3f7b', 'before': before, 'after': after}
+        page = {'as_of': AT, 'revision': 4, 'items': [row], 'next_before': None}
+        path = ACCESS + '/history'
+        validate(path, 'get', 200, page)
+        for bad in [None, *invalid_shapes(after), dict(after, vrf='elsewhere'), dict(after, policy_version=3),
+                    dict(after, scope=before['scope']), dict(after, scope='10.10.0.0/17'), dict(after, scope='11.0.0.0/8')]:
+            with self.subTest(after=bad), self.assertRaises(ValidationError):
+                validate(path, 'get', 200, dict(page, items=[dict(row, after=bad)]))
 
     def test_access_mutation_limits_and_protected_principals(self):
         common = dict(revision=1, reason="가" * 200)
@@ -267,9 +283,9 @@ class AccessContractTest(unittest.TestCase):
     def test_grant_scope_and_read_required_in_any_order(self):
         body = GRANT | dict(op="add_grant", revision=2, reason="조회")
         for cidr in ("10.10.0.0/16", "10.10.128.0/17", "10.10.255.255/32", "10.11.0.0/16",
-                     "172.20.128.0/17", "8.8.8.8/32"):
+                     "172.20.128.0/17", "8.8.8.8/32", "10.10.0.0/15", "0.0.0.0/0"):
             validate_request(ACCESS, body | dict(cidr=cidr, department_code="SEC", actions=["read"]))
-        for cidr in ("10.10.0.0/15", "10.10.0.1/24", "10.10.0.0/33", "10.10.0.256/32", "::/32",
+        for cidr in ("10.11.0.0/15", "10.10.0.1/24", "10.10.0.0/33", "10.10.0.256/32", "::/32",
                      "172.20.0.0/016", "172.020.0.0/16", "172.20.0.0/255.255.0.0", "8.8.8.8/32\n"):
             with self.subTest(cidr=cidr), self.assertRaises(ValidationError):
                 validate_request(ACCESS, body | dict(cidr=cidr))

@@ -11,12 +11,12 @@ DATA_ACTIONS = frozenset(('read', 'history', 'request', 'approve', 'audit', 'exp
 
 
 def management_scope(db, vrf: str) -> IPv4Network | None:
-    """Read this VRF's immutable network; a missing row confers no scope."""
+    """Read this VRF's current management network; a missing row confers no scope."""
     from psycopg.rows import tuple_row
 
     with db.cursor(row_factory=tuple_row) as cur:
         row = cur.execute('SELECT management_cidr FROM ipam.vrf WHERE vrf=%s', (vrf,)).fetchone()
-    return row[0] if row and isinstance(row[0], IPv4Network) and row[0].prefixlen == 16 else None
+    return row[0] if row and isinstance(row[0], IPv4Network) else None
 
 
 @dataclass(frozen=True, slots=True)

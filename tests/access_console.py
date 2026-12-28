@@ -1,5 +1,6 @@
 """Standalone Chromium fixture for the access module; no server or credentials needed."""
 import os
+from ipaddress import IPv4Network
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -65,7 +66,8 @@ def reply(page, data, index=-1):
 
 def no_overflow(page):
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-    assert page.locator('#access-console, #access-console dialog[open]').evaluate_all(
+    assert page.locator('#access-console, #access-console dialog[open], #acl-setup[open] .setup-step, '
+                        '#acl-audit details[open] .acl-delta').evaluate_all(
         'els => els.every(el => el.scrollWidth <= el.clientWidth)')
 
 
@@ -75,11 +77,25 @@ def inspect_directory_scopes(page):
     scopes = missing.pop('vrf_scopes')
     reply(page, data)
     assert page.locator('#acl-add-grant').is_enabled()
+    # Every prefix, including the exclusive upper bound one past the last IPv4 address.
+    scopes_by_vrf = {f'v{n}': str(IPv4Network(('255.255.255.255', n), strict=False)) for n in range(33)}
+    grants = [dict(data['grants'][0], id=i, vrf=v, cidr=scope)
+              for i, (v, scope) in enumerate(scopes_by_vrf.items(), 1)]
+    page.locator('#acl-reload').click()
+    reply(page, dict(data, vrfs=list(scopes_by_vrf), vrf_scopes=scopes_by_vrf, grants=grants))
+    assert page.locator('#acl-add-grant:enabled').count() == 1, '정규 IPv4 /0~32를 허용해야 합니다.'
+    page.locator('#acl-add-grant').click()
+    assert '0.0.0.0/0' in page.locator('#acl-dialog').inner_text()
+    page.locator('#acl-grant-vrf').select_option('v32')
+    assert '255.255.255.255/32' in page.locator('#acl-dialog').inner_text()
+    assert '/16~32' not in page.locator('#acl-dialog').inner_text()
+    page.keyboard.press('Escape')
     for bad in [missing, dict(data, vrfs=['core', 'core']), dict(data, vrfs=[], grants=[], vrf_scopes=[]),
                 dict(data, vrf_scopes={'core': scopes['core']}), dict(data, vrf_scopes=dict(scopes, spare=scopes['lab'])),
                 dict(data, vrf_scopes={'core': scopes['core'], 'other': scopes['lab']}),
                 *(dict(data, vrf_scopes=dict(scopes, lab=value)) for value in (
-                    None, [scopes['lab']], '10.10.1.0/16', '10.10.0.0/17', '010.10.0.0/16', '256.10.0.0/16',
+                    None, [scopes['lab']], '10.10.1.0/16', '10.10.2.0/25', '010.10.0.0/16', '256.10.0.0/16',
+                    '0.0.0.0/00', '1.0.0.0/0', '10.10.2.0/33', '0.0.0.0/+0', '0.0.0.0/0\n',
                     '10.10.0.0/16 ', '::/16', '172.20.0.0/16'))]:  # last case contradicts the lab grant
         page.locator('#acl-reload').click()
         reply(page, bad)
@@ -93,6 +109,8 @@ def inspect_rights(page):
     page.locator('[data-group="ops"]').click()
     assert not page.locator('#acl-login-overview').count()
     assert not page.locator('#acl-setup').count()
+    assert not page.locator('#setup-vrf-expand').count()
+    assert page.locator('#access-console small').filter(has_text='VRF 등록과 관리망 확장은 계정 모드').is_visible()
     assert not page.locator('[data-group="access-admin"], [data-user="access"], img').count()
     assert UNTRUSTED in page.locator('#acl-audit').inner_text()
     assert '김담당' in page.locator('#acl-affected').inner_text()
@@ -404,7 +422,8 @@ def submit(page, data, op, *, confirm=False, **fields):
     before = page.evaluate('calls.length')
     if confirm:
         page.once('dialog', lambda dialog: dialog.dismiss())
-        save.click()
+        with page.expect_event('dialog') as question:
+            save.click()
         assert page.evaluate('calls.length') == before
         page.once('dialog', lambda dialog: dialog.accept())
     save.click()
@@ -413,6 +432,8 @@ def submit(page, data, op, *, confirm=False, **fields):
     assert save.is_disabled() and page.locator('#acl-reload').is_disabled()
     page.evaluate('document.querySelector("#acl-save").form.requestSubmit()')
     assert page.evaluate('calls.length') == before + 1
+    if confirm:
+        return question.value.message
 
 
 def publish(page, data):
@@ -694,6 +715,17 @@ def preview_revoke(page):
     assert preview() == sorted([
         '잃음 · core · 255.255.0.0–255.255.255.254 · 전체 부서 · 조회·통계',
         '다른 경로로 유지 · core · 255.255.255.255/32 · 전체 부서 · 조회·통계',
+    ])
+    data['grants'].clear()
+    data['vrf_scopes']['core'] = '0.0.0.0/0'
+    rule('net', '0.0.0.0/0', None, 'history')
+    rule('ops', '128.0.0.0/1', None)
+    rule('east', '0.0.0.0/32', None)
+    assert preview() == sorted([
+        '잃음 · core · 0.0.0.0/0 · 전체 부서 · 이력',
+        '잃음 · core · 0.0.0.1–127.255.255.255 · 전체 부서 · 조회·통계',
+        '다른 경로로 유지 · core · 0.0.0.0/32 · 전체 부서 · 조회·통계',
+        '다른 경로로 유지 · core · 128.0.0.0/1 · 전체 부서 · 조회·통계',
     ])
 
 
@@ -990,7 +1022,7 @@ def inspect_history(page):
     # Older records have no scope. Never infer one from the current directory.
     old = dict(event, revision=5, op='create_vrf', target='lab', before=None,
                after={'vrf': 'lab', 'policy_version': 1})
-    saved = {'vrf': 'core', 'policy_version': 1, 'scope': '203.0.0.0/16'}
+    saved = {'vrf': 'core', 'policy_version': 1, 'scope': '128.0.0.0/1'}
     new = dict(event, revision=6, op='create_vrf', target='core', before=None, after=saved)
     saved_grant = dict(data['grants'][0], cidr='203.0.255.255/32')
     grant = dict(event, op='add_grant', target='1', before=None, after=saved_grant)
@@ -999,17 +1031,51 @@ def inspect_history(page):
     records = audit.locator('details')
     assert records.count() == 3
     assert records.nth(1).locator('.acl-delta').all_text_contents() == [
-        'VRF변경 전없음변경 후core', 'VRF 정책 버전변경 전없음변경 후1', '관리 대역변경 전없음변경 후203.0.0.0/16']
+        'VRF변경 전없음변경 후core', 'VRF 정책 버전변경 전없음변경 후1', '관리 대역변경 전없음변경 후128.0.0.0/1']
     assert records.nth(2).locator('.acl-delta').all_text_contents() == [
         'VRF변경 전없음변경 후lab', 'VRF 정책 버전변경 전없음변경 후1']
     assert '203.0.255.255/32' in records.first.text_content() and '10.10.0.0/16' not in audit.text_content()
-    malformed = [dict(saved, scope=x) for x in [None, ['203.0.0.0/16'], '203.0.1.0/16', '203.0.0.0/24']]
+    pool = dict(event, op='create_pool', target='core', before=None, after={
+        'vrf': 'core', 'policy_version': 2, 'cidr': '255.255.255.255/32', 'name': '관리망', 'ticket': 'NET-1'})
+    load.click()
+    reply(page, dict(history, items=[pool, new, old]))
+    assert records.count() == 3 and '255.255.255.255/32' in records.first.text_content()
+    malformed = [dict(saved, scope=x) for x in [None, ['203.0.0.0/16'], '203.0.1.0/16', '203.0.0.0/33']]
     malformed.extend([dict(saved, extra='unexpected'), dict(saved, policy_version='1')])
     for bad in [*(dict(new, after=item) for item in malformed),
+                dict(pool, after=dict(pool['after'], cidr='1.0.0.0/0')),
                 dict(grant, after=dict(saved_grant, cidr='203.0.255.255/24'))]:
         load.click()
         reply(page, dict(history, items=[bad, old]))
         assert not records.count() and '다시' in audit.inner_text(), bad
+    page.set_viewport_size({'width': 320, 'height': 690})
+    op = page.locator('#acl-history-op')
+    op.select_option('expand_vrf')
+    target.fill('core')
+    before = dict(saved, scope='255.255.255.255/32', policy_version=0)
+    after = dict(saved, scope='0.0.0.0/0')
+    expanded = dict(event, op='expand_vrf', target='core', before=before, after=after)
+    load.click()
+    assert page.evaluate('calls.at(-1).params') == {'op': 'expand_vrf', 'target': 'core'}
+    reply(page, dict(history, items=[expanded]))
+    assert records.count() == 1, '관리망 확장의 저장 당시 버전과 범위를 확인할 수 없습니다.'
+    assert '관리망 확장' in records.locator('summary').inner_text()
+    records.locator('summary').press('Enter')
+    assert records.locator('.acl-delta').all_text_contents() == [
+        'VRF 정책 버전변경 전0변경 후1', '관리 대역변경 전255.255.255.255/32변경 후0.0.0.0/0']
+    no_overflow(page)
+    for changes in [{'before': None}, {'after': None}, {'before': {'vrf': 'core', 'policy_version': 0}},
+                    {'after': {'vrf': 'core', 'policy_version': 1}}, {'before': dict(before, extra=True)},
+                    {'after': dict(after, extra=True)}, {'before': dict(before, vrf='lab')},
+                    {'after': dict(after, vrf='lab')}, {'before': dict(before, policy_version=False)},
+                    {'after': dict(after, policy_version=2)}, {'before': dict(before, policy_version=-1)},
+                    {'after': dict(after, scope=before['scope'])}, {'before': after, 'after': dict(before, policy_version=2)},
+                    {'after': dict(after, scope='0.0.0.0/1')}, {'before': dict(before, scope='255.255.255.255/31')}]:
+        load.click()
+        reply(page, dict(history, items=[dict(expanded, **changes)]))
+        assert not records.count() and '다시' in audit.inner_text(), changes
+    op.select_option('')
+    target.fill('')
     load.click()
     page.locator('#acl-reload').click()
     reply(page, data)
@@ -1051,14 +1117,15 @@ def inspect_vrf_registration(page):
     page.locator('#acl-reason').fill('신규 등록')
     before = page.evaluate('calls.length')
     page.locator('#acl-save').click()
-    for invalid in ['172.20.0.0/15', '172.20.0.0/24', '172.20.1.0/16', '172.20.0.1/16', '172.020.0.0/16',
+    for invalid in ['172.21.0.0/15', '172.20.0.1/24', '172.20.1.0/16', '172.20.0.1/16', '172.020.0.0/16',
+                    '0.0.0.0/00', '128.0.0.0/0', '255.255.255.255/320', '0.0.0.0/33', '0.0.0.0/-1',
                     '256.20.0.0/16', '1.256.0.0/16', '::/16', '192.0.0.0/016', ' 172.20.0.0/16']:
         scope.fill(invalid)
         page.locator('#acl-save').click()
-        assert '/16' in page.locator('#acl-error').inner_text(), invalid
+        assert '/0~32' in page.locator('#acl-error').inner_text(), invalid
     assert page.evaluate('calls.length') == before
     no_overflow(page)
-    network = '192.0.0.0/16'
+    network = '192.0.0.0/8'
     scope.fill(network)
     submit(page, data, 'create_vrf', vrf='west', scope=network)
     page.evaluate("calls.at(-1).fail('다른 변경이 먼저 저장됐습니다.', 'POLICY_STALE', 409)")
@@ -1082,21 +1149,207 @@ def inspect_vrf_registration(page):
     page.evaluate("calls.at(-1).fail('다른 변경이 먼저 저장됐습니다.', 'POLICY_STALE')")
     page.locator('#acl-reload').click()
     data['revision'] += 1
-    data['vrf_scopes']['west'] = '192.1.0.0/16'
+    data['vrf_scopes']['west'] = '128.0.0.0/1'  # Still contains the grant, but it no longer covers the whole VRF.
     reply(page, data)
     page.locator('#acl-restore').click()
     assert not page.locator('#acl-dialog').count() and '이전 초안' in page.locator('#acl-status').inner_text()
     assert not page.locator('#setup-cidr').input_value() and not page.locator('#setup-handoff').input_value()
     no_overflow(page)
-    # A different, well-formed /16 in the acknowledgement is not the submitted choice.
+    # A different, well-formed network in the acknowledgement is not the submitted choice.
     page.locator('#setup-vrf-add').click()
     assert scope.input_value() == ''
     page.locator('#acl-id').fill('south')
-    scope.fill('0.0.0.0/16')
-    submit(page, data, 'create_vrf', vrf='south', scope='0.0.0.0/16')
+    scope.fill('0.0.0.0/0')
+    submit(page, data, 'create_vrf', vrf='south', scope='0.0.0.0/0')
     reply(page, dict(data, revision=data['revision'] + 1, vrfs=['west', 'south'],
                      vrf_scopes=dict(data['vrf_scopes'], south='10.10.0.0/16')))
     assert '새로고침' in page.locator('#acl-status').inner_text() and not page.locator('#acl-setup').count()
+    page.evaluate('dispose()')
+
+
+def inspect_vrf_expansion(page):
+    data = account_directory(page)
+    data['pool_versions'] = {'core': 1, 'lab': 4}
+    old, new = '192.0.2.0/24', '0.0.0.0/0'
+    data['vrf_scopes']['lab'] = old
+    data['grants'][1].update(group_id='net', cidr=old, department_code=None)
+    reply(page, data)
+    page.set_viewport_size({'width': 320, 'height': 690})
+    setup = page.locator('#acl-setup')
+    setup.locator('summary').click()
+    page.locator('#setup-vrf').select_option('lab')
+    ready = page.locator('#setup-readiness')
+    assert '승인 1명' in ready.inner_text()
+    expand = setup.get_by_role('button', name='관리망 확장', exact=True)
+    assert expand.is_visible() and expand.is_enabled()
+    assert setup.locator('.setup-step').first.get_by_text(old, exact=False).is_visible()
+    before = page.evaluate('calls.length')
+    cidr = page.locator('#setup-cidr')
+    cidr.fill(new)  # Out-of-scope registration must never propose or submit an expansion.
+    assert page.locator('#setup-pool-add').is_disabled() and not page.locator('#setup-handoff').input_value()
+    cidr.fill('192.0.2.5/32')
+    assert page.locator('#setup-handoff').input_value()
+    expand.press('Enter')
+    dialog = page.get_by_role('dialog', name='관리망 확장')
+    text = dialog.inner_text()
+    for term in ['lab', old, '버전 4', '축소', '기존 권한', '새 관리망 전체', '승인 대기']:
+        assert term in text, term
+    field = dialog.get_by_role('textbox', name='새 관리망')
+    assert field.evaluate('e => e.required && e.validity.valueMissing && e === document.activeElement')
+    field.fill(new)
+    page.locator('#acl-save').click()
+    assert page.locator('#acl-reason').evaluate('e => e.validity.valueMissing')
+    page.locator('#acl-reason').fill('관리 범위 조정')
+    prompts = []
+
+    def unexpected(prompt):
+        prompts.append(prompt.message)
+        prompt.dismiss()
+
+    page.on('dialog', unexpected)
+    for invalid in [old, '192.0.2.0/25', '192.0.2.0/32', '192.0.4.0/23', '0.0.0.0/1', '192.0.2.0/16',
+                    '192.00.0.0/8', '0.0.0.0/00', '128.0.0.0/0', '::/0']:
+        field.fill(invalid)
+        page.locator('#acl-save').click()
+        assert '상위망' in page.locator('#acl-error').inner_text(), invalid
+    page.remove_listener('dialog', unexpected)
+    assert not prompts and page.evaluate('calls.length') == before
+    no_overflow(page)
+    field.fill(new)
+    prompt = submit(page, data, 'expand_vrf', confirm=True, vrf='lab', scope=new, policy_version=4)
+    assert all(term in prompt for term in ('lab', old, new, '축소', 'IPv4 전체'))
+    data['vrf_scopes']['lab'] = new
+    data['pool_versions']['lab'] = 5
+    publish(page, data)
+    notice = page.locator('#acl-status').inner_text()
+    assert '관리망 확장 완료' in notice and new in notice and '정책 버전 5' in notice
+    assert page.locator('#setup-vrf').input_value() == 'lab' and expand.is_disabled()
+    assert not cidr.input_value() and not page.locator('#setup-handoff').input_value()
+    assert new in ready.inner_text() and '승인 0명' in ready.inner_text()
+    assert old in page.locator('[data-grant="2"]').inner_text()
+    assert page.evaluate('calls.length') == before + 1
+    no_overflow(page)
+    page.locator('#setup-approve').click()
+    assert page.locator('#acl-cidr').input_value() == new
+    page.keyboard.press('Escape')
+    cidr.fill('255.255.255.255/32')
+    page.locator('#setup-pool-add').click()
+    assert '대역 정책 버전 5' in page.locator('#acl-dialog').inner_text()
+    page.keyboard.press('Escape')
+    assert page.evaluate('calls.length') == before + 1
+    page.locator('#setup-vrf').select_option('core')
+    assert expand.is_enabled()
+    for version in [None, '1', True, -1, 2**53 - 1]:
+        page.locator('#acl-reload').click()
+        reply(page, dict(data, pool_versions={'core': version}))
+        assert expand.is_disabled(), version
+    page.evaluate('dispose()')
+
+
+def inspect_expansion_recovery(page):
+    fields = {'vrf': 'core', 'scope': '10.0.0.0/8', 'policy_version': 1}
+    status = page.locator('#acl-status')
+    restore = page.locator('#acl-restore')
+    for case in ('unrelated', 'version', 'scope', 'selection', 'lost', 'gateway', 'version-conflict', 'protected',
+                 'wrong-scope', 'wrong-version', 'wrong-revision', 'missing-version', 'changed-grant'):
+        data = account_directory(page)
+        data['pool_versions'] = {'core': 1, 'lab': 2}
+        reply(page, data)
+        page.locator('#acl-setup summary').click()
+        page.locator('#setup-vrf-expand').click()
+        page.locator('#acl-scope').fill(fields['scope'])
+        submit(page, data, 'expand_vrf', confirm=True, **fields)
+        before = page.evaluate('calls.length')
+        data['revision'] += 1
+        stale = case in ('unrelated', 'version', 'scope', 'selection')
+        if stale:
+            page.evaluate("calls.at(-1).fail('동시 수정', 'POLICY_STALE', 409)")
+            if case == 'version':
+                data['pool_versions']['core'] += 1
+            if case == 'scope':
+                data['vrf_scopes']['core'] = '10.10.0.0/15'
+        elif case == 'version-conflict':
+            page.evaluate("calls.at(-1).fail('충돌', 'VERSION_CONFLICT', 409)")
+            assert '대역 정책' in status.inner_text()
+        elif case == 'protected':
+            page.evaluate("calls.at(-1).fail('충돌', 'POOL_CONFLICT', 409)")
+            assert '기존 원장' in status.inner_text() and '결과를 확인하지 못했습니다' not in status.inner_text()
+        else:
+            data['pool_versions']['core'] += 1
+            data['vrf_scopes']['core'] = fields['scope']
+            if case == 'lost':
+                page.evaluate("calls.at(-1).fail('다시 시도하세요.')")
+            elif case == 'gateway':
+                page.evaluate("calls.at(-1).fail('다시 시도하세요.', 'POLICY_STALE', 503)")
+            else:
+                bad = {
+                    'wrong-scope': {'vrf_scopes': dict(data['vrf_scopes'], core='0.0.0.0/0')},
+                    'wrong-version': {'pool_versions': {'core': 3, 'lab': 2}},
+                    'wrong-revision': {'revision': data['revision'] + 1},
+                    'missing-version': {'pool_versions': {'lab': 2}},
+                    'changed-grant': {'grants': [dict(data['grants'][0], cidr=fields['scope']), data['grants'][1]]},
+                }[case]
+                reply(page, {**data, **bad})
+            notice = status.inner_text()
+            assert '다시 제출하지 말고' in notice and '변경 이력' in notice and '다시 시도' not in notice, (case, notice)
+        assert not page.locator('#acl-setup, #acl-dialog').count()
+        page.locator('#acl-reload').click()
+        assert page.evaluate('!calls.at(-1).payload')
+        reply(page, data)
+        if stale:
+            if case == 'selection':
+                page.locator('#setup-vrf').select_option('lab')
+            restore.click()
+            if case == 'unrelated':
+                assert page.locator('#acl-scope').input_value() == fields['scope']
+                assert page.locator('#acl-reason').input_value() == '조직 개편'
+                submit(page, data, 'expand_vrf', confirm=True, **fields)
+                before += 1
+            else:
+                assert not page.locator('#acl-dialog').count() and '복원할 수 없습니다' in status.inner_text(), case
+        else:
+            assert restore.is_hidden() and not page.locator('#acl-dialog').count()
+        assert page.evaluate('calls.length') == before + 1, case
+        page.evaluate('dispose()')
+
+
+def inspect_pool_boundaries(page):
+    data = account_directory(page)
+    data.update(grants=[], vrf_scopes={'core': '0.0.0.0/0', 'lab': '255.255.255.255/32'},
+                pool_versions={'core': 1, 'lab': 2})
+    reply(page, data)
+    page.set_viewport_size({'width': 320, 'height': 690})
+    page.locator('#acl-setup summary').click()
+    cidr, link = page.locator('#setup-cidr'), page.locator('#setup-handoff')
+    direct, copy = page.locator('#setup-pool-add'), page.locator('#setup-copy')
+    for vrf, scope in data['vrf_scopes'].items():
+        page.locator('#setup-vrf').select_option(vrf)
+        assert not cidr.input_value() and not link.input_value() and direct.is_disabled()
+        if vrf == 'lab':
+            assert '/0~32' not in page.locator('#setup-guidance').inner_text()
+        invalid = ['0.0.0.0/00', '128.0.0.0/0', '255.255.255.255/320', '255.255.255.255/31']
+        if vrf == 'lab':
+            invalid += ['0.0.0.0/0', '255.255.255.254/31', '255.255.255.254/32']
+        before = page.evaluate('calls.length')
+        for value in invalid:
+            cidr.fill(value)
+            assert direct.is_disabled() and copy.is_disabled() and not link.input_value(), value
+        cidr.fill(scope)
+        assert direct.is_enabled() and copy.is_enabled(), scope
+        assert parse_qs(urlsplit(link.input_value()).query) == {'view': ['pools'], 'vrf': [vrf], 'register': [scope]}
+        direct.press('Enter')
+        assert page.evaluate('calls.length') == before
+        fields = {'vrf': vrf, 'cidr': scope, 'name': '경계', 'ticket': 'NET-1', 'policy_version': data['pool_versions'][vrf]}
+        page.locator('#acl-name').fill(fields['name'])
+        page.locator('#acl-ticket').fill(fields['ticket'])
+        no_overflow(page)
+        submit(page, data, 'create_pool', confirm=True, **fields)
+        data['pool_versions'][vrf] += 1
+        data['revision'] += 1
+        reply(page, dict(data, registered_pool=dict(fields, policy_version=data['pool_versions'][vrf])))
+        assert scope in page.locator('#acl-status').inner_text()
+        assert not cidr.input_value() and not link.input_value() and direct.is_disabled()
+        no_overflow(page)
     page.evaluate('dispose()')
 
 
@@ -1229,9 +1482,11 @@ def inspect_scope_setup(page):
     assert parse_qs(urlsplit(handoff.input_value()).query)['register'] == [scope]
     assert '신청 1명 · 승인 0명' in page.locator('#setup-readiness').inner_text()
     before = page.evaluate('calls.length')
-    for invalid in ['10.10.0.0/16', '172.21.0.0/16', '172.20.32.0/25', '172.20.1.0/20']:
+    for invalid in ['10.10.0.0/16', '172.21.0.0/16', '172.20.0.0/15', '172.20.1.0/20']:
         setup_cidr.fill(invalid)
         assert handoff.input_value() == '' and page.locator('#setup-copy').is_disabled()
+    setup_cidr.fill('172.20.32.0/25')
+    assert parse_qs(urlsplit(handoff.input_value()).query)['register'] == ['172.20.32.0/25']
     setup_cidr.fill('172.20.32.0/20')
     assert parse_qs(urlsplit(handoff.input_value()).query) == {
         'view': ['pools'], 'vrf': ['core'], 'register': ['172.20.32.0/20']}
@@ -1384,6 +1639,9 @@ def main():
         reply(page, data)
         assert not page.locator('#access-console > *').count()
         inspect_vrf_registration(page)
+        inspect_vrf_expansion(page)
+        inspect_expansion_recovery(page)
+        inspect_pool_boundaries(page)
         inspect_pool_registration(page)
         for op in ('create_vrf', 'create_department'):
             inspect_setup_failure(page, op)

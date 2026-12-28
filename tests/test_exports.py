@@ -226,7 +226,7 @@ class Exports(unittest.TestCase):
 
         db = self.db
         db.execute("""INSERT INTO ipam.vrf(vrf,management_cidr) VALUES
-                      ('east','172.20.0.0/16'),('twin','172.20.0.0/16')""")
+                      ('east','172.16.0.0/12'),('twin','172.16.0.0/12')""")
         db.execute("""INSERT INTO ipam.policy_history(vrf,version,valid_from)
                       VALUES ('east',1,'2024-01-01Z'), ('twin',1,'2024-01-01Z')""")
         db.execute("""INSERT INTO ipam.prefix(vrf,network,department_code,valid_from) VALUES
@@ -243,7 +243,7 @@ class Exports(unittest.TestCase):
                       ('ex-scope','east','172.20.8.3/32','DEV','{read,history,export}'),
                       ('ex-read','twin','172.20.8.1/32','DEV','{read}')""")
         actor = self.actor = resolve(db, 'ex-one')
-        self.assertEqual(str(actor.management_scope('east')), '172.20.0.0/16')
+        self.assertEqual(str(actor.management_scope('east')), '172.16.0.0/12')
         self.assertEqual(str(actor.management_scope('core')), '10.10.0.0/16')
         target = {'vrf': 'east', 'cidr': '172.20.8.0/24'}
         visible, = inventory.addresses(db, actor, target, Cursors())['items']

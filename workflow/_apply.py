@@ -138,6 +138,37 @@ def _address(db, body, at, row, change_id):
     return address_id, None, before, after
 
 
+def expand_vrf(db, actor, request_id, body, scope):
+    """Grow only the management ceiling. Never alter grants, pools or addresses."""
+    from . import pools
+
+    require(actor.subject == 'access' and 'manage_access' in actor.actions, 403, 'FORBIDDEN')
+    vrf, version = body['vrf'], body['policy_version']
+    require(type(version) is int and 0 <= version < 2**53 - 1)
+    require(not db.autocommit and db.execute('SHOW transaction_isolation').fetchone() == ('read committed',),
+            503, 'UNSAFE_TRANSACTION')
+    db.execute('SET LOCAL row_security = off')
+    # Stabilize imports, independent delegations and pool leaves in the same
+    # lock order as registration before checking the proposed boundaries.
+    lock_sources(db, {'action': 'POOL_REGISTER'})
+    row = db.execute('SELECT management_cidr FROM ipam.vrf WHERE vrf=%s FOR NO KEY UPDATE', (vrf,)).fetchone()
+    require(row and row[0] != scope and row[0].subnet_of(scope))
+    at, = db.execute('SELECT clock_timestamp()').fetchone()
+    _advance_policy(db, body, at)
+    db.execute("SET LOCAL ipam.expand_vrf = 'yes'")
+    updated = db.execute('''UPDATE ipam.vrf SET management_cidr=%s WHERE vrf=%s AND management_cidr=%s
+                            RETURNING vrf, management_cidr''', (scope, vrf, row[0])).fetchone()
+    db.execute("SET LOCAL ipam.expand_vrf = 'no'")
+    require(updated == (vrf, scope), 503, 'WRITE_FAILED')
+    pools.check_expansion(db, vrf, at)
+    before = {'vrf': vrf, 'scope': str(row[0]), 'policy_version': version}
+    after = {'vrf': vrf, 'scope': str(scope), 'policy_version': version + 1}
+    audit = dict(after, version=version + 1, action='EXPAND_VRF', mode='ADMIN_DIRECT', request_id=request_id,
+                 expected_policy_version=version, result='APPLIED')
+    _record_event(db, actor, body, at, scope, None, vrf, dict(before, version=version), audit, request_id)
+    return before, after
+
+
 def register_pool(db, actor, request_id, *, vrf, cidr, name, ticket, reason, version):
     """Account setup only. Never accept an operation or a pending change ID here."""
     from auth import management_scope

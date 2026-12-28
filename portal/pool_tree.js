@@ -102,19 +102,21 @@ function pages(section, rows, list, render) {
 
 // A complete partition starts at the parent's network address. Its two halves
 // may have very different leaf counts, so split at the address midpoint.
-function branch(rows, prefix, name, button, visible) {
+function branch(rows, prefix, name, button, visible, depth = 0) {
   if (!rows.some(leaf => visible.has(leaf))) return [];
   if (rows.length === 1) return [button(rows[0], name)];
   const cidr = `${rows[0].cidr.split('/')[0]}/${prefix}`;
   const middle = address(cidr) + slots(cidr) / 2;
   const index = rows.findIndex(leaf => address(leaf.cidr) >= middle);
   const group = node('details'), summary = node('summary'), children = node('div', '', 'ptree-children');
+  // A /0 → /32 path needs all 32 disclosure levels, but not 32 full indents.
+  if (depth >= 8) children.style.setProperty('--pt-step', 'clamp(0px, 1cqi - 3px, 6px)');
   group.open = true;
   summary.append(node('code', cidr));
   if (name) summary.append(node('span', name));
   summary.append(node('small', `${rows.length}개 블록 · 주소 ${fmt(slots(cidr))}개`));
-  children.append(...branch(rows.slice(0, index), prefix + 1, '', button, visible),
-    ...branch(rows.slice(index), prefix + 1, '', button, visible));
+  children.append(...branch(rows.slice(0, index), prefix + 1, '', button, visible, depth + 1),
+    ...branch(rows.slice(index), prefix + 1, '', button, visible, depth + 1));
   group.append(summary, children);
   return [group];
 }
@@ -200,7 +202,8 @@ export function renderTree(container, data, select) {
   if (data.legacy.length) {
     const legacy = panel('기존 대역', `등록 대역 밖 · 블록 ${data.legacy.length}개`);
     const grid = node('div', '', 'ptree-imports');
-    legacy.append(node('p', '일부 IP만 등록된 경우에도 기존 /24 전체가 잠깁니다.', 'ptree-help'),
+    const protectedRange = slots(data.scope) < 256 ? `관리 범위 ${data.scope}` : '기존 /24';
+    legacy.append(node('p', `일부 IP만 등록된 경우에도 ${protectedRange} 전체가 잠깁니다.`, 'ptree-help'),
       legend({assigned: '개별 할당', other: '그 외 등록', missing: '미등록'}));
     showLegacy = pages(legacy, [...data.legacy].sort(byAddress), grid, page => page.map(leaf => {
       const {cidr, registered, assigned} = leaf, card = button(leaf);

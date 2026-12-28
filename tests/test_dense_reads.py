@@ -37,6 +37,65 @@ class DenseReads(Client):
                 addresses(db, owner, query, cursors)
             self.assertEqual((409, 'CURSOR_STALE'), (caught.exception.status, caught.exception.code))
 
+    def test_wide_query_bounds_the_snapshot_after_authorization_before_paging(self):
+        import psycopg
+
+        from api import inventory
+        from api.inputs import Cursors, Problem
+        from auth.policy import resolve
+
+        with psycopg.connect() as db, db.transaction(force_rollback=True):
+            db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+            query = {'vrf': 'core', 'cidr': '0.0.0.0/0', 'limit': '1'}
+            cursors = Cursors()
+            with patch.object(inventory, 'MAX_SNAPSHOT_ROWS', 1):
+                one = inventory.addresses(db, resolve(db, 'security'), query, cursors)
+                self.assertEqual([r['ip'] for r in one['items']], ['10.10.10.2'])
+                self.assertIsNone(one['next_cursor'])
+                with self.assertRaises(Problem) as refused:
+                    inventory.addresses(db, resolve(db, 'manager'), query, cursors)
+                self.assertEqual((429, 'RANGE_TOO_DENSE'), (refused.exception.status, refused.exception.code))
+
+    def test_wide_page_limits_each_evidence_batch_even_for_an_empty_filter(self):
+        import psycopg
+
+        from api import inventory
+        from api.inputs import Cursors, Problem
+        from auth.policy import resolve
+
+        with psycopg.connect() as db, db.transaction(force_rollback=True):
+            db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+            db.execute('SET LOCAL jit=off')
+            db.execute("INSERT INTO ipam.vrf(vrf,management_cidr) VALUES ('span','0.0.0.0/0')")
+            db.execute("INSERT INTO ipam.policy_history(vrf,version,valid_from) VALUES ('span',1,'2020-01-01Z')")
+            db.execute("""INSERT INTO ipam.access_grant(group_id,vrf,cidr,actions)
+                          VALUES ('managers','span','0.0.0.0/0','{read}')""")
+            db.execute("""WITH added AS (INSERT INTO ipam.address(vrf,ip)
+                          SELECT 'span','10.10.0.0'::inet+i FROM generate_series(0,65537) i RETURNING id)
+                          INSERT INTO ipam.address_lifecycle(address_id,valid_from) SELECT id,'2020-01-01Z' FROM added""")
+            actor = resolve(db, 'manager')
+            query = {'vrf': 'span', 'cidr': '0.0.0.0/0', 'limit': '1'}
+            (instant,), = db.execute('SELECT transaction_timestamp()').fetchall()
+            for code, expected in [(None, 65537), ('DEV', 0)]:
+                with self.subTest(code=code):
+                    args = {'vrf': 'span', 'instant': instant, 'nets': [IPv4Network(query['cidr'])], 'departments': [None],
+                            'include_gap': False, 'after': None, 'code': code, 'allocation': None, 'activity': None, 'limit': 2}
+                    (plan,), = db.execute('EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) ' + inventory.PAGE_SQL, args).fetchall()
+                    nodes = [plan[0]['Plan']]
+                    stats = {}
+                    while nodes:
+                        node = nodes.pop()
+                        nodes.extend(node.get('Plans', ()))
+                        if node.get('Subplan Name') in ('CTE hosts', 'CTE hits'):
+                            stats[node['Subplan Name']] = (node['Actual Rows'], node['Actual Loops'])
+                    self.assertEqual((expected, 1), stats['CTE hits'])
+                    # PostgreSQL reports the mean rows per execution for the two populated /16s.
+                    self.assertEqual((32769, 2), stats['CTE hosts'])
+            with self.assertRaisesRegex(Problem, 'RANGE_TOO_DENSE'):
+                inventory.addresses(db, actor, query, Cursors())
+            empty = inventory.addresses(db, actor, dict(query, department_code='DEV'), Cursors())
+            self.assertEqual(([], None), (empty['items'], empty['next_cursor']))
+
     def test_dead_cursor_owner_invalidates_an_otherwise_healthy_read_pool(self):
         from api import readers
         original = readers._Owner.__enter__
