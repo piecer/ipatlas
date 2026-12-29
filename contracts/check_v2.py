@@ -136,11 +136,16 @@ def _check_routes():
     with patch.object(live, "os", environ={"IPAM_DISPOSABLE": "yes"}):
         demo = live.create_app()
         trial = live.create_app(pilot="soc")
+        practice = live.create_app(writes=True, practice=True)
+        quick = live.create_app(writes=True, practice=True, quick_apply=True)
     account = live.create_app(accounts=signin.Origin("https://contract.invalid"))
+    quick_path = '/api/v2/practice/'
     for mode, app, excluded in (
-        ("demo", demo, (signin.PREFIX, pilot.PREFIX)),
-        ("account", account, (pilot.PREFIX,)),
-        ("pilot", trial, (signin.PREFIX,)),
+        ("demo", demo, (signin.PREFIX, pilot.PREFIX, quick_path)),
+        ("account", account, (pilot.PREFIX, quick_path)),
+        ("pilot", trial, (signin.PREFIX, quick_path)),
+        ("practice", practice, (signin.PREFIX, pilot.PREFIX, quick_path)),
+        ("quick", quick, (signin.PREFIX, pilot.PREFIX)),
     ):
         declared = Counter(_route(method, path) for path, methods in SPEC["paths"].items()
                            if not path.startswith(excluded) for method in methods)

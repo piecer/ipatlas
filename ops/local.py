@@ -190,6 +190,8 @@ def demo_server(config, args):
     flags = ['--pilot', args.subject] if pilot else (['--enable-writes'] if args.enable_writes else [])
     if not pilot and args.practice:
         flags.append('--practice')
+        if args.quick_apply:
+            flags.append('--quick-apply')
     if not pilot and args.accounts:
         run(config, sys.executable, '-m', 'ops.local_accounts')
         flags.append('--local-accounts')
@@ -232,7 +234,7 @@ def pilot_profile(config, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='mode', required=True)
-    demo = sub.add_parser('demo')
+    demo = sub.add_parser('demo', allow_abbrev=False)
     demo.add_argument('--port', type=int, default=18766)
     demo.add_argument('--enable-writes', action='store_true')
     demo.add_argument('--read-workers', type=int, choices=range(1, 9), default=1)
@@ -240,6 +242,8 @@ def main():
     demo.add_argument('--accounts', action='store_true', help='Interactive account login instead of the demo picker')
     demo.add_argument('--practice', action='store_true',
                       help='Guided single-browser verification with writes on disposable four-VRF data')
+    demo.add_argument('--quick-apply', action='store_true',
+                      help='Offer one-step changes after preview for the demo manager (requires --practice)')
     pilot = sub.add_parser('pilot', help='S2 read-only core pilot with synthetic SSO')
     pilot.add_argument('--port', type=int, default=18767)
     pilot.add_argument('--subject', choices=('soc', 'security'), default='soc')
@@ -249,6 +253,8 @@ def main():
     sub.add_parser('check').add_argument('--browser', action='store_true')
     sub.add_parser('integrate', help='Verify the four-VRF synthetic profile').add_argument('--browser', action='store_true')
     args = parser.parse_args()
+    if args.mode == 'demo' and args.quick_apply and not args.practice:
+        parser.error('--quick-apply requires --practice')
     if args.mode == 'demo' and args.practice:
         if args.accounts or args.read_workers != 1:
             parser.error('practice cannot use account login or parallel readers')

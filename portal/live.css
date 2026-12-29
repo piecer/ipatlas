@@ -347,6 +347,7 @@ dialog .attest { display: flex; color: var(--ink); gap: 10px; }
 #approval-time[data-state=blocked] { font-weight: 650; }
 #receipt { user-select: all; color: var(--blue); }
 #approve, #submit-change { width: 100%; margin-top: 10px; }
+#practice-apply { width: 100%; margin-top: 10px; white-space: normal; color: #075d50; background: #e2f5ef; border-color: #268172; }
 @media (max-width: 1100px) {
   #workspace { grid-template-columns: 1fr; }
   #details { width: 100%; }

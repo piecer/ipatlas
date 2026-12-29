@@ -759,6 +759,68 @@ paths:
         '422': {$ref: '#/components/responses/InvalidInput'}
         '429': {$ref: '#/components/responses/RateLimited'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v2/practice/receipt:
+    get:
+      operationId: getPracticeReceipt
+      summary: 합성 검증 전용 · 위임 응답이 유실된 경우 같은 키로 영수증만 조회
+      description: >
+        manager의 현재 신청 범위에서 본인이 즉시 적용한 DELEGATE만 반환한다. 새 신청이나 재적용은 하지 않는다.
+        404는 아직 처리 중이거나 현재 권한으로 확인할 수 없는 경우도 포함하며, 미적용을 뜻하지 않는다.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: 검증용 자동 처리자의 대역 위임 영수증
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: '#/components/schemas/PracticeReceipt'}
+                  - properties:
+                      payload: {$ref: '#/components/schemas/Delegation'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v2/practice/apply:
+    post:
+      operationId: applyPracticeChange
+      summary: 합성 검증 전용 · 미리보기와 일치하는 새 변경 한 건을 즉시 적용
+      description: >
+        --practice --quick-apply로 실행한 임시 원장의 manager 전용이다. 기존 대기 신청은 처리하지 않는다.
+        미리보기 본문과 차이 해시를 그대로 보낸다. 새 변경은 미리보기 발급 이력 대신 현재 원장으로 다시 계산한 해시와 대조한다.
+        신청과 검증용 승인 및 감사를 함께 저장한다.
+        응답 유실 시 같은 키·본문·해시로 재시도하면 기존 적용 결과를 반환한다.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
+        - {name: X-Access-Revision, in: header, required: true, schema: {$ref: '#/components/schemas/AccessRevision'}}
+        - name: X-Preview-Hash
+          in: header
+          required: true
+          schema: {type: string, pattern: '^[a-f0-9]{64}$', maxLength: 64}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChangePayload'}
+      responses:
+        '200':
+          description: 검증용 자동 처리자 practice:auto로 적용 완료된 변경
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PracticeReceipt'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /api/v2/changes:
     get:
       operationId: listAddressChanges
@@ -1767,6 +1829,16 @@ components:
         requester: {type: string}
         expires_at: {$ref: '#/components/schemas/NullableUTC'}
         audit_id: {type: [integer, 'null']}
+    PracticeReceipt:
+      allOf:
+        - {$ref: '#/components/schemas/Change'}
+        - properties:
+            status: {const: APPLIED}
+            requester: {const: manager}
+            change_id: {type: string, format: uuid}
+            audit_id: {type: integer, minimum: 1}
+            diff_hash: {type: string, pattern: '^[a-f0-9]{64}$', maxLength: 64}
+            expires_at: {$ref: '#/components/schemas/UTC'}
     ExportIdentifier:
       type: string
       pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$'

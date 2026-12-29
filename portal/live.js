@@ -81,6 +81,7 @@ const rehearsal = document.body.dataset.rehearsal === 'lab';
 const accountMode = document.body.dataset.accounts === 'true';
 const demoMode = !accountMode && !pilotMode && !rehearsal;
 const practiceMode = demoMode && document.body.dataset.practice === 'true';
+const quickPractice = practiceMode && document.body.dataset.quickApply === 'true';
 const reviewMap = accountMode || practiceMode;
 let pilot, identity;
 const credentials = () => accountMode ? identity.headers() :
@@ -461,7 +462,7 @@ async function samePermissions(owner, rev, previous, lateReceipt) {
 }
 
 // Retire superseded reads, including replies whose body has not settled yet.
-async function api(channel, path, params, done, onError, payload, key) {
+async function api(channel, path, params, done, onError, payload, key, previewHash) {
   cancel(channel);
   const owner = new AbortController();
   channels.set(channel, owner);
@@ -470,11 +471,12 @@ async function api(channel, path, params, done, onError, payload, key) {
   let code, status;
   try {
     const headers = credentials();
-    if ((channel === 'publish' || key) && session?.revision) headers['X-Access-Revision'] = String(session.revision);
+    if ((channel === 'publish' || (payload && key)) && session?.revision) headers['X-Access-Revision'] = String(session.revision);
+    if (key) headers['Idempotency-Key'] = key;
     const options = {headers, signal: owner.signal, cache: 'no-store', redirect: 'error'};
     if (payload) {
       headers['Content-Type'] = 'application/json';
-      if (key) headers['Idempotency-Key'] = key;
+      if (previewHash) headers['X-Preview-Hash'] = previewHash;
       options.method = 'POST';
       options.body = JSON.stringify(payload);
     }
@@ -969,7 +971,8 @@ function usagePicker() {
     const next = usageJump('다음 후보 IP', candidates);
     next.id = 'usage-next';
     controls.append(label, go, next);
-    group.append(controls, node('small', 'IP를 선택해 용도를 입력하세요. 다른 담당자가 승인해야 사용이 확정됩니다.'));
+    group.append(controls, node('small', canQuickApply() ? 'IP와 용도를 확인한 뒤 검증용 즉시 적용 또는 승인 요청을 선택하세요.' :
+      'IP를 선택해 용도를 입력하세요. 다른 담당자가 승인해야 사용이 확정됩니다.'));
   } else {
     const advice = free && noScope === free ?
       '필수 관측 범위가 없습니다. 운영자에게 범위 등록과 수집 이력 확인을 요청하세요.' :
@@ -1091,9 +1094,9 @@ function clearMap() {
   for (const id of ['map', 'summary', 'ip', 'evidence', 'as-of', 'scope-count', 'vrf-name', 'scope', 'codes', 'next', 'to-detail']) $(id).replaceChildren();
 }
 
-function load({registration = null, appliedPool = null, appliedIp = null, recheck = null,
+function load({registration = null, appliedPool = null, appliedIp = null, keepReceipt = false, recheck = null,
                timelinePoint = false, focusUsage = false, invalidVrf = false} = {}) {
-  if ($('change').open && !publishing) dismissChange();
+  if ($('change').open && !publishing && !keepReceipt) dismissChange();
   cancel('find');
   cancel('map');
   clearMap();
@@ -1119,7 +1122,8 @@ function load({registration = null, appliedPool = null, appliedIp = null, rechec
     import('./pools.js').then(({mountPools}) => {
       if (retired || owner !== session) return;
       mountPools({vrf, session, registration, appliedPool, api, cancel, stamp, timeKey, node, network, intersects, numericIP, requireData,
-        actions, previewPool, reviewPool, retire: unmountPools, canRequest: poolGrant(vrf, 'request'), canHandoff: canHandoff(), changeNotes,
+        actions, previewPool, reviewPool, retire: unmountPools, canRequest: poolGrant(vrf, 'request'),
+        canHandoff: canHandoff(), quickApply: canQuickApply(), changeNotes,
         openMap: (cidr, focusUsage) => navigate({...initial, vrf, cidr, ip: ''}, {focusUsage})});
     }).catch(() => {
       if (!retired) $('message').textContent = 'IP 자원 관리 화면을 불러오지 못했습니다. 새로고침하세요.';
@@ -1223,6 +1227,7 @@ function clearSession(preserveNotice = false) {
   if (!preserveNotice) publishNotice.hidden = true;
   if (demoMode) $('practice-guide').hidden = $('practice-help').hidden = true;
   if (practiceMode) $('practice-recover').hidden = true;
+  if (pendingDelegation) setDelegationHint();
   pilot?.empty();
   identity?.setWritable(false);
   jobs = {};
@@ -1308,6 +1313,8 @@ function connect(reset = false, afterConnect, {keepLink = false} = {}) {
     if (demoMode) {
       $('practice-help').hidden = practiceMode || data.write_enabled;
       $('practice-guide').hidden = !practiceMode || !data.write_enabled;
+      if (quickPractice) $('practice-guide').querySelector('strong').textContent = canQuickApply() ?
+        '기능 검증 · 합성 데이터 · 미리보기 후 즉시 적용 가능' : '기능 검증 · 합성 데이터';
       $('practice-access').hidden = allowed('manage_access');
       $('practice-pools').hidden = actor === 'manager';
     }
@@ -1721,6 +1728,7 @@ let selected, preview, review, lastId = '', publishing = false;
 let poolDraftOwner = null;
 // Only the active practice handoff survives a failed role switch. No cached body or authorization.
 let practiceTransfer = null, guidedReview = false;
+let pendingDelegation = null;
 let inbox, inboxActive = false;
 const changeReceipt = mountChangeReceipt($('diff'), $('approve'), {
   node, facts, requireData, integer, uuid, stamp, exactStamp, accountMode, rehearsal,
@@ -1736,6 +1744,58 @@ const changeReceipt = mountChangeReceipt($('diff'), $('approve'), {
 
 function canHandoff() {
   return practiceMode && session.write_enabled && actor !== 'approver';
+}
+
+function canQuickApply() {
+  return quickPractice && session?.write_enabled && session.subject === 'manager' && allowed('request');
+}
+
+function showQuickReceipt(result, timing, {hash, count}) {
+  requireData(result.status === 'APPLIED' && result.requester === session.subject && result.diff_hash === hash &&
+    result.affected_count === count && integer(result.audit_id) && result.audit_id > 0 && typeof result.change_id === 'string');
+  showChange(result, timing);
+  $('diff').querySelector('h3').append(' · 검증용 자동 처리');
+}
+
+function reloadDelegation(target) {
+  navigate({...initial, ...target}, {appliedIp: target.ip, keepReceipt: true});
+}
+
+// Only the latest unanswered delegation survives dialog dismissal, never its draft or notes.
+function setDelegationHint(hint = null) {
+  $('practice-delegation')?.remove();
+  pendingDelegation = hint;
+  if (!hint) return;
+  const box = node('div'), button = node('button', '위임 결과 확인');
+  box.id = 'practice-delegation';
+  button.type = 'button';
+  button.onclick = lookupDelegation;
+  box.append(node('p', `결과를 확인하지 못한 최근 위임 1건(${hint.target.vrf} · ${hint.cidr} → ${hint.department})의 ` +
+    '조회 정보만 이 탭에 임시 보관합니다. 새로고침이나 역할 전환 시 사라집니다.'), button);
+  $('practice-guide').append(box);
+}
+
+function lookupDelegation({currentTarget}) {
+  const hint = pendingDelegation;
+  if (!hint || currentTarget !== $('practice-delegation')?.querySelector('button') ||
+      publishing || $('change').open || !canQuickApply()) return;
+  dismissChange();
+  $('draft').hidden = $('lookup-form').hidden = true;
+  $('change-title').textContent = '위임 결과 확인';
+  $('diff').textContent = '위임 영수증을 조회하고 있습니다.';
+  $('change').showModal();
+  api('change', 'practice/receipt', null, (result, timing) => {
+    if (pendingDelegation !== hint || !canQuickApply() || !$('change').open) return;
+    const p = result.payload;
+    requireData(p.action === 'DELEGATE' && p.vrf === hint.target.vrf && p.cidr === hint.cidr &&
+      inside(hint.target.ip, p.cidr) && p.department_code === hint.department && p.policy_version === hint.policy &&
+      typeof p.reason === 'string' && typeof p.ticket === 'string' && Object.keys(p).length === 7);
+    showQuickReceipt(result, timing, hint);
+    setDelegationHint();
+    reloadDelegation(hint.target);
+  }, () => {
+    if (pendingDelegation === hint) changeError('위임 결과를 확인하지 못했습니다. 미적용을 뜻하지 않습니다. 창을 닫고 다시 확인하세요.');
+  }, null, hint.key);
 }
 
 function clearDiff() {
@@ -1847,7 +1907,8 @@ function actionFields() {
   if (usage) {
     const guide = action === 'ASSIGN' ? '할당 승인 후 이 IP에 사용 부서와 용도가 등록됩니다.' :
       '예약은 정해진 기간에만 적용됩니다. 사용 등록과는 다릅니다.';
-    $('usage-guide').textContent = guide + (canHandoff() ? ' 신청 후 이 창에서 승인자로 전환할 수 있습니다.' :
+    $('usage-guide').textContent = guide + (canQuickApply() ? ' 미리보기 후 검증용 즉시 적용도 가능합니다.' :
+      canHandoff() ? ' 신청 후 이 창에서 승인자로 전환할 수 있습니다.' :
       session.write_enabled ? ' 미리보기 후 다른 승인자에게 요청하세요.' : ' 읽기 전용으로 미리보기만 가능합니다.');
   }
   const period = reservationGuide(reserving);
@@ -2027,19 +2088,41 @@ $('draft').onsubmit = event => {
   requestPreview(payload);
 };
 
+function matchesDraft(result, payload) {
+  return result.requester === session.subject && Object.keys(result.payload).length === Object.keys(payload).length &&
+    Object.entries(payload).every(([key, value]) => result.payload[key] === value);
+}
+
+function offerQuickApply(draft) {
+  const button = node('button', draft.uncertain ? '같은 즉시 적용 재시도' : '검증용 즉시 적용');
+  button.type = 'button';
+  button.id = 'practice-apply';
+  button.onclick = () => {
+    if (button.isConnected && preview === draft && canQuickApply()) publish(false, true);
+  };
+  $('diff').append(button);
+}
+
 function requestPreview(payload) {
   cancel('targets');
+  // DELEGATE submits a range, not the IP selected on the map.
+  const delegation = canQuickApply() && payload.action === 'DELEGATE' ?
+    {vrf: payload.vrf, cidr: state.cidr, ip: selected.ip} : null;
   $('diff').textContent = '영향을 확인하고 있습니다.';
   api('change', 'changes/preview', null, result => {
     requireData(result.status === 'PREVIEW');
     if (accountMode || practiceMode) {
       // The server echoes a flat payload. Never offer to submit a different draft.
-      requireData(result.requester === session.subject && Object.keys(result.payload).length === Object.keys(payload).length &&
-        Object.entries(payload).every(([key, value]) => result.payload[key] === value));
+      requireData(matchesDraft(result, payload));
     }
+    if (canQuickApply()) requireData(typeof result.diff_hash === 'string' && /^[0-9a-f]{64}$/.test(result.diff_hash));
     showChange(result);
-    preview = {payload, key: crypto.randomUUID()};
+    preview = {payload, key: crypto.randomUUID(), hash: result.diff_hash, count: result.affected_count, delegation};
     $('submit-change').hidden = !session.write_enabled;
+    if (canQuickApply()) {
+      $('diff').append(node('p', '즉시 적용은 합성 원장에만 기록됩니다. 수동으로 검토하려면 아래 승인 요청을 선택하세요.', 'change-next'));
+      offerQuickApply(preview);
+    }
   }, changeError, payload);
 }
 $('lookup-form').oninput = clearDiff;
@@ -2069,16 +2152,19 @@ function lookupChange(entry, vrf) {
   }, changeError);
 }
 
-async function publish(approve) {
+async function publish(approve, quick = false) {
   if (publishing || !session.write_enabled) return;
   if (approve ? !review || !allowed('approve') || $('approve').hidden : !preview || !allowed('request')) return;
+  if (quick ? !canQuickApply() || !$('practice-apply') : !approve && $('submit-change').hidden) return;
   if (approve && !changeReceipt.beginApproval()) return;
-  const path = approve ? `changes/${review.change_id}/approve` : 'changes';
+  const path = quick ? 'practice/apply' : approve ? `changes/${review.change_id}/approve` : 'changes';
   const body = approve ? {diff_hash: review.diff_hash} : preview.payload;
+  const delegation = quick && preview.delegation;
   publishing = true;
   // The write now owns its receipt and any same-key recovery, not the ledger.
   poolDraftOwner = null;
-  $('diff').querySelector('.change-next')?.remove();
+  $('practice-apply')?.remove();
+  $('diff').querySelectorAll('.change-next').forEach(note => note.remove());
   $('usage-guide').hidden = true;
   $('submit-change').hidden = $('approve').hidden = true;
   $('inbox').disabled = $('lookup').disabled = $('change-id').disabled = $('editor').disabled = $('close').disabled = true;
@@ -2087,7 +2173,11 @@ async function publish(approve) {
   try {
     await api('publish', path, null, (result, timing) => {
       requireData(approve ? result.status === 'APPLIED' && result.change_id === review.change_id : result.status !== 'PREVIEW');
-      showChange(result, timing);
+      if (quick) {
+        requireData(matchesDraft(result, body));
+        showQuickReceipt(result, timing, preview);
+        if (pendingDelegation?.key === preview.key) setDelegationHint();
+      } else showChange(result, timing);
       applied = result.status === 'APPLIED' || state.view === 'pools';
       $('change-error').textContent = '';
       $('draft').hidden = true;
@@ -2108,11 +2198,28 @@ async function publish(approve) {
         return;
       }
       // The policy check precedes receipt lookup, so it cannot rule out an earlier write.
-      if (code === 'POLICY_STALE' && (approve || !preview.uncertain)) {
+      if (status === 409 && code === 'POLICY_STALE' && (approve || !preview.uncertain)) {
         clearDiff();
         $('editor').disabled = false;
         $('change-error').textContent = approve ? '권한 정책이 변경됐습니다. 요청을 다시 조회하세요.' :
           '권한 정책이 변경됐습니다. 입력 내용을 확인한 뒤 다시 미리보기 하세요.';
+        return;
+      }
+      if (quick) {
+        if (!preview.uncertain && [403, 404, 409, 422].includes(status)) {
+          clearDiff();
+          $('editor').disabled = false;
+          $('change-error').textContent = error + ' 권한과 원장을 확인한 후 다시 미리보기 하세요.';
+          return;
+        }
+        preview.uncertain = true;
+        if (delegation) {
+          const {key, hash, count} = preview;
+          setDelegationHint({key, hash, count, target: delegation, cidr: body.cidr,
+            department: body.department_code, policy: body.policy_version});
+          $('change-error').textContent = '즉시 적용 결과를 확인하지 못했습니다. 같은 키로 재시도하거나 창을 닫고 ‘위임 결과 확인’을 선택하세요.';
+        } else $('change-error').textContent = '즉시 적용 결과를 확인하지 못했습니다. 이력을 확인하거나 같은 키로 재시도하세요.';
+        offerQuickApply(preview);
         return;
       }
       const message = code === 'POLICY_STALE' ? '권한 정책이 변경되어 이전 요청의 처리 결과를 확인할 수 없습니다.' : error;
@@ -2122,10 +2229,12 @@ async function publish(approve) {
         $('submit-change').textContent = '같은 요청 재시도';
         $('submit-change').hidden = false;
       }
-    }, body, approve ? undefined : preview.key);
+    }, body, approve ? undefined : preview.key, quick ? preview.hash : undefined);
     if (applied && !guidedReview) {
+      if (delegation) return reloadDelegation(delegation);
+      if (quick && body.ip) return navigate({...noFilter, ip: body.ip}, {appliedIp: body.ip});
       if (state.view === 'pools') save();
-      load();
+      load(quick && state.view === 'pools' ? {appliedPool: body} : undefined);
     }
   } finally {
     publishing = false;

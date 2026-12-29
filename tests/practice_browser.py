@@ -66,6 +66,316 @@ def preview(page, button, action):
     return data
 
 
+def quick_apply(browser, base):
+    page = browser.new_page(viewport={'width': 320, 'height': 780})
+    page.set_default_timeout(5000)
+    errors, writes = [], []
+    page.on('pageerror', lambda e: errors.append(e.name))
+    page.on('request', lambda r: writes.append(urlsplit(r.url).path) if r.method == 'POST' else None)
+    quick = page.get_by_role('button', name='검증용 즉시 적용', exact=True)
+    route = '/api/v2/practice/apply'
+
+    def apply(button, action, *, lose=False):
+        before = len(writes)
+        payload = preview(page, button, action)
+        expect(quick).to_be_visible()
+        expect(page.locator('#submit-change')).to_have_text('승인 요청')
+        assert page.locator('#change').evaluate('el => el.scrollWidth <= el.clientWidth')
+        assert writes[before:] == ['/api/v2/changes/preview']
+        lost = []
+        if lose:
+            def drop(request):
+                reply = request.fetch()
+                assert reply.status == 200
+                lost.append((reply.json(), request.request.headers['idempotency-key']))
+                request.abort()
+
+            page.route('**' + route, drop, times=1)
+            quick.click()
+            expect(page.locator('#submit-change')).to_be_hidden()
+            expect(page.locator('#change-error')).to_contain_text('결과를 확인하지 못했습니다')
+            expect(page.locator('#diff')).not_to_contain_text('승인 요청을 선택하세요')
+        with page.expect_response('**' + route) as sent:
+            if lose:
+                page.get_by_role('button', name='같은 즉시 적용 재시도').click()
+            else:
+                quick.press('Enter')
+        response = sent.value
+        assert response.status == 200, response.json().get('code')
+        data = response.json()
+        assert data['status'] == 'APPLIED' and data['payload'] == response.request.post_data_json == payload
+        assert response.request.headers['x-preview-hash'] == data['diff_hash']
+        if lose:
+            assert lost == [(data, response.request.headers['idempotency-key'])]
+        assert writes[before:] == ['/api/v2/changes/preview', route] + ([route] if lose else [])
+        expect(page.locator('#receipt')).to_have_text(data['change_id'])
+        expect(page.locator('#diff')).to_contain_text('검증용 자동 처리')
+        expect(page.locator('#diff')).to_contain_text(f"감사 번호 {data['audit_id']}")
+        expect(page.locator('#actor')).to_have_value('manager')
+        expect(page.locator('#practice-review, #practice-return, #approval-time')).to_have_count(0)
+        expect(quick).to_be_hidden()
+        page.locator('#close').click()
+
+    try:
+        page.goto(base + '/?view=pools&vrf=dr')
+        expect(page.locator('#pool-meta')).to_contain_text('dr')
+        expect(page.locator('#practice-guide')).to_contain_text('즉시 적용')
+        expect(page.locator('#pool-mode')).to_contain_text('즉시 적용')
+        expect(page.locator('#pool-allocate-help')).not_to_contain_text('승인을 받으세요')
+        expect(quick).to_be_hidden()
+        page.locator('#pool-cidr').fill('10.10.52.0/24')
+        page.locator('#pool-name').fill('단독 검증망')
+        apply('#pool-preview', 'POOL_REGISTER')
+        expect(page.locator('#pool-free')).to_have_value('10.10.52.0/24')
+        expect(page.locator('#pool-action')).to_have_value('POOL_ALLOCATE')
+        page.locator('#pool-team').select_option('DEV')
+        apply('#pool-preview', 'POOL_ALLOCATE')
+        expect(page.locator('#pool-assigned')).to_have_value('10.10.52.0/24')
+        expect(page.locator('#pool-history')).to_contain_text('practice:auto')
+        page.locator('#pool-use').click()
+        page.locator('#usage-picker').select_option('10.10.52.7')
+        page.get_by_role('button', name='IP 선택', exact=True).click()
+        page.locator('#request').click()
+        page.locator('#purpose').fill('이전 초안')
+        preview(page, '#preview', 'ASSIGN')
+        expect(quick).to_be_visible()
+        page.locator('#purpose').fill('검증용 서버')
+        expect(quick).to_be_hidden()
+        apply('#preview', 'ASSIGN', lose=True)
+        expect(page.locator('#ip')).to_have_text('10.10.52.7')
+        expect(page.locator('#details')).to_contain_text('검증용 서버')
+        page.reload()
+        expect(page.locator('#details')).to_contain_text('검증용 서버')
+        page.locator('#show-pools').click()
+        page.locator('#pool-add').click()
+        page.locator('#pool-cidr').fill('10.10.53.0/24')
+        page.locator('#pool-name').fill('수동 검증망')
+        manual = preview(page, '#pool-preview', 'POOL_REGISTER')
+        expect(quick).to_be_visible()
+        approve(page, writes, manual)
+        expect(page.locator('#pool-free')).to_have_value('10.10.53.0/24')
+        page.locator('#actor').select_option('approver')
+        expect(page.locator('#access-summary')).to_contain_text('(approver)')
+        expect(page.locator('#practice-guide')).not_to_contain_text('즉시 적용')
+        assert not errors
+        print('PASS quick apply: pool → department → IP, same role, lost reply, reload and separate manual approval')
+    finally:
+        page.close()
+
+
+def preview_delegation(page, base, ip, cidr=None):
+    with page.expect_response('**/api/v2/addresses?*') as filtered:
+        page.goto(base + '/?vrf=edge&cidr=10.10.11.0/24&department_code=BIZ')
+    assert parse_qs(urlsplit(filtered.value.url).query)['department_code'] == ['BIZ']
+    return draft_delegation(page, ip, cidr or ip + '/32')
+
+
+def draft_delegation(page, ip, cidr):
+    page.locator(f'#map button[data-ip="{ip}"]').click()
+    expect(page.locator('#ip')).to_have_text(ip)
+    page.locator('#request').click()
+    page.locator('#action').select_option('DELEGATE')
+    page.locator('#delegate').fill(cidr)
+    page.locator('#target-department').fill('DEV')
+    payload = preview(page, '#preview', 'DELEGATE')
+    assert payload['cidr'] == cidr and 'ip' not in payload
+    return payload
+
+
+def check_delegation_map(page, response, ip):
+    query = parse_qs(urlsplit(response.url).query)
+    assert query['vrf'] == ['edge'] and query['cidr'] == ['10.10.11.0/24']
+    assert 'department_code' not in query, 'delegation re-read retained the old department filter'
+    row, = [r for r in response.json()['items'] if r['ip'] == ip]
+    assert row['managing_department_code'] == 'DEV'
+    expect(page.locator('#department')).to_have_value('')
+    expect(page.locator('#ip')).to_have_text(ip)
+    expect(page.locator('#details')).to_contain_text('DEV')
+
+
+def quick_delegation(browser, base):
+    page = browser.new_page()
+    page.set_default_timeout(5000)
+    ip = '10.10.11.8'
+    try:
+        payload = preview_delegation(page, base, ip)
+        with (page.expect_response('**/api/v2/addresses?*') as current,
+              page.expect_response('**/api/v2/practice/apply') as sent):
+            page.get_by_role('button', name='검증용 즉시 적용', exact=True).click()
+        assert sent.value.status == 200 and sent.value.request.post_data_json == payload
+        expect(page.locator('#receipt')).to_have_text(sent.value.json()['change_id'])
+        check_delegation_map(page, current.value, ip)
+        print('PASS quick delegation: filtered edge map → unfiltered re-read of selected IP')
+    finally:
+        page.close()
+
+
+def lose_delegation(page):
+    lost = []
+
+    def drop(route):
+        response = route.fetch()
+        assert response.status == 200 and response.json()['status'] == 'APPLIED'
+        lost.append((response.json(), route.request.headers['idempotency-key']))
+        route.abort()
+
+    page.route('**/api/v2/practice/apply', drop, times=1)
+    page.get_by_role('button', name='검증용 즉시 적용', exact=True).click()
+    expect(page.locator('#change-error')).to_contain_text('결과를 확인하지 못했습니다')
+    expect(page.get_by_role('button', name='같은 즉시 적용 재시도')).to_be_visible()
+    expect(page.locator('#submit-change')).to_be_hidden()
+    assert len(lost) == 1
+    return lost[0]
+
+
+def recover_delegation(browser, base):
+    page = browser.new_page()
+    page.set_default_timeout(5000)
+    errors, requests = [], []
+    page.on('pageerror', lambda error: errors.append(error.name))
+    page.on('request', lambda r: requests.append((r.method, urlsplit(r.url).path)))
+    guide = page.locator('#practice-guide')
+    check = guide.get_by_role('button', name='위임 결과 확인', exact=True)
+    route = '/api/v2/practice/receipt'
+    ip = '10.10.11.3'
+    try:
+        # A wider delegation cannot reconstruct the selected IP from its network address.
+        payload = preview_delegation(page, base, ip, '10.10.11.2/31')
+        applied, key = lose_delegation(page)
+        assert applied['payload'] == payload
+        page.keyboard.press('Escape')
+        expect(check).to_be_visible()
+        expect(guide).to_contain_text('새로고침')
+        expect(guide).to_contain_text('역할 전환')
+        assert all(path != route for _, path in requests)
+        # Neither the current map nor the last visible address identifies the lost request.
+        with page.expect_response('**/api/v2/addresses?*'):
+            page.locator('#vrf').select_option('core')
+        expect(page.locator('#vrf-name')).to_contain_text('core')
+        before = len(requests)
+        with page.expect_response('**' + route) as received, page.expect_response('**/api/v2/addresses?*') as current:
+            check.click()
+        response = received.value
+        assert response.status == 200 and response.json() == applied
+        request = response.request
+        assert not urlsplit(request.url).query and request.post_data is None
+        assert request.headers['idempotency-key'] == key and 'x-access-revision' not in request.headers
+        expect(page.locator('#change')).to_be_visible()
+        expect(page.locator('#receipt')).to_have_text(applied['change_id'])
+        expect(page.locator('#diff')).to_contain_text('검증용 자동 처리')
+        expect(page.locator('#diff')).to_contain_text(f"감사 번호 {applied['audit_id']}")
+        expect(page.locator('#diff')).to_contain_text(payload['cidr'])
+        expect(page.locator('#approve')).to_be_hidden()
+        expect(page.locator('#submit-change')).to_be_hidden()
+        expect(page.locator('#actor')).to_have_value('manager')
+        check_delegation_map(page, current.value, ip)
+        page.locator('#close').click()
+        expect(check).to_have_count(0)
+        assert requests[before] == ('GET', route) and requests.count(('GET', route)) == 1
+        assert [path for method, path in requests if method != 'GET'] == [
+            '/api/v2/changes/preview', '/api/v2/practice/apply']
+        assert key not in page.url and applied['change_id'] not in page.url
+        assert page.evaluate('localStorage.length === 0 && sessionStorage.length === 0')
+        assert not errors
+        print('PASS quick delegation: committed reply lost → close → GET receipt only, original map and audit')
+    finally:
+        page.close()
+
+
+def delegation_guards(browser, base):
+    page = browser.new_page()
+    page.set_default_timeout(5000)
+    route = '/api/v2/practice/receipt'
+    checks, errors = [], []
+    page.on('pageerror', lambda error: errors.append(error.name))
+    page.on('request', lambda r: checks.append(r.method) if urlsplit(r.url).path == route else None)
+    button = page.locator('#practice-guide button').filter(has_text='위임 결과 확인')
+    try:
+        preview_delegation(page, base, '10.10.11.5')
+        lose_delegation(page)
+        page.locator('#close').click()
+        # Inconsistent receipts must not consume the hint or navigate to another address.
+        for field, value in [('diff_hash', '0' * 64), ('requester', 'approver'), ('status', 'PENDING'),
+                             ('audit_id', 0), ('affected_count', 99), ('cidr', '10.10.11.4/31'),
+                             ('department_code', 'NET'), ('vrf', 'core')]:
+            def mismatch(request, *, key=field, changed=value):
+                response = request.fetch()
+                assert response.status == 200
+                data = response.json()
+                target = data if key in data else data['payload']
+                assert target[key] != changed
+                target[key] = changed
+                request.fulfill(response=response, json=data)
+
+            page.route('**' + route, mismatch, times=1)
+            button.click()
+            expect(page.locator('#change-error')).to_contain_text('미적용을 뜻하지 않습니다')
+            expect(page.locator('#receipt')).to_have_count(0)
+            expect(page.locator('#department')).to_have_value('BIZ')
+            page.keyboard.press('Escape')
+
+        # Hold a decoded, valid receipt across dismissal and a second committed delegation.
+        button.evaluate('''(old, route) => {
+          const fetch = window.fetch;
+          window.clickOld = () => old.click();
+          const gate = new Promise(resolve => { window.releaseOld = resolve; });
+          window.fetch = async (...args) => {
+            const response = await fetch(...args);
+            if (args[0] === route) {
+              window.fetch = fetch;
+              const data = await response.json();
+              response.json = async () => { document.body.dataset.held = 'yes'; await gate; return data; };
+            }
+            return response;
+          };
+        }''', route)
+        button.click()
+        expect(page.locator('body')).to_have_attribute('data-held', 'yes')
+        page.locator('#close').click()
+        with page.expect_response('**/api/v2/addresses?*'):
+            page.get_by_role('button', name='필터 적용').click()
+        ip = '10.10.11.9'
+        draft_delegation(page, ip, ip + '/32')
+        applied, key = lose_delegation(page)
+        expect(button).to_have_count(1)
+        expect(page.locator('#practice-guide')).to_contain_text(ip + '/32')
+        count = len(checks)
+        page.evaluate('window.releaseOld()')
+        expect(page.locator('#receipt')).to_have_count(0)
+        with (page.expect_response('**/api/v2/practice/apply') as retry,
+              page.expect_response('**/api/v2/addresses?*') as current):
+            page.get_by_role('button', name='같은 즉시 적용 재시도').click()
+        assert retry.value.json() == applied and retry.value.request.headers['idempotency-key'] == key
+        expect(page.locator('#receipt')).to_have_text(applied['change_id'])
+        check_delegation_map(page, current.value, ip)
+        page.locator('#close').click()
+        page.evaluate('window.clickOld()')
+        expect(page.locator('#change')).to_be_hidden()
+        expect(button).to_have_count(0)
+        assert checks == ['GET'] * count
+
+        # A real 404 is inconclusive. The hint lasts until the manager changes roles.
+        preview_delegation(page, base, '10.10.11.112')
+        page.route('**/api/v2/practice/apply', lambda request: request.abort(), times=1)
+        page.locator('#practice-apply').click()
+        expect(page.locator('#change-error')).to_contain_text('위임 결과 확인')
+        page.locator('#close').click()
+        with page.expect_response('**' + route) as missing:
+            button.click()
+        assert missing.value.status == 404
+        expect(page.locator('#change-error')).to_contain_text('미적용을 뜻하지 않습니다')
+        page.locator('#close').click()
+        expect(button).to_be_visible()
+        for actor in ('approver', 'manager'):
+            page.locator('#actor').select_option(actor)
+            expect(page.locator('#access-summary')).to_contain_text(f'({actor})')
+            expect(button).to_have_count(0)
+        assert not errors
+        print('PASS quick delegation: mismatches, late receipt, latest hint, same-key retry, 404 and role switch')
+    finally:
+        page.close()
+
+
 def approve(page, writes, payload, *, lose_reply=False, before_return=None):
     before = len(writes)
     lost = []
@@ -164,6 +474,7 @@ def exercise(browser, base, config):
     page.locator('#pool-name').fill('검증망')
     assert not page.locator('#pool-ticket').evaluate('el => el.required')
     body = preview(page, '#pool-preview', 'POOL_REGISTER')
+    expect(page.locator('#practice-apply')).to_have_count(0)
     assert body['reason'] == '기능 검증 · 상위 대역 등록'
     assert writes[-1] == '/api/v2/changes/preview'
     expect(page.locator('#practice-review')).to_be_hidden()
@@ -733,6 +1044,11 @@ def main():
                     read_only(browser, base)
                 with serve(writes=True) as base:
                     standard(browser, base)
+                with serve(writes=True, practice=True, quick_apply=True) as base:
+                    quick_delegation(browser, base)
+                    recover_delegation(browser, base)
+                    delegation_guards(browser, base)
+                    quick_apply(browser, base)
                 with serve(writes=True, practice=True) as base:
                     exercise(browser, base, config)
                     concurrent_return(browser, base)

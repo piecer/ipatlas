@@ -257,6 +257,7 @@ function workflow(ctx, data, leaves, canRequest, choose) {
   const {session, registration, openMap} = ctx;
   const steps = el('steps'), free = el('free'), assigned = el('assigned');
   el('approval-help').textContent = !session.write_enabled ? '읽기 전용 · 미리보기까지만 가능하며 신청·승인은 할 수 없습니다.' :
+    ctx.quickApply && canRequest ? '미리보기에서 검증용 즉시 적용을 누르면 역할을 바꾸지 않고 다음 단계로 진행합니다. 승인 요청은 별도 검토가 필요합니다.' :
     ctx.canHandoff && canRequest ? '신청 후 같은 창에서 승인자로 전환해 검토하세요. 승인하고 신청자로 돌아오면 다음 단계를 진행할 수 있습니다.' :
     canRequest ? '각 단계는 다른 승인자가 승인해야 적용됩니다. 승인 후 새로고침하세요. 대역 신청은 아래 이력에서, 개별 IP는 요청 ID로 확인합니다.' :
     '대역 신청은 신청·승인 이력에서 검토하세요. 개별 IP는 상단의 요청 확인 · 승인에서 요청 ID로 조회하세요.';
@@ -266,6 +267,7 @@ function workflow(ctx, data, leaves, canRequest, choose) {
     return leaves.find(leaf => leaf.cidr === target);
   }
   steps.hidden = false;
+  if (ctx.quickApply) el('mode').textContent = '합성 원장 · 즉시 적용 또는 승인 요청을 선택하세요.';
   const add = el('add'), allocate = el('allocate'), use = el('use');
   const teams = new Map(data.departments.map(d => [d.code, d.name]));
   const available = leaves.filter(l => l.state === 'FREE');
@@ -283,11 +285,12 @@ function workflow(ctx, data, leaves, canRequest, choose) {
   if (add.disabled) el('add-help').textContent = '관리 범위가 모두 등록됐습니다. 미배정 구간이나 기존 부서 대역을 선택하세요.';
   free.parentElement.hidden = !available.length;
   if (!available.length) el('allocate-help').textContent = data.pools.length ? '미배정 구간이 없습니다. 대역 트리에서 구성을 확인하세요.' :
-    '먼저 관리 대역을 추가하고 승인을 받으세요.';
+    ctx.quickApply ? '관리 대역을 먼저 등록하세요. 미리보기에서 즉시 적용할 수 있습니다.' : '먼저 관리 대역을 추가하고 승인을 받으세요.';
   else if (!teams.size) el('allocate-help').textContent = '권한 관리자에게 부서 등록을 요청하세요.';
   else el('allocate-help').textContent = allocationHelp;
   assigned.parentElement.hidden = !delegated.length;
-  if (!delegated.length) el('use-help').textContent = '현재 배정된 활성 부서 대역이 없습니다. 부서 배정 승인 후 진행하세요.';
+  if (!delegated.length) el('use-help').textContent = ctx.quickApply ? '대역을 부서에 배정한 뒤 IP를 선택하세요.' :
+    '현재 배정된 활성 부서 대역이 없습니다. 부서 배정 승인 후 진행하세요.';
   for (const [picker, options] of [[assigned, delegated], [free, available]]) {
     // On practice return only the matching leaf may preselect a workflow step.
     if (ctx.appliedPool && options.length) {
