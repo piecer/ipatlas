@@ -6,6 +6,7 @@ import logging
 import os
 import re
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event, Thread
@@ -115,7 +116,9 @@ def export_worker(pool, stop, wake):
                 wake.wait(1)
 
 
-def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, practice=False):
+def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, practice=False, quick_apply=False):
+    if type(quick_apply) is not bool or (quick_apply and (practice is not True or writes is not True)):
+        raise ValueError('Quick apply requires explicit writable practice')
     if practice and (not writes or accounts is not None or pilot is not None or shared_cursors is not None):
         raise ValueError('Practice requires the writable, single-process synthetic demo')
     if accounts is not None and (not isinstance(accounts, signin.Origin) or pilot is not None or shared_cursors is not None):
@@ -264,6 +267,8 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
             mode = 'data-pilot="core"' if pilot else 'data-rehearsal="lab"'
             if practice:
                 mode = 'data-practice="true"'
+                if quick_apply:
+                    mode += ' data-quick-apply="true"'
             return HTMLResponse(html.replace('<body>', f'<body {mode}>', 1))
         return FileResponse(PORTAL / 'live.html')
 
@@ -524,6 +529,56 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
         with authorized(request, 'request', mutate=True) as (db, actor):
             return change_receipt(db, workflow.submit(db, actor, change_payload(request), request_key(request)), 202)
 
+    if quick_apply:
+        automatic_subject = 'practice:auto'
+
+        def require_practice_manager(db, actor):
+            if actor.subject != 'manager':
+                raise Problem(403, 'FORBIDDEN')
+            # Verify the profile on this connection, not just at startup.
+            marker = db.execute('''SELECT synthetic FROM ipam_demo.v2_marker CROSS JOIN ipam_demo.mixed
+                WHERE to_regclass('ipam.login_profile') IS NULL
+                  AND to_regclass('ipam_demo.read_pilot') IS NULL
+                  AND to_regclass('ipam_demo.cutover') IS NULL FOR SHARE''').fetchall()
+            if marker != [(True,)]:
+                raise Problem(403, 'FORBIDDEN')
+
+        @app.get('/api/v2/practice/receipt')
+        def practice_receipt(request: Request):
+            # A delegation is neither a pool history entry nor a single IP
+            # inbox item. Look up its receipt without repeating the write.
+            with authorized(request, 'request') as (db, actor):
+                require_practice_manager(db, actor)
+                row = db.execute('''SELECT change_id FROM ipam.change_request
+                    WHERE requester=%s AND request_key=%s AND approver=%s AND audit_id IS NOT NULL
+                      AND payload->>'action'='DELEGATE' ''',
+                    (actor.subject, request_key(request), automatic_subject)).fetchone()
+                if row is None:
+                    raise Problem(404, 'NOT_FOUND')
+                return change_receipt(db, workflow.get_change(db, actor, str(row[0])))
+
+        @app.post('/api/v2/practice/apply')
+        def apply_practice(request: Request):
+            with authorized(request, 'request', mutate=True) as (db, actor):
+                require_practice_manager(db, actor)
+                hashes = request.headers.getlist('x-preview-hash')
+                if (not request.headers.getlist('x-access-revision') or len(hashes) != 1
+                        or not re.fullmatch('[0-9a-f]{64}', hashes[0])):
+                    raise Problem()
+                # Use the live demo reviewer's scope, but never attribute an
+                # automated decision to a person. ':' cannot occur in a login ID.
+                reviewer = resolve(db, 'approver')
+                if reviewer is None or 'approve' not in reviewer.actions:
+                    raise Problem(403, 'FORBIDDEN')
+                automatic = replace(reviewer, subject=automatic_subject, name='검증용 자동 처리')
+                # One transaction: even a changed preview or a failed second
+                # authorization must leave no pending request behind.
+                receipt = workflow.submit(db, actor, change_payload(request), request_key(request),
+                                          replay_approver=automatic.subject)
+                if receipt['diff_hash'] != hashes[0]:
+                    raise Problem(409, 'DIFF_MISMATCH')
+                return change_receipt(db, workflow.approve(db, automatic, receipt['change_id'], hashes[0]))
+
     @app.get('/api/v2/changes/{change_id}')
     def review(request: Request, change_id: str):
         with authorized(request) as (db, actor):
@@ -545,15 +600,18 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
 
 def main():
     import uvicorn
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--port', type=int, default=18766)
     parser.add_argument('--local-accounts', action='store_true', help='Private loopback account demo only')
     parser.add_argument('--practice', action='store_true', help='For ops.local demo --practice only')
+    parser.add_argument('--quick-apply', action='store_true', help='Offer one-step changes in practice only')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--enable-writes', action='store_true')
     mode.add_argument('--pilot', choices=('soc', 'security'))
     mode.add_argument('--read-workers', type=int, choices=range(1, 9), default=1)
     args = parser.parse_args()
+    if args.quick_apply and not args.practice:
+        parser.error('--quick-apply requires --practice')
     if args.practice and (not args.enable_writes or args.local_accounts or args.read_workers != 1):
         parser.error('practice requires a writable synthetic demo without accounts or parallel readers')
     if args.local_accounts and (args.pilot or args.read_workers != 1):
@@ -562,7 +620,8 @@ def main():
     if args.read_workers > 1:
         from .readers import serve_forever
         return serve_forever(args.port, args.read_workers)
-    uvicorn.run(create_app(writes=args.enable_writes, pilot=args.pilot, accounts=profile, practice=args.practice),
+    uvicorn.run(create_app(writes=args.enable_writes, pilot=args.pilot, accounts=profile,
+                           practice=args.practice, quick_apply=args.quick_apply),
                 host='127.0.0.1', port=args.port,
                 access_log=False, proxy_headers=False, ws='none')
 

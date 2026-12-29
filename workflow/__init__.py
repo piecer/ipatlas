@@ -42,7 +42,7 @@ def preview(db, actor, payload):
     return plan(db, actor.subject, payload, current)
 
 
-def submit(db, actor, payload, key):
+def submit(db, actor, payload, key, *, replay_approver=None):
     key = _uuid(key)
     authorize(actor, "request", payload, validate(payload))
     # Serialize only concurrent submissions of the same key. In READ COMMITTED
@@ -54,6 +54,10 @@ def submit(db, actor, payload, key):
     """, (actor.subject, key)))
     if previous:
         snapshot(db, actor, "request", previous["payload"], previous["original_departments"])
+        # A one-step retry can only replay its own completed receipt, never
+        # turn a separately submitted request into an approval.
+        if replay_approver is not None:
+            require(previous['approver'] == replay_approver, 409, 'IDEMPOTENCY_CONFLICT')
         if previous["payload"] != payload:
             snapshot(db, actor, "request", payload)
             raise ChangeError(409, "IDEMPOTENCY_CONFLICT")
