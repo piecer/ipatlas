@@ -4,15 +4,20 @@ import {accessHistory} from './access_history.js';
 const actions = {read: '조회·통계', history: '이력', request: '변경 요청', approve: '승인', audit: '감사', export: '내보내기'};
 const operations = {
   create_vrf: 'VRF 등록', expand_vrf: '관리망 확장', create_department: '부서 등록', create_pool: 'CIDR 직접 등록',
-  create_group: '그룹 생성', update_group: '그룹 수정', delete_group: '그룹 삭제',
-  create_user: '사용자 생성', update_user: '사용자 수정', add_grant: '권한 추가', revoke_grant: '권한 회수',
+  update_department: '부서명 수정', delete_department: '부서 삭제',
+  create_group: '그룹 생성', update_group: '그룹 수정', delete_group: '그룹 삭제', dissolve_group: '그룹 정리 후 삭제',
+  create_user: '사용자 생성', update_user: '사용자 수정', delete_user: '사용자 삭제',
+  add_grant: '권한 추가', update_grant: '권한 수정', revoke_grant: '권한 회수',
 };
+// These operations require a fresh review from the directory, never a restored draft.
+const freshReview = new Set(['dissolve_group', 'delete_user', 'update_department', 'delete_department', 'update_grant']);
 const stamp = iso => new Date(Date.parse(iso) + 9 * 3600000).toISOString().slice(0, 19).replace('T', ' ') + ' KST';
 const identity = item => `${item.name} · ${item.subject ?? item.id}`;
 const sameSet = (a, b) => a.length === b.length && a.every(value => b.includes(value));
 const grantActions = grant => grant.actions.map(key => actions[key]).join(', ');
 const groupPath = (model, id) => model.paths.get(id).map(key => model.byId.get(key).name).join(' › ');
 const scopeName = (model, g) => model.departments.get(g.department_code) ?? g.department_code ?? '전체 부서';
+const ruleDescription = (model, g) => `${g.vrf} · ${g.cidr} · ${scopeName(model, g)} · ${grantActions(g)}`;
 const applies = (g, {vrf, action, code, specific}) => (!vrf || g.vrf === vrf) && (!action || g.actions.includes(action)) &&
   (!code || g.department_code === code || (!specific && g.department_code === null));
 const effectiveRules = (model, direct, enabled) => enabled ? [...new Set(direct.flatMap(id => model.rules.get(id)))] : [];
@@ -86,6 +91,31 @@ function unchangedGrants(previous, next) {
     sameSet(g.actions, next[i].actions));
 }
 
+// A newer directory alone is not a receipt for this edit. Check its target and
+// the related records that must survive before replacing the mounted snapshot.
+function matchesChange(previous, next, p) {
+  if (next.revision !== p.revision + 1) return false;
+  switch (p.op) {
+    case 'delete_user':
+      return !next.users.some(u => u.subject === p.subject) && next.userCount === previous.userCount - 1;
+    case 'update_department':
+      return next.namesByCode.get(p.code) === p.name;
+    case 'delete_department':
+      return !next.departments.has(p.code) && unchangedGrants(previous.grants, next.grants);
+    case 'update_grant': {
+      const original = previous.grants.find(g => g.id === p.id);
+      const saved = next.grants.find(g => g.id === p.id);
+      return saved?.group_id === original.group_id && saved.vrf === p.vrf && saved.cidr === p.cidr &&
+        saved.department_code === p.department_code && sameSet(saved.actions, p.actions);
+    }
+    case 'dissolve_group':
+      return !next.byId.has(p.id) && next.groupCount === previous.groupCount - 1 &&
+        previous.groups.every(g => g.id === p.id || next.byId.get(g.id)?.parent_id === (g.parent_id === p.id ? null : g.parent_id)) &&
+        previous.users.every(u => next.users.some(v => v.subject === u.subject && sameSet(v.groups, u.groups.filter(id => id !== p.id)))) &&
+        unchangedGrants(previous.grants.filter(g => g.group_id !== p.id), next.grants);
+  }
+}
+
 // Keep one extra character so a pasted /320 can't be truncated into a valid /32.
 const cidrInput = (id, props) => el('input', {id, maxLength: 19, required: true, ...props});
 
@@ -146,11 +176,18 @@ function index(data) {
     paths.set(group.id, path);
   }
   const users = data.users.filter(u => u.subject !== 'access' && u.groups.every(id => byId.has(id)));
+  const namesByCode = new Map(data.departments.map(d => [d.code, d.name]));
   const departments = new Map(data.departments.map(d => [d.code, `${d.name} · ${d.code}`]));
+  // A missing select option must not turn a designated rule into an unrestricted one.
+  if (new Set(data.grants.map(g => g.id)).size !== data.grants.length || !data.grants.every(g =>
+    Number.isSafeInteger(g.id) && g.id > 0 && byId.has(g.group_id) &&
+    (g.department_code === null || (g.department_code && departments.has(g.department_code))) &&
+    Array.isArray(g.actions) && g.actions.includes('read') && new Set(g.actions).size === g.actions.length &&
+    g.actions.every(a => typeof a === 'string' && Object.hasOwn(actions, a)))) throw Error('Invalid grant');
   // Index complete rules, never the Cartesian product of their scopes and actions.
   const rules = new Map(groups.map(g => [g.id, data.grants.filter(r => paths.get(g.id).includes(r.group_id))]));
   const members = new Map(groups.map(g => [g.id, users.filter(u => u.groups.includes(g.id))]));
-  return {...data, scopes, groups, byId, paths, users, departments, rules, members,
+  return {...data, scopes, groups, byId, paths, users, departments, namesByCode, rules, members,
     groupCount: data.groups.length, userCount: data.users.length};
 }
 
@@ -258,10 +295,11 @@ function impactUser(model, user, changes, open, showKinds) {
   return details;
 }
 
-function impactPreview(model, group, {grant, parent}) {
+function impactPreview(model, group, {grant, parent, dissolve}) {
   // A common ancestor is not a changed path. Its grants can still cover a
   // change, as can a separate membership outside the moving subtree.
-  const from = grant ? [grant] : model.rules.get(group.parent_id) ?? [];
+  // Dissolving disconnects the entire subtree from this group and its ancestors.
+  const from = grant ? [grant] : model.rules.get(dissolve ? group.id : group.parent_id) ?? [];
   const to = model.rules.get(parent) ?? [];
   const removed = from.filter(g => !to.includes(g)), added = to.filter(g => !from.includes(g));
   const people = recipients(model, group.id);
@@ -292,12 +330,12 @@ function impactPreview(model, group, {grant, parent}) {
 
 function ruleRow(model, grant, inherited, directLabel = '직접 부여') {
   const source = model.byId.get(grant.group_id);
-  return box('acl-grant', box('acl-scope', el('strong', {}, grant.vrf), el('code', {}, grant.cidr), hint(scopeName(model, grant))),
+  return box('acl-grant', box('acl-scope', el('strong', {}, grant.vrf, hint(` · #${grant.id}`)), el('code', {}, grant.cidr), hint(scopeName(model, grant))),
     box('acl-row acl-badges', ...Object.keys(actions).filter(k => grant.actions.includes(k)).map(k => el('span', {}, actions[k]))),
     box('acl-source', el('b', {className: inherited ? 'acl-inherited' : ''}, inherited ? '상속' : directLabel), hint(identity(source))));
 }
 
-export function mountAccess(root, api, switchUser, manageAccount, navigation, practice = false) {
+export function mountAccess(root, api, switchUser, manageAccount, navigation, practice = false, onDirectory) {
   let model, groupId, subject, mode = 'groups';
   let logins, refreshPending = false;
   let retired = false, pending = false, sequence = 0;
@@ -338,6 +376,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     if (retired || pending || (payload && model.write_enabled !== true)) return;
     refreshPending = false;
     const owner = ++sequence;
+    const review = freshReview.has(payload?.op);
     restore.hidden = true;
     pending = reload.disabled = content.inert = true;
     openHistory.hidden = true;
@@ -356,7 +395,15 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       refreshPending = false;
       const accountSetup = switchUser === null && ['create_pool', 'create_vrf', 'expand_vrf', 'create_department'].includes(payload?.op);
       const stale = code === 'POLICY_STALE' && (!accountSetup || httpStatus === 409);
-      if (accountSetup) {
+      if (review) {
+        const rejected = httpStatus === 401 || httpStatus === 403 || (httpStatus === 404 && code === 'NOT_FOUND') ||
+          (httpStatus === 422 && code === 'INVALID_INPUT') || (httpStatus === 409 &&
+            ['POLICY_STALE', 'NO_CHANGE', 'ALREADY_EXISTS', 'DEPARTMENT_IN_USE', 'GROUP_IN_USE', 'POLICY_LIMIT'].includes(code));
+        if (!rejected) {
+          const target = payload.subject ?? payload.code ?? payload.id;
+          message = `${operations[payload.op]} · ${target} 결과를 확인하지 못했습니다. 다시 제출하지 말고 새로고침 후 변경 이력에서 대상과 사유를 확인하세요.`;
+        }
+      } else if (accountSetup) {
         // A gateway can return a coded error even after the registration committed.
         const conflict = httpStatus === 409 && ['POLICY_STALE', 'VERSION_CONFLICT', 'POOL_LIMIT',
           'POOL_OVERLAP', 'POOL_CONFLICT', 'ALREADY_EXISTS', 'POLICY_LIMIT'].includes(code);
@@ -377,7 +424,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       }
       // Only an explicit CAS refusal proves the edit did not commit. Never
       // resubmit on a timeout, or keep drafts past this administrator mount.
-      if (payload && stale) {
+      if (payload && stale && !review) {
         draft = {payload, original: draftContext(payload)};
         if (mode === 'teams' && payload.op === 'add_grant') draft.team = {...team};
       } else if (payload || code === 'UNAUTHENTICATED' || code === 'FORBIDDEN') draft = null;
@@ -403,6 +450,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
         if (!model) setup.open = !data.vrfs.length || !data.departments.length;
         const previousParent = model?.byId.get(groupId)?.parent_id;
         const next = index(data);
+        if (review && !matchesChange(model, next, payload)) return fail();
         if (payload?.op === 'create_vrf' && next.scopes.get(payload.vrf) !== payload.scope) {
           return fail('등록한 VRF의 관리 대역을 확인할 수 없습니다.');
         }
@@ -420,8 +468,8 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
           setupCidr = '';
         }
         if (setupVrf && next.scopes.get(setupVrf) !== model.scopes.get(setupVrf)) setupCidr = '';
+        logins = switchUser === null ? loginIndex(data.logins, next.users) : null;
         model = next;
-        logins = switchUser === null ? loginIndex(data.logins, model.users) : null;
         if (payload?.op === 'create_vrf') {
           setupVrf = payload.vrf;
           setupCidr = '';
@@ -431,6 +479,11 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
           Object.assign(team, {code: payload.code, query: '', vrf: '', action: '', specific: false, page: 0});
           returnToTeam = false;
         }
+        if (payload?.op === 'update_department') {
+          setupDept = payload.code;
+          if (!model.departments.get(payload.code).toLowerCase().includes(team.query.trim().toLowerCase())) team.query = '';
+        }
+        if (payload?.op === 'delete_department') Object.assign(team, {query: '', page: 0});
         if (!model.vrfs.includes(team.vrf)) team.vrf = '';
         if (!model.departments.has(team.code)) returnToTeam = false;
         if (payload?.op === 'create_group') groupId = payload.id;
@@ -441,6 +494,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
         if (!model.users.some(u => u.subject === subject)) subject = model.users[0]?.subject;
         meta.textContent = `버전 ${data.revision} · ${stamp(data.as_of)} · ${data.write_enabled === true ? '편집 가능' : '읽기 전용'}`;
         render();
+        onDirectory?.(data.users);
       } catch {
         return fail('권한 정보를 확인할 수 없습니다.');
       }
@@ -464,8 +518,10 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
         status.textContent += ` · ${payload.vrf} · ${payload.cidr} · ${payload.name} — ${guidance}`;
         setup.querySelector('#setup-cidr').focus();
       }
-      if (mode === 'teams' && payload?.op === 'add_grant' && !applies(payload, team)) {
-        status.textContent += ' · 추가한 권한은 저장 당시의 필터와 일치하지 않습니다. 조건 초기화로 확인하세요.';
+      if (mode === 'teams' && ['add_grant', 'update_grant'].includes(payload?.op) && !applies(payload, team)) {
+        status.textContent += payload.department_code && payload.department_code !== team.code
+          ? ` · 변경한 권한은 현재 부서 필터와 다릅니다. ${scopeName(model, payload)}에서 확인하세요.`
+          : ' · 저장한 권한은 현재 필터와 일치하지 않습니다. 조건 초기화로 확인하세요.';
       }
     }, fail, payload);
   }
@@ -555,12 +611,12 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
         openTeam();
         // A renamed department may no longer match the saved search.
         if (team.code !== p.department_code) openTeam(p.department_code);
-        addGrant(null, team);
+        editGrant(null, team);
         field('grant-group').value = p.group_id;
         field('grant-group').onchange();
       } else {
         choose(true, p.group_id);
-        addGrant(target);
+        editGrant(target);
       }
       field('grant-vrf').value = p.vrf;
       field('grant-vrf').onchange();
@@ -608,7 +664,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     const fallback = practice ? `기능 검증 · ${operations[op]}` : '';
     const reason = el('textarea', {id: 'acl-reason', required: !practice, maxLength: 200, rows: 2, placeholder: fallback});
     const error = el('p', {id: 'acl-error', role: 'alert'});
-    const destructive = ['delete_group', 'revoke_grant', 'expand_vrf'].includes(op);
+    const destructive = ['delete_group', 'delete_user', 'delete_department', 'dissolve_group', 'revoke_grant', 'expand_vrf'].includes(op);
     const save = el('button', {type: 'submit', id: 'acl-save', className: destructive ? 'acl-danger' : 'primary'},
       destructive || op === 'create_pool' ? operations[op] : '저장');
     const form = el('form', {method: 'post', autocomplete: 'off'}, el('fieldset', {},
@@ -638,7 +694,10 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       const message = confirmMessage(body);
       if (!message || window.confirm(message)) request({op, revision, reason: why, ...body});
     };
-    dialog = el('dialog', {id: 'acl-dialog'}, el('h2', {id: 'acl-dialog-title'}, operations[op]), form);
+    // Start long deletion reviews at the target, not at the first scrollable list or reason field.
+    const title = el('h2', {id: 'acl-dialog-title'}, operations[op]);
+    if (destructive && freshReview.has(op)) Object.assign(title, {tabIndex: -1, autofocus: true});
+    dialog = el('dialog', {id: 'acl-dialog'}, title, form);
     dialog.setAttribute('aria-labelledby', 'acl-dialog-title');
     dialog.oncancel = event => { event.preventDefault(); if (!pending) dismiss(); };
     root.append(dialog);
@@ -675,6 +734,34 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       if (!input.value.trim()) return '부서 이름을 입력하세요.';
       return {code: key, name: input.value.trim()};
     });
+  }
+
+  function editDepartment(code) {
+    const current = model.namesByCode.get(code);
+    const id = el('input', {id: 'acl-id', disabled: true, value: code});
+    // Preserve long imported names. Never truncate a pasted replacement into a valid name.
+    const name = el('input', {id: 'acl-name', required: true, maxLength: 256, value: current});
+    editor('update_department', [el('label', {}, '부서 코드', id), el('label', {}, '부서 이름 · 변경 시 최대 60자', name),
+      hint('모든 VRF에서 공유하는 부서 이름만 바뀝니다. 부서 코드와 권한은 그대로입니다.')], () => {
+      const next = name.value.trim();
+      if (!next) return '부서 이름을 입력하세요.';
+      if (current === next) return '변경된 내용이 없습니다.';
+      if ([...next].length > 60) return '새 부서 이름은 60자 이하로 입력하세요.';
+      return {code, name: next};
+    }, body => `${code} 부서 이름을 수정할까요?\n${current} → ${body.name}`);
+  }
+
+  function deleteDepartment(code) {
+    const label = model.departments.get(code);
+    const grants = model.grants.filter(g => g.department_code === code);
+    const retention = '이력은 보존되며 부서 코드는 재사용할 수 없습니다.';
+    editor('delete_department', [
+      el('p', {}, el('strong', {}, `삭제 대상 · ${label}`)),
+      affectedList(`부서 지정 ${grants.length}건 · 모든 VRF 기준`, grants.map(g =>
+        `#${g.id} · ${identity(model.byId.get(g.group_id))} · ${ruleDescription(model, g)}`)),
+      el('p', {}, '부서 지정 규칙, 미결 신청, 현재·예정 사용 또는 하위 부서가 있으면 삭제할 수 없습니다.'),
+      el('p', {}, '전체 부서 규칙은 유지됩니다. ' + retention),
+    ], () => ({code}), () => `${label} 부서를 삭제할까요?\n${retention}`);
   }
 
   function canExpand(vrf) {
@@ -747,9 +834,44 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     });
   }
 
+  function affectedList(title, items) {
+    return box('acl-affected-list', el('strong', {}, title),
+      el('ul', {}, ...items.map(text => el('li', {}, text))));
+  }
+
+  function dissolveGroup(group, children, people, grants) {
+    const direct = model.members.get(group.id);
+    const indirect = people.filter(u => !u.groups.includes(group.id));
+    const person = u => identity(u) + (u.enabled ? '' : ' · 비활성');
+    const members = `직접 소속 ${direct.length}명 해제`;
+    const rights = `직접 권한 ${grants.length}건 회수`;
+    const move = `직속 하위 ${children.length}개 최상위로 이동`;
+    editor('dissolve_group', [
+      el('p', {}, el('strong', {}, `삭제 대상 · ${identity(group)}`)),
+      el('p', {}, '사용자와 하위 그룹은 삭제하지 않습니다. 이 그룹을 통한 상속은 끊기며 다른 경로의 권한은 유지됩니다.'),
+      affectedList(members, direct.map(person)),
+      affectedList(rights, grants.map(g => `#${g.id} · ${ruleDescription(model, g)}`)),
+      affectedList(move, children.map(identity)),
+      affectedList(`하위에만 소속된 영향 사용자 ${indirect.length}명`, indirect.map(person)),
+      impactPreview(model, group, {dissolve: true}),
+    ], () => ({id: group.id}), () => `${identity(group)} 그룹을 정리 후 삭제할까요?\n${members} · ${rights}\n${move} · 이 경로의 상속이 사라집니다.`);
+  }
+
   function checkbox(value, label, checked) {
     const input = el('input', {type: 'checkbox', value, checked});
     return el('label', {className: 'acl-check'}, input, el('span', {}, label));
+  }
+
+  function deleteUser(user) {
+    const sessions = logins ? `활성 세션 ${logins.get(user.subject).active_sessions}개를` : '세션을';
+    const impact = `그룹 소속과 로그인 정보를 삭제하고 ${sessions} 종료합니다.`;
+    const retention = '이력은 보존되며 사용자 ID는 재사용할 수 없습니다.';
+    editor('delete_user', [
+      el('p', {}, el('strong', {}, `삭제 대상 · ${identity(user)}`)),
+      affectedList(`직접 소속 ${user.groups.length}개`, user.groups.map(id => identity(model.byId.get(id)))),
+      el('p', {}, impact), el('p', {}, retention),
+      hint('일시 중지만 필요하면 사용자 수정에서 계정을 비활성화하세요.'),
+    ], () => ({subject: user.subject}), () => `${identity(user)} 사용자를 삭제할까요?\n${impact}\n${retention}`);
   }
 
   function editUser(user, preferredGroup) {
@@ -792,7 +914,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     }, body => user?.enabled && !body.enabled ? `${identity(user)} 계정을 비활성화할까요?` : '');
   }
 
-  function addGrant(group, {preset, vrf: filteredVrf, code: filteredDepartment} = {}) {
+  function editGrant(group, {grant, preset, vrf: filteredVrf, code: filteredDepartment} = {}) {
     const fromTeam = group === null;
     const fields = [];
     let picker;
@@ -808,6 +930,10 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       };
       picker.onchange();
       fields.push(el('label', {}, '대상 그룹', picker), impact);
+    } else if (grant) {
+      fields.push(el('p', {}, el('strong', {}, `규칙 #${grant.id} · 원본 그룹 · ${identity(group)}`)),
+        el('p', {}, `변경 전 · ${ruleDescription(model, grant)}`),
+        hint('이 그룹과 하위 그룹에 함께 적용됩니다. 전체 부서로 변경하면 부서 제한이 사라집니다.'));
     } else fields.push(el('p', {}, `대상 그룹 · ${identity(group)}`));
     const vrf = select('acl-grant-vrf', model.vrfs.map(v => [v, v]));
     const department = select('acl-department', fromTeam ? [[filteredDepartment, model.departments.get(filteredDepartment)]] :
@@ -818,6 +944,9 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       vrf.required = true;
       vrf.value = filteredVrf;
       department.disabled = true;
+    } else if (grant) {
+      vrf.value = grant.vrf;
+      department.value = grant.department_code ?? '';
     } else {
       if (filteredVrf || setupVrf) vrf.value = filteredVrf || setupVrf;
       if (model.departments.has(filteredDepartment)) department.value = filteredDepartment;
@@ -833,13 +962,14 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     };
     vrf.onchange();
     const choices = el('fieldset', {id: 'acl-actions'}, el('legend', {}, '허용 작업'),
-      ...Object.entries(actions).map(([key, label]) => checkbox(key, label, key === 'read')));
+      ...Object.entries(actions).map(([key, label]) => checkbox(key, label, grant ? grant.actions.includes(key) : key === 'read')));
     choices.querySelector('[value=read]').disabled = true;
+    if (grant) cidr.value = grant.cidr;
     if (preset) {
       cidr.value = model.scopes.get(vrf.value);
       choices.querySelector(`[value=${preset}]`).checked = true;
     }
-    editor('add_grant', [...fields, el('label', {}, 'VRF', vrf),
+    editor(grant ? 'update_grant' : 'add_grant', [...fields, el('label', {}, 'VRF', vrf),
       el('label', {}, '대역 (CIDR)', cidr), guidance,
       el('label', {}, '담당 부서', department), choices], () => {
       const target = group ?? model.byId.get(picker.value);
@@ -848,18 +978,31 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       if (!inScope(network, scope)) return cidrHelp(scope);
       const selected = Array.from(choices.querySelectorAll('input:checked'), input => input.value);
       const code = fromTeam ? filteredDepartment : department.value || null;
-      if (model.grants.some(g => g.group_id === target.id && g.vrf === vrf.value && g.cidr === network &&
-          g.department_code === code && sameSet(g.actions, selected))) return '이 그룹에 이미 등록된 권한입니다.';
-      return {group_id: target.id, vrf: vrf.value, cidr: network, department_code: code, actions: selected};
-    });
+      const existing = model.grants.find(g => g.group_id === target.id && g.vrf === vrf.value && g.cidr === network &&
+        g.department_code === code && sameSet(g.actions, selected));
+      if (existing) return existing === grant ? '변경된 내용이 없습니다.' : '이 그룹에 이미 등록된 권한입니다.';
+      const key = grant ? {id: grant.id} : {group_id: target.id};
+      return {...key, vrf: vrf.value, cidr: network, department_code: code, actions: selected};
+    }, body => grant ? `${identity(group)} · 규칙 #${grant.id} 수정 내용을 적용할까요?\n` +
+      `변경 전 · ${ruleDescription(model, grant)}\n변경 후 · ${ruleDescription(model, body)}\n하위 그룹에도 적용됩니다.` : '');
   }
 
-  function revokeGrant(group, grant, department) {
-    const scope = `${grant.vrf} · ${grant.cidr} · ${department}`;
-    editor('revoke_grant', [el('p', {}, identity(group)), el('strong', {}, scope),
-      el('p', {}, grantActions(grant)),
+  function revokeGrant(group, grant) {
+    const label = `${identity(group)} · 규칙 #${grant.id}`;
+    const scope = ruleDescription(model, grant);
+    editor('revoke_grant', [el('p', {}, label), el('strong', {}, scope),
       hint('하위 그룹에서도 이 규칙을 회수합니다. 다른 규칙으로 허용된 범위는 유지됩니다.'), impactPreview(model, group, {grant})],
-      () => ({id: grant.id}), () => `${identity(group)} 그룹에서 ${scope} · ${grantActions(grant)} 권한을 회수할까요?`);
+      () => ({id: grant.id}), () => `${label}\n${scope} 권한을 회수할까요?`);
+  }
+
+  function grantButtons(group, grant) {
+    const edit = editButton('', '수정', () => editGrant(group, {grant}));
+    const revoke = editButton('', '회수', () => revokeGrant(group, grant), false, 'acl-danger');
+    edit.dataset.editGrant = revoke.dataset.revokeGrant = grant.id;
+    for (const control of [edit, revoke]) {
+      control.ariaLabel = `${control.textContent} · 규칙 #${grant.id} · ${identity(group)} · ${ruleDescription(model, grant)}`;
+    }
+    return {edit, revoke};
   }
 
   function tab(key, label, path, selectTab) {
@@ -984,7 +1127,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     const role = (action, label) => add(action, label, () => {
       mode = 'groups';
       browse();
-      addGrant(model.byId.get(groupId), {preset: action});
+      editGrant(model.byId.get(groupId), {preset: action});
     }, !setupVrf || !groupId || model.grants.length >= 128);
     const ready = el('p', {id: 'setup-readiness', role: 'status'});
     const current = hint('');
@@ -1186,9 +1329,14 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       specific.checked = false;
       filter();
     });
-    const add = editButton('acl-team-add-grant', '이 부서에 권한 추가', () => addGrant(null, team),
+    const add = editButton('acl-team-add-grant', '이 부서에 권한 추가', () => editGrant(null, team),
       !team.code || !model.groups.length || !model.vrfs.length || model.grants.length >= 128, 'primary');
-    detail.replaceChildren(hint('팀별 권한 · 담당 부서 기준'), box('acl-row', el('h3', {}, model.departments.get(team.code)), add),
+    const title = box('acl-row', el('h3', {}, model.departments.get(team.code)));
+    if (logins || practice) title.append(
+      editButton('acl-edit-department', operations.update_department, () => editDepartment(team.code)),
+      editButton('acl-delete-department', operations.delete_department, () => deleteDepartment(team.code), false, 'acl-danger'));
+    title.append(add);
+    detail.replaceChildren(hint('팀별 권한 · 담당 부서 기준'), title,
       el('p', {className: 'acl-caption'}, '이 부서의 IP에 적용되는 그룹 권한입니다. 사용자 소속은 사용자 탭에서 확인하세요.'),
       box('acl-row acl-filters', el('label', {}, 'VRF', vrf), el('label', {}, '작업', action),
         el('label', {className: 'acl-check'}, specific, '이 부서 지정만'), reset), summary, results);
@@ -1217,7 +1365,8 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
         `부서 지정 ${assigned}건`, `전체 부서 ${sources.size - assigned}건`].map(text => el('strong', {}, text)));
       results.replaceChildren();
       if (!matches.length) return results.append(hint('조건에 일치하는 권한이 없습니다. VRF와 작업, 부서 지정 조건을 확인하세요.'));
-      results.append(hint('사용자와 원본 규칙은 중복 없이 집계합니다. 그룹별로 직접 소속된 활성 사용자만 표시합니다.'));
+      results.append(hint('사용자와 원본 규칙은 중복 없이 집계합니다. 그룹별로 직접 소속된 활성 사용자만 표시합니다.'),
+        hint('부서 지정 규칙은 직접 부여한 그룹에서 수정·회수할 수 있습니다. 상속 또는 전체 부서 규칙은 원본 그룹에서 관리하세요.'));
       const size = 6, pages = Math.ceil(matches.length / size);
       team.page = Math.min(team.page, pages - 1);
       if (pages > 1) {
@@ -1251,6 +1400,19 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     const renderRule = grant => {
       const row = ruleRow(model, grant, grant.group_id !== group.id);
       row.dataset.rule = grant.id;
+      if (grant.group_id === group.id && grant.department_code === team.code) {
+        const {edit, revoke} = grantButtons(group, grant);
+        row.append(box('acl-row acl-team-actions', edit, revoke));
+      } else {
+        const source = button('', '원본 그룹 보기', () => {
+          follow(true, grant.group_id);
+          const edit = [...detail.querySelectorAll('[data-edit-grant]')].find(b => b.dataset.editGrant === String(grant.id));
+          if (edit?.disabled) edit.closest('.acl-managed-rule').scrollIntoView({block: 'center'});
+          else edit?.focus();
+        });
+        source.ariaLabel = `원본 그룹 보기 · 규칙 #${grant.id} · ${identity(model.byId.get(grant.group_id))}`;
+        row.append(box('acl-row acl-team-actions', source));
+      }
       return row;
     };
     card.append(...rules.slice(0, 3).map(renderRule));
@@ -1316,13 +1478,15 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       if (children.length) title.after(el('div', {id: 'acl-children', className: 'acl-row acl-links'},
         el('strong', {}, `하위 그룹 ${children.length}개`), ...children.map(g => groupLink(g.id, filters))));
       const people = recipients(model, groupId);
-      const occupied = people.length > 0 || children.length > 0 ||
-        model.grants.some(grant => grant.group_id === group.id);
+      const grants = model.grants.filter(g => g.group_id === group.id);
+      const occupied = people.length > 0 || children.length > 0 || grants.length > 0;
       const remove = editButton('acl-delete-group', '그룹 삭제', () => editor('delete_group',
         [el('p', {}, `삭제 대상 · ${identity(group)}`)], () => ({id: group.id}),
         () => `${identity(group)} 그룹을 삭제할까요?`), occupied, 'acl-danger');
       if (occupied) remove.title = '하위 그룹, 사용자, 직접 권한이 없는 그룹만 삭제할 수 있습니다.';
       title.append(editButton('acl-edit-group', '그룹 수정', () => editGroup(group)), remove);
+      if (occupied) title.append(editButton('acl-dissolve-group', operations.dissolve_group,
+        () => dissolveGroup(group, children, people, grants), false, 'acl-danger'));
       links.id = 'acl-affected';
       links.append(el('strong', {}, `영향 사용자 · 활성 ${people.filter(u => u.enabled).length}명`));
       for (const u of people) {
@@ -1338,7 +1502,8 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       } else if (manageAccount && model.write_enabled && user.enabled) {
         title.append(button('acl-login', '로그인 관리', () => manageAccount(user.subject, loginChanged), 'primary'));
       }
-      title.append(editButton('acl-edit-user', '사용자 수정', () => editUser(user)));
+      title.append(editButton('acl-edit-user', '사용자 수정', () => editUser(user)),
+        editButton('acl-delete-user', operations.delete_user, () => deleteUser(user), false, 'acl-danger'));
       if (logins) detail.append(loginDetail(user));
       links.id = 'acl-direct';
       links.append(el('strong', {}, `직접 소속 그룹 ${direct.length}개`));
@@ -1373,7 +1538,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       }));
     if (mode === 'groups') {
       const group = model.byId.get(groupId);
-      controls.append(editButton('acl-add-grant', '+ 권한 추가', () => addGrant(group, {vrf: vrf.value, code: dept.value}),
+      controls.append(editButton('acl-add-grant', '+ 권한 추가', () => editGrant(group, {vrf: vrf.value, code: dept.value}),
         model.grants.length >= 128 || !model.vrfs.length, 'primary'));
     }
     detail.append(controls, filters, origins, rights);
@@ -1394,15 +1559,14 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       for (const grant of matches) {
         const inherited = !direct.includes(grant.group_id);
         const group = model.byId.get(grant.group_id);
-        const department = scopeName(model, grant);
         const row = ruleRow(model, grant, inherited, directLabel);
         row.dataset.grant = grant.id;
         if (mode === 'groups' && !inherited) {
-          const revoke = editButton('', '회수', () => revokeGrant(group, grant, department), false, 'acl-danger');
-          revoke.setAttribute('aria-label', `회수 · ${grant.vrf} · ${grant.cidr} · ${department} · ${grantActions(grant)}`);
+          const {edit, revoke} = grantButtons(group, grant);
+          // Keep the original [data-grant] button unambiguous for revoke and draft recovery.
           row.append(revoke);
-        }
-        rights.append(row);
+          rights.append(box('acl-managed-rule', row, edit));
+        } else rights.append(row);
       }
     }
     vrf.onchange = action.onchange = dept.onchange = specific.onchange = update;

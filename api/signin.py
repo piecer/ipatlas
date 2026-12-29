@@ -286,7 +286,8 @@ def routes(app, pool, origin, writes, body):
                     raise Problem(404, 'NOT_FOUND')
                 accounts.replace_password(db, subject, verifier, temporary=True)
             else:
-                if not db.execute('SELECT 1 FROM ipam.access_user WHERE subject=%s', (subject,)).fetchone():
+                if not db.execute('SELECT 1 FROM ipam.access_user WHERE subject=%s AND deleted_at IS NULL',
+                                  (subject,)).fetchone():
                     raise Problem(404, 'NOT_FOUND')
                 accounts.revoke_all(db, [subject])
             accounts.audit(db, request.state.request_id, 'reset' if reset else 'revoke_all', actor.subject, subject)

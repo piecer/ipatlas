@@ -214,7 +214,8 @@ class AccessHTTP(SeededHTTP):
 
         for before in ('', '0', '01', '-2', '1.5', '9007199254740992', '1' * 127):
             self.call('access/history', {'before': before}, role='access', status=422)
-        for bad in ({'actor': 'access'}, {'op': 'delete_user'}, {'target': '%'}, {'target': 'A' * 33},
+        for bad in ({'actor': 'access'}, {'op': 'purge_user'}, {'target': '%'}, {'target': 'A' * 65},
+                    {'op': 'create_group', 'target': 'A' * 33}, {'op': 'create_department', 'target': 'BAD.CODE'},
                     [('target', 'x'), ('target', 'x')]):
             self.call('access/history', bad, role='access', status=422)
         self.assertEqual([], history(before='1')['items'])
@@ -395,7 +396,14 @@ class AccessHTTP(SeededHTTP):
         self.call('session', role='writer', status=401)
         self.call(path + '/approve', role='approver', route=route + '/approve', status=409,
                   body={'diff_hash': change['diff_hash']})
-        self.assertIsNone(self.call(path, role='approver', route=route)['audit_id'])
+        self.edit('delete_user', subject='writer')
+        self.call('changes', body=payload, role='writer', status=401, headers=key)
+        denied = self.call(path + '/approve', role='approver', route=route + '/approve', status=409,
+                           body={'diff_hash': change['diff_hash']})
+        self.assertEqual('REQUESTER_REVOKED', denied['code'])
+        pending = self.call(path, role='approver', route=route)
+        self.assertEqual(pending['requester'], 'writer')
+        self.assertIsNone(pending['audit_id'])
         self.assertEqual('FREE', self.call('addresses', {'vrf': 'core', 'ip': payload['ip']})['items'][0]['allocation'])
 
     def test_concurrent_edit_stale_revision_and_atomic_audit(self):

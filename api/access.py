@@ -6,21 +6,26 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from auth import ADMIN_GROUP, DATA_ACTIONS, IDENTIFIER, Group, ancestors
+from importers.ledger import IDENTIFIER as DIRECTORY_CODE
 
 from .inputs import Problem, check_keys, network
 from .inventory import utc
 
 FIELDS = {
     'create_vrf': {'vrf', 'scope'}, 'create_department': {'code', 'name'},
+    'update_department': {'code', 'name'}, 'delete_department': {'code'},
     'expand_vrf': {'vrf', 'scope', 'policy_version'},
     'create_pool': {'vrf', 'cidr', 'name', 'ticket', 'policy_version'},
     'create_group': {'id', 'name', 'parent_id'}, 'update_group': {'id', 'name', 'parent_id'},
-    'delete_group': {'id'},
+    'delete_group': {'id'}, 'dissolve_group': {'id'},
     'create_user': {'subject', 'name', 'enabled', 'groups'},
-    'update_user': {'subject', 'name', 'enabled', 'groups'},
+    'update_user': {'subject', 'name', 'enabled', 'groups'}, 'delete_user': {'subject'},
     'add_grant': {'group_id', 'vrf', 'cidr', 'department_code', 'actions'},
+    'update_grant': {'id', 'vrf', 'cidr', 'department_code', 'actions'},
     'revoke_grant': {'id'},
 }
+LIFECYCLE = frozenset(('delete_user', 'dissolve_group', 'update_grant', 'update_department', 'delete_department'))
+NEW_DEPARTMENT_CODE = re.compile('[A-Za-z][A-Za-z0-9_-]{0,31}')
 
 
 def session(actor, writes, integrated, timestamp):
@@ -49,7 +54,7 @@ def catalog(db, writes, *, as_of=None):
                                          FROM ipam.access_group ORDER BY id LIMIT 65''', (ADMIN_GROUP,)).fetchall()
         result['users'] = cur.execute('''SELECT subject, name, enabled,
                ARRAY(SELECT group_id FROM ipam.access_member WHERE subject=u.subject ORDER BY group_id) AS groups
-               FROM ipam.access_user u ORDER BY subject LIMIT 129''').fetchall()
+               FROM ipam.access_user u WHERE deleted_at IS NULL ORDER BY subject LIMIT 129''').fetchall()
         result['grants'] = cur.execute('''SELECT id,group_id,vrf,cidr::text,department_code,actions
                                        FROM ipam.access_grant ORDER BY id LIMIT 129''').fetchall()
         # Grants cannot reveal a missing ungranted VRF. Keep the visibility check
@@ -65,7 +70,8 @@ def catalog(db, writes, *, as_of=None):
             raise Problem(503, 'UNAVAILABLE')
         result['vrfs'] = list(scopes)
         result['vrf_scopes'] = {v: str(net) for v, net in scopes.items()}
-        result['departments'] = cur.execute('SELECT code,name FROM ipam.department ORDER BY code LIMIT 257').fetchall()
+        result['departments'] = cur.execute('''SELECT code,name FROM ipam.department
+                                               WHERE deleted_at IS NULL ORDER BY code LIMIT 257''').fetchall()
         result['audit'] = cur.execute('''SELECT revision,actor,op,reason,at,target
                                       FROM ipam.access_audit ORDER BY revision DESC LIMIT 20''').fetchall()
         for event in result['audit']:
@@ -100,7 +106,7 @@ def _snapshot(kind, target, stored, *, expansion=False):
     key = data[fields[0]]
     _check(str(key) == target)
     if 'name' in data:
-        _text(data['name'], 60)
+        _text(data['name'], 128 if kind == 'department' else 60)
     if kind == 'grant':
         _check(type(key) is int and 1 <= key <= 2**53 - 1)
         _identifier(data['group_id'])
@@ -113,7 +119,7 @@ def _snapshot(kind, target, stored, *, expansion=False):
         _list(data['actions'], len(DATA_ACTIONS))
         _check('read' in data['actions'] and set(data['actions']) <= DATA_ACTIONS)
     elif kind == 'department':
-        _check(isinstance(key, str) and re.fullmatch('[A-Za-z][A-Za-z0-9_-]{0,31}', key))
+        _check(isinstance(key, str) and DIRECTORY_CODE.fullmatch(key))
     else:
         _identifier(key)
         if kind == 'pool':
@@ -143,13 +149,37 @@ def _snapshot(kind, target, stored, *, expansion=False):
     return data
 
 
+def _dissolved(group, stored):
+    # Recover the original links, not current objects with a reused group ID.
+    for key, limit in (('members', 128), ('children', 64)):
+        values = stored.get(key)
+        _list(values, limit)
+        for value in values:
+            _identifier(value)
+            _check(value != 'access' if key == 'members' else value not in (ADMIN_GROUP, group['id']))
+        group[key] = values
+    grants = stored.get('grants')
+    _check(type(grants) is list and len(grants) <= 128)
+    group['grants'] = []
+    seen = set()
+    for rule in grants:
+        _check(type(rule) is dict and type(rule.get('id')) is int and rule['id'] not in seen)
+        _check(rule.get('group_id') == group['id'])
+        seen.add(rule['id'])
+        group['grants'].append(_snapshot('grant', str(rule['id']), rule))
+
+
 def history(db, actor, params):
     check_keys(params, (), ('before', 'op', 'target'))
     before, op, target = params.get('before'), params.get('op'), params.get('target')
     if before is not None:
         _check(re.fullmatch('[1-9][0-9]{0,15}', before) and int(before) <= 2**53 - 1)
     _check(op is None or op in FIELDS)
-    _check(target is None or re.fullmatch('[A-Za-z][A-Za-z0-9_-]{0,31}|[1-9][0-9]{0,18}', target))
+    if target is not None:
+        if op in (None, 'update_department', 'delete_department'):
+            _check(DIRECTORY_CODE.fullmatch(target))
+        else:
+            _check(NEW_DEPARTMENT_CODE.fullmatch(target) or re.fullmatch('[1-9][0-9]{0,18}', target))
     at, = db.execute('SELECT clock_timestamp()').fetchone()
     with db.cursor(row_factory=dict_row) as cur:
         rows = cur.execute('''SELECT revision, actor, op, target, reason, at, request_id::text,
@@ -164,10 +194,20 @@ def history(db, actor, params):
             _check(row['op'] in FIELDS and 1 <= row['revision'] <= actor.revision)
             _text(row['reason'], 200)
             verb, kind = row['op'].split('_', 1)
-            for side, exists in [('before', verb not in ('create', 'add')), ('after', verb not in ('delete', 'revoke'))]:
-                row[side] = _snapshot(kind, row['target'], row.pop(side + '_data'), expansion=verb == 'expand')
+            for side, exists in [('before', verb not in ('create', 'add')),
+                                 ('after', verb not in ('delete', 'revoke', 'dissolve'))]:
+                stored = row.pop(side + '_data')
+                row[side] = _snapshot(kind, row['target'], stored, expansion=verb == 'expand')
                 _check((row[side] is not None) == exists)
+                if exists and verb == 'dissolve':
+                    _dissolved(row[side], stored)
+            if kind == 'department' and row['after']:
+                _text(row['after']['name'], 60)
+                if verb == 'create':
+                    _check(NEW_DEPARTMENT_CODE.fullmatch(row['target']))
             _check(row['before'] != row['after'])
+            if row['op'] == 'update_grant':
+                _check(row['before']['group_id'] == row['after']['group_id'])
             if verb == 'expand':
                 old, new = row['before'], row['after']
                 _check(new['policy_version'] == old['policy_version'] + 1 and old['scope'] != new['scope']
@@ -264,22 +304,59 @@ def _group(db, data, op, p):
     return 'groups', 'id', gid
 
 
+def _dissolve(db, data, gid):
+    _identifier(gid)
+    if gid == ADMIN_GROUP:
+        raise Problem(403, 'PROTECTED_GROUP')
+    group = _lookup(data['groups'], 'id', gid)
+    if not group:
+        raise Problem(404, 'NOT_FOUND')
+    members = [u['subject'] for u in data['users'] if gid in u['groups']]
+    children = [g['id'] for g in data['groups'] if g['parent_id'] == gid]
+    grants = [g for g in data['grants'] if g['group_id'] == gid]
+    # Detach, never automatically transfer power to a new parent or delete a subtree.
+    removed = db.execute('DELETE FROM ipam.access_member WHERE group_id=%s RETURNING subject', (gid,)).fetchall()
+    moved = db.execute('''UPDATE ipam.access_group SET parent_id=NULL WHERE parent_id=%s
+                          RETURNING id,parent_id''', (gid,)).fetchall()
+    revoked = db.execute('DELETE FROM ipam.access_grant WHERE group_id=%s RETURNING id', (gid,)).fetchall()
+    if (sorted(removed) != sorted((s,) for s in members) or sorted(moved) != sorted((g, None) for g in children)
+            or sorted(revoked) != [(g['id'],) for g in grants]
+            or db.execute('DELETE FROM ipam.access_group WHERE id=%s RETURNING id', (gid,)).fetchall() != [(gid,)]):
+        raise Problem(503, 'WRITE_FAILED')
+    return {**group, 'members': members, 'children': children, 'grants': grants}
+
+
 def _user(db, data, op, p):
     subject = p['subject']
     _identifier(subject)
+    if subject == 'access':
+        raise Problem(403, 'PROTECTED_GROUP')
+    if op == 'delete_user':
+        _expect(data['users'], 'subject', subject, False, 128)
+        db.execute('DELETE FROM ipam.access_member WHERE subject=%s', (subject,))
+        saved = db.execute('''UPDATE ipam.access_user SET enabled=false,deleted_at=clock_timestamp()
+                              WHERE subject=%s AND deleted_at IS NULL RETURNING enabled,deleted_at IS NOT NULL''',
+                           (subject,)).fetchall()
+        if saved != [(False, True)] or db.execute('SELECT FROM ipam.access_member WHERE subject=%s',
+                                                  (subject,)).fetchone() is not None:
+            raise Problem(503, 'WRITE_FAILED')
+        return 'users', 'subject', subject
     _text(p['name'], 60)
     _check(type(p['enabled']) is bool)
     _list(p['groups'], 8)
-    if subject == 'access' or ADMIN_GROUP in p['groups']:
+    if ADMIN_GROUP in p['groups']:
         raise Problem(403, 'PROTECTED_GROUP')
     _check(set(p['groups']) <= {g['id'] for g in data['groups']})
     create = op == 'create_user'
     _expect(data['users'], 'subject', subject, create, 128)
     if create:
+        if db.execute('SELECT FROM ipam.access_user WHERE subject=%s AND deleted_at IS NOT NULL',
+                      (subject,)).fetchone() is not None:
+            raise Problem(409, 'RETIRED_ID')
         db.execute('INSERT INTO ipam.access_user(subject,name,enabled) VALUES (%s,%s,%s)',
                    (subject, p['name'], p['enabled']))
     else:
-        db.execute('UPDATE ipam.access_user SET name=%s,enabled=%s WHERE subject=%s',
+        db.execute('UPDATE ipam.access_user SET name=%s,enabled=%s WHERE subject=%s AND deleted_at IS NULL',
                    (p['name'], p['enabled'], subject))
         db.execute('DELETE FROM ipam.access_member WHERE subject=%s', (subject,))
     db.execute('INSERT INTO ipam.access_member SELECT %s,unnest(%s::text[])', (subject, p['groups']))
@@ -287,26 +364,45 @@ def _user(db, data, op, p):
 
 
 def _grant(db, data, op, p):
-    if op == 'revoke_grant':
+    if op != 'add_grant':
         gid = p['id']
         _check(type(gid) is int and 1 <= gid <= 2**53 - 1)
-        _expect(data['grants'], 'id', gid, False, 128)
-        db.execute('DELETE FROM ipam.access_grant WHERE id=%s', (gid,))
+        current = _lookup(data['grants'], 'id', gid)
+        if not current:
+            raise Problem(404, 'NOT_FOUND')
+        if op == 'revoke_grant':
+            if db.execute('DELETE FROM ipam.access_grant WHERE id=%s', (gid,)).rowcount != 1:
+                raise Problem(503, 'WRITE_FAILED')
+            return 'grants', 'id', gid
+        group = current['group_id']
     else:
-        group, vrf, code = p['group_id'], p['vrf'], p['department_code']
-        _identifier(group)
-        if group == ADMIN_GROUP:
-            raise Problem(403, 'PROTECTED_GROUP')
-        _check(_lookup(data['groups'], 'id', group) and vrf in data['vrfs'])
-        _check(code is None or _lookup(data['departments'], 'code', code))
-        _check(type(p['cidr']) is str and network(p['cidr']).subnet_of(IPv4Network(data['vrf_scopes'][vrf])))
-        _list(p['actions'], len(DATA_ACTIONS))
-        _check('read' in p['actions'] and set(p['actions']) <= DATA_ACTIONS)
+        group = p['group_id']
+    vrf, code = p['vrf'], p['department_code']
+    _identifier(group)
+    if group == ADMIN_GROUP:
+        raise Problem(403, 'PROTECTED_GROUP')
+    _check(_lookup(data['groups'], 'id', group) and vrf in data['vrfs'])
+    _check(code is None or _lookup(data['departments'], 'code', code))
+    _check(type(p['cidr']) is str and network(p['cidr']).subnet_of(IPv4Network(data['vrf_scopes'][vrf])))
+    _list(p['actions'], len(DATA_ACTIONS))
+    _check('read' in p['actions'] and set(p['actions']) <= DATA_ACTIONS)
+    actions = sorted(p['actions'])
+    if op == 'update_grant':
+        for rule in data['grants']:
+            if (rule['group_id'] == group and rule['vrf'] == vrf and rule['cidr'] == p['cidr']
+                    and rule['department_code'] == code and sorted(rule['actions']) == actions):
+                raise Problem(409, 'NO_CHANGE' if rule['id'] == gid else 'ALREADY_EXISTS')
+        saved = db.execute('''UPDATE ipam.access_grant SET vrf=%s,cidr=%s,department_code=%s,actions=%s
+                              WHERE id=%s AND group_id=%s RETURNING id,group_id,vrf,cidr::text,department_code,actions''',
+                           (vrf, p['cidr'], code, actions, gid, group)).fetchall()
+        if saved != [(gid, group, vrf, p['cidr'], code, actions)]:
+            raise Problem(503, 'WRITE_FAILED')
+    else:
         if len(data['grants']) >= 128:
             raise Problem(409, 'POLICY_LIMIT')
         result = db.execute('''INSERT INTO ipam.access_grant(group_id,vrf,cidr,department_code,actions)
                             VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id''',
-                            (group, vrf, p['cidr'], code, sorted(p['actions']))).fetchone()
+                            (group, vrf, p['cidr'], code, actions)).fetchone()
         if not result:
             raise Problem(409, 'ALREADY_EXISTS')
         gid, = result
@@ -316,9 +412,12 @@ def _grant(db, data, op, p):
 def _register(db, data, payload):
     if payload['op'] == 'create_department':
         code, name = payload['code'], payload['name']
-        _check(type(code) is str and re.fullmatch('[A-Za-z][A-Za-z0-9_-]{0,31}', code))
+        _check(type(code) is str and NEW_DEPARTMENT_CODE.fullmatch(code))
         _text(name, 60)
         _expect(data['departments'], 'code', code, True, 256)
+        if db.execute('SELECT FROM ipam.department WHERE code=%s AND deleted_at IS NOT NULL',
+                      (code,)).fetchone() is not None:
+            raise Problem(409, 'RETIRED_ID')
         added = db.execute('''INSERT INTO ipam.department(code,name) VALUES (%s,%s)
                               ON CONFLICT DO NOTHING RETURNING code''', (code, name))
         if added.fetchone() is None:
@@ -358,6 +457,11 @@ def update(db, actor, payload, request_id, *, setup=False):
     _check(type(payload['revision']) is int and 1 <= payload['revision'] <= 2**53 - 1)
     if payload['revision'] != actor.revision:
         raise Problem(409, 'POLICY_STALE')
+    if op in LIFECYCLE:
+        # A filtered membership/session list cannot authorize a partial cleanup.
+        if 'manage_access' not in actor.actions:
+            raise Problem(403, 'FORBIDDEN')
+        db.execute('SET LOCAL row_security = off')
     data = catalog(db, True)
     if op == 'create_pool':
         from workflow._apply import register_pool
@@ -375,6 +479,22 @@ def update(db, actor, payload, request_id, *, setup=False):
         _identifier(target)
         _check(target in data['vrfs'] and type(payload['scope']) is str)
         before, after = expand_vrf(db, actor, request_id, payload, network(payload['scope']))
+    elif op == 'dissolve_group':
+        target = payload['id']
+        before, after = _dissolve(db, data, target), None
+    elif op in ('update_department', 'delete_department'):
+        if not setup:
+            raise Problem(403, 'FORBIDDEN')
+        target = payload['code']
+        _check(type(target) is str and DIRECTORY_CODE.fullmatch(target))
+        if op == 'update_department':
+            _text(payload['name'], 60)
+        before = _lookup(data['departments'], 'code', target)
+        if before is None:
+            raise Problem(404, 'NOT_FOUND')
+        _text(before['name'], 128)
+        from .department_lifecycle import change
+        after = change(db, payload, before)
     elif op in ('create_vrf', 'create_department'):
         if not setup or 'manage_access' not in actor.actions:
             raise Problem(403, 'FORBIDDEN')
@@ -387,7 +507,10 @@ def update(db, actor, payload, request_id, *, setup=False):
         after = _lookup(catalog(db, True)[table], key, target)
         # User metadata and direct memberships are separate writes. Do not
         # acknowledge or audit a partially persisted change as successful.
-        if table == 'users' and (after is None or after['name'] != payload['name']
+        if op == 'delete_user':
+            if after is not None:
+                raise Problem(503, 'WRITE_FAILED')
+        elif table == 'users' and (after is None or after['name'] != payload['name']
                                  or after['enabled'] != payload['enabled']
                                  or set(after['groups']) != set(payload['groups'])):
             raise Problem(503, 'WRITE_FAILED')
@@ -404,10 +527,18 @@ def update(db, actor, payload, request_id, *, setup=False):
              Jsonb(before) if before else None, Jsonb(after) if after else None)).fetchone()
     if receipt != changed:
         raise Problem(503, 'AUDIT_UNAVAILABLE')
+    if op in LIFECYCLE:
+        # Session invalidation relies on the stored links after the originals are gone.
+        saved = db.execute('''SELECT request_id::text,actor,op,target,reason,before_data,after_data
+                              FROM ipam.access_audit WHERE revision=%s''', changed).fetchall()
+        if saved != [(str(request_id), actor.subject, op, str(target), payload['reason'], before, after)]:
+            raise Problem(503, 'AUDIT_UNAVAILABLE')
     result = catalog(db, True)
+    if op in ('update_department', 'delete_department') and _lookup(result['departments'], 'code', target) != after:
+        raise Problem(503, 'WRITE_FAILED')
     if op == 'create_pool':
         result['registered_pool'] = after
-    elif op == 'expand_vrf' and (result['vrf_scopes'].get(target) != after['scope']
+    elif op == 'expand_vrf' and (after is None or result['vrf_scopes'].get(target) != after['scope']
                                  or pool_versions(db, result).get(target) != after['policy_version']):
         raise Problem(503, 'WRITE_FAILED')
     return result

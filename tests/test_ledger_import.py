@@ -88,6 +88,53 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(self.load(f"{self.a},10.3.4.5,FREE,\n")["quarantine"],
                          [{"line": 2, "reason": "CONFLICT"}])
 
+    def test_backdated_import_cannot_extend_a_retired_department(self):
+        if not self.db.execute("SELECT to_jsonb(d) ? 'deleted_at' FROM ipam.department d WHERE code=%s",
+                               (self.code,)).fetchone()[0]:
+            self.skipTest("department retirement requires migration 029")
+        from api.department_lifecycle import change
+
+        existing = f"{self.a},10.3.4.8,ASSIGNED,{self.code}\n"
+        self.load(existing, apply=True)
+        self.db.execute("UPDATE ipam.allocation SET valid_to='2024-01-02Z' WHERE department_code=%s", (self.code,))
+        self.db.execute("INSERT INTO ipam.prefix VALUES (%s,'10.3.4.5/32',%s,%s,'2024-01-02Z')",
+                        (self.b, self.code, WHEN))
+        change(self.db, {"op": "delete_department", "code": self.code}, {"code": self.code, "name": "ops"})
+        rows = self.rows + existing
+        preview = self.load(rows)
+        applied = self.load(rows, apply=True)
+        self.assertEqual(self.db.execute("""SELECT host(ip) FROM unnest(%s::text[]) v(vrf)
+            CROSS JOIN LATERAL ipam.ledger_at(v.vrf, '10.3.4.0/24', statement_timestamp()) l
+            WHERE NOT history_complete""", ([self.a, self.b],)).fetchall(), [])
+        replay = self.load(rows, apply=True)
+        for report in (preview, applied, replay):
+            self.assertEqual(report["quarantine"], [{"line": 2, "reason": "UNKNOWN_DEPARTMENT"},
+                                                    {"line": 5, "reason": "UNKNOWN_DEPARTMENT"},
+                                                    {"line": 6, "reason": "CONFLICT"}])
+        self.assertEqual((preview["would_insert"], applied["inserted"], replay["unchanged"]), (2, 2, 2))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM ipam.import_quarantine WHERE source_sha256=%s",
+                                         (applied["source_sha256"],)).fetchone(), (3,))
+        self.assertEqual(self.db.execute("""SELECT department_code, history_complete
+            FROM ipam.ledger_at(%s, '10.3.4.8/32', %s)""", (self.a, WHEN)).fetchone(), (self.code, True))
+
+    def test_apply_fences_department_writers_until_caller_rollback(self):
+        import psycopg
+
+        self.load(self.rows, apply=True)
+        with psycopg.connect() as other:
+            lock = "LOCK TABLE ipam.department IN ROW EXCLUSIVE MODE NOWAIT"
+            with self.assertRaises(psycopg.errors.LockNotAvailable), other.transaction():
+                other.execute(lock)
+            self.db.rollback()
+            other.execute(lock)
+
+    def test_pinned_snapshot_allows_preview_but_not_apply(self):
+        self.db.rollback()
+        self.db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        self.assertEqual(self.load(self.rows)["mode"], "dry-run")
+        with self.assertRaisesRegex(RuntimeError, "READ_COMMITTED_REQUIRED"):
+            self.load(self.rows, apply=True)
+
     def test_missing_duplicate_and_unknown_rows_are_quarantined_once(self):
         unversioned = self.b + "-gap"
         insert_vrf(self.db, unversioned, '10.3.0.0/16')

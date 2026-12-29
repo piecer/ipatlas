@@ -100,7 +100,7 @@ class Preflight(unittest.TestCase):
             self.assertEqual(self.check(profile)['next_step'], 'db/027_replacement_network.sql')
         local.install(self.config, ('db/027_replacement_network.sql',))
         self.assertEqual(self.check('replacement', status=0), {
-            'postgres_major': 17, 'profile': 'replacement', 'common_version': '028',
+            'postgres_major': 17, 'profile': 'replacement', 'common_version': '029',
             'options': ['016', '017', '025', '027'], 'status': 'CURRENT', 'next_step': None})
         self.assertEqual(self.db.execute('SELECT count(*) FROM ipam.observation_audit').fetchone(), (0,))
 
@@ -120,7 +120,7 @@ class Preflight(unittest.TestCase):
             local.install(self.config, (path,))
         self.assertEqual(self.check('observations')['next_step'], 'db/027_replacement_network.sql')
         local.install(self.config, ('db/027_replacement_network.sql',))
-        self.assertEqual(self.check('observations', status=0)['common_version'], '028')
+        self.assertEqual(self.check('observations', status=0)['common_version'], '029')
 
     def test_flexible_ipv4_upgrade_with_existing_replacement(self):
         from ops import accounts, local
@@ -152,7 +152,96 @@ class Preflight(unittest.TestCase):
         local.install(self.config, local.MIGRATIONS[end:])
         self.assertEqual(snapshot(), before)
         result = self.check('replacement', status=0)
-        self.assertEqual((result['common_version'], result['options']), ('028', ['016', '017', '025', '027']))
+        self.assertEqual((result['common_version'], result['options']), ('029', ['016', '017', '025', '027']))
+
+    def test_directory_upgrade_preserves_accounts_and_history(self):
+        from ops import accounts, local
+
+        end = local.MIGRATIONS.index('db/028_flexible_ipv4.sql') + 1
+        local.install(self.config, local.MIGRATIONS[:end])
+        db = self.db
+        accounts.install(db)
+        self.bootstrap()
+        db.execute("INSERT INTO ipam.access_user VALUES ('paused','Paused',false),('staff','Staff',true)")
+        db.execute("INSERT INTO ipam.department VALUES ('OPS','Operations')")
+        db.execute("""INSERT INTO ipam.department_history(code,name,valid_from)
+                      VALUES ('OPS','Operations','2020-01-01Z')""")
+
+        def snapshot():
+            return (db.execute('TABLE ipam.access_state').fetchall(),
+                    db.execute('TABLE ipam.access_member').fetchall(),
+                    db.execute('SELECT subject,must_change,revision FROM ipam.login_user').fetchall(),
+                    db.execute('TABLE ipam.login_audit').fetchall(),
+                    db.execute('TABLE ipam.department_history').fetchall())
+
+        before = snapshot()
+        users = db.execute('SELECT * FROM ipam.access_user ORDER BY subject').fetchall()
+        for profile in ('common', 'accounts', 'observations', 'replacement'):
+            self.assertEqual(self.check(profile), {
+                'postgres_major': 17, 'profile': profile, 'common_version': '028', 'options': ['016'],
+                'status': 'UPGRADE_REQUIRED', 'next_step': 'db/029_directory_lifecycle.sql'})
+        local.install(self.config, local.MIGRATIONS[end:])
+        self.assertEqual(db.execute('SELECT * FROM ipam.access_user ORDER BY subject').fetchall(),
+                         [(*row, None) for row in users])
+        self.assertEqual(db.execute('TABLE ipam.department').fetchall(), [('OPS', 'Operations', None)])
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(self.check('accounts', status=0)['common_version'], '029')
+
+    def test_directory_tombstones_without_accounts(self):
+        import psycopg
+
+        from ops import local
+
+        local.install(self.config)
+        db = self.db
+        self.assertEqual(db.execute("SELECT to_regclass('ipam.login_user')").fetchone(), (None,))
+        self.assertEqual(db.execute("""SELECT table_name,data_type,is_nullable,column_default
+            FROM information_schema.columns WHERE table_schema='ipam' AND column_name='deleted_at'
+            AND table_name IN ('access_user','department') ORDER BY table_name""").fetchall(),
+            [(name, 'timestamp with time zone', 'YES', None) for name in ('access_user', 'department')])
+        db.execute("""INSERT INTO ipam.access_user VALUES ('access','Administrator',true),
+                      ('staff','Staff',true),('paused','Paused',false)""")
+        db.execute("INSERT INTO ipam.department VALUES ('OPS','Operations')")
+        for subject in ('access', 'staff'):
+            with self.subTest(subject=subject), self.assertRaises(psycopg.errors.CheckViolation):
+                db.execute('UPDATE ipam.access_user SET deleted_at=now() WHERE subject=%s', (subject,))
+        user = "UPDATE ipam.access_user SET deleted_at=%s WHERE subject='paused'"
+        department = "UPDATE ipam.department SET deleted_at=%s WHERE code='OPS'"
+        for statement in (user, department):
+            for invalid in ('infinity', '-infinity'):
+                with self.subTest(statement=statement, invalid=invalid), self.assertRaises(psycopg.errors.CheckViolation):
+                    db.execute(statement, (invalid,))
+        at, = db.execute('SELECT now()').fetchone()
+        db.execute(user, (at,))
+        db.execute(department, (at,))
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            db.execute("UPDATE ipam.access_user SET enabled=true WHERE subject='paused'")
+        self.assertEqual(db.execute("SELECT * FROM ipam.access_user WHERE subject='paused'").fetchall(),
+                         [('paused', 'Paused', False, at)])
+        self.assertEqual(db.execute('TABLE ipam.department').fetchall(), [('OPS', 'Operations', at)])
+        with self.assertRaises(psycopg.errors.UniqueViolation):
+            db.execute("INSERT INTO ipam.access_user VALUES ('paused','New',true)")
+        with self.assertRaises(psycopg.errors.UniqueViolation):
+            db.execute("INSERT INTO ipam.department VALUES ('OPS','New')")
+        self.assertEqual(self.check(status=0)['options'], [])
+
+    def test_directory_preflight_detects_missing_guards_and_list_indexes(self):
+        from ops import local
+
+        local.install(self.config)
+        db = self.db
+        self.assertEqual(db.execute("""SELECT c.relname,pg_get_indexdef(i.indexrelid,1,false),
+                pg_get_expr(i.indpred,i.indrelid) FROM pg_index i JOIN pg_class c ON c.oid=i.indrelid
+            WHERE i.indrelid IN ('ipam.access_user'::regclass,'ipam.department'::regclass)
+                AND i.indpred IS NOT NULL ORDER BY c.relname""").fetchall(),
+            [('access_user', 'subject', '(deleted_at IS NULL)'), ('department', 'code', '(deleted_at IS NULL)')])
+        db.execute('DROP INDEX ipam.access_user_current')
+        db.execute('ALTER TABLE ipam.department DROP CONSTRAINT department_deleted_at_check')
+        result = self.check()
+        self.assertEqual((result['status'], result['common_version'], result['next_step']),
+                         ('SCHEMA_MISMATCH', None, None))
+        self.assertEqual(result['missing'], ['index:access_user_current'])
+        self.assertEqual(result['changed'], ['table:department'])
 
     def test_flexible_ipv4_prefixes(self):
         import psycopg

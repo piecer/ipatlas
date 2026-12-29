@@ -36,6 +36,25 @@ class DirectoryTest(unittest.TestCase):
         return [self.db.execute(f'SELECT * FROM ipam.{table} ORDER BY 1, 2').fetchall()
                 for table in ('access_group', 'access_grant', 'address', 'allocation', 'prefix')]
 
+    def test_retired_codes_are_not_required_or_recycled_by_a_snapshot(self):
+        self.sync(self.pilot, AT - 2 * TICK)
+        self.db.execute("INSERT INTO ipam.department(code,name,deleted_at) VALUES ('OLD','과거',%s)", (AT,))
+        self.db.execute("""INSERT INTO ipam.department_history(code,name,valid_from,valid_to)
+                           VALUES ('OLD','과거',%s,%s)""", (AT - TICK, AT))
+        before = self.state()
+        rename = self.pilot.replace('망운영팀'.encode(), b'Network')
+        for data, at in ((rename, AT - TICK), (self.pilot, AT - TICK), (rename, AT),
+                         (self.pilot + b'NEW,New team,\n', AT)):
+            with self.assertRaisesRegex(ValueError, 'STALE_DIRECTORY'):
+                self.sync(data, at)
+        self.assertEqual(self.sync(self.pilot, AT)['unchanged'], 7)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(self.sync(rename, AT + TICK)['changed'], 1)
+        before = self.state()
+        with self.assertRaisesRegex(ValueError, 'RETIRED_DEPARTMENT'):
+            self.sync(self.pilot.rstrip() + b'\nOLD,reused,\n', AT + 2 * TICK)
+        self.assertEqual(before, self.state())
+
     def test_pilot_as_of_and_replay(self):
         from ops.seed import CODES
 
@@ -45,8 +64,8 @@ class DirectoryTest(unittest.TestCase):
         self.assertEqual(report, dict(inserted=0, changed=5, unchanged=2, rows=7))
         self.assertTrue(all(type(n) is int for n in report.values()))
         current = self.state()
-        self.assertEqual(dict(current[0]), {code: '정보보안팀' if code == 'SEC' else name
-                                           for name, code in CODES.items()})
+        self.assertCountEqual(current[0], [(code, '정보보안팀' if code == 'SEC' else name, None)
+                                           for name, code in CODES.items()])
         self.assertEqual(len(current[1]), len(before[1]) + 5)
         parents = {'NET': None, 'DEV': None, 'IDC': 'NET', 'SEC': 'NET', 'BIZ': 'NET',
                    'LAB': 'DEV', 'QA': 'DEV'}

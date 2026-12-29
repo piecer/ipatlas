@@ -13,6 +13,8 @@ const fields = {
 };
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const text = value => typeof value === 'string' && value.length > 0;
+const identifier = value => text(value) && /^[a-z][a-z0-9_-]{0,31}$/.test(value);
+const distinct = (items, limit) => Array.isArray(items) && items.length <= limit && new Set(items).size === items.length;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 
 function requireValue(ok) {
@@ -27,7 +29,7 @@ function display(key, value, actions) {
   if (key === 'parent_id' && value === null) return '최상위';
   if (key === 'department_code' && value === null) return '전체 부서';
   if (key === 'groups' || key === 'actions') {
-    requireValue(Array.isArray(value) && value.length <= 8 && value.every(text));
+    requireValue(distinct(value, 8) && value.every(text));
     if (key === 'groups') return value.join(', ') || '소속 없음';
     requireValue(value.includes('read') && value.every(a => Object.hasOwn(actions, a)));
     return value.map(a => actions[a]).join(', ');
@@ -41,7 +43,7 @@ export function accessHistory(model, read, {el, stamp, actions, operations, pars
   const heading = el('h2', {tabIndex: -1}, '최근 변경 기록');
   const op = el('select', {id: 'acl-history-op'}, new Option('모든 작업', ''),
     ...Object.entries(operations).map(([key, label]) => new Option(label, key)));
-  const target = el('input', {id: 'acl-history-target', placeholder: 'ID 또는 규칙 번호', maxLength: 32, autocomplete: 'off'});
+  const target = el('input', {id: 'acl-history-target', placeholder: 'ID 또는 규칙 번호', maxLength: 65, autocomplete: 'off'});
   const reset = el('button', {id: 'acl-history-reset', type: 'button'}, '조건 초기화');
   const form = el('form', {className: 'acl-row', ariaLabel: '권한 변경 이력 검색'}, el('label', {}, '작업', op),
     el('label', {}, '대상', target), el('button', {id: 'acl-history-load', className: 'primary', type: 'submit'}, '이력 조회'), reset);
@@ -62,14 +64,40 @@ export function accessHistory(model, read, {el, stamp, actions, operations, pars
   if (!recent.length) status.textContent = '아직 변경 기록이 없습니다.';
   results.append(...recent.map(row => summary(row, 'div')));
 
+  function delta(label, oldValue, newValue) {
+    return el('div', {className: 'acl-delta'}, el('strong', {}, label),
+      el('span', {}, el('small', {}, '변경 전'), oldValue), el('span', {}, el('small', {}, '변경 후'), newValue));
+  }
+
+  function checkGrant(g) {
+    requireValue(positive(g.id) && identifier(g.group_id) && g.group_id !== 'access-admin' &&
+      text(g.vrf) && parseNetwork(g.cidr) && (g.department_code === null || text(g.department_code)));
+  }
+
+  function dissolution({id, protected: locked, members, children, grants}) {
+    requireValue(identifier(id) && id !== 'access-admin' && locked === false &&
+      distinct(members, 128) && members.every(m => identifier(m) && m !== 'access') &&
+      distinct(children, 64) && children.every(c => identifier(c) && c !== id && c !== 'access-admin') &&
+      Array.isArray(grants) && grants.length <= 128 && distinct(grants.map(g => g.id), 128));
+    const rules = grants.map(g => {
+      checkGrant(g);
+      requireValue(g.group_id === id);
+      return `#${g.id} · ${g.vrf} · ${g.cidr} · ${g.department_code ?? '전체 부서'} · ${display('actions', g.actions, actions)}`;
+    });
+    const effect = (label, values, result) => delta(label, values.join('\n') || '없음', values.length ? result : '없음');
+    return [effect(`직접 소속 ${members.length}명`, members, '소속 해제 · 사용자 유지'),
+      effect(`직속 하위 ${children.length}개`, children, '최상위로 이동 · 이 경로의 상속 해제'),
+      effect(`직접 권한 ${rules.length}건`, rules, '모두 회수')];
+  }
+
   function record(row) {
     requireValue(utc(row.at) && text(row.op) && Object.hasOwn(operations, row.op) && text(row.actor) && text(row.reason) && text(row.target) &&
       text(row.request_id) && uuid.test(row.request_id));
     const [verb, kind] = row.op.split('_'), keys = [...fields[kind]];
     const {before, after} = row;
-    for (const [item, absent] of [[before, verb === 'create' || verb === 'add'], [after, verb === 'delete' || verb === 'revoke']]) {
+    for (const [item, absent] of [[before, verb === 'create' || verb === 'add'], [after, ['delete', 'revoke', 'dissolve'].includes(verb)]]) {
       requireValue(absent ? item === null : item && String(item[keys[0]]) === row.target);
-      if (item && kind === 'grant') requireValue(parseNetwork(item.cidr));
+      if (item && kind === 'grant') checkGrant(item);
     }
     if (kind === 'pool') {
       requireValue(parseNetwork(after.cidr) && positive(after.policy_version) &&
@@ -94,10 +122,14 @@ export function accessHistory(model, read, {el, stamp, actions, operations, pars
       const oldValue = before ? display(key, before[key], actions) : '없음';
       const newValue = after ? display(key, after[key], actions) : '없음';
       if (before && after && oldValue === newValue) continue;
-      changes.append(el('div', {className: 'acl-delta'}, el('strong', {}, labels[key]),
-        el('span', {}, el('small', {}, '변경 전'), oldValue), el('span', {}, el('small', {}, '변경 후'), newValue)));
+      changes.append(delta(labels[key], oldValue, newValue));
     }
     requireValue(changes.childElementCount > 0);
+    if (row.op === 'dissolve_group') changes.append(...dissolution(before));
+    if (row.op === 'update_grant') {
+      requireValue(before.group_id === after.group_id);
+      changes.prepend(el('strong', {}, `원본 그룹 · ${before.group_id} · 규칙 #${before.id}`));
+    }
     changes.append(el('small', {}, '요청 ID · ', el('code', {}, row.request_id)));
     return el('details', {}, summary(row, 'summary'), changes);
   }

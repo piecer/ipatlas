@@ -23,6 +23,7 @@ from starlette.exceptions import HTTPException
 
 import workflow
 from auth import demo_subject
+from auth.defaults import USERS
 from auth.policy import resolve
 
 from . import (
@@ -256,21 +257,34 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
             response.headers['X-Access-Revision'] = str(request.state.revision)
         return response
 
+    def demo_roles():
+        # Only the fixed picker IDs, never directory names or custom users.
+        choices = [subject for subject, _, _ in USERS]
+        with pool.connection() as db:
+            rows = db.execute('''SELECT subject FROM ipam.access_user
+                                 WHERE enabled AND deleted_at IS NULL AND subject=ANY(%s)''', (choices,))
+            enabled = {row[0] for row in rows}
+            return ' '.join(subject for subject in choices if subject in enabled)
+
     @app.get('/')
     async def portal(request: Request):
         if accounts:
             if not hasattr(request.state, 'subject') or request.state.limited:
                 return FileResponse(PORTAL / 'login.html')
             return HTMLResponse(signin.portal(PORTAL, accounts.local))
-        if practice or pilot or app.state.cutover:
-            html = (PORTAL / 'live.html').read_text(encoding='utf-8')
+        if pilot or app.state.cutover:
             mode = 'data-pilot="core"' if pilot else 'data-rehearsal="lab"'
+        elif writes:
+            roles = await run_in_threadpool(demo_roles)
+            mode = f'data-demo-roles="{roles}"'
             if practice:
-                mode = 'data-practice="true"'
+                mode += ' data-practice="true"'
                 if quick_apply:
                     mode += ' data-quick-apply="true"'
-            return HTMLResponse(html.replace('<body>', f'<body {mode}>', 1))
-        return FileResponse(PORTAL / 'live.html')
+        else:
+            return FileResponse(PORTAL / 'live.html')
+        html = (PORTAL / 'live.html').read_text(encoding='utf-8')
+        return HTMLResponse(html.replace('<body>', f'<body {mode}>', 1))
 
     @app.get('/{asset}')
     async def asset(asset: str):
@@ -375,7 +389,8 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
         with authorized(request, 'manage_access', mutate=True) as (db, actor):
             payload = body(request, policy=True)
             # Practice uses the four seeded VRFs with live synthetic feeds.
-            setup = accounts is not None or (practice and payload.get('op') == 'create_department')
+            setup = accounts is not None or (practice and payload.get('op') in (
+                'create_department', 'update_department', 'delete_department'))
             data = access.update(db, actor, payload, request.state.request_id, setup=setup)
             if accounts:
                 from auth.accounts import invalidate
