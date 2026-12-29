@@ -113,7 +113,15 @@ python -m ops.local demo --integrated --enable-writes
 
 계산 검사는 Node.js의 내장 테스트 실행기를 사용한다. CI는 아래 두 모듈을 별도 단계에서 실행한다. `ops.local check`만으로는 이 단계가 실행되지 않는다.
 
-CI에서는 `check --browser`를 두 작업으로 나눈다. `core`는 Node.js와 `python -m ops.local check`를, `browser`는 `python -m ops.local check --only-browser`에 이어 통합·시범·S4·복구·S5를 실행한다. 각 작업은 별도 실행 환경을 사용하며 둘 다 성공해야 `integration`이 통과한다. 로컬에서는 아래처럼 `check --browser` 한 번으로 기본 검사와 브라우저 검사를 함께 실행할 수 있다.
+CI는 각자 격리된 PostgreSQL을 사용하는 다섯 작업을 병렬 실행한다. 모두 성공해야 `integration`이 통과한다. 한 작업만 재현하려면 `python -m ops.local check --shard core`처럼 실행한다.
+
+- `core`: Node.js 계산(별도 단계), 계약, 기존 DB 검사와 아래 두 작업에 배정하지 않은 모든 Python 테스트. 새 모듈도 기본으로 포함한다.
+- `observations`: `--shard observations`로 관측 운영 명령과 재처리를 검증한다.
+- `publication`: `--shard publication`으로 스키마 업그레이드, 발행 주기, 집계 일정과 결과를 검증한다.
+- `browser`: `python -m ops.local check --only-browser`로 포털과 계정 화면을 검증한다.
+- `scenarios`: 통합·시범·S4·복구·S5를 순서대로 실행한다. 개별 명령은 [CI 설정](.github/workflows/test.yml)을 참고한다.
+
+세 Python 작업은 동일한 `unittest` 탐색 결과를 모듈 단위로 나눠 클래스별 DB와 실행 순서를 유지한다. 로컬에서는 분할 없이 `check`로 기본 검사 전체를, `check --browser`로 기본 검사와 브라우저 검사를 함께 실행할 수 있다.
 
 ```bash
 node --test tests/dashboard_metrics.mjs tests/planning_metrics.mjs

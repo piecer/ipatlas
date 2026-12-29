@@ -151,18 +151,19 @@ def install(config, files=MIGRATIONS):
     run(config, 'psql', '-Xq', '-v', 'ON_ERROR_STOP=1', *(s for file in files for s in ('-f', file)))
 
 
-def check(config, browser):
+def check(config, browser, shard=None):
     python = sys.executable
-    run(config, python, '-m', 'contracts.check')
-    run(config, python, '-m', 'contracts.check_v2')
-    run(config, 'createdb', 'legacy')
-    legacy = dict(config, PGDATABASE='legacy')
-    install(legacy, ('db/001_init.sql', 'db/smoke.sql', 'commands/002_assign.sql'))
-    run(legacy, python, '-m', 'api.pg_sample')
-    run(legacy, python, 'commands/test_assign.py')
-    run(legacy, python, 'scale/check_map.py')
-    run(dict(config, IPATLAS_TEST_DOCKER='yes', IPATLAS_LIVE_TEST='yes'),
-        python, '-m', 'unittest', 'discover', '-v')
+    if shard in (None, 'core'):
+        run(config, python, '-m', 'contracts.check')
+        run(config, python, '-m', 'contracts.check_v2')
+        run(config, 'createdb', 'legacy')
+        legacy = dict(config, PGDATABASE='legacy')
+        install(legacy, ('db/001_init.sql', 'db/smoke.sql', 'commands/002_assign.sql'))
+        run(legacy, python, '-m', 'api.pg_sample')
+        run(legacy, python, 'commands/test_assign.py')
+        run(legacy, python, 'scale/check_map.py')
+    suite = ('unittest', 'discover', '-v') if shard is None else ('ops.check_shard', shard)
+    run(dict(config, IPATLAS_TEST_DOCKER='yes', IPATLAS_LIVE_TEST='yes'), python, '-m', *suite)
     if browser:
         check_browser(config)
 
@@ -237,6 +238,8 @@ def pilot_profile(config, args):
 
 
 def main():
+    from ops.check_shard import SHARDS
+
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='mode', required=True)
     demo = sub.add_parser('demo', allow_abbrev=False)
@@ -258,6 +261,7 @@ def main():
     checks = sub.add_parser('check').add_mutually_exclusive_group()
     checks.add_argument('--browser', action='store_true', help='Run the full suite including browser checks')
     checks.add_argument('--only-browser', action='store_true', help='Run just the browser portion of check --browser')
+    checks.add_argument('--shard', choices=SHARDS, help='Run one CI partition of the non-browser checks')
     sub.add_parser('integrate', help='Verify the four-VRF synthetic profile').add_argument('--browser', action='store_true')
     args = parser.parse_args()
     if args.mode == 'demo' and args.quick_apply and not args.practice:
@@ -288,7 +292,7 @@ def main():
             if args.mode == 'check':
                 if args.only_browser:
                     return check_browser(config)
-                check(config, args.browser)
+                check(config, args.browser, args.shard)
             elif args.mode == 'integrate':
                 run({**config, 'IPATLAS_MIXED_TEST': 'yes'}, sys.executable, '-m', 'unittest',
                     'tests.test_synthetic', 'tests.test_dense_reads.ReadPlan',

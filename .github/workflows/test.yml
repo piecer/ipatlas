@@ -7,42 +7,67 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - &checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
       - name: Dashboard and department planning calculations
         run: node --test tests/dashboard_metrics.mjs tests/planning_metrics.mjs
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - &python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
-      - name: Install dependencies
+      - &dependencies
+        name: Install dependencies
         run: |
           set -euo pipefail
           python -m pip install -r requirements-test.txt
           python -m pip check
           psql --version
       - name: Contracts, PostgreSQL, races and regression tests
-        run: python -m ops.local check
+        run: python -m ops.local check --shard core
+
+  observations:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - *checkout
+      - *python
+      - *dependencies
+      - name: Observation operator commands and replay
+        run: python -m ops.local check --shard observations
+
+  publication:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - *checkout
+      - *python
+      - *dependencies
+      - name: Schema upgrades, publication and rollup verification
+        run: python -m ops.local check --shard publication
 
   browser:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: '3.12'
-      - name: Install dependencies
-        run: |
-          set -euo pipefail
-          python -m pip install -r requirements-test.txt
-          python -m pip check
-          python -m playwright install --with-deps chromium
-          psql --version
+      - *checkout
+      - *python
+      - *dependencies
+      - &chromium
+        name: Install Chromium
+        run: python -m playwright install --with-deps chromium
       - name: Portal fixtures, accounts and live Chromium
         run: python -m ops.local check --only-browser
+
+  scenarios:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - *checkout
+      - *python
+      - *dependencies
+      - *chromium
       - name: Synthetic ingestion, incident replay, scoped totals and logical restore
         run: python -m ops.local integrate --browser
       - name: Read-only single VRF, directory, source replay and synthetic SSO
@@ -56,12 +81,16 @@ jobs:
         run: python -m ops.s5 --browser
 
   integration:
-    needs: [core, browser]
+    needs: [core, observations, publication, browser, scenarios]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
-      - name: Require both test jobs to succeed
+      - name: Require every test job to succeed
         run: |
+          set -euo pipefail
           test '${{ needs.core.result }}' = success
+          test '${{ needs.observations.result }}' = success
+          test '${{ needs.publication.result }}' = success
           test '${{ needs.browser.result }}' = success
+          test '${{ needs.scenarios.result }}' = success
