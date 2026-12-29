@@ -95,11 +95,20 @@ def validate(path: str, method: str, status: int, body) -> None:
     _validator(media["schema"]).validate(body)
     if status == 200 and path == '/api/v2/access/history':
         for item in body['items']:
-            if item['op'] == 'expand_vrf':
-                old, new = item['before'], item['after']
-                if (not old['vrf'] == new['vrf'] == item['target'] or old['policy_version'] + 1 != new['policy_version']
-                        or old['scope'] == new['scope'] or not IPv4Network(old['scope']).subnet_of(IPv4Network(new['scope']))):
-                    raise ValidationError('관리망 확장 이력이 일치하지 않습니다')
+            old, new = item['before'], item['after']
+            kind = item['op'].split('_', 1)[1]
+            key = {'user': 'subject', 'department': 'code', 'pool': 'vrf', 'vrf': 'vrf'}.get(kind, 'id')
+            if any(str(row[key]) != item['target'] for row in (old, new) if row is not None):
+                raise ValidationError('권한 이력의 대상이 일치하지 않습니다')
+            if item['op'] == 'update_grant' and old['group_id'] != new['group_id']:
+                raise ValidationError('권한 수정 이력의 소유 그룹이 다릅니다')
+            if item['op'] == 'dissolve_group' and (old['id'] in old['children'] or
+                    any(g['group_id'] != old['id'] for g in old['grants']) or
+                    len({g['id'] for g in old['grants']}) != len(old['grants'])):
+                raise ValidationError('그룹 정리 이력의 연결 정보가 일치하지 않습니다')
+            if item['op'] == 'expand_vrf' and (old['policy_version'] + 1 != new['policy_version'] or
+                    old['scope'] == new['scope'] or not IPv4Network(old['scope']).subnet_of(IPv4Network(new['scope']))):
+                raise ValidationError('관리망 확장 이력이 일치하지 않습니다')
     # 동적 키 일치와 VRF별 대역 포함 관계는 응답 전체가 있어야 확인할 수 있다.
     if status == 200 and path in ("/api/v2/access", "/api/v2/session") and "vrf_scopes" in body:
         scopes, vrfs = body["vrf_scopes"], body["vrfs"]

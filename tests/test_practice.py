@@ -241,9 +241,24 @@ class PracticeHTTP(Client):
                     self.call('access', role='access', body={'op': 'expand_vrf', 'vrf': 'lab', 'scope': '10.0.0.0/8',
                               'revision': state['revision'], 'policy_version': 1, 'reason': '확장 확인'}, status=403)
                     result = self.call('access', role='access', body=data, status=200 if practice else 403)
+                    if not practice:
+                        self.call('access', role='access', body={**data, 'op': 'update_department'}, status=403)
+                        self.call('access', role='access', body={'op': 'delete_department', 'code': 'DEV',
+                                  'revision': state['revision'], 'reason': '삭제 확인'}, status=403)
                     if practice:
                         self.assertIn({'code': 'OPS2', 'name': '시험 운영팀'}, result['departments'])
                         self.assertEqual(result['audit'][0]['target'], 'OPS2')
                         self.call('access', role='access', body=data, status=409)
                         self.call('access', role='access', body={**data, 'revision': result['revision'],
                                   'code': 'OPS3', 'reason': ''}, status=422)
+                        renamed = self.call('access', role='access', body={**data, 'op': 'update_department',
+                                            'revision': result['revision'], 'name': '새 운영팀'})
+                        self.assertIn({'code': 'OPS2', 'name': '새 운영팀'}, renamed['departments'])
+                        remove = {'op': 'delete_department', 'revision': renamed['revision'],
+                                  'code': 'OPS2', 'reason': '정리'}
+                        self.call('access', role='manager', body=remove, status=403)
+                        removed = self.call('access', role='access', body=remove)
+                        self.assertNotIn('OPS2', [d['code'] for d in removed['departments']])
+                        events = self.call('access/history', {'target': 'OPS2'}, role='access')
+                        self.assertEqual([r['op'] for r in events['items']],
+                                         ['delete_department', 'update_department', 'create_department'])

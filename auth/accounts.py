@@ -184,11 +184,27 @@ def invalidate(db, payload, request_id, actor):
     """Called under the policy writer after an accepted access edit."""
     op = payload['op']
     target = payload.get('subject')
-    if op == 'update_user':
+    if op == 'delete_user':
+        _drop_sessions(db, [target])
+        db.execute('DELETE FROM ipam.login_user WHERE subject=%s', (target,))
+        if db.execute('SELECT 1 FROM ipam.login_user WHERE subject=%s', (target,)).fetchone():
+            raise RuntimeError('credential retirement failed')
+    elif op == 'update_user':
         revoke_all(db, [target])
-    elif op in ('update_group', 'add_grant', 'revoke_grant'):
-        # The deleted grant's owner is available on this transaction's receipt.
-        if op == 'revoke_grant':
+    elif op == 'dissolve_group':
+        # The removed edges exist only on this transaction's policy receipt.
+        (saved,), = db.execute('''SELECT before_data FROM ipam.access_audit
+                                  WHERE request_id=%s AND op='dissolve_group' AND target=%s''',
+                               (request_id, payload['id'])).fetchall()
+        rows = db.execute('''WITH RECURSIVE affected(id) AS (
+                                SELECT unnest(%s::text[])
+                                UNION SELECT g.id FROM ipam.access_group g JOIN affected a ON a.id=g.parent_id)
+                             SELECT subject FROM ipam.access_member WHERE group_id IN (SELECT id FROM affected)
+                             UNION SELECT unnest(%s::text[])''', (saved['children'], saved['members']))
+        revoke_all(db, [subject for subject, in rows])
+    elif op in ('update_group', 'add_grant', 'revoke_grant', 'update_grant'):
+        # Edits and revocations use the saved owner, never a caller-supplied group.
+        if op in ('revoke_grant', 'update_grant'):
             group, = db.execute("SELECT before_data->>'group_id' FROM ipam.access_audit WHERE request_id=%s",
                                 (request_id,)).fetchone()
         else:

@@ -872,6 +872,7 @@ def standard(browser, base):
     page = browser.new_page()
     with page.expect_response('**/api/v2/addresses?*') as ordinary:
         page.goto(base + '/?practice=true')
+    assert page.locator('body').get_attribute('data-practice') is None
     assert 'review' not in parse_qs(urlsplit(ordinary.value.url).query)
     expect(page.locator('#ip')).to_have_text('10.10.10.2')
     expect(page.locator('#practice-guide')).to_be_hidden()
@@ -1031,6 +1032,107 @@ def limited_map(browser, base):
         page.close()
 
 
+def retire_demo_role(browser, base, *, quick_apply=False):
+    # Run last: retired synthetic roles cannot be recreated on this ledger.
+    page = browser.new_page()
+    page.set_default_timeout(5000)
+    errors, reads = [], []
+    page.on('pageerror', lambda e: errors.append(e.name))
+    page.on('response', lambda r: errors.append(r.status) if r.status == 401 else None)
+
+    def retire(subject):
+        role = page.locator(f'#actor option[value={subject}]')
+        expect(role).to_be_enabled()
+        page.locator(f'[data-user={subject}]').click()
+        page.locator('#acl-delete-user').click()
+        page.once('dialog', lambda confirm: confirm.accept())
+        with page.expect_response('**/api/v2/access') as reply:
+            page.locator('#acl-save').click()
+        assert reply.value.ok and reply.value.request.post_data_json['op'] == 'delete_user'
+        expect(page.locator(f'[data-user={subject}]')).to_have_count(0)
+        expect(role).to_be_disabled()
+
+    try:
+        page.goto(base)
+        page.locator('#practice-access').click()
+        page.locator('#acl-users').click()
+        retire('viewer')
+        page.reload()
+        expect(page.locator('#actor option[value=viewer]')).to_be_disabled()
+        roles = page.locator('body').get_attribute('data-demo-roles').split()
+        assert sorted(roles) == ['access', 'approver', 'auditor', 'manager', 'security', 'soc']
+        if quick_apply:
+            expect(page.locator('#practice-guide')).to_contain_text('즉시 적용')
+        page.locator('#practice-access').click()
+        page.locator('#acl-users').click()
+        expect(page.locator('#actor option[value=viewer]')).to_be_disabled()
+        expect(page.locator('#actor option[value=access]')).to_be_enabled()
+        retire('approver')
+        page.locator('#practice-pools').click()
+        page.locator('#pool-add').click()
+        page.locator('#pool-cidr').fill('10.10.96.0/24')
+        page.locator('#pool-name').fill('승인자 삭제 확인')
+        preview(page, '#pool-preview', 'POOL_REGISTER')
+        quick = page.locator('#practice-apply').is_visible()
+        with page.expect_response('**/api/v2/changes') as sent:
+            page.locator('#submit-change').click()
+        assert sent.value.status == 202 and sent.value.json()['status'] == 'PENDING'
+        expect(page.locator('#receipt')).to_have_text(sent.value.json()['change_id'])
+        review = page.locator('#practice-review').is_visible()
+        assert not quick and not review, {'quick': quick, 'handoff': review}
+        expect(page.locator('#diff')).to_contain_text('다른 승인자')
+        expect(page.locator('#actor')).to_have_value('manager')
+        page.locator('#close').click()
+        page.reload()
+        expect(page.locator('#pool-approval-help')).to_contain_text('다른 승인자')
+        expect(page.locator('#practice-guide')).not_to_contain_text('즉시 적용')
+        expect(page.locator('#actor option[value=approver]')).to_be_disabled()
+        print('PASS practice: retired approver → manual request only, no quick apply or role handoff')
+        page.locator('#practice-access').click()
+        page.locator('#acl-users').click()
+        retire('manager')
+        expect(page.locator('#practice-pools')).to_be_disabled()
+        page.on('request', lambda r: reads.append(urlsplit(r.url).path) if '/api/' in r.url else None)
+        page.reload()
+        expect(page.locator('#message')).not_to_contain_text('확인하고 있습니다')
+        assert not reads and not errors, (reads, errors)
+        expect(page.locator('#message')).to_contain_text('체험 사용자')
+        expect(page.locator('#actor')).to_have_value('')
+        expect(page.locator('#actor option[value=manager]')).to_be_disabled()
+        expect(page.locator('#actor option')).to_have_count(7)
+        expect(page.locator('#practice-access')).to_be_visible()
+        expect(page.locator('#practice-pools')).to_be_disabled()
+        page.locator('#actor').select_option('soc')
+        expect(page.locator('#access-summary')).to_contain_text('(soc)')
+        expect(page.locator('#ip')).to_have_text('10.10.10.2')
+        assert '/api/v2/access' not in reads
+        page.locator('#practice-access').click()
+        expect(page.locator('#acl-users')).to_be_enabled()
+        assert not errors
+        print('PASS practice: retired manager → explicit role selection, no automatic session or directory read')
+    finally:
+        page.close()
+
+
+def standard_after_retirement(browser, base):
+    page = browser.new_page()
+    try:
+        requests = []
+        page.on('request', lambda r: requests.append(r.method) if '/api/' in r.url else None)
+        page.goto(base)
+        expect(page.locator('#message')).to_contain_text('체험 사용자')
+        expect(page.locator('#practice-guide')).to_be_hidden()
+        expect(page.locator('#actor')).to_have_value('')
+        for role in ('manager', 'approver', 'viewer'):
+            expect(page.locator(f'#actor option[value={role}]')).to_be_disabled()
+        assert not requests
+        page.locator('#actor').select_option('soc')
+        expect(page.locator('#ip')).to_have_text('10.10.10.2')
+        print('PASS ordinary writable demo: deleted roles remain unavailable on reopen')
+    finally:
+        page.close()
+
+
 def main():
     with local.private_engine(), local.private_postgres() as config:
         recovery._private_container(config)
@@ -1056,6 +1158,10 @@ def main():
                     stale_return(browser, base)
                     receipt_recovery(browser, base)
                     limited_map(browser, base)
+                with serve(writes=True, practice=True, quick_apply=True) as base:
+                    retire_demo_role(browser, base, quick_apply=True)
+                with serve(writes=True) as base:
+                    standard_after_retirement(browser, base)
             finally:
                 browser.close()
     print('PASS practice: isolated single-tab management and standard profile separation')

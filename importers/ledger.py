@@ -105,6 +105,12 @@ SELECT i.line_no, h.version,
             WHEN h.version IS NULL THEN 'MISSING_POLICY'
             WHEN i.department_code IS NOT NULL AND d.code IS NULL THEN 'UNKNOWN_DEPARTMENT'
             WHEN p.department_code IS NOT NULL AND p.name IS NULL THEN 'UNKNOWN_DEPARTMENT'
+            -- Only new overrides create an open-ended reference. The standalone
+            -- 003 ledger predates the deleted_at column introduced in 029.
+            WHEN a.id IS NULL AND i.department_code IS NOT NULL AND NOT EXISTS (
+                SELECT FROM ipam.department live WHERE live.code = i.department_code
+                  AND to_jsonb(live)->>'deleted_at' IS NULL
+            ) THEN 'UNKNOWN_DEPARTMENT'
             WHEN a.id IS NULL THEN 'NEW'
             WHEN c.address_id IS NOT NULL AND coalesce(l.state, 'FREE') = i.allocation
              AND l.department_code IS NOT DISTINCT FROM i.department_code
@@ -191,10 +197,12 @@ def _load(db, batch, as_of, apply):
     accepted = []
     with db.transaction():
         if apply:
-            # Offline bootstrap only. Serialize planning through readback against
-            # other imports and concurrent ownership, policy or allocation edits.
-            db.execute("LOCK TABLE ipam.address, ipam.address_lifecycle, ipam.allocation, "
-                       "ipam.department_history, ipam.policy_history, ipam.prefix, ipam.vrf "
+            # Planning must see a retirement committed while waiting for locks.
+            if db.execute("SHOW transaction_isolation").fetchone() != ("read committed",):
+                raise RuntimeError("READ_COMMITTED_REQUIRED")
+            # Follow the resource writer's lock order through readback.
+            db.execute("LOCK TABLE ipam.address, ipam.allocation, ipam.prefix, ipam.policy_history, "
+                       "ipam.address_lifecycle, ipam.department, ipam.department_history, ipam.vrf "
                        "IN SHARE ROW EXCLUSIVE MODE")
         for line, version, status in db.execute(_PLAN, (json.dumps(list(rows.values())), as_of)):
             if status in ("NEW", "UNCHANGED"):

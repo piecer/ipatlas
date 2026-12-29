@@ -57,7 +57,10 @@ const labels = {
   ROLLUP_NOT_READY: '집계가 아직 준비되지 않았습니다. 운영자에게 집계 발행 여부를 확인한 뒤 새로고침하세요.',
   POLICY_STALE: '다른 변경이 먼저 저장됐습니다. 최신 권한을 다시 불러오세요.',
   POLICY_LIMIT: '정책의 등록 한도에 도달했습니다.',
-  GROUP_IN_USE: '하위 그룹·소속 사용자·직접 권한이 남아 있는 그룹은 삭제할 수 없습니다.',
+  GROUP_IN_USE: '하위 그룹·소속 사용자·직접 권한이 남았습니다. 연결을 먼저 해제하거나 그룹 정리 후 삭제를 선택하세요.',
+  PROTECTED_GROUP: '보호된 관리자 계정과 그룹은 변경하거나 삭제할 수 없습니다.',
+  DEPARTMENT_IN_USE: '사용 중인 부서입니다. 부서 지정 권한·하위 부서·대역 배정·사용 또는 예약 IP·미결 신청을 먼저 확인하세요.',
+  RETIRED_ID: '삭제 이력이 있는 사용자 ID 또는 부서 코드입니다. 기존 기록 보호를 위해 다른 값을 사용하세요.',
   ALREADY_EXISTS: '동일한 ID 또는 권한이 이미 등록되어 있습니다.',
   NO_CHANGE: '기존 설정과 같습니다. 변경할 항목을 확인하세요.',
   REQUESTER_REVOKED: '신청자의 현재 권한으로는 적용할 수 없습니다. 새로 신청하세요.',
@@ -1292,6 +1295,12 @@ function connect(reset = false, afterConnect, {keepLink = false} = {}) {
   else if (session) refreshingExports = allowed('export') ? {owner: session, jobs} : null;
   if (reset && !keepLink) history.replaceState(null, '', location.pathname);
   clearSession(true);
+  if (demoMode && !actor) {
+    document.querySelector('.toolbar').hidden = true;
+    $('practice-guide').hidden = !practiceMode;
+    $('message').textContent = '대역 관리자를 사용할 수 없습니다. 상단의 체험 사용자를 선택하세요.';
+    return;
+  }
   api('session', 'session', null, data => {
     if (pilotMode) {
       requireData(['soc', 'security'].includes(data.subject) && data.write_enabled === false &&
@@ -1326,7 +1335,8 @@ function connect(reset = false, afterConnect, {keepLink = false} = {}) {
       $('message').textContent = '';
       $('access').textContent = data.write_enabled ? '정책 편집' : '읽기 전용';
       $('access-console').hidden = false;
-      unmountAccess = mountAccess($('access-console'), api, accountMode ? null : switchUser, manageAccount, $('access-views'), practiceMode);
+      unmountAccess = mountAccess($('access-console'), api, accountMode ? null : switchUser, manageAccount,
+        $('access-views'), practiceMode, demoMode ? syncDemoRoles : null);
       return;
     }
     myAccess();
@@ -1363,8 +1373,26 @@ function connect(reset = false, afterConnect, {keepLink = false} = {}) {
   });
 }
 
+// Snapshot the fixed options before an explicit directory switch can add a custom user.
+const demoRoles = demoMode ? new Map([...$('actor').options].map(option => [option.value, option])) : null;
+function syncDemoRoles(users) {
+  setDemoRoles(new Set(users.filter(u => u.enabled).map(u => u.subject)));
+}
+
+function setDemoRoles(available) {
+  for (const [subject, option] of demoRoles) option.disabled = !available.has(subject);
+  if (practiceMode) {
+    $('practice-pools').disabled = !available.has('manager');
+    $('practice-access').disabled = !available.has('access');
+  }
+}
+
 function switchUser(subject, afterConnect) {
   if (accountMode || pilotMode || publishing || !/^[a-z][a-z0-9_-]{0,31}$/.test(subject)) return;
+  if (demoRoles?.get(subject)?.disabled) {
+    $('actor').value = actor;
+    return;
+  }
   if (subject !== actor) publishNotice.hidden = true;
   if (practiceTransfer && (afterConnect || (subject !== 'approver' && subject !== practiceTransfer.requester))) practiceTransfer = null;
   actor = subject;
@@ -1376,6 +1404,10 @@ function switchUser(subject, afterConnect) {
   }
   $('actor').value = actor;
   connect(true, afterConnect);
+}
+if (demoMode && document.body.dataset.demoRoles !== undefined) {
+  setDemoRoles(new Set(document.body.dataset.demoRoles.split(' ')));
+  if (demoRoles.get(actor).disabled) actor = '';
 }
 if (practiceMode) {
   for (const scope of [document, $('pool-template').content]) {
@@ -1743,11 +1775,11 @@ const changeReceipt = mountChangeReceipt($('diff'), $('approve'), {
 });
 
 function canHandoff() {
-  return practiceMode && session.write_enabled && actor !== 'approver';
+  return practiceMode && session?.write_enabled && actor !== 'approver' && !demoRoles.get('approver').disabled;
 }
 
 function canQuickApply() {
-  return quickPractice && session?.write_enabled && session.subject === 'manager' && allowed('request');
+  return quickPractice && canHandoff() && session.subject === 'manager' && allowed('request');
 }
 
 function showQuickReceipt(result, timing, {hash, count}) {
@@ -2032,7 +2064,8 @@ function showChange(result, timing) {
     writable: session.write_enabled,
     canApprove: session.write_enabled && allowed('approve') && review === result,
     onHandoff: canHandoff() ? handoffToApprover : null,
-    onReturn: practiceMode && actor === 'approver' && result.requester !== actor && session.write_enabled ?
+    onReturn: practiceMode && actor === 'approver' && result.requester !== actor && session.write_enabled &&
+      !demoRoles.get(result.requester)?.disabled ?
       returnToRequester : null,
   });
 }

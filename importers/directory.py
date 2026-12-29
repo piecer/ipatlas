@@ -65,7 +65,8 @@ def _current(cur):
     for code, name, history_name, parent, start in cur.execute('''
             SELECT d.code, d.name, h.name, h.parent_code, h.valid_from
             FROM ipam.department d LEFT JOIN ipam.department_history h
-              ON d.code = h.code AND h.valid_to IS NULL LIMIT %s''', (MAX_ROWS + 1,)):
+              ON d.code = h.code AND h.valid_to IS NULL
+            WHERE d.deleted_at IS NULL LIMIT %s''', (MAX_ROWS + 1,)):
         if name != history_name:
             raise ValueError('INCONSISTENT_HISTORY')
         current[code] = (name, parent, start)
@@ -78,9 +79,15 @@ def _apply(cur, rows, at):
     if current.keys() - rows.keys():
         raise ValueError('INCOMPLETE_DIRECTORY')
     new = [code for code in rows if code not in current]
+    # Deletion closes an interval without opening a successor, but still
+    # advances the revision of the entire directory.
+    latest_open = max((value[2] for value in current.values()), default=None)
+    latest, reused = cur.execute('''SELECT greatest(max(deleted_at), %s::timestamptz), bool_or(code=ANY(%s))
+                                    FROM ipam.department WHERE deleted_at IS NOT NULL''',
+                                 (latest_open, new)).fetchone()
+    if reused:
+        raise ValueError('RETIRED_DEPARTMENT')
     changed = [code for code in current if rows[code] != current[code][:2]]
-    # A revision covers the whole directory, not just the codes it modified.
-    latest = max((value[2] for value in current.values()), default=None)
     if latest is not None and (at < latest or (at == latest and (changed or new))):
         raise ValueError('STALE_DIRECTORY')
 
