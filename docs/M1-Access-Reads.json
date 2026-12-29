@@ -1,0 +1,121 @@
+{
+  "profile": "synthetic-https",
+  "complete": true,
+  "errors": 0,
+  "cases": {
+    "small": {
+      "postgres": 170012,
+      "directory_rows": {
+        "vrfs": 1,
+        "groups": 2,
+        "users": 2,
+        "grants": 1,
+        "departments": 2,
+        "logins": 1,
+        "audit": 20
+      },
+      "visible_vrfs": 1,
+      "roots": 1,
+      "leaves": 2,
+      "body_bytes": {
+        "access": 3544,
+        "session": 401,
+        "pools": 558
+      },
+      "history": [
+        {
+          "rows": 20,
+          "body_bytes": 6900,
+          "next_before": 24
+        },
+        {
+          "rows": 20,
+          "body_bytes": 6893,
+          "next_before": 4
+        },
+        {
+          "rows": 1,
+          "body_bytes": 424,
+          "next_before": null
+        }
+      ],
+      "policy_limit_rejections": 0
+    },
+    "full": {
+      "postgres": 170012,
+      "directory_rows": {
+        "vrfs": 128,
+        "groups": 64,
+        "users": 128,
+        "grants": 128,
+        "departments": 256,
+        "logins": 127,
+        "audit": 20
+      },
+      "visible_vrfs": 128,
+      "roots": 256,
+      "leaves": 512,
+      "body_bytes": {
+        "access": 56264,
+        "session": 21737,
+        "pools": 84092
+      },
+      "history": [
+        {
+          "rows": 20,
+          "body_bytes": 6900,
+          "next_before": 24
+        },
+        {
+          "rows": 20,
+          "body_bytes": 6893,
+          "next_before": 4
+        },
+        {
+          "rows": 1,
+          "body_bytes": 424,
+          "next_before": null
+        }
+      ],
+      "policy_limit_rejections": 5
+    },
+    "split": {
+      "postgres": 170012,
+      "directory_rows": {
+        "vrfs": 128,
+        "groups": 64,
+        "users": 128,
+        "grants": 128,
+        "departments": 256,
+        "logins": 127,
+        "audit": 20
+      },
+      "visible_vrfs": 64,
+      "roots": 256,
+      "leaves": 512,
+      "body_bytes": {
+        "access": 56262,
+        "session": 10985,
+        "pools": 84092
+      },
+      "history": [
+        {
+          "rows": 20,
+          "body_bytes": 6900,
+          "next_before": 24
+        },
+        {
+          "rows": 20,
+          "body_bytes": 6893,
+          "next_before": 4
+        },
+        {
+          "rows": 1,
+          "body_bytes": 424,
+          "next_before": null
+        }
+      ],
+      "policy_limit_rejections": 5
+    }
+  }
+}
