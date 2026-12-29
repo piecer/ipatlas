@@ -113,6 +113,8 @@ python -m ops.local demo --integrated --enable-writes
 
 계산 검사는 Node.js의 내장 테스트 실행기를 사용한다. CI는 아래 두 모듈을 별도 단계에서 실행한다. `ops.local check`만으로는 이 단계가 실행되지 않는다.
 
+CI에서는 `check --browser`를 두 작업으로 나눈다. `core`는 Node.js와 `python -m ops.local check`를, `browser`는 `python -m ops.local check --only-browser`에 이어 통합·시범·S4·복구·S5를 실행한다. 각 작업은 별도 실행 환경을 사용하며 둘 다 성공해야 `integration`이 통과한다. 로컬에서는 아래처럼 `check --browser` 한 번으로 기본 검사와 브라우저 검사를 함께 실행할 수 있다.
+
 ```bash
 node --test tests/dashboard_metrics.mjs tests/planning_metrics.mjs
 python -m pip install -r requirements-test.txt

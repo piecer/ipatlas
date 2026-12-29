@@ -164,25 +164,30 @@ def check(config, browser):
     run(dict(config, IPATLAS_TEST_DOCKER='yes', IPATLAS_LIVE_TEST='yes'),
         python, '-m', 'unittest', 'discover', '-v')
     if browser:
-        run(config, python, 'tests/portal_browser.py')
-        run(config, python, '-m', 'unittest', '-v', 'tests.followup_view')
-        run(config, python, '-m', 'unittest', '-v', 'tests.pool_tree_view')
-        run(config, python, '-m', 'tests.pools_browser')
-        run(config, python, '-m', 'tests.practice_browser')
-        run(config, python, '-m', 'unittest', '-v', 'tests.login_view', 'tests.account_view')
-        run(config, python, '-m', 'tests.accounts_browser')
-        # Discovery can outlast the 300s seed window. Keep the live browser journeys
-        # on one new ledger in this private cluster, without extending stale evidence.
-        run(config, 'createdb', 'portal_check')
-        config = dict(config, PGDATABASE='portal_check')
-        install(config)
-        run(config, python, '-m', 'ops.seed')
-        run(config, python, '-m', 'projections.worker')
-        run(config, python, '-m', 'ops.browser_test')
-        run(config, python, 'tests/access_console.py')
-        run(config, python, 'tests/operations_console.py')
-        run(config, python, '-m', 'tests.access_browser')
-        run(config, python, '-m', 'tests.s3_browser')
+        check_browser(config)
+
+
+def check_browser(config):
+    python = sys.executable
+    run(config, python, 'tests/portal_browser.py')
+    run(config, python, '-m', 'unittest', '-v', 'tests.followup_view')
+    run(config, python, '-m', 'unittest', '-v', 'tests.pool_tree_view')
+    run(config, python, '-m', 'tests.pools_browser')
+    run(config, python, '-m', 'tests.practice_browser')
+    run(config, python, '-m', 'unittest', '-v', 'tests.login_view', 'tests.account_view')
+    run(config, python, '-m', 'tests.accounts_browser')
+    # Discovery or the fixtures above can outlast the 300s seed window. Keep the
+    # live browser journeys on one fresh ledger without extending stale evidence.
+    run(config, 'createdb', 'portal_check')
+    config = dict(config, PGDATABASE='portal_check')
+    install(config)
+    run(config, python, '-m', 'ops.seed')
+    run(config, python, '-m', 'projections.worker')
+    run(config, python, '-m', 'ops.browser_test')
+    run(config, python, 'tests/access_console.py')
+    run(config, python, 'tests/operations_console.py')
+    run(config, python, '-m', 'tests.access_browser')
+    run(config, python, '-m', 'tests.s3_browser')
 
 
 def demo_server(config, args):
@@ -250,7 +255,9 @@ def main():
     pilot.add_argument('--outage', action='store_true', help='Keep the pilot source offline')
     pilot.add_argument('--check', action='store_true', help='Exercise the outage and delayed recovery, then exit')
     pilot.add_argument('--browser', action='store_true', help='Check both SSO identities in Chromium with --check')
-    sub.add_parser('check').add_argument('--browser', action='store_true')
+    checks = sub.add_parser('check').add_mutually_exclusive_group()
+    checks.add_argument('--browser', action='store_true', help='Run the full suite including browser checks')
+    checks.add_argument('--only-browser', action='store_true', help='Run just the browser portion of check --browser')
     sub.add_parser('integrate', help='Verify the four-VRF synthetic profile').add_argument('--browser', action='store_true')
     args = parser.parse_args()
     if args.mode == 'demo' and args.quick_apply and not args.practice:
@@ -279,6 +286,8 @@ def main():
                 run(config, sys.executable, '-m', 'ops.seed')
                 run(config, sys.executable, '-m', 'projections.worker')
             if args.mode == 'check':
+                if args.only_browser:
+                    return check_browser(config)
                 check(config, args.browser)
             elif args.mode == 'integrate':
                 run({**config, 'IPATLAS_MIXED_TEST': 'yes'}, sys.executable, '-m', 'unittest',
