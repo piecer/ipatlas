@@ -1,0 +1,16 @@
+{
+  "management_cidr": "192.0.2.0/24",
+  "read_cidr": "192.0.2.0/24",
+  "expected_keys": 256,
+  "delegation_cidr": "192.0.2.0/24",
+  "source_cidr": "192.0.2.7/32",
+  "verify_cidr": "192.0.2.7/32",
+  "vrfs": 1,
+  "groups": 2,
+  "users": 2,
+  "departments": 1,
+  "grants": 1,
+  "management_networks": 1,
+  "roots": 1,
+  "leaves": 1
+}
