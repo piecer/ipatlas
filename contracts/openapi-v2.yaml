@@ -659,6 +659,26 @@ paths:
         '422': {$ref: '#/components/responses/InvalidInput'}
         '429': {$ref: '#/components/responses/RateLimited'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v2/probes:
+    get:
+      operationId: getProbeSnapshot
+      summary: 계정 서버의 지점별 TCP 관측 조회 (선택 기능, 실행 요청 아님)
+      description: 현재 할당과 조회 권한을 모두 만족하는 서비스만 대상으로 한다. 지점의 준비 상태는 서비스 접속 결과와 별개이다.
+      parameters:
+        - {$ref: '#/components/parameters/vrf'}
+        - {name: ip, in: query, required: false, schema: {type: string, format: ipv4}}
+      responses:
+        '200':
+          description: 각 서비스의 observations는 sites와 일대일이고 순서가 같다. unknown은 측정 실패 건수에 포함하지 않는다.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProbeSnapshot'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /api/v2/dashboard:
     get:
       operationId: getAllocationDashboard
@@ -1625,6 +1645,71 @@ components:
                 uniqueItems: true
                 maxItems: 5
                 items: {enum: [managing_department_code, using_department_code, department_code, allocation, activity]}
+    ProbeSnapshot:
+      type: object
+      additionalProperties: false
+      required: [as_of, vrf, snapshot, collected_at, remaining_ms, sites, services]
+      properties:
+        as_of: {$ref: '#/components/schemas/UTC'}
+        vrf: {type: string}
+        snapshot: {enum: [fresh, expired, missing, invalid, empty]}
+        collected_at: {$ref: '#/components/schemas/NullableUTC', description: 중앙 수집 시작 시각}
+        remaining_ms: {type: integer, minimum: 0, maximum: 210000}
+        sites:
+          type: array
+          maxItems: 8
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, name, state]
+            properties:
+              id: {type: string, pattern: '^[a-z][a-z0-9_]{0,31}(?![\s\S])'}
+              name: {type: string, minLength: 1, maxLength: 40}
+              state: {enum: [ready, limited, not_ready, offline, denied, invalid, unknown]}
+        services:
+          type: array
+          maxItems: 8
+          items:
+            type: object
+            additionalProperties: false
+            required: [ip, port, observations]
+            properties:
+              ip: {type: string, format: ipv4}
+              port: {type: integer, minimum: 1, maximum: 65535}
+              observations:
+                type: array
+                minItems: 1
+                maxItems: 8
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [site, outcome, reason, latency_ms]
+                  properties:
+                    site: {type: string, pattern: '^[a-z][a-z0-9_]{0,31}(?![\s\S])'}
+                    latency_ms: {type: [integer, 'null'], minimum: 0, maximum: 60000}
+                    outcome: {enum: [ok, failed, unknown]}
+                    reason: {enum: [connected, connection_failed, timeout, no_sample, expired, not_ready, offline, denied, invalid, unavailable]}
+                  oneOf:
+                    - properties: {outcome: {const: ok}, reason: {const: connected}, latency_ms: {type: integer}}
+                    - properties: {outcome: {const: failed}, reason: {enum: [connection_failed, timeout]}, latency_ms: {type: integer}}
+                    - properties:
+                        outcome: {const: unknown}
+                        reason: {enum: [no_sample, expired, not_ready, offline, denied, invalid, unavailable]}
+                        latency_ms: {type: 'null'}
+      allOf:
+        - if: {properties: {snapshot: {const: empty}}}
+          then: {properties: {sites: {maxItems: 0}, services: {maxItems: 0}}}
+          else: {properties: {sites: {minItems: 1}, services: {minItems: 1}}}
+        - if: {properties: {snapshot: {const: fresh}}}
+          then: {properties: {remaining_ms: {minimum: 1}}}
+          else:
+            properties:
+              remaining_ms: {const: 0}
+              sites: {items: {properties: {state: {const: unknown}}}}
+              services: {items: {properties: {observations: {items: {properties: {outcome: {const: unknown}}}}}}}
+        - if: {properties: {snapshot: {enum: [fresh, expired]}}}
+          then: {properties: {collected_at: {type: string}}}
+          else: {properties: {collected_at: {type: 'null'}}}
     AllocationDashboard:
       type: object
       additionalProperties: false
@@ -2671,6 +2756,7 @@ components:
         integrated: {const: true, description: '확장 합성 대역 탐색 가능. 기본 모드 및 제한 역할에서는 생략한다.'}
         single_operator: {const: true, description: '권한 관리자 한 명이 새 변경을 직접 적용하는 계정 서버'}
         pool_vrfs: {type: array, items: {type: string}, minItems: 1, maxItems: 128, uniqueItems: true}
+        probes: {const: true, description: 계정 서버에서 지점별 감시 상태 조회를 허용함}
         followup: {const: true, description: '단일 합성 대역의 전환 후 점검 권한 보유. 미지원·권한 밖은 생략한다.'}
         revision: {$ref: '#/components/schemas/AccessRevision'}
         name: {$ref: '#/components/schemas/AccessName'}

@@ -1,0 +1,58 @@
+#probes { word-break: keep-all; overflow-wrap: anywhere; }
+#main:has(#probes:not([hidden])) .toolbar > label { min-width: 0; max-width: 100%; }
+#probes .probe-top, #probes .probe-meta, #probes .probe-totals {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px;
+}
+#probes h2 { margin-right: auto; }
+#probes h2 small { display: block; margin-top: 4px; font-weight: 500; letter-spacing: normal; }
+#probes label { min-width: 0; max-width: 100%; }
+#probe-ip { max-width: min(100%, 16rem); }
+#probe-auto[aria-pressed=true] { color: white; background: var(--teal); border-color: var(--teal); }
+#probe-auto[aria-pressed=true]::before { content: '✓ '; }
+#probe-help, #probes .probe-note { font-size: .8125rem; color: var(--dim); margin-top: 10px; line-height: 1.65; }
+#probes .probe-meta { margin-top: 16px; padding: 12px 14px; border-radius: 8px; background: #fff2db; color: #854319; }
+#probes .probe-meta span { font-size: .8125rem; }
+#probes .probe-meta span:empty { display: none; }
+#probes[data-snapshot=fresh] .probe-meta, #probes[data-snapshot=empty] .probe-meta {
+  background: var(--pale); color: var(--dim);
+}
+#probes[data-snapshot=fresh] #probe-status { color: var(--ink); }
+#probe-ttl { margin-right: auto; font-weight: 600; }
+#probes .probe-totals { margin: 16px 0; color: var(--dim); font-size: .8125rem; gap: 6px 12px; }
+#probes .probe-totals strong { color: var(--ink); font-size: 1.125rem; }
+#probes .probe-totals span { margin-right: auto; }
+#probes .probe-totals b { padding: 4px 9px; border-radius: 6px; background: #edf2f7; }
+#probes .probe-totals .probe-ok, #probes [data-outcome=ok] { background: #e2f6f0; color: #075d50; }
+#probes .probe-totals .probe-failed, #probes [data-outcome=failed] { background: #fff0ed; color: #9c3023; }
+#probes [data-outcome=unknown] { background: #f1f4f8; color: #485b72; }
+#probes table { width: 100%; table-layout: fixed; border-spacing: 4px; text-align: center; }
+#probes :is(th,td) { padding: 11px 6px; border-radius: 7px; }
+#probes th { background: var(--pale); }
+#probes th:first-child { width: 10.75rem; text-align: left; padding-inline: 12px; }
+#probes th small, #probes td small { display: block; margin-top: 3px; font-weight: 450; font-size: .8125rem; }
+#probes td small { color: inherit; }
+#probes a { font-family: 'Cascadia Code', Consolas, monospace; color: var(--blue); text-underline-offset: 3px; }
+#probes td .probe-site { display: none; }
+
+/* Keep one cell per observation. On phones each service gets a vertical list of its sites. */
+@media (max-width: 759px) {
+  #probes .probe-top { gap: 10px 8px; }
+  #probes h2 { width: 100%; }
+  #probes label { flex: 1 1 100%; }
+  #probe-auto, #probe-refresh { flex: auto; }
+  #probe-ip { flex: 1; }
+  #probes :is(select,button) { min-height: 42px; }
+  #probes .probe-meta { gap: 4px 10px; }
+  #probe-start, #probe-read { width: 100%; }
+  #probes .probe-totals { gap: 6px; }
+  #probes .probe-totals span { width: 100%; }
+  #probes .probe-totals b { padding-inline: 7px; }
+  #probes thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  #probes table, #probes tbody { display: block; }
+  #probes tbody tr { display: grid; grid-template-columns: minmax(0,1fr); gap: 4px; margin-top: 12px; }
+  #probes tbody th:first-child { width: auto; display: flex; gap: 4px 10px; align-items: center; flex-wrap: wrap; background: #e6edf5; }
+  #probes tbody th small { margin: 0; }
+  #probes td { display: grid; grid-template-columns: 1fr 1fr; align-items: center; padding: 10px 12px; gap: 8px; text-align: right; }
+  #probes td .probe-site { display: block; text-align: left; color: var(--ink); font-weight: 600; }
+  #probes .probe-site small { color: var(--dim); }
+}

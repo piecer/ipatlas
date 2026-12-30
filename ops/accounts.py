@@ -118,6 +118,7 @@ def main():
     serve.add_argument('--key', required=True)
     serve.add_argument('--bind', default='127.0.0.1')
     serve.add_argument('--enable-writes', action='store_true')
+    serve.add_argument('--probe-dir', type=Path, help='Read pre-collected CheckNetwork service snapshots')
     serve.add_argument('--single-operator', action='store_true',
                        help='Let access directly manage all active VRFs after a fresh login (requires --enable-writes)')
     args = parser.parse_args()
@@ -131,7 +132,8 @@ def main():
         from api.live import create_app
         from api.signin import Origin
         origin = Origin(args.origin)
-        app = create_app(writes=args.enable_writes, accounts=origin, single_operator=args.single_operator)
+        app = create_app(writes=args.enable_writes, accounts=origin, single_operator=args.single_operator,
+                         probe_dir=args.probe_dir)
         uvicorn.run(app, host=args.bind, port=origin.port, ssl_certfile=args.cert, ssl_keyfile=args.key,
                     access_log=False, proxy_headers=False, ws='none')
         return

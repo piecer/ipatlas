@@ -39,6 +39,9 @@
         <button id="show-dashboard" aria-pressed="false" title="IP 할당 대시보드" hidden>
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 2h6v9H2zM12 2h6v5h-6zM2 15h6v3H2zM12 11h6v7h-6z"/></svg><span>IP 할당 대시보드</span>
         </button>
+        <button id="show-probes" aria-pressed="false" title="지점 감시" hidden>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="4" cy="14" r="2.5"/><circle cx="10" cy="5" r="2.5"/><circle cx="16" cy="14" r="2.5"/><path d="m5.5 12 3-5m3 0 3 5M7 14h6"/></svg><span>지점 감시</span>
+        </button>
         <button id="show-plan" aria-pressed="false" title="부서별 자원 계획">
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 2v16h16M6 14V9m5 5V4m5 10V7"/></svg><span>부서별 자원 계획</span>
         </button>
@@ -309,6 +312,25 @@
             <button id="dash-plan">관리 부서 수급 계산 →</button>
           </div>
         </section>
+      </div>
+    </template>
+    <section id="probes" hidden aria-label="지점 감시"></section>
+    <template id="probe-template">
+      <div class="panel">
+        <div class="probe-top">
+          <h2>지점별 TCP 검사 결과</h2>
+          <label>대상 IP <select id="probe-ip" autocomplete="off"></select></label>
+          <button type="button" id="probe-auto" aria-pressed="false" aria-describedby="probe-help">30초 자동 조회</button>
+          <button type="button" id="probe-refresh" aria-describedby="probe-help">새로고침</button>
+        </div>
+        <p id="probe-help">자동 조회와 새로고침은 저장된 결과만 읽습니다. 새 검사를 실행하지 않습니다.</p>
+        <div class="probe-meta">
+          <strong id="probe-status" role="status"></strong>
+          <span id="probe-ttl" role="timer"></span>
+          <span id="probe-start"></span>
+          <span id="probe-read"></span>
+        </div>
+        <div id="probe-results"></div>
       </div>
     </template>
     <section id="followup" hidden aria-label="전환 후 점검"></section>
