@@ -77,6 +77,12 @@
     </header>
   <main id="main" class="wrap" tabindex="-1">
     <noscript>주소를 조회하려면 JavaScript를 켜세요.</noscript>
+    <section id="operator-guide" aria-label="1인 운영" hidden>
+      <div><strong>1인 운영 · access</strong>
+        <p>다른 계정 없이 미리보기 후 직접 적용합니다. 변경 이력은 자동으로 남습니다.</p>
+      </div>
+      <button id="operator-setup" type="button">VRF·부서 설정</button>
+    </section>
     <!-- pilot-panel:start -->
     <section id="practice-guide" aria-label="기능 검증" hidden>
       <div><strong>기능 검증 · 합성 데이터</strong>
@@ -113,7 +119,7 @@
             <option value="audit">감사</option><option value="export">내보내기</option>
           </select>
         </label>
-        <small>소속 그룹과 상위 그룹의 허용 범위입니다. 대역을 누르면 해당 VRF로 이동합니다.</small>
+        <small id="access-scope-help">소속 그룹과 상위 그룹의 허용 범위입니다. 대역을 누르면 해당 VRF로 이동합니다.</small>
       </div>
       <div id="access-rules"></div>
     </details>
@@ -358,7 +364,7 @@
       <details class="plan-definitions panel"><summary>집계 기준과 수거 절차</summary>
         <p>할당률은 전체에서 할당 제외를 뺀 주소 중 할당 비율입니다. 점유율은 예약까지 포함합니다. 분모가 없으면 —로 표시합니다.</p>
         <p>최근 30일 관측은 현재 할당 이전의 기록을 포함할 수 있습니다. 수집 공백이라도 관측 근거가 있으면 관측으로 분류합니다. 부서의 실제 사용 여부는 주소 이력에서 확인하세요.</p>
-        <p>미관측만으로 미사용을 확정하지 않습니다. 담당자와 자산·DNS·보안 정책, 보호 대상, 향후 예약을 확인하세요. 반납 승인 후 최소 24시간 유예와 재검증·확정 승인을 거쳐야 재사용할 수 있습니다.</p>
+        <p>미관측만으로 미사용을 확정하지 않습니다. 담당자와 자산·DNS·보안 정책, 보호 대상, 향후 예약을 확인하세요. 반납 처리 후 최소 24시간 유예와 재검증·반납 확정을 거쳐야 재사용할 수 있습니다.</p>
       </details>
     </template>
     <template id="inspection-template">
@@ -463,7 +469,7 @@
         <datalist id="targets"></datalist>
         <label>용도 <input id="purpose" required maxlength="200" placeholder="예: 사내 업무 포털 · 운영 서버 1호기" aria-describedby="purpose-help"></label>
         <small id="purpose-help" hidden></small>
-        <label>예약 시작 (KST · 비우면 승인 즉시) <input id="valid-from" type="datetime-local" step="1" aria-describedby="reservation-guide"></label>
+        <label>예약 시작 (KST · 비우면 적용 즉시) <input id="valid-from" type="datetime-local" step="1" aria-describedby="reservation-guide"></label>
         <label>예약 종료 (KST) <input id="valid-to" type="datetime-local" required step="1" aria-describedby="reservation-guide"></label>
         <p id="reservation-guide" class="release-step" role="status" aria-atomic="true" hidden></p>
         <p class="notice" id="release-note" hidden></p>
@@ -475,7 +481,7 @@
     </form>
     <fieldset id="inbox" aria-label="개별 IP 신청 목록" hidden></fieldset>
     <form id="lookup-form" autocomplete="off" hidden>
-      <label>요청 ID <input id="change-id" required maxlength="36" placeholder="승인 대기 중인 요청 UUID"></label>
+      <label><span id="change-id-label">요청 ID</span> <input id="change-id" required maxlength="36" placeholder="승인 대기 중인 요청 UUID"></label>
       <button id="lookup">요청 조회</button>
     </form>
     <div id="diff" tabindex="-1"></div>

@@ -150,7 +150,8 @@ function historyPane(ctx, data, syncDirectory) {
       row.dataset.poolChange = entry.change_id;
       row.dataset.status = entry.status;
       const target = [p.cidr, p.from_department, p.destination || p.department_code || p.name].filter(Boolean).join(' → ');
-      const detail = entry.approved_at ? `${entry.approver} 승인 · ${stamp(entry.approved_at)} · 감사 #${entry.audit_id}` :
+      const decision = entry.approver === 'single:direct' ? '1인 운영 · 직접 적용' : `${entry.approver} 승인`;
+      const detail = entry.approved_at ? `${decision} · ${stamp(entry.approved_at)} · 감사 #${entry.audit_id}` :
         `${stamp(entry.expires_at)} 만료`;
       const context = node('span');
       context.append(node('strong', actions[p.action]), node('small', `${p.ticket} · ${entry.requester}`));
@@ -162,8 +163,9 @@ function historyPane(ctx, data, syncDirectory) {
       row.onclick = () => { if (row.isConnected) reviewPool(entry.change_id); };
       return row;
     });
-    log.replaceChildren(...(rows.length ? rows : [node('p', '아직 신청한 대역 변경이 없습니다.')]));
-    el('log-info').textContent = (previous ? '이전 신청' : '최근 신청') + ` ${rows.length}건 · 선택하여 상세 확인`;
+    log.replaceChildren(...(rows.length ? rows : [node('p', '아직 대역 변경 이력이 없습니다.')]));
+    const kind = ctx.session.single_operator ? '변경' : '신청';
+    el('log-info').textContent = (previous ? '이전' : '최근') + ` ${kind} ${rows.length}건 · 선택하여 상세 확인`;
     el('older').hidden = !page.next_before;
     el('first').hidden = !previous;
     el('older').onclick = () => load(page.next_before);
@@ -257,6 +259,7 @@ function workflow(ctx, data, leaves, canRequest, choose) {
   const {session, registration, openMap} = ctx;
   const steps = el('steps'), free = el('free'), assigned = el('assigned');
   el('approval-help').textContent = !session.write_enabled ? '읽기 전용 · 미리보기까지만 가능하며 신청·승인은 할 수 없습니다.' :
+    session.single_operator ? '각 단계에서 미리보기 후 직접 적용하세요. 사유와 티켓을 비우면 작업명과 내부 번호를 기록합니다.' :
     ctx.quickApply && canRequest ? '미리보기에서 검증용 즉시 적용을 누르면 역할을 바꾸지 않고 다음 단계로 진행합니다. 승인 요청은 별도 검토가 필요합니다.' :
     ctx.canHandoff && canRequest ? '신청 후 같은 창에서 승인자로 전환해 검토하세요. 승인하고 신청자로 돌아오면 다음 단계를 진행할 수 있습니다.' :
     canRequest ? '각 단계는 다른 승인자가 승인해야 적용됩니다. 승인 후 새로고침하세요. 대역 신청은 아래 이력에서, 개별 IP는 요청 ID로 확인합니다.' :
@@ -267,7 +270,12 @@ function workflow(ctx, data, leaves, canRequest, choose) {
     return leaves.find(leaf => leaf.cidr === target);
   }
   steps.hidden = false;
-  if (ctx.quickApply) el('mode').textContent = '합성 원장 · 즉시 적용 또는 승인 요청을 선택하세요.';
+  if (session.single_operator) {
+    el('mode').textContent = '미리보기에서 직접 적용하면 바로 반영됩니다.';
+    el('log-link').textContent = '대역 변경 이력 ↓';
+    el('log').querySelector('h3').textContent = '대역 변경 이력';
+    el('use-help').textContent = '부서 대역에서 IP 한 개를 고르고 용도를 등록합니다.';
+  } else if (ctx.quickApply) el('mode').textContent = '합성 원장 · 즉시 적용 또는 승인 요청을 선택하세요.';
   const add = el('add'), allocate = el('allocate'), use = el('use');
   const teams = new Map(data.departments.map(d => [d.code, d.name]));
   const available = leaves.filter(l => l.state === 'FREE');
@@ -286,7 +294,7 @@ function workflow(ctx, data, leaves, canRequest, choose) {
   free.parentElement.hidden = !available.length;
   if (!available.length) el('allocate-help').textContent = data.pools.length ? '미배정 구간이 없습니다. 대역 트리에서 구성을 확인하세요.' :
     ctx.quickApply ? '관리 대역을 먼저 등록하세요. 미리보기에서 즉시 적용할 수 있습니다.' : '먼저 관리 대역을 추가하고 승인을 받으세요.';
-  else if (!teams.size) el('allocate-help').textContent = '권한 관리자에게 부서 등록을 요청하세요.';
+  else if (!teams.size) el('allocate-help').textContent = session.single_operator ? '상단 VRF·부서 설정에서 부서를 등록하세요.' : '권한 관리자에게 부서 등록을 요청하세요.';
   else el('allocate-help').textContent = allocationHelp;
   assigned.parentElement.hidden = !delegated.length;
   if (!delegated.length) el('use-help').textContent = ctx.quickApply ? '대역을 부서에 배정한 뒤 IP를 선택하세요.' :
@@ -397,7 +405,7 @@ function editor(ctx, data, canRequest) {
     } else if (op === 'POOL_HOLD') note = `주소 ${fmt(size(target))}개를 추천에서 제외합니다. 개별 IP 예약과 다릅니다.`;
     else if (op === 'POOL_UNHOLD') note = '이 구간을 다시 미배정으로 전환합니다.';
     else {
-      note = '할당·예약·보호 내역과 관측 근거를 승인 시 다시 확인합니다. 호스트를 자동 이전하지 않습니다.';
+      note = '할당·예약·보호 내역과 관측 근거를 적용 시 다시 확인합니다. 호스트를 자동 이전하지 않습니다.';
       if (op === 'POOL_MOVE') {
         const to = dest.value.trim();
         if (network(to)?.bits !== net.bits || !root.leaves.some(l => l.state === 'FREE' && contains(ctx, l.cidr, to))) {
@@ -421,7 +429,7 @@ function editor(ctx, data, canRequest) {
     const adding = op === 'POOL_REGISTER', allocating = op === 'POOL_ALLOCATE';
     el('cidr-label').textContent = adding ? '추가할 관리 대역 (CIDR)' : allocating ? '부서에 배정할 범위 (CIDR)' : '대상 CIDR';
     cidr.placeholder = adding ? example : leaf.cidr;
-    el('form-help').textContent = adding ? `예: ${example}. 승인 후 부서에 배정해야 개별 IP를 선택할 수 있습니다.` :
+    el('form-help').textContent = adding ? `예: ${example}. 등록 후 부서에 배정해야 개별 IP를 선택할 수 있습니다.` :
       allocating ? `선택한 ${leaf.cidr} 안에서 배정할 범위(/16~32)를 입력하고 관리 부서를 고르세요. 개별 IP 사용 등록은 다음 단계입니다.` :
       '대역 전체에 적용하는 작업입니다. 개별 IP를 변경하려면 주소 탐색을 이용하세요.';
     for (const [field, live] of [[el('name'), op === 'POOL_REGISTER'], [dest, op === 'POOL_MOVE'],
@@ -480,7 +488,8 @@ function editor(ctx, data, canRequest) {
     if (!canRequest) return true;
     if (el('free').options.length) {
       el('allocate').disabled = !after.size || !el('free').value;
-      el('allocate-help').textContent = after.size ? allocationHelp : '권한 관리자에게 부서 등록을 요청하세요.';
+      el('allocate-help').textContent = after.size ? allocationHelp : session.single_operator ?
+        '상단 VRF·부서 설정에서 부서를 등록하세요.' : '권한 관리자에게 부서 등록을 요청하세요.';
     }
     if (action.options.length) populateTeams(team.value);
     return true;
@@ -495,7 +504,7 @@ function editor(ctx, data, canRequest) {
     root = leaf && data.pools.find(r => contains(ctx, r.cidr, leaf.cidr));
     form.reset();
     form.dataset.source = leaf?.cidr || '';
-    draftCidr = target ?? leaf?.cidr ?? (data.pools.length ? '' : data.scope);
+    draftCidr = target ?? leaf?.cidr ?? (data.pools.length || session.single_operator ? '' : data.scope);
 
     const inactive = leaf?.state === 'DELEGATED' && !data.departments.some(d => d.code === leaf.department_code);
     if (leaf?.state === 'FREE') el('free').value = leaf.cidr;
@@ -541,7 +550,8 @@ function editor(ctx, data, canRequest) {
     action.replaceChildren();
     if (canRequest && choices.length) {
       action.replaceChildren(...choices.map(a => new Option(actions['POOL_' + a], 'POOL_' + a)));
-      populateTeams();
+      const soleTeam = session.single_operator && action.value === 'POOL_ALLOCATE' && data.departments.length === 1;
+      populateTeams(soleTeam ? data.departments[0].code : '');
     }
     if (focus) reveal(el('work'));
   }

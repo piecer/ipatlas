@@ -114,6 +114,11 @@ def validate(path: str, method: str, status: int, body) -> None:
         scopes, vrfs = body["vrf_scopes"], body["vrfs"]
         if len(scopes) != len(vrfs) or scopes.keys() != set(vrfs):
             raise ValidationError("vrf_scopes 키와 vrfs는 중복 없이 정확히 일치해야 합니다")
+        if body.get('single_operator'):
+            actions = ['audit', 'export', 'history', 'manage_access', 'read', 'request'] if vrfs else ['manage_access']
+            if (body['actions'] != actions or body.get('pool_vrfs', []) != vrfs or
+                    [(g['vrf'], g['cidr']) for g in body['grants']] != [(v, scopes[v]) for v in vrfs]):
+                raise ValidationError('1인 운영의 임시 권한과 관리망이 다릅니다')
         versions = body.get('pool_versions', {})
         if not versions.keys() <= scopes.keys():
             raise ValidationError('미등록 VRF의 정책 버전입니다')
@@ -148,13 +153,16 @@ def _check_routes():
         practice = live.create_app(writes=True, practice=True)
         quick = live.create_app(writes=True, practice=True, quick_apply=True)
     account = live.create_app(accounts=signin.Origin("https://contract.invalid"))
+    operator = live.create_app(accounts=signin.Origin("https://contract.invalid"), writes=True, single_operator=True)
     quick_path = '/api/v2/practice/'
+    operator_path = '/api/v2/operator/'
     for mode, app, excluded in (
-        ("demo", demo, (signin.PREFIX, pilot.PREFIX, quick_path)),
-        ("account", account, (pilot.PREFIX, quick_path)),
-        ("pilot", trial, (signin.PREFIX, quick_path)),
-        ("practice", practice, (signin.PREFIX, pilot.PREFIX, quick_path)),
-        ("quick", quick, (signin.PREFIX, pilot.PREFIX)),
+        ("demo", demo, (signin.PREFIX, pilot.PREFIX, quick_path, operator_path)),
+        ("account", account, (pilot.PREFIX, quick_path, operator_path)),
+        ("operator", operator, (pilot.PREFIX, quick_path)),
+        ("pilot", trial, (signin.PREFIX, quick_path, operator_path)),
+        ("practice", practice, (signin.PREFIX, pilot.PREFIX, quick_path, operator_path)),
+        ("quick", quick, (signin.PREFIX, pilot.PREFIX, operator_path)),
     ):
         declared = Counter(_route(method, path) for path, methods in SPEC["paths"].items()
                            if not path.startswith(excluded) for method in methods)

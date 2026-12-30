@@ -178,6 +178,7 @@ def check_browser(config):
     run(config, python, '-m', 'tests.practice_browser')
     run(config, python, '-m', 'unittest', '-v', 'tests.login_view', 'tests.account_view')
     run(config, python, '-m', 'tests.accounts_browser')
+    run(config, python, '-m', 'tests.single_operator_browser')
     # Discovery or the fixtures above can outlast the 300s seed window. Keep the
     # live browser journeys on one fresh ledger without extending stale evidence.
     run(config, 'createdb', 'portal_check')
@@ -202,6 +203,8 @@ def demo_server(config, args):
     if not pilot and args.accounts:
         run(config, sys.executable, '-m', 'ops.local_accounts')
         flags.append('--local-accounts')
+        if args.single_operator:
+            flags.append('--single-operator')
     if not pilot and args.read_workers > 1:
         flags.extend(['--read-workers', str(args.read_workers)])
     command = [sys.executable, '-m', 'api.live', '--port', str(args.port), *flags]
@@ -249,6 +252,8 @@ def main():
     demo.add_argument('--read-workers', type=int, choices=range(1, 9), default=1)
     demo.add_argument('--integrated', action='store_true', help='Run the four-VRF file-backed synthetic profile')
     demo.add_argument('--accounts', action='store_true', help='Interactive account login instead of the demo picker')
+    demo.add_argument('--single-operator', action='store_true',
+                      help='One access login for setup and direct changes; enables integrated writable account demo')
     demo.add_argument('--practice', action='store_true',
                       help='Guided single-browser verification with writes on disposable four-VRF data')
     demo.add_argument('--quick-apply', action='store_true',
@@ -265,6 +270,10 @@ def main():
     checks.add_argument('--shard', choices=SHARDS, help='Run one CI partition of the non-browser checks')
     sub.add_parser('integrate', help='Verify the four-VRF synthetic profile').add_argument('--browser', action='store_true')
     args = parser.parse_args()
+    if args.mode == 'demo' and args.single_operator:
+        if args.practice or args.quick_apply or args.read_workers != 1:
+            parser.error('--single-operator requires a standalone account demo without practice or parallel readers')
+        args.accounts = args.integrated = args.enable_writes = True
     if args.mode == 'demo' and args.quick_apply and not args.practice:
         parser.error('--quick-apply requires --practice')
     if args.mode == 'demo' and args.practice:

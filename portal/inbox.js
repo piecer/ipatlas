@@ -18,12 +18,14 @@ export function mountInbox(root, {session, vrf, api, begin, select, node, stamp,
   status.setAttribute('role', 'status');
   status.tabIndex = -1;
   items.id = 'inbox-items';
-  const mine = node('button', '내 신청'), review = node('button', '승인 대기'), next = node('button', '다음 페이지');
+  const mine = node('button', session.single_operator ? '내 변경' : '내 신청'), review = node('button', '승인 대기'), next = node('button', '다음 페이지');
+  review.hidden = session.single_operator === true;
   mine.id = 'inbox-mine';
   review.id = 'inbox-review';
   next.id = 'inbox-next';
   bar.append(filter, mine, review);
-  root.replaceChildren(bar, node('small', '개별 IP 신청만 표시합니다. 항목을 선택하면 상세 내용을 다시 조회합니다.'),
+  root.replaceChildren(bar, node('small', session.single_operator ? '개별 IP 변경만 표시합니다. 대역 변경은 IP 자원 관리에서 확인하세요.' :
+    '개별 IP 신청만 표시합니다. 항목을 선택하면 상세 내용을 다시 조회합니다.'),
     status, items, next);
   root.hidden = false;
   root.disabled = false;
@@ -48,7 +50,7 @@ export function mountInbox(root, {session, vrf, api, begin, select, node, stamp,
     begin();
     const current = picker.value, control = box === 'mine' ? mine : review;
     control.setAttribute('aria-pressed', 'true');
-    status.textContent = '개별 IP 신청을 조회하고 있습니다.';
+    status.textContent = session.single_operator ? '개별 IP 변경을 조회하고 있습니다.' : '개별 IP 신청을 조회하고 있습니다.';
     if (cursor) status.focus();
     const params = {vrf: current, box};
     if (cursor) params.cursor = cursor;
@@ -69,7 +71,7 @@ export function mountInbox(root, {session, vrf, api, begin, select, node, stamp,
         const entry = node('li'), button = node('button');
         button.dataset.status = row.status;
         button.append(node('strong', `${row.ip} · ${actions[row.action]}`), node('span', states[row.status]),
-          node('small', `${row.requester} · 신청 ${stamp(row.requested_at)}`), node('code', row.change_id));
+          node('small', `${row.requester} · ${session.single_operator ? '변경' : '신청'} ${stamp(row.requested_at)}`), node('code', row.change_id));
         button.onclick = () => {
           if (button.isConnected && !root.disabled) select(row, current);
         };

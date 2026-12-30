@@ -388,7 +388,10 @@ paths:
     get:
       operationId: getSession
       summary: 인증된 사용자의 동작·VRF와 쓰기 활성화 여부 조회
-      description: 현재 서버는 사용자에게 보이는 VRF의 관리 범위만 vrf_scopes에 제공한다. 이전 응답에는 이 필드가 없을 수 있다.
+      description: >
+        현재 서버는 사용자에게 보이는 VRF의 관리 범위만 vrf_scopes에 제공한다. 이전 응답에는 이 필드가 없을 수 있다.
+        1인 운영 서버에 새로 로그인한 access는 single_operator=true와 현재 관리망별 임시 규칙을 받는다.
+        single:operator는 저장된 소속이나 승인자가 아니다. 기존 계정·그룹 정책은 바뀌지 않는다.
       responses:
         '200':
           description: 허용 기능 및 범위 요약. 개별 대상 접근은 서버가 별도로 검사한다.
@@ -779,6 +782,59 @@ paths:
             schema: {$ref: '#/components/schemas/ChangePayload'}
       responses:
         '200': {$ref: '#/components/responses/Change'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v2/operator/apply:
+    post:
+      operationId: applyOperatorChange
+      summary: 1인 운영 · access가 미리 본 변경 한 건을 직접 적용
+      description: >
+        쓰기와 --single-operator를 켠 계정 서버에 새로 로그인한 access 전용이다. 미리보기와 같은 본문·해시를
+        현재 원장으로 재검증한다. 별도 승인 없이 변경·감사·발행 이벤트를 함께 저장한다. 기존 미결 신청의
+        승인 경로가 아니다. 동일 키·본문·해시로 다시 보내면 이미 적용된 결과만 돌려준다.
+      security: [{sessionCookie: []}]
+      parameters:
+        - {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
+        - {name: X-Access-Revision, in: header, required: true, schema: {$ref: '#/components/schemas/AccessRevision'}}
+        - {name: X-Preview-Hash, in: header, required: true, schema: {type: string, pattern: '^[a-f0-9]{64}$', maxLength: 64}}
+        - {name: X-CSRF-Token, in: header, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChangePayload'}
+      responses:
+        '200':
+          description: 직접 적용 완료. 원장 기록의 요청자와 감사 행위자는 access, 처리 방식은 single:direct다.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OperatorReceipt'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v2/operator/receipt:
+    get:
+      operationId: getOperatorReceipt
+      summary: 1인 운영 · 동일 키로 직접 적용 결과만 확인
+      description: 현재 관리 범위에 있는 본인의 직접 적용 결과만 반환한다. 404는 미적용을 보장하지 않는다.
+      security: [{sessionCookie: []}]
+      parameters:
+        - {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: 본인이 직접 적용한 변경
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OperatorReceipt'}
         '401': {$ref: '#/components/responses/Unauthenticated'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
@@ -1868,6 +1924,16 @@ components:
         requester: {type: string}
         expires_at: {$ref: '#/components/schemas/NullableUTC'}
         audit_id: {type: [integer, 'null']}
+    OperatorReceipt:
+      allOf:
+        - {$ref: '#/components/schemas/Change'}
+        - properties:
+            status: {const: APPLIED}
+            requester: {const: access}
+            change_id: {type: string, format: uuid}
+            audit_id: {type: integer, minimum: 1}
+            diff_hash: {type: string, pattern: '^[a-f0-9]{64}$', maxLength: 64}
+            expires_at: {$ref: '#/components/schemas/UTC'}
     PracticeReceipt:
       allOf:
         - {$ref: '#/components/schemas/Change'}
@@ -2603,6 +2669,7 @@ components:
         vrf_scopes: {$ref: '#/components/schemas/VrfScopes'}
         write_enabled: {type: boolean}
         integrated: {const: true, description: '확장 합성 대역 탐색 가능. 기본 모드 및 제한 역할에서는 생략한다.'}
+        single_operator: {const: true, description: '권한 관리자 한 명이 새 변경을 직접 적용하는 계정 서버'}
         pool_vrfs: {type: array, items: {type: string}, minItems: 1, maxItems: 128, uniqueItems: true}
         followup: {const: true, description: '단일 합성 대역의 전환 후 점검 권한 보유. 미지원·권한 밖은 생략한다.'}
         revision: {$ref: '#/components/schemas/AccessRevision'}
@@ -2626,7 +2693,10 @@ components:
             additionalProperties: false
             required: [group_id, group_name, vrf, cidr, department_code, actions]
             properties:
-              group_id: {$ref: '#/components/schemas/AssignableGroupId'}
+              group_id:
+                oneOf:
+                  - {$ref: '#/components/schemas/AssignableGroupId'}
+                  - {const: 'single:operator'}
               group_name: {$ref: '#/components/schemas/AccessName'}
               vrf: {type: string, minLength: 1}
               cidr: {$ref: '#/components/schemas/GrantCIDR'}
@@ -2639,9 +2709,26 @@ components:
             minItems: 1
             maxItems: 1
             items: {properties: {id: {const: access-admin}}}
-          grants: {maxItems: 0}
+        if: {required: [single_operator]}
+        then:
+          required: [groups, grants, vrf_scopes, revision]
+          properties:
+            write_enabled: {const: true}
+            grants:
+              items:
+                properties:
+                  group_id: {const: 'single:operator'}
+                  group_name: {const: '1인 운영'}
+                  department_code: {type: 'null'}
+                  actions: {const: [audit, export, history, read, request]}
+        else:
+          properties:
+            grants: {maxItems: 0}
       else:
+        not: {required: [single_operator]}
         properties:
+          grants:
+            items: {properties: {group_id: {$ref: '#/components/schemas/AssignableGroupId'}}}
           groups:
             items: {properties: {id: {$ref: '#/components/schemas/AssignableGroupId'}}}
     AccessRevision: {type: integer, minimum: 1, maximum: 9007199254740991}

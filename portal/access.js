@@ -354,12 +354,13 @@ function ruleRow(model, grant, inherited, directLabel = '직접 부여') {
     box('acl-source', el('b', {className: inherited ? 'acl-inherited' : ''}, inherited ? '상속' : directLabel), hint(identity(source))));
 }
 
-export function mountAccess(root, api, switchUser, manageAccount, navigation, practice = false, onDirectory) {
+export function mountAccess(root, api, switchUser, manageAccount, navigation, practice = false, onDirectory, operator = null) {
   let model, groupId, subject, mode = 'groups';
   let logins, refreshPending = false;
   let retired = false, pending = false, sequence = 0;
   const setup = el('details', {id: 'acl-setup', className: 'panel'});
-  let setupVrf, setupDept, setupCidr;
+  let setupVrf = operator?.vrf, setupDept, setupCidr;
+  const advanced = operator ? el('details', {id: 'operator-advanced'}) : null;
   const team = {code: '', query: '', vrf: '', action: '', specific: false, page: 0};
   let returnToTeam = false;
   let directoryScope;
@@ -467,7 +468,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
         return fail('이전 버전의 응답입니다.');
       }
       try {
-        if (!model) setup.open = !data.vrfs.length || !data.departments.length;
+        if (!model) setup.open = !!operator || !data.vrfs.length || !data.departments.length;
         const previousParent = model?.byId.get(groupId)?.parent_id;
         const next = index(data);
         if (review && !matchesChange(model, next, payload)) return fail();
@@ -487,7 +488,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
           }
           setupCidr = '';
         }
-        if (setupVrf && next.scopes.get(setupVrf) !== model.scopes.get(setupVrf)) setupCidr = '';
+        if (model && setupVrf && next.scopes.get(setupVrf) !== model.scopes.get(setupVrf)) setupCidr = '';
         logins = switchUser === null ? loginIndex(data.logins, next.users) : null;
         model = next;
         if (payload?.op === 'create_vrf') {
@@ -531,7 +532,8 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
         draft ? '최신 정책입니다. 충돌한 초안을 다시 검토하거나 다른 편집을 시작하세요.' : '';
       if (payload?.op === 'expand_vrf') {
         status.textContent += ` · ${payload.vrf} · ${payload.scope} · 대역 정책 버전 ${data.pool_versions[payload.vrf]}` +
-          ' — 기존 권한은 그대로입니다. 대역 관리에 필요한 새 관리망 전체 권한을 확인하세요.';
+          (operator ? ' — IP 자원 관리에서 확장된 관리망을 확인하세요.' :
+            ' — 기존 권한은 그대로입니다. 대역 관리에 필요한 새 관리망 전체 권한을 확인하세요.');
         setup.querySelector('#setup-vrf').focus();
       }
       if (payload?.op === 'delete_vrf') {
@@ -687,14 +689,16 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
   function editor(op, fields, values, confirmMessage = () => '') {
     if (dialog || pending || retired || model.write_enabled !== true) return;
     const revision = model.revision;
-    const fallback = practice ? `기능 검증 · ${operations[op]}` : '';
-    const reason = el('textarea', {id: 'acl-reason', required: !practice, maxLength: 200, rows: 2, placeholder: fallback});
+    const fallback = practice ? `기능 검증 · ${operations[op]}` :
+      operator && ['create_vrf', 'create_department'].includes(op) ? `1인 운영 · ${operations[op]}` : '';
+    const reason = el('textarea', {id: 'acl-reason', required: !fallback, maxLength: 200, rows: 2, placeholder: fallback});
     const error = el('p', {id: 'acl-error', role: 'alert'});
     const destructive = ['delete_group', 'delete_user', 'delete_department', 'delete_vrf', 'dissolve_group', 'revoke_grant', 'expand_vrf'].includes(op);
     const save = el('button', {type: 'submit', id: 'acl-save', className: destructive ? 'acl-danger' : 'primary'},
       destructive || op === 'create_pool' ? operations[op] : '저장');
     const form = el('form', {method: 'post', autocomplete: 'off'}, el('fieldset', {},
-      ...fields, el('label', {}, practice ? '변경 사유 (비우면 예시로 기록)' : '변경 사유 (필수 · 한 줄 최대 200자)', reason), error,
+      ...fields, el('label', {}, practice ? '변경 사유 (비우면 예시로 기록)' :
+        fallback ? '변경 사유 (선택 · 비우면 작업명으로 기록)' : '변경 사유 (필수 · 한 줄 최대 200자)', reason), error,
       box('acl-row acl-footer', button('acl-cancel', '취소', dismiss), save)));
     form.onsubmit = event => {
       event.preventDefault();
@@ -1055,6 +1059,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
   function tab(key, label, path, selectTab) {
     const control = button(`acl-${key}`, '', () => {
       if (pending || retired) return;
+      if (advanced) advanced.open = true;
       selectTab();
       if (!navigation) return;
       // Move keyboard focus with the view without opening a soft keyboard on tap.
@@ -1186,6 +1191,32 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     const remove = editButton('setup-vrf-delete', operations.delete_vrf, () => deleteVrf(vrfs.value), true, 'acl-danger');
     const removalHelp = el('small', {id: 'setup-vrf-delete-help'});
     remove.setAttribute('aria-describedby', removalHelp.id);
+    if (operator) {
+      const manage = button('setup-manage', 'IP 자원 관리로 이동 →', () => {
+        if (!pending && !retired && setupVrf === vrfs.value && model.scopes.has(setupVrf)) operator.open(setupVrf);
+      }, 'primary');
+      function select() {
+        setupVrf = vrfs.value;
+        const scope = model.scopes.get(setupVrf);
+        current.textContent = scope ? `관리망 ${scopeLabel(scope)}` : '관리할 네트워크를 등록하거나 선택하세요.';
+        expand.disabled = !canExpand(setupVrf);
+        removalHelp.textContent = scope ? deletionBlock(setupVrf) : '';
+        remove.disabled = !!deletionBlock(setupVrf);
+        manage.disabled = !scope;
+        ready.textContent = !scope ? '먼저 VRF를 선택하세요.' : !model.departments.size ?
+          '대역을 배정하려면 부서가 필요합니다. 혼자 관리할 때는 운영팀 하나로 시작하세요.' :
+          `${setupVrf}에서 대역을 등록하고 부서를 선택한 다음 IP를 할당하세요.`;
+      }
+      vrfs.onchange = select;
+      select();
+      setup.replaceChildren(el('summary', {}, '1인 운영 시작하기'), box('setup-grid',
+        step('01  주소 공간', row(vrfs, add('vrf-add', 'VRF 등록', () => register('create_vrf'), model.vrfs.length >= 128)),
+          current, row(expand, remove), removalHelp),
+        step('02  부서', row(depts, add('department-add', '부서 등록', () => register('create_department'), model.departments.size >= 256)),
+          hint('IP를 사용할 부서입니다. 사용자나 권한 그룹을 따로 만들 필요가 없습니다.')),
+        step('03  대역과 IP', ready, manage)));
+      return;
+    }
     const cidr = cidrInput('setup-cidr', {value: setupCidr, className: 'mono', disabled: !setupVrf, required: false});
     const direct = add('pool-add', operations.create_pool, () => registerPool(vrfs.value, cidr.value));
     const guidance = el('small', {id: 'setup-guidance'});
@@ -1264,7 +1295,11 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     if (logins) {
       loginOverview();
       renderSetup();
-      content.prepend(setup, overview);
+      if (advanced) {
+        const workspace = content.firstElementChild;
+        advanced.replaceChildren(el('summary', {}, '사용자·권한 관리 (선택)'), overview, workspace);
+        content.prepend(setup, advanced);
+      } else content.prepend(setup, overview);
     } else content.prepend(hint('시연에서는 기존 VRF를 사용합니다. VRF 등록과 관리망 확장은 계정 모드의 권한 관리자만 할 수 있습니다. 빈 VRF 삭제도 계정 모드에서만 가능합니다.'));
     browse();
     openHistory.onclick = history.open;
@@ -1276,7 +1311,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     // Never mutate the team bookmark or carry the filters into a new tab.
     directoryScope = scope && {...scope};
     const groups = mode === 'groups';
-    sectionTitle.textContent = groups ? '그룹 관리' : mode === 'users' ? '사용자 관리' : '팀별 권한';
+    sectionTitle.textContent = operator ? '기본 설정' : groups ? '그룹 관리' : mode === 'users' ? '사용자 관리' : '팀별 권한';
 
     for (const card of overview.querySelectorAll('button[data-state]')) {
       card.setAttribute('aria-pressed', String(mode === 'users' && card.dataset.state === filter));
@@ -1514,7 +1549,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
   function showSelection() {
     const groups = mode === 'groups';
     const group = model.byId.get(groupId);
-    if (logins && groups) {
+    if (logins && groups && !operator) {
       setup.querySelector('#setup-group').value = group?.id ?? '';
       const blocked = !group || !model.write_enabled;
       for (const role of ['request', 'approve']) {
@@ -1530,7 +1565,8 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       detail.replaceChildren(box('acl-row', el('h3', {}, model.admin.name), el('code', {}, subject),
         el('small', {className: 'acl-protected'}, '보호 계정')),
       el('p', {}, '소속 그룹 · ', el('code', {}, model.admin.groups[0])),
-      el('p', {}, '권한과 사용자를 관리하는 전용 계정입니다. IP 조회·신청·승인 권한은 없습니다.'),
+      el('p', {}, operator ? '1인 운영 중에는 각 관리망 안에서 직접 IP를 관리합니다. 다른 사용자의 신청은 승인할 수 없습니다.' :
+        '권한과 사용자를 관리하는 전용 계정입니다. IP 조회·신청·승인 권한은 없습니다.'),
       hint('사용자 정보와 소속을 변경하거나 계정을 삭제할 수 없습니다.' +
         (logins ? ' 비밀번호와 세션은 내 계정에서 관리하세요.' : '')));
       return;

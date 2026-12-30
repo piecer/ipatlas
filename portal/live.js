@@ -1,7 +1,7 @@
 // The server selects the authentication profile and enforces directory permissions.
 import {mountAccess} from './access.js';
 import {mountInbox} from './inbox.js';
-import {actions, mountChangeReceipt, reservationNote, transitionNotes} from './change_receipt.js';
+import {actions, mountChangeReceipt, reservationNote, transitionNote, transitionNotes} from './change_receipt.js';
 import {mountOperations} from './operations.js';
 import {mountPlanning} from './planning.js';
 import {mountDashboard} from './dashboard.js';
@@ -109,6 +109,7 @@ const validIP = ip => typeof ip === 'string' && ip.split('.').length === 4 &&
 const flagged = row => row.allocation === 'FREE' && row.activity === 'SEEN';
 const incomplete = row => accountMode && !row.covered;
 const allowed = action => Boolean(session?.actions.includes(action));
+const singleOperator = () => accountMode && session?.single_operator === true && session.subject === 'access';
 const isoTime = local => new Date(local + '+09:00').toJSON()?.replace('.000Z', 'Z') ?? '';
 const invalidTime = '연도 네 자리와 시·분·초를 확인하세요.';
 const day = 86400000;
@@ -225,6 +226,8 @@ function usageHolds(row) {
 }
 
 function coverageHold(code) {
+  if (code === 'NO_SCOPE' && singleOperator()) return '필수 관측 범위가 없습니다. 권한 문제가 아닙니다. ' +
+    '관측 범위를 등록하고 최근 30일 수집 이력을 반입한 뒤 새로고침하세요.';
   if (code === 'NO_SCOPE') return '필수 관측 범위가 없습니다. 운영자에게 범위 등록을 요청하세요.';
   if (code === 'STALE') return '관측 자료가 오래됐습니다. 최근 수집 시각을 확인하세요.';
   if (code === 'INVALID') return '관측 자료가 유효하지 않습니다. 수집 오류를 확인하세요.';
@@ -263,7 +266,9 @@ function myAccess() {
   const el = $('my-access');
   el.hidden = !session?.grants;
   if (el.hidden) return;
-  const groups = session.groups.map(g => g.name).join(', ') || '소속 없음';
+  const groups = singleOperator() ? '1인 운영' : session.groups.map(g => g.name).join(', ') || '소속 없음';
+  if (singleOperator()) $('access-scope-help').textContent =
+    '1인 운영에서만 적용되는 관리 범위입니다. 그룹 권한은 바뀌지 않습니다. 대역을 누르면 해당 VRF로 이동합니다.';
   $('access-summary').textContent = `내 권한 · ${session.name} (${session.subject})  /  ${groups}  /  VRF ${session.vrfs.length}개`;
   const filter = $('permission-filter').value;
   const list = $('access-rules');
@@ -277,8 +282,10 @@ function myAccess() {
       navigate({...initial, vrf: g.vrf, cidr: g.cidr, ip: '', department_code: g.department_code ?? '',
         group_by: network(g.cidr).bits < 24 ? defaultGroup(g.cidr) : ''});
     };
-    card.append(node('b', `${source} · ${g.group_name} (${g.group_id})`), jump,
-      node('p', `${g.department_code ?? '모든 부서'}  /  ${Object.keys(rights).filter(k => g.actions.includes(k)).map(k => rights[k]).join(' · ')}`));
+    const labels = Object.keys(rights).filter(k => g.actions.includes(k)).map(k =>
+      singleOperator() && k === 'request' ? '직접 적용' : rights[k]);
+    card.append(node('b', singleOperator() ? '서버 설정 · 1인 운영' : `${source} · ${g.group_name} (${g.group_id})`), jump,
+      node('p', `${g.department_code ?? '모든 부서'}  /  ${labels.join(' · ')}`));
     list.append(card);
   }
   if (!list.childElementCount) list.append(node('p', '해당하는 권한이 없습니다.'));
@@ -444,7 +451,7 @@ function cancel(channel) {
 function sameGrants(previous, current) {
   return Array.isArray(current.grants) && validScopes(current) &&
     previous.vrfs.every(v => previous.vrf_scopes[v] === current.vrf_scopes[v]) &&
-    ['subject', 'actions', 'vrfs', 'write_enabled', 'groups', 'grants', 'followup', 'pool_vrfs'].every(key =>
+    ['subject', 'actions', 'vrfs', 'write_enabled', 'groups', 'grants', 'followup', 'pool_vrfs', 'single_operator'].every(key =>
       JSON.stringify(previous[key]) === JSON.stringify(current[key]));
 }
 
@@ -634,7 +641,7 @@ function releaseReview(row) {
   const blocked = [...usageHolds(row).values()].join(' ');
   if (!row.release_hold) {
     return {blocked, title: blocked ? '반납 보류' : '반납 검토',
-      note: blocked || '실제 사용 여부와 의존성을 확인하세요. 승인 후 최소 24시간은 재사용할 수 없습니다.'};
+      note: blocked || `실제 사용 여부와 의존성을 확인하세요. ${singleOperator() ? '반납' : '승인'} 후 최소 24시간은 재사용할 수 없습니다.`};
   }
   const eligible = row.release_hold.eligible_at;
   const early = timeKey(row.mapAt) < timeKey(eligible);
@@ -644,7 +651,7 @@ function releaseReview(row) {
       `${blocked} 확정 재검증 시각: ${when}. 보류 사유를 해소한 뒤 새로고침하세요.`};
   return {early, title: early ? '반납 유예 중' : '반납 확정 검토',
     note: early ? `${when} 이후 새로고침해 확정을 검토하세요. 자동 해제되지 않습니다. 잘못 반납했다면 보상 변경을 선택하세요.` :
-      `재검증 시각: ${when}. 확정 승인 전에는 재사용할 수 없습니다.`};
+      `재검증 시각: ${when}. 반납 확정 전에는 재사용할 수 없습니다.`};
 }
 
 function showRelease(target, info) {
@@ -760,7 +767,7 @@ function evidence(row, hold = '', release = null) {
     parts.push(panel);
   } else if (row.pool_managed && !hold) parts.push(node('p', '부서 배정 대역 · 개별 IP는 관리 부서에만 할당할 수 있습니다.', 'notice'));
   if (row.release_hold && !release) parts.push(node('p', `반납 유예 · ${display(row.release_hold.eligible_at)}부터 재검증 가능. ` +
-    '확정 승인 전에는 재사용할 수 없습니다.', 'notice'));
+    '반납 확정 전에는 재사용할 수 없습니다.', 'notice'));
   if (row.reason && !((hold || release) && row.reason === 'COVERAGE_GAP')) parts.push(node('p', reasons[row.reason], 'notice'));
   parts.push(node('h4', '담당 및 할당'), facts([
     ['담당 부서', department(row.department, row.department_code)],
@@ -826,7 +833,8 @@ function usageCard(row, permitted, hold) {
     notice.id = 'assignment-hold';
     card.append(notice);
   } else if (kind === 'FREE') {
-    card.append(node('p', '용도를 입력해 할당을 신청하세요. 기간을 정하려면 작업에서 예약을 선택하세요.'));
+    card.append(node('p', (singleOperator() ? '용도를 입력해 직접 할당하세요.' : '용도를 입력해 할당을 신청하세요.') +
+      ' 기간을 정하려면 작업에서 예약을 선택하세요.'));
   }
   request.textContent = kind === 'FREE' ? '이 IP 사용 등록' : row.release_hold ? '반납 확정·취소 검토' : '반납 검토';
   if (!session.write_enabled) request.textContent += ' · 미리보기만';
@@ -946,7 +954,7 @@ function usagePicker() {
   if (!managed.length) {
     const pools = node('button', 'IP 자원 관리로 이동');
     pools.onclick = () => { if (pools.isConnected) openPoolView(); };
-    group.append(node('strong', '조회 결과에 신청 대상 관리 IP가 없습니다.'), pools,
+    group.append(node('strong', '조회 결과에 사용 등록 대상 관리 IP가 없습니다.'), pools,
       node('small', '미배정 구간은 먼저 부서에 배정하세요. 이미 배정했다면 조회 범위와 필터를 확인하세요.'));
     return [group];
   }
@@ -975,11 +983,12 @@ function usagePicker() {
     const next = usageJump('다음 후보 IP', candidates);
     next.id = 'usage-next';
     controls.append(label, go, next);
-    group.append(controls, node('small', canQuickApply() ? 'IP와 용도를 확인한 뒤 검증용 즉시 적용 또는 승인 요청을 선택하세요.' :
+    group.append(controls, node('small', singleOperator() ? 'IP를 선택해 용도를 입력한 뒤 미리보기에서 직접 적용하세요.' :
+      canQuickApply() ? 'IP와 용도를 확인한 뒤 검증용 즉시 적용 또는 승인 요청을 선택하세요.' :
       'IP를 선택해 용도를 입력하세요. 다른 담당자가 승인해야 사용이 확정됩니다.'));
   } else {
     const advice = free && noScope === free ?
-      '필수 관측 범위가 없습니다. 운영자에게 범위 등록과 수집 이력 확인을 요청하세요.' :
+      (singleOperator() ? coverageHold('NO_SCOPE') : '필수 관측 범위가 없습니다. 운영자에게 범위 등록과 수집 이력 확인을 요청하세요.') :
       free ? '보류 사유를 눌러 해당 IP의 근거를 확인하세요.' : '미할당 IP가 있는 다른 구간이나 필터를 확인하세요.';
     group.append(node('small', `현재 조회 결과에 등록 후보가 없습니다. ${advice}`));
   }
@@ -1203,7 +1212,8 @@ function load({registration = null, appliedPool = null, appliedIp = null, keepRe
     if (timelinePoint) requireData(data.items.length === 1 && data.items[0].ip === ip);
     if (appliedIp && !data.items.some(row => row.ip === appliedIp)) {
       clearBlocks();
-      $('message').textContent = '승인한 IP를 조회할 수 없습니다. 신청자의 현재 조회 권한을 확인하세요.';
+      $('message').textContent = singleOperator() ? '변경한 IP를 조회할 수 없습니다. 현재 관리망을 확인하세요.' :
+        '승인한 IP를 조회할 수 없습니다. 신청자의 현재 조회 권한을 확인하세요.';
       return;
     }
     render(data, query, timelinePoint);
@@ -1228,6 +1238,8 @@ $('ack-publish').onclick = () => {
 };
 
 function clearSession(preserveNotice = false) {
+  $('operator-guide').hidden = true;
+  $('operator-setup').onclick = null;
   if (!preserveNotice) publishNotice.hidden = true;
   if (demoMode) $('practice-guide').hidden = $('practice-help').hidden = true;
   if (practiceMode) $('practice-recover').hidden = true;
@@ -1289,6 +1301,21 @@ function reconnect(status, channel) {
   connect(true, null, {keepLink});
 }
 
+function operatorView(data) {
+  const params = new URLSearchParams(location.search);
+  const setup = !data.vrfs.length || params.get('view') === 'setup';
+  const open = (view, vrf) => location.assign('/?' + new URLSearchParams({view, vrf}));
+  $('operator-guide').hidden = false;
+  $('operator-setup').hidden = setup;
+  $('operator-setup').onclick = () => {
+    if (!publishing && session === data && data.vrfs.includes(state.vrf)) open('setup', state.vrf);
+  };
+  if (setup) return {vrf: params.get('vrf') ?? undefined, open: vrf => open('pools', vrf)};
+  // Start at the management workflow without overriding an explicit bookmark.
+  if (!params.size) history.replaceState(null, '', '/?' + new URLSearchParams({view: 'pools', vrf: data.vrfs[0]}));
+  return null;
+}
+
 function connect(reset = false, afterConnect, {keepLink = false} = {}) {
   // A toolbar refresh is not an identity switch. Retire all old callbacks
   // immediately; restore the receipt or unresolved key only after reauth.
@@ -1310,7 +1337,11 @@ function connect(reset = false, afterConnect, {keepLink = false} = {}) {
     }
     if (data.subject !== actor) publishNotice.hidden = true;
     requireData(data.subject === actor && Array.isArray(data.actions) && Array.isArray(data.vrfs));
-    if (!validScopes(data)) {
+    if (!validScopes(data) || (Object.hasOwn(data, 'single_operator') &&
+        (!accountMode || data.single_operator !== true || data.subject !== 'access' || data.write_enabled !== true ||
+         !data.actions.includes('manage_access') || data.actions.includes('approve') ||
+         data.grants.length !== data.vrfs.length || !data.grants.every(g => g.group_id === 'single:operator' &&
+           g.cidr === data.vrf_scopes[g.vrf] && g.department_code === null && g.actions.includes('request'))))) {
       refreshingExports = null;
       $('message').textContent = 'VRF 관리 범위를 확인할 수 없습니다. 새로고침 후 다시 확인하세요.';
       return;
@@ -1329,16 +1360,28 @@ function connect(reset = false, afterConnect, {keepLink = false} = {}) {
       $('practice-pools').hidden = actor === 'manager';
     }
     const manageAccount = identity?.setWritable(data.write_enabled);
-    if (allowed('manage_access')) {
-      document.querySelector('h1').textContent = '권한 관리';
-      document.title = '권한 관리 · IPAtlas';
+    const operatorSetup = singleOperator() ? operatorView(data) : null;
+    if (allowed('manage_access') && (!singleOperator() || operatorSetup)) {
+      const title = operatorSetup ? 'VRF·부서 설정' : '권한 관리';
+      document.querySelector('h1').textContent = title;
+      document.title = title + ' · IPAtlas';
       document.querySelector('.toolbar').hidden = true;
       $('message').textContent = '';
-      $('access').textContent = data.write_enabled ? '정책 편집' : '읽기 전용';
+      $('access').textContent = operatorSetup ? '1인 운영' : data.write_enabled ? '정책 편집' : '읽기 전용';
       $('access-console').hidden = false;
       unmountAccess = mountAccess($('access-console'), api, accountMode ? null : switchUser, manageAccount,
-        $('access-views'), practiceMode, demoMode ? syncDemoRoles : null);
+        $('access-views'), practiceMode, demoMode ? syncDemoRoles : null, operatorSetup);
       return;
+    }
+    if (singleOperator()) {
+      optionalNotes('선택 · 비우면 내부 번호 자동 생성');
+      $('review').querySelector('span').textContent = $('review').title = '변경 이력';
+      $('permission-filter').querySelector('[value=request]').textContent = '직접 적용';
+      $('permission-filter').querySelector('[value=approve]').hidden = true;
+      $('inbox').setAttribute('aria-label', '개별 IP 변경 이력');
+      $('change-id-label').textContent = '변경 ID';
+      $('lookup').textContent = '변경 조회';
+      $('change-id').placeholder = '변경 ID';
     }
     myAccess();
     if (!allowed('read') || !data.vrfs.length) {
@@ -1352,7 +1395,8 @@ function connect(reset = false, afterConnect, {keepLink = false} = {}) {
     $('review').hidden = !allowed('approve') && !allowed('request');
     $('vrf').replaceChildren(...data.vrfs.map(vrf => new Option(vrf, vrf)));
     $('vrf').disabled = false;
-    $('access').textContent = data.write_enabled && (allowed('request') || allowed('approve')) ? '변경 허용' : '읽기 전용';
+    $('access').textContent = singleOperator() ? '1인 운영' :
+      data.write_enabled && (allowed('request') || allowed('approve')) ? '변경 허용' : '읽기 전용';
     if (rehearsal) {
       $('access').textContent = data.write_enabled ? '전환 훈련 · lab 10.10.10.128/28 제한 할당' : '전환 훈련 · 읽기 전용';
       $('review').hidden = !data.write_enabled;
@@ -1410,14 +1454,17 @@ if (demoMode && document.body.dataset.demoRoles !== undefined) {
   setDemoRoles(new Set(document.body.dataset.demoRoles.split(' ')));
   if (demoRoles.get(actor).disabled) actor = '';
 }
-if (practiceMode) {
+function optionalNotes(ticketHint) {
   for (const scope of [document, $('pool-template').content]) {
     const prefix = scope === document ? '' : 'pool-';
     const ticket = scope.getElementById(prefix + 'ticket'), reason = scope.getElementById(prefix + 'reason');
     ticket.required = reason.required = false;
-    ticket.placeholder = '선택 · 비우면 검증 번호 자동 생성';
+    ticket.placeholder = ticketHint;
     reason.placeholder = '선택 · 비우면 작업명으로 기록';
   }
+}
+if (practiceMode) {
+  optionalNotes('선택 · 비우면 검증 번호 자동 생성');
   $('practice-access').onclick = () => switchUser('access');
   $('practice-recover').onclick = () => { if (practiceTransfer) switchUser(practiceTransfer.requester); };
   $('practice-pools').onclick = () => actor === 'manager' ? openPoolView() : switchUser('manager', openPoolView);
@@ -1780,6 +1827,7 @@ function canHandoff() {
 }
 
 function canQuickApply() {
+  if (singleOperator()) return session.write_enabled && allowed('request');
   return quickPractice && canHandoff() && session.subject === 'manager' && allowed('request');
 }
 
@@ -1787,7 +1835,7 @@ function showQuickReceipt(result, timing, {hash, count}) {
   requireData(result.status === 'APPLIED' && result.requester === session.subject && result.diff_hash === hash &&
     result.affected_count === count && integer(result.audit_id) && result.audit_id > 0 && typeof result.change_id === 'string');
   showChange(result, timing);
-  $('diff').querySelector('h3').append(' · 검증용 자동 처리');
+  $('diff').querySelector('h3').append(singleOperator() ? ' · 직접 적용' : ' · 검증용 자동 처리');
 }
 
 function reloadDelegation(target) {
@@ -1805,7 +1853,7 @@ function setDelegationHint(hint = null) {
   button.onclick = lookupDelegation;
   box.append(node('p', `결과를 확인하지 못한 최근 위임 1건(${hint.target.vrf} · ${hint.cidr} → ${hint.department})의 ` +
     '조회 정보만 이 탭에 임시 보관합니다. 새로고침이나 역할 전환 시 사라집니다.'), button);
-  $('practice-guide').append(box);
+  $(singleOperator() ? 'operator-guide' : 'practice-guide').append(box);
 }
 
 function lookupDelegation({currentTarget}) {
@@ -1817,7 +1865,7 @@ function lookupDelegation({currentTarget}) {
   $('change-title').textContent = '위임 결과 확인';
   $('diff').textContent = '위임 영수증을 조회하고 있습니다.';
   $('change').showModal();
-  api('change', 'practice/receipt', null, (result, timing) => {
+  api('change', singleOperator() ? 'operator/receipt' : 'practice/receipt', null, (result, timing) => {
     if (pendingDelegation !== hint || !canQuickApply() || !$('change').open) return;
     const p = result.payload;
     requireData(p.action === 'DELEGATE' && p.vrf === hint.target.vrf && p.cidr === hint.cidr &&
@@ -1903,7 +1951,7 @@ function reservationDraft() {
 function reservationGuide(active) {
   const guide = $('reservation-guide');
   const {error, period} = active ? reservationDraft() : {};
-  const note = active ? error || reservationNote(period) : '';
+  const note = active ? error || reservationNote(period, singleOperator()) : '';
   guide.hidden = !active;
   guide.classList.toggle('wait', Boolean(error));
   if (guide.textContent !== note) guide.textContent = note;
@@ -1913,6 +1961,7 @@ function reservationGuide(active) {
 // Generate only at preview time. Retries use the exact reviewed payload.
 function changeNotes(action, prefix = '') {
   const reason = $(prefix + 'reason').value.trim(), ticket = $(prefix + 'ticket').value.trim();
+  if (singleOperator()) return {reason: reason || `1인 운영 · ${actions[action]}`, ticket: ticket || `SOLO-${crypto.randomUUID()}`};
   if (!practiceMode) return {reason, ticket};
   return {reason: reason || `기능 검증 · ${actions[action]}`, ticket: ticket || `TEST-${crypto.randomUUID()}`};
 }
@@ -1924,7 +1973,7 @@ function actionFields() {
     'target-department': !Object.hasOwn(transitionNotes, action),
     purpose: ['ASSIGN', 'RESERVE'].includes(action), 'valid-to': action === 'RESERVE', 'valid-from': action === 'RESERVE',
     'release-checks': ['RELEASE', 'FINALIZE'].includes(action)};
-  $('release-note').textContent = transitionNotes[action] ?? '';
+  $('release-note').textContent = transitionNote(action, singleOperator());
   $('release-note').hidden = !ready || !transitionNotes[action];
   for (const [id, enabled] of Object.entries(active)) {
     $(id).disabled = $(id).parentElement.hidden = !ready || !enabled;
@@ -1934,13 +1983,14 @@ function actionFields() {
   $('target-label').textContent = usage ? '사용 부서 코드 (배정 부서로 고정)' : '대상 부서 코드';
   $('purpose-help').hidden = !ready || !active.purpose;
   $('purpose-help').textContent = action === 'RESERVE' ? '예약 기간에 이 IP를 사용할 서비스명이나 장비명을 적으세요.' :
-    '이 IP를 어디에 쓰나요? 서비스명이나 장비명을 적으세요. 승인 후 주소 상세에 표시됩니다.';
+    '이 IP를 어디에 쓰나요? 서비스명이나 장비명을 적으세요. 적용 후 주소 상세에 표시됩니다.';
   $('usage-guide').hidden = !usage;
   $('change-title').textContent = usage ? (action === 'ASSIGN' ? 'IP 사용 등록' : 'IP 예약') : '변경 미리보기';
   if (usage) {
-    const guide = action === 'ASSIGN' ? '할당 승인 후 이 IP에 사용 부서와 용도가 등록됩니다.' :
+    const guide = action === 'ASSIGN' ? (singleOperator() ? 'IP에 사용 부서와 용도를 등록합니다.' : '할당 승인 후 이 IP에 사용 부서와 용도가 등록됩니다.') :
       '예약은 정해진 기간에만 적용됩니다. 사용 등록과는 다릅니다.';
-    $('usage-guide').textContent = guide + (canQuickApply() ? ' 미리보기 후 검증용 즉시 적용도 가능합니다.' :
+    $('usage-guide').textContent = guide + (singleOperator() ? ' 미리보기에서 직접 적용하세요.' :
+      canQuickApply() ? ' 미리보기 후 검증용 즉시 적용도 가능합니다.' :
       canHandoff() ? ' 신청 후 이 창에서 승인자로 전환할 수 있습니다.' :
       session.write_enabled ? ' 미리보기 후 다른 승인자에게 요청하세요.' : ' 읽기 전용으로 미리보기만 가능합니다.');
   }
@@ -2005,7 +2055,7 @@ function openChange(isRequest, withInbox = false) {
     actionFields();
   } else {
     $('change-id').value = lastId;
-    $('change-title').textContent = '요청 확인 · 승인';
+    $('change-title').textContent = singleOperator() ? '변경 이력' : '요청 확인 · 승인';
     if (withInbox && !pilotMode && !rehearsal) {
       inbox = mountInbox($('inbox'), {session, vrf: state.vrf, api, node, stamp, actions, uuid, validIP, requireData,
         begin() {
@@ -2061,6 +2111,7 @@ function returnToRequester(requester, payload, pool) {
 
 function showChange(result, timing) {
   changeReceipt.show(result, timing, {
+    direct: singleOperator(),
     own: result.requester === session.subject,
     writable: session.write_enabled,
     canApprove: session.write_enabled && allowed('approve') && review === result,
@@ -2127,10 +2178,24 @@ function matchesDraft(result, payload) {
     Object.entries(payload).every(([key, value]) => result.payload[key] === value);
 }
 
+const applyButtonId = () => singleOperator() ? 'operator-apply' : 'practice-apply';
+
 function offerQuickApply(draft) {
-  const button = node('button', draft.uncertain ? '같은 즉시 적용 재시도' : '검증용 즉시 적용');
+  const direct = singleOperator();
+  if (direct && draft.uncertain) {
+    const check = node('button', '적용 결과 확인', 'primary');
+    check.id = 'operator-receipt';
+    check.type = 'button';
+    check.onclick = () => {
+      if (check.isConnected && preview === draft && singleOperator()) publish(false, true, true);
+    };
+    $('diff').append(check);
+  }
+  const label = direct ? (draft.uncertain ? '같은 변경 재시도' : '직접 적용') :
+    draft.uncertain ? '같은 즉시 적용 재시도' : '검증용 즉시 적용';
+  const button = node('button', label, direct && !draft.uncertain ? 'primary' : '');
   button.type = 'button';
-  button.id = 'practice-apply';
+  button.id = applyButtonId();
   button.onclick = () => {
     if (button.isConnected && preview === draft && canQuickApply()) publish(false, true);
   };
@@ -2152,9 +2217,10 @@ function requestPreview(payload) {
     if (canQuickApply()) requireData(typeof result.diff_hash === 'string' && /^[0-9a-f]{64}$/.test(result.diff_hash));
     showChange(result);
     preview = {payload, key: crypto.randomUUID(), hash: result.diff_hash, count: result.affected_count, delegation};
-    $('submit-change').hidden = !session.write_enabled;
+    $('submit-change').hidden = singleOperator() || !session.write_enabled;
     if (canQuickApply()) {
-      $('diff').append(node('p', '즉시 적용은 합성 원장에만 기록됩니다. 수동으로 검토하려면 아래 승인 요청을 선택하세요.', 'change-next'));
+      $('diff').append(node('p', singleOperator() ? '직접 적용을 누르면 별도 승인 없이 원장에 반영됩니다.' :
+        '즉시 적용은 합성 원장에만 기록됩니다. 수동으로 검토하려면 아래 승인 요청을 선택하세요.', 'change-next'));
       offerQuickApply(preview);
     }
   }, changeError, payload);
@@ -2170,7 +2236,7 @@ function lookupChange(entry, vrf) {
   clearDiff();
   inboxActive = Boolean(entry);
   const input = $('change-id').value.trim();
-  if (!uuid.test(input)) return changeError('요청 ID 형식을 확인하세요.');
+  if (!uuid.test(input)) return changeError(singleOperator() ? '변경 ID 형식을 확인하세요.' : '요청 ID 형식을 확인하세요.');
   const id = input.toLowerCase(); // The receipt always echoes a canonical UUID.
   $('diff').textContent = '요청을 확인하고 있습니다.';
   api('change', 'changes/' + id, null, (result, timing) => {
@@ -2186,18 +2252,21 @@ function lookupChange(entry, vrf) {
   }, changeError);
 }
 
-async function publish(approve, quick = false) {
+async function publish(approve, quick = false, lookupOnly = false) {
   if (publishing || !session.write_enabled) return;
   if (approve ? !review || !allowed('approve') || $('approve').hidden : !preview || !allowed('request')) return;
-  if (quick ? !canQuickApply() || !$('practice-apply') : !approve && $('submit-change').hidden) return;
+  if (quick ? !canQuickApply() || !$(applyButtonId()) : !approve && $('submit-change').hidden) return;
+  if (lookupOnly && (!singleOperator() || !quick || !preview.uncertain)) return;
   if (approve && !changeReceipt.beginApproval()) return;
-  const path = quick ? 'practice/apply' : approve ? `changes/${review.change_id}/approve` : 'changes';
+  const path = lookupOnly ? 'operator/receipt' : quick ? (singleOperator() ? 'operator/apply' : 'practice/apply') :
+    approve ? `changes/${review.change_id}/approve` : 'changes';
   const body = approve ? {diff_hash: review.diff_hash} : preview.payload;
   const delegation = quick && preview.delegation;
   publishing = true;
   // The write now owns its receipt and any same-key recovery, not the ledger.
   poolDraftOwner = null;
-  $('practice-apply')?.remove();
+  $(applyButtonId())?.remove();
+  $('operator-receipt')?.remove();
   $('diff').querySelectorAll('.change-next').forEach(note => note.remove());
   $('usage-guide').hidden = true;
   $('submit-change').hidden = $('approve').hidden = true;
@@ -2247,7 +2316,11 @@ async function publish(approve, quick = false) {
           return;
         }
         preview.uncertain = true;
-        if (delegation) {
+        if (singleOperator()) {
+          $('change-error').textContent = '결과를 확인하지 못했습니다. 먼저 적용 결과 확인을 누르세요. 재시도는 같은 내용과 번호를 사용합니다.';
+          if (delegation) setDelegationHint({key: preview.key, hash: preview.hash, count: preview.count,
+            target: delegation, cidr: body.cidr, department: body.department_code, policy: body.policy_version});
+        } else if (delegation) {
           const {key, hash, count} = preview;
           setDelegationHint({key, hash, count, target: delegation, cidr: body.cidr,
             department: body.department_code, policy: body.policy_version});
@@ -2263,7 +2336,7 @@ async function publish(approve, quick = false) {
         $('submit-change').textContent = '같은 요청 재시도';
         $('submit-change').hidden = false;
       }
-    }, body, approve ? undefined : preview.key, quick ? preview.hash : undefined);
+    }, lookupOnly ? null : body, approve ? undefined : preview.key, quick ? preview.hash : undefined);
     if (applied && !guidedReview) {
       if (delegation) return reloadDelegation(delegation);
       if (quick && body.ip) return navigate({...noFilter, ip: body.ip}, {appliedIp: body.ip});

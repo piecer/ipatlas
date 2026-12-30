@@ -201,16 +201,16 @@ def _capture(db, q, parts):
     return instant, len(items), _csv(items)
 
 
-def run_one(db) -> bool:
+def run_one(db, *, operator_local=None) -> bool:
     """Claim and finish at most one job. Never commit the caller's transaction."""
     _transaction(db)
     # Take the policy lock before any resource lock, like the HTTP caller.
     db.execute('SELECT revision FROM ipam.access_state FOR SHARE')
     with db.transaction():
-        return _process(db)
+        return _process(db, operator_local)
 
 
-def _process(db):
+def _process(db, operator_local):
     # Expired content must also be retired when the queue is never idle.
     scrubbed = db.execute('''UPDATE ipam.export_job SET status='EXPIRED',content=NULL,row_count=NULL,generated_at=NULL
                       WHERE job_id=(SELECT job_id FROM ipam.export_job
@@ -224,6 +224,9 @@ def _process(db):
     if not job['expired']:
         try:
             actor = policy.resolve(db, job['owner'])
+            if job['owner'] == 'access' and operator_local is not None:
+                from auth.single_operator import inventory_actor
+                actor = inventory_actor(db, actor, local=operator_local)
             q = _query(_payload(job))
             instant, count, data = _capture(db, q, _scope(actor, q, job))
             state = 'READY'

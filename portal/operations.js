@@ -425,7 +425,8 @@ function auditEntry(row, address, stamp) {
     const fields = address ? [
       ['감사 번호', row.audit_id], ['변경 ID', row.change_id],
       ['요청자', row.requester], ['요청 시각', stamp(row.requested_at)],
-      ['승인자', row.approver], ['승인 시각', stamp(row.approved_at)],
+      ...(row.approver === 'single:direct' ? [['처리 방식', '1인 운영 · 직접 적용'], ['적용 시각', stamp(row.approved_at)]] :
+        [['승인자', row.approver], ['승인 시각', stamp(row.approved_at)]]),
       ['변경 전', `${allocation[row.before]} · ${row.before_department ?? '부서 미지정'}`],
       ['변경 후', `${allocation[row.after]} · ${row.after_department ?? '부서 미지정'}`],
       ['주소 버전', row.version], ['정책 버전', row.policy_version],

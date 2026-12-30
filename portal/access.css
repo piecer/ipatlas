@@ -23,6 +23,10 @@
 #acl-setup .setup-step > small:empty { display: none; }
 #setup-handoff { font-size: 12px; color: var(--dim); }
 #setup-readiness { font-weight: 600; color: var(--navy); }
+#acl-setup #setup-manage { background: var(--teal); border-color: var(--teal); color: white; white-space: normal; }
+#acl-setup #setup-manage:enabled:hover { background: #00584f; }
+#operator-advanced { margin-bottom: 18px; }
+#operator-advanced > summary { cursor: pointer; color: var(--navy); font-weight: 600; padding: 10px 0; }
 @media (max-width: 1050px) {
   #acl-setup .setup-grid { grid-template-columns: 1fr 1fr; }
   #acl-setup .setup-step:last-child { grid-column: 1 / -1; }
