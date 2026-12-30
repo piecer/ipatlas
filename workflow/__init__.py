@@ -7,6 +7,9 @@ from uuid import UUID
 from ._apply import apply, lock_sources
 from ._plan import ChangeError, approval_boundary, authorize, plan, require, snapshot, stamp, validate
 
+# A decision marker, not a person. It cannot be a directory login ID.
+DIRECT = 'single:direct'
+
 
 def _uuid(value):
     require(isinstance(value, str) and len(value) == 36)
@@ -92,15 +95,63 @@ def get_change(db, actor, change_id):
     return _result(change)
 
 
-def approve(db, actor, change_id, diff_hash):
-    from psycopg.errors import ExclusionViolation, UniqueViolation
-
-    require("approve" in actor.actions, 403, "FORBIDDEN")
+def _require_writer(db, diff_hash):
     require(isinstance(diff_hash, str) and re.fullmatch("[0-9a-f]{64}", diff_hash))
     # A transaction snapshot taken before the locks cannot see a collector
     # that commits while we wait. Autocommit would release the request lock.
     require(not db.autocommit and db.execute('SHOW transaction_isolation').fetchone() == ('read committed',),
             503, 'UNSAFE_TRANSACTION')
+
+
+def _commit(db, change, actor, current, decision):
+    proposed = plan(db, change['requester'], change['payload'], current)
+    require(proposed['diff_hash'] == change['diff_hash'], 409, 'DIFF_MISMATCH')
+    audit_id = apply(db, change, actor, current, decision)
+    applied = _record(db.execute('''
+        UPDATE ipam.change_request SET approver = %s, approved_at = %s, audit_id = %s
+        WHERE change_id = %s AND audit_id IS NULL
+          AND least(expires_at, %s::timestamptz) > clock_timestamp()
+        RETURNING *
+    ''', (decision, current.at, audit_id, change['change_id'], approval_boundary(change['payload'], current))))
+    require(applied, 409, 'APPROVAL_EXPIRED')
+    require(applied['approver'] == decision and applied['audit_id'] == audit_id, 503, 'WRITE_FAILED')
+    return _result(applied)
+
+
+def apply_direct(db, actor, payload, key, diff_hash):
+    """Only a fresh owner change or an exact replay, never a pending request by ID."""
+    from psycopg.errors import ExclusionViolation, UniqueViolation
+
+    from auth.single_operator import SOURCE
+
+    require(actor.subject == 'access' and actor.grants and all(g.group_id == SOURCE for g in actor.grants),
+            403, 'FORBIDDEN')
+    _require_writer(db, diff_hash)
+    try:
+        with db.transaction():
+            # submit serializes this owner/key. Existing pending rows and receipts
+            # from any other decision path are rejected, even on an exact match.
+            receipt = submit(db, actor, payload, key, replay_approver=DIRECT)
+            require(receipt['diff_hash'] == diff_hash, 409, 'DIFF_MISMATCH')
+            if receipt['status'] == 'APPLIED':
+                return receipt
+            change = _record(db.execute('''SELECT * FROM ipam.change_request WHERE change_id=%s
+                AND requester=%s AND request_key=%s AND audit_id IS NULL FOR UPDATE''',
+                (receipt['change_id'], actor.subject, key)))
+            require(change and change['payload'] == payload and change['diff_hash'] == diff_hash, 503, 'WRITE_FAILED')
+            lock_sources(db, payload)
+            current = snapshot(db, actor, 'request', payload, change['original_departments'])
+            require(current.at < change['expires_at'], 409, 'APPROVAL_EXPIRED')
+            return _commit(db, change, actor, current, DIRECT)
+    except (ExclusionViolation, UniqueViolation) as exc:
+        raise ChangeError(409, 'VERSION_CONFLICT') from exc
+
+
+def approve(db, actor, change_id, diff_hash):
+    from psycopg.errors import ExclusionViolation, UniqueViolation
+
+    require("approve" in actor.actions, 403, "FORBIDDEN")
+    _require_writer(db, diff_hash)
     change = _record(db.execute("""
         SELECT * FROM ipam.change_request WHERE change_id = %s FOR UPDATE
     """, (_uuid(change_id),)))
@@ -128,16 +179,6 @@ def approve(db, actor, change_id, diff_hash):
                 authorize(requester, 'request', payload, current.block, set(original) | current.departments)
             except ChangeError as exc:
                 raise ChangeError(409, 'REQUESTER_REVOKED') from exc
-            proposed = plan(db, change["requester"], payload, current)
-            require(proposed["diff_hash"] == diff_hash, 409, "DIFF_MISMATCH")
-            audit_id = apply(db, change, actor, current)
-            applied = _record(db.execute("""
-                UPDATE ipam.change_request SET approver = %s, approved_at = %s, audit_id = %s
-                WHERE change_id = %s AND audit_id IS NULL
-                  AND least(expires_at, %s::timestamptz) > clock_timestamp()
-                RETURNING *
-            """, (actor.subject, at, audit_id, change["change_id"], approval_boundary(payload, current))))
-            require(applied, 409, "APPROVAL_EXPIRED")
-            return _result(applied)
+            return _commit(db, change, actor, current, actor.subject)
     except (ExclusionViolation, UniqueViolation) as exc:
         raise ChangeError(409, "VERSION_CONFLICT") from exc

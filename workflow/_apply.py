@@ -198,7 +198,7 @@ def register_pool(db, actor, request_id, *, vrf, cidr, name, ticket, reason, ver
     return {'vrf': vrf, 'cidr': cidr, 'name': name, 'ticket': ticket, 'policy_version': after['version']}
 
 
-def apply(db, change, actor, current):
+def apply(db, change, actor, current, decision):
     at, block, rows = current.at, current.block, current.rows
     body = change["payload"]
     if body['action'].startswith('POOL_') or body['action'] == 'DELEGATE':
@@ -214,7 +214,7 @@ def apply(db, change, actor, current):
         address_id, policy_vrf, before, after = _address(db, body, at, rows[0], change['change_id'])
     trace = str(change["change_id"])
     after.update(requester=change["requester"], requested_at=stamp(change["requested_at"]),
-                 approver=actor.subject, ticket=body["ticket"], vrf=body["vrf"],
+                 approver=decision, ticket=body["ticket"], vrf=body["vrf"],
                  action=body["action"], expected_policy_version=body["policy_version"],
                  diff_hash=change["diff_hash"], affected_count=change["affected_count"],
                  change_id=trace, result="APPLIED")

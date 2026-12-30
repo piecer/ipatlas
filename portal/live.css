@@ -129,14 +129,15 @@ body[data-pilot] .account label { display: none; }
 @media (forced-colors: active) {
   #rail button[aria-pressed=true] { border-color: Highlight; text-decoration: underline; }
 }
-#practice-guide, #practice-help {
+#operator-guide, #practice-guide, #practice-help {
   margin-top: 12px; padding: 10px 14px; color: #075d50; background: #e2f5ef;
   border-left: 3px solid var(--teal); border-radius: 8px; font-size: 13px; overflow-wrap: anywhere;
 }
-#practice-guide { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-#practice-guide > div { flex: 1 1 320px; }
-#practice-guide button { white-space: normal; color: #075d50; border-color: #9ccac1; }
-#practice-guide p, #practice-help p { margin-top: 3px; color: #37575a; }
+#operator-guide, #practice-guide { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+#operator-guide > div, #practice-guide > div { flex: 1 1 320px; }
+#operator-guide button, #practice-guide button { white-space: normal; color: #075d50; border-color: #9ccac1; }
+#operator-guide p, #practice-guide p, #practice-help p { margin-top: 3px; color: #37575a; }
+#operator-apply, #operator-receipt { margin: 10px 8px 0 0; white-space: normal; }
 #practice-help summary { cursor: pointer; font-weight: 600; }
 #pilot-entry { max-width: 540px; margin: 8vh auto 0; padding: 30px; }
 #pilot-entry h2 { font-size: 21px; }

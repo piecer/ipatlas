@@ -25,6 +25,7 @@ import workflow
 from auth import demo_subject
 from auth.defaults import USERS
 from auth.policy import resolve
+from auth.single_operator import fresh_login, inventory_actor
 
 from . import (
     access,
@@ -101,14 +102,14 @@ def request_key(request):
     return keys[0]
 
 
-def export_worker(pool, stop, wake):
+def export_worker(pool, stop, wake, operator_local=None):
     # The database is the queue. A missed notification or a restart cannot
     # strand a committed job. Hold no connection while idle or backing off.
     while not stop.is_set():
         wake.clear()
         try:
             with pool.connection() as db:
-                processed = exports.run_one(db)
+                processed = exports.run_one(db, operator_local=operator_local)
         except Exception as exc:
             LOG.warning('export worker retry: %s', type(exc).__name__)
             stop.wait(1)
@@ -117,7 +118,10 @@ def export_worker(pool, stop, wake):
                 wake.wait(1)
 
 
-def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, practice=False, quick_apply=False):
+def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, practice=False, quick_apply=False,
+               single_operator=False):
+    if type(single_operator) is not bool or (single_operator and (accounts is None or writes is not True)):
+        raise ValueError('Single operator requires explicit writable account login')
     if type(quick_apply) is not bool or (quick_apply and (practice is not True or writes is not True)):
         raise ValueError('Quick apply requires explicit writable practice')
     if practice and (not writes or accounts is not None or pilot is not None or shared_cursors is not None):
@@ -147,6 +151,8 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
                 if accounts:
                     from ops.accounts import ready
                     ready(db, local=accounts.local)
+                    if single_operator:
+                        app.state.operator_start, = db.execute('SELECT clock_timestamp()').fetchone()
                 elif db.execute("SELECT to_regclass('ipam.login_profile') IS NOT NULL").fetchone() != (False,):
                     raise RuntimeError('Account database cannot use demo identities')
                 elif db.execute('SELECT synthetic FROM ipam_demo.v2_marker').fetchall() != [(True,)]:
@@ -172,7 +178,8 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
                     app.state.broker = Broker(pilot)
             if writes and not app.state.cutover:
                 app.state.export_wake = wake
-                worker = Thread(target=export_worker, args=(pool, stop, wake), name='ipatlas-exports')
+                operator_local = accounts.local if accounts and single_operator else None
+                worker = Thread(target=export_worker, args=(pool, stop, wake, operator_local), name='ipatlas-exports')
                 worker.start()
             yield
         finally:
@@ -311,7 +318,11 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
             edit = mutate and action == 'manage_access'
             if accounts:
                 from auth.accounts import locked
-                actor, _ = locked(db, request.state.token, request.state.subject, edit=edit)
+                actor, login = locked(db, request.state.token, request.state.subject, edit=edit)
+                if (single_operator and action != 'manage_access' and actor.subject == 'access'
+                        and fresh_login(db, login, app.state.operator_start)):
+                    request.state.operator = actor
+                    actor = inventory_actor(db, actor, local=accounts.local)
             else:
                 actor = resolve(db, request.state.subject, edit=edit)
             if pilot:
@@ -350,6 +361,11 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
     def session(request: Request):
         with authorized(request) as (_, actor):
             info = access.session(actor, request.state.write_enabled, app.state.integrated, now())
+            admin = getattr(request.state, 'operator', None)
+            if admin:
+                info['single_operator'] = True
+                info['actions'] = sorted(actor.actions | admin.actions)
+                info['groups'] = [{'id': g.id, 'name': g.name} for g in admin.groups]
             if app.state.followup and followup.eligible(actor):
                 info['followup'] = True
             if not pilot and not app.state.cutover:
@@ -542,7 +558,37 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
     @app.post('/api/v2/changes')
     def submit(request: Request):
         with authorized(request, 'request', mutate=True) as (db, actor):
+            if getattr(request.state, 'operator', None):
+                raise Problem(403, 'FORBIDDEN')
             return change_receipt(db, workflow.submit(db, actor, change_payload(request), request_key(request)), 202)
+
+    def preview_hash(request):
+        hashes = request.headers.getlist('x-preview-hash')
+        if (not request.headers.getlist('x-access-revision') or len(hashes) != 1
+                or not re.fullmatch('[0-9a-f]{64}', hashes[0])):
+            raise Problem()
+        return hashes[0]
+
+    if single_operator:
+        @app.post('/api/v2/operator/apply')
+        def apply_operator(request: Request):
+            with authorized(request, 'request', mutate=True) as (db, actor):
+                if not getattr(request.state, 'operator', None):
+                    raise Problem(403, 'FORBIDDEN')
+                result = workflow.apply_direct(db, actor, change_payload(request), request_key(request), preview_hash(request))
+                return change_receipt(db, result)
+
+        @app.get('/api/v2/operator/receipt')
+        def operator_receipt(request: Request):
+            with authorized(request, 'request') as (db, actor):
+                if not getattr(request.state, 'operator', None):
+                    raise Problem(403, 'FORBIDDEN')
+                row = db.execute('''SELECT change_id FROM ipam.change_request
+                    WHERE requester=%s AND request_key=%s AND approver=%s AND audit_id IS NOT NULL''',
+                    (actor.subject, request_key(request), workflow.DIRECT)).fetchone()
+                if row is None:
+                    raise Problem(404, 'NOT_FOUND')
+                return change_receipt(db, workflow.get_change(db, actor, str(row[0])))
 
     if quick_apply:
         automatic_subject = 'practice:auto'
@@ -576,10 +622,7 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
         def apply_practice(request: Request):
             with authorized(request, 'request', mutate=True) as (db, actor):
                 require_practice_manager(db, actor)
-                hashes = request.headers.getlist('x-preview-hash')
-                if (not request.headers.getlist('x-access-revision') or len(hashes) != 1
-                        or not re.fullmatch('[0-9a-f]{64}', hashes[0])):
-                    raise Problem()
+                expected = preview_hash(request)
                 # Use the live demo reviewer's scope, but never attribute an
                 # automated decision to a person. ':' cannot occur in a login ID.
                 reviewer = resolve(db, 'approver')
@@ -590,9 +633,9 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
                 # authorization must leave no pending request behind.
                 receipt = workflow.submit(db, actor, change_payload(request), request_key(request),
                                           replay_approver=automatic.subject)
-                if receipt['diff_hash'] != hashes[0]:
+                if receipt['diff_hash'] != expected:
                     raise Problem(409, 'DIFF_MISMATCH')
-                return change_receipt(db, workflow.approve(db, automatic, receipt['change_id'], hashes[0]))
+                return change_receipt(db, workflow.approve(db, automatic, receipt['change_id'], expected))
 
     @app.get('/api/v2/changes/{change_id}')
     def review(request: Request, change_id: str):
@@ -618,6 +661,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--port', type=int, default=18766)
     parser.add_argument('--local-accounts', action='store_true', help='Private loopback account demo only')
+    parser.add_argument('--single-operator', action='store_true', help='Direct IP management by access in the account demo')
     parser.add_argument('--practice', action='store_true', help='For ops.local demo --practice only')
     parser.add_argument('--quick-apply', action='store_true', help='Offer one-step changes in practice only')
     mode = parser.add_mutually_exclusive_group()
@@ -625,6 +669,8 @@ def main():
     mode.add_argument('--pilot', choices=('soc', 'security'))
     mode.add_argument('--read-workers', type=int, choices=range(1, 9), default=1)
     args = parser.parse_args()
+    if args.single_operator and not (args.local_accounts and args.enable_writes and not args.practice):
+        parser.error('--single-operator requires --local-accounts --enable-writes without practice')
     if args.quick_apply and not args.practice:
         parser.error('--quick-apply requires --practice')
     if args.practice and (not args.enable_writes or args.local_accounts or args.read_workers != 1):
@@ -636,7 +682,7 @@ def main():
         from .readers import serve_forever
         return serve_forever(args.port, args.read_workers)
     uvicorn.run(create_app(writes=args.enable_writes, pilot=args.pilot, accounts=profile,
-                           practice=args.practice, quick_apply=args.quick_apply),
+                           practice=args.practice, quick_apply=args.quick_apply, single_operator=args.single_operator),
                 host='127.0.0.1', port=args.port,
                 access_log=False, proxy_headers=False, ws='none')
 

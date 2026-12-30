@@ -18,7 +18,15 @@ const appliedNotes = {
 };
 const statuses = {PREVIEW: '미리보기', PENDING: '승인 대기', APPLIED: '적용 완료'};
 
-export function reservationNote(period) {
+export function transitionNote(action, direct) {
+  if (direct && action === 'RELEASE') return '반납하면 기존 할당·예약이 종료됩니다. 최소 24시간 유예 후 다시 검증하고 반납을 확정해야 합니다.';
+  if (direct && action === 'FINALIZE') return '유예 기간, 최근 관측과 의존성을 다시 확인하고 미할당으로 전환합니다.';
+  return transitionNotes[action] ?? '';
+}
+
+export function reservationNote(period, direct = false) {
+  if (direct) return period.valid_from ? '시작 시각 전에 직접 적용하세요. 예약은 지정한 시각부터 시작됩니다.' :
+    '직접 적용하면 예약이 바로 시작됩니다. 종료 시각을 확인하세요.';
   return period.valid_from ? '예약 시작 전까지 승인이 필요합니다. 승인 기한은 신청 후 최대 15분입니다.' :
     '승인 즉시 예약이 시작됩니다. 종료 전까지 승인이 필요하며 승인 기한은 신청 후 최대 15분입니다.';
 }
@@ -124,17 +132,18 @@ export function mountChangeReceipt(diff, approve, {
     const start = p.valid_from ?? (reservation && result.status === 'APPLIED' ? result.as_of : null);
     const impact = `${pool ? '대역 크기' : '영향'} ${result.affected_count}개`;
     const title = node('h3', `${statuses[result.status]} · ${impact}`);
-    const times = {PREVIEW: '미리보기', PENDING: '신청', APPLIED: reservation ? '승인' : '적용'};
+    const times = {PREVIEW: '미리보기', PENDING: '신청', APPLIED: reservation && !context.direct ? '승인' : '적용'};
     const parts = [title, node('p', `${times[result.status]} 시각 · ${displayTime(result.as_of)}`), facts([
         ['작업', actions[p.action]], ['대상', `${p.vrf} · ${p.cidr || p.ip}`],
         ...(pool ? [['이름', p.name ?? '—'], ['기존 부서', p.from_department ?? '—'], ['이동 위치', p.destination ?? '—']]
           : [['용도', p.purpose ?? '—'], ['주소 버전', p.address_version ?? '—']]),
         ['대상 부서', p.department_code ?? (p.destination ? p.from_department : '—')],
-        [reservation ? '예약 시작 (포함)' : '시작', start ? displayTime(start) : '승인 시'],
+        [reservation ? '예약 시작 (포함)' : '시작', start ? displayTime(start) : context.direct ? '직접 적용 시' : '승인 시'],
         [reservation ? '예약 종료 (제외)' : '종료', p.valid_to ? displayTime(p.valid_to) : '—'],
         ['정책 버전', p.policy_version],
         ['사유', p.reason], ['티켓', p.ticket],
-        ['요청자', result.requester], ['승인 만료', utc(result.expires_at) ? displayTime(result.expires_at) : '—'],
+        ...(context.direct ? [['작업자', result.requester], ['처리 방식', '1인 운영 · 직접 적용']] :
+          [['요청자', result.requester], ['승인 만료', utc(result.expires_at) ? displayTime(result.expires_at) : '—']]),
         ['차이 해시', result.diff_hash],
       ])];
     if (pool) parts.push(node('p', '대역 단위 변경입니다. 기존 원장은 보호되며 개인별 접근 권한과 개별 IP 할당은 별도입니다.', 'notice'));
@@ -142,20 +151,25 @@ export function mountChangeReceipt(diff, approve, {
       const next = {ASSIGN: '승인 시점에 사용 등록이 적용됐습니다. 신청자는 주소 탐색에서 사용 부서와 용도를 확인할 수 있습니다.',
         POOL_REGISTER: '관리 대역이 등록됐습니다. 신청자는 IP 자원 관리를 새로고침한 뒤 부서 배정을 진행할 수 있습니다.',
         POOL_ALLOCATE: '부서 배정이 적용됐습니다. 신청자는 IP 자원 관리에서 배정된 대역을 선택해 IP 사용 등록을 시작할 수 있습니다.'};
-      const note = result.status === 'APPLIED' ? next[p.action] : result.status === 'PREVIEW' ?
+      const directNext = {ASSIGN: 'IP 사용 등록을 마쳤습니다. 주소 상세에서 용도를 확인하세요.',
+        POOL_REGISTER: '관리 대역을 등록했습니다. 부서 배정으로 이어가세요.',
+        POOL_ALLOCATE: '부서 배정을 마쳤습니다. IP 사용 등록에서 주소를 선택하세요.'};
+      const note = context.direct ? (result.status === 'APPLIED' ? directNext[p.action] : '아직 적용 전입니다. 대상과 입력 내용을 확인하세요.') :
+        result.status === 'APPLIED' ? next[p.action] : result.status === 'PREVIEW' ?
         '아직 신청 전입니다. 대상과 입력 내용을 확인하세요.' : '아직 적용되지 않았습니다. 승인자가 요청을 검토해야 합니다.';
       parts.splice(1, 0, node('p', note, 'change-next'));
     }
     if (reservation) parts.push(node('p', result.status === 'APPLIED' ?
-      '예약 일정을 등록했습니다. 현재 상태는 주소 탐색에서 새로고침해 확인하세요.' : reservationNote(p), 'notice'));
-    const note = (result.status === 'APPLIED' ? appliedNotes : transitionNotes)[p.action];
+      '예약 일정을 등록했습니다. 현재 상태는 주소 탐색에서 새로고침해 확인하세요.' : reservationNote(p, context.direct), 'notice'));
+    const note = result.status !== 'APPLIED' ? transitionNote(p.action, context.direct) :
+      context.direct && p.action === 'FINALIZE' ? '미할당으로 전환했습니다. 재사용 전 현재 원장을 확인하세요.' : appliedNotes[p.action];
     if (note) parts.push(node('p', note, 'notice'));
     if (p.checks === 'ASSET_DNS_SECURITY') parts.push(node('p', '의존 자산·DNS·보안 정책 확인 완료'));
     if (p.release_id) parts.push(node('p', `원반납 요청 ${p.release_id}`));
     if (result.change_id) {
       const receipt = node('code', result.change_id);
       receipt.id = 'receipt';
-      parts.push(node('strong', '요청 ID '), receipt);
+      parts.push(node('strong', context.direct ? '변경 ID ' : '요청 ID '), receipt);
       remember(result.change_id);
     }
     if (p.action === 'DELEGATE') parts.push(node('p', '더 긴 대역과 개별 지정은 유지합니다. 영향 수는 조회 필터와 무관합니다.'));
