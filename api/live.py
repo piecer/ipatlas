@@ -36,6 +36,7 @@ from . import (
     inbox,
     inventory,
     pools,
+    probes,
     signin,
 )
 from . import pilot as pilot_api
@@ -119,7 +120,7 @@ def export_worker(pool, stop, wake, operator_local=None):
 
 
 def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, practice=False, quick_apply=False,
-               single_operator=False):
+               single_operator=False, probe_dir=None):
     if type(single_operator) is not bool or (single_operator and (accounts is None or writes is not True)):
         raise ValueError('Single operator requires explicit writable account login')
     if type(quick_apply) is not bool or (quick_apply and (practice is not True or writes is not True)):
@@ -128,6 +129,11 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
         raise ValueError('Practice requires the writable, single-process synthetic demo')
     if accounts is not None and (not isinstance(accounts, signin.Origin) or pilot is not None or shared_cursors is not None):
         raise ValueError('Account authentication cannot mix with pilot or demo readers')
+    monitoring = None
+    if probe_dir is not None:
+        if accounts is None:
+            raise ValueError('Probe monitoring requires account login')
+        monitoring = probes.Plan.load(probe_dir, local=accounts.local)
     if accounts is None and os.environ.get('IPAM_DISPOSABLE') != 'yes':
         raise RuntimeError('Only isolated IPAtlas demo databases are supported')
     if pilot is not None and (writes or pilot not in ('soc', 'security')):
@@ -299,6 +305,8 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
                   'operations.js', 'operations.css',
                   'planning.js', 'planning.css', 'metrics.js', 'inspection.js', 'followup.js', 'followup.css',
                   'dashboard.js', 'dashboard.css', 'pools.js', 'pools.css', 'pool_tree.js', 'pool_tree.css')
+        if monitoring:
+            assets += ('probes.js', 'probes.css')
         if accounts:
             assets += ('login.js', 'login.css', 'account.js', 'account.css', 'identity.js')
         if asset not in assets and not (pilot and asset == 'pilot.js'):
@@ -368,6 +376,8 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
                 info['groups'] = [{'id': g.id, 'name': g.name} for g in admin.groups]
             if app.state.followup and followup.eligible(actor):
                 info['followup'] = True
+            if monitoring and 'read' in actor.actions:
+                info['probes'] = True
             if not pilot and not app.state.cutover:
                 permitted = [v for v in actor.vrfs if pools.eligible(actor, v)]
                 if permitted:
@@ -445,6 +455,14 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
     @app.get('/api/v2/dashboard')
     def allocation_dashboard(request: Request):
         return read(request, 'read', dashboard.report)
+
+    @app.get('/api/v2/probes')
+    def probe_report(request: Request):
+        if monitoring is None:
+            raise Problem(404, 'NOT_FOUND')
+        # A concurrent replacement must not be joined to an older owner snapshot,
+        # even if collection started before this GET. Reuse the same bytes on retry.
+        return read(request, 'read', probes.report, monitoring, probes.capture(monitoring))
 
     @app.get('/api/v2/dashboard/verification')
     def verify_dashboard(request: Request):
@@ -661,6 +679,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--port', type=int, default=18766)
     parser.add_argument('--local-accounts', action='store_true', help='Private loopback account demo only')
+    parser.add_argument('--probe-dir', type=Path, help='Local account monitoring directory')
     parser.add_argument('--single-operator', action='store_true', help='Direct IP management by access in the account demo')
     parser.add_argument('--practice', action='store_true', help='For ops.local demo --practice only')
     parser.add_argument('--quick-apply', action='store_true', help='Offer one-step changes in practice only')
@@ -669,6 +688,8 @@ def main():
     mode.add_argument('--pilot', choices=('soc', 'security'))
     mode.add_argument('--read-workers', type=int, choices=range(1, 9), default=1)
     args = parser.parse_args()
+    if args.probe_dir is not None and not args.local_accounts:
+        parser.error('--probe-dir requires --local-accounts')
     if args.single_operator and not (args.local_accounts and args.enable_writes and not args.practice):
         parser.error('--single-operator requires --local-accounts --enable-writes without practice')
     if args.quick_apply and not args.practice:
@@ -681,7 +702,7 @@ def main():
     if args.read_workers > 1:
         from .readers import serve_forever
         return serve_forever(args.port, args.read_workers)
-    uvicorn.run(create_app(writes=args.enable_writes, pilot=args.pilot, accounts=profile,
+    uvicorn.run(create_app(writes=args.enable_writes, pilot=args.pilot, accounts=profile, probe_dir=args.probe_dir,
                            practice=args.practice, quick_apply=args.quick_apply, single_operator=args.single_operator),
                 host='127.0.0.1', port=args.port,
                 access_log=False, proxy_headers=False, ws='none')

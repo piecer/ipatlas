@@ -65,7 +65,7 @@ class Transport(unittest.TestCase):
 
 
 @contextmanager
-def server(*, writes=True, tls=None, single_operator=False):
+def server(*, writes=True, tls=None, single_operator=False, probe_dir=None):
     import socket
     import threading
     from time import monotonic, sleep
@@ -78,7 +78,8 @@ def server(*, writes=True, tls=None, single_operator=False):
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         base = ('https' if tls else 'http') + '://127.0.0.1:' + str(sock.getsockname()[1])
-        app = create_app(writes=writes, accounts=Origin(base, local=not tls), single_operator=single_operator)
+        app = create_app(writes=writes, accounts=Origin(base, local=not tls), single_operator=single_operator,
+                         probe_dir=probe_dir)
         service = uvicorn.Server(uvicorn.Config(app, access_log=False, proxy_headers=False, log_level='warning',
                                                 ws='none', timeout_graceful_shutdown=5,
                                                 ssl_certfile=str(tls[0]) if tls else None,
