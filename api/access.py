@@ -15,6 +15,7 @@ FIELDS = {
     'create_vrf': {'vrf', 'scope'}, 'create_department': {'code', 'name'},
     'update_department': {'code', 'name'}, 'delete_department': {'code'},
     'expand_vrf': {'vrf', 'scope', 'policy_version'},
+    'delete_vrf': {'vrf', 'scope', 'policy_version'},
     'create_pool': {'vrf', 'cidr', 'name', 'ticket', 'policy_version'},
     'create_group': {'id', 'name', 'parent_id'}, 'update_group': {'id', 'name', 'parent_id'},
     'delete_group': {'id'}, 'dissolve_group': {'id'},
@@ -24,7 +25,8 @@ FIELDS = {
     'update_grant': {'id', 'vrf', 'cidr', 'department_code', 'actions'},
     'revoke_grant': {'id'},
 }
-LIFECYCLE = frozenset(('delete_user', 'dissolve_group', 'update_grant', 'update_department', 'delete_department'))
+LIFECYCLE = frozenset(('delete_user', 'dissolve_group', 'update_grant', 'update_department',
+                       'delete_department', 'delete_vrf'))
 NEW_DEPARTMENT_CODE = re.compile('[A-Za-z][A-Za-z0-9_-]{0,31}')
 
 
@@ -61,7 +63,7 @@ def catalog(db, writes, *, as_of=None):
         # in the same statement, even when the role sees no rows at all.
         rows = cur.execute('''SELECT visibility.filtered, v.vrf, v.management_cidr
                               FROM (SELECT row_security_active('ipam.vrf') AS filtered) visibility
-                              LEFT JOIN ipam.vrf v ON NOT visibility.filtered
+                              LEFT JOIN ipam.vrf v ON NOT visibility.filtered AND v.deleted_at IS NULL
                               ORDER BY v.vrf LIMIT 129''').fetchall()
         if rows[0]['filtered']:
             raise Problem(503, 'UNAVAILABLE')
@@ -97,7 +99,7 @@ _SNAPSHOTS = {
 }
 
 
-def _snapshot(kind, target, stored, *, expansion=False):
+def _snapshot(kind, target, stored, *, require_scope=False):
     if stored is None:
         return None
     fields = _SNAPSHOTS[kind]
@@ -141,7 +143,7 @@ def _snapshot(kind, target, stored, *, expansion=False):
         else:
             version = data['policy_version']
             _check(type(version) is int and 0 <= version < 2**53)
-            _check('scope' in stored if expansion else version == 1)
+            _check('scope' in stored if require_scope else version == 1)
             # Older receipts have no scope. Never invent a historical value.
             if 'scope' in stored:
                 _check(type(stored['scope']) is str)
@@ -197,7 +199,7 @@ def history(db, actor, params):
             for side, exists in [('before', verb not in ('create', 'add')),
                                  ('after', verb not in ('delete', 'revoke', 'dissolve'))]:
                 stored = row.pop(side + '_data')
-                row[side] = _snapshot(kind, row['target'], stored, expansion=verb == 'expand')
+                row[side] = _snapshot(kind, row['target'], stored, require_scope=verb in ('expand', 'delete'))
                 _check((row[side] is not None) == exists)
                 if exists and verb == 'dissolve':
                     _dissolved(row[side], stored)
@@ -432,6 +434,8 @@ def _register(db, data, payload):
     _identifier(vrf)
     _check(type(payload['scope']) is str)
     scope = network(payload['scope'])
+    if db.execute('SELECT 1 FROM ipam.vrf WHERE vrf=%s AND deleted_at IS NOT NULL', (vrf,)).fetchone():
+        raise Problem(409, 'RETIRED_ID')
     if len(data['vrfs']) >= 128:
         raise Problem(409, 'POLICY_LIMIT')
     saved = db.execute('''INSERT INTO ipam.vrf(vrf,management_cidr) VALUES (%s,%s)
@@ -450,7 +454,7 @@ def _register(db, data, payload):
 def update(db, actor, payload, request_id, *, setup=False):
     """Called after exclusive resolution. Any failed write, including audit, aborts the edit."""
     op = payload.get('op')
-    if op in ('create_vrf', 'expand_vrf', 'create_pool') and not setup:
+    if op in ('create_vrf', 'expand_vrf', 'delete_vrf', 'create_pool') and not setup:
         raise Problem(403, 'FORBIDDEN')
     _check(type(op) is str and op in FIELDS and payload.keys() == FIELDS[op] | {'op', 'revision', 'reason'})
     _text(payload['reason'], 200)
@@ -479,6 +483,18 @@ def update(db, actor, payload, request_id, *, setup=False):
         _identifier(target)
         _check(target in data['vrfs'] and type(payload['scope']) is str)
         before, after = expand_vrf(db, actor, request_id, payload, network(payload['scope']))
+    elif op == 'delete_vrf':
+        from .vrf_lifecycle import retire
+
+        if actor.subject != 'access':
+            raise Problem(403, 'FORBIDDEN')
+        target, version = payload['vrf'], payload['policy_version']
+        _identifier(target)
+        _check(type(payload['scope']) is str and type(version) is int and 0 <= version < 2**53)
+        scope = network(payload['scope'])
+        if target not in data['vrfs']:
+            raise Problem(404, 'NOT_FOUND')
+        before, after = retire(db, target, scope, version), None
     elif op == 'dissolve_group':
         target = payload['id']
         before, after = _dissolve(db, data, target), None
@@ -536,6 +552,10 @@ def update(db, actor, payload, request_id, *, setup=False):
     result = catalog(db, True)
     if op in ('update_department', 'delete_department') and _lookup(result['departments'], 'code', target) != after:
         raise Problem(503, 'WRITE_FAILED')
+    if op == 'delete_vrf':
+        expected = {v: net for v, net in data['vrf_scopes'].items() if v != target}
+        if result['vrf_scopes'] != expected or result['grants'] != data['grants']:
+            raise Problem(503, 'WRITE_FAILED')
     if op == 'create_pool':
         result['registered_pool'] = after
     elif op == 'expand_vrf' and (after is None or result['vrf_scopes'].get(target) != after['scope']

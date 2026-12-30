@@ -69,6 +69,170 @@ class Lifecycle(unittest.TestCase):
                          (op, str(target), '조직 변경', 'access'))
         return event
 
+    def test_delete_vrf_preserves_policy_history_and_rejects_reuse(self):
+        from io import BytesIO
+
+        import psycopg
+
+        from auth import management_scope
+        from contracts.check_v2 import validate
+        from importers.ledger import import_csv
+
+        ordinary, _ = self.account('reader-vrf', [])
+        self.edit('create_vrf', vrf='typo', scope='192.0.2.7/32')
+        self.edit('expand_vrf', vrf='typo', scope='192.0.2.0/24', policy_version=1)
+        before = self.state
+        target = {'vrf': 'typo', 'scope': '192.0.2.0/24', 'policy_version': 2}
+        body = dict(target, op='delete_vrf', revision=before['revision'], reason='오등록')
+        readonly = self.client(self.readonly)
+        readonly.login('access', self.secret)
+        readonly.api('access', body, 403)
+        ordinary.api('access', body, 403)
+        for key, value in [('scope', '192.0.2.1/24'), ('policy_version', True), ('force', True)]:
+            self.edit('delete_vrf', 422, **(target | {key: value}))
+        for key, value, code in [('scope', '192.0.2.7/32', 'VERSION_CONFLICT'), ('policy_version', 1, 'VERSION_CONFLICT'),
+                                 ('revision', before['revision'] - 1, 'POLICY_STALE')]:
+            self.assertEqual(self.edit('delete_vrf', 409, **(target | {key: value}))['code'], code)
+        self.edit('delete_vrf', **target)
+        validate('/api/v2/access', 'post', 200, self.state)
+        for state in (self.state, self.admin.api('access')):
+            self.assertEqual(state['vrfs'], [v for v in before['vrfs'] if v != 'typo'])
+            self.assertEqual(state['grants'], before['grants'])
+            for key in ('vrf_scopes', 'pool_versions'):
+                self.assertNotIn('typo', state[key])
+        event = self.history('delete_vrf', 'typo')
+        self.assertEqual((event['before'], event['after']), (target, None))
+        self.assertEqual(self.history('expand_vrf', 'typo')['after'], target)
+        self.edit('delete_vrf', 404, **target)
+        self.assertEqual(self.edit('create_vrf', 409, vrf='typo', scope='192.0.2.0/24')['code'], 'RETIRED_ID')
+        with psycopg.connect() as db:
+            self.assertIsNone(management_scope(db, 'typo'))
+            rows = db.execute('''SELECT version,valid_from,valid_to,deleted_at FROM ipam.policy_history
+                JOIN ipam.vrf USING(vrf) WHERE vrf='typo' ORDER BY version''').fetchall()
+            self.assertEqual([r[0] for r in rows], [1, 2])
+            self.assertEqual(rows[0][2], rows[1][1])
+            self.assertIsNotNone(rows[1][3])
+            self.assertEqual(rows[1][2], rows[1][3])
+            self.assertEqual(db.execute('SELECT action FROM ipam.login_audit WHERE request_id=%s',
+                                        (event['request_id'],)).fetchall(), [('access',)])
+            source = b'vrf,ip,allocation,department_code\ntypo,192.0.2.7,FREE,\n'
+            report = import_csv(db, BytesIO(source), as_of=rows[1][1], apply=True)
+            self.assertEqual(report['quarantine'], [{'line': 2, 'reason': 'UNKNOWN_VRF'}])
+            self.assertEqual(db.execute("SELECT id FROM ipam.address WHERE vrf='typo'").fetchall(), [])
+
+    def test_delete_vrf_rejects_references_without_removing_them(self):
+        import psycopg
+
+        self.group('network-view')
+        scope = '192.0.2.0/24'
+        for vrf in ('net-grant', 'net-pool', 'net-addr', 'net-source', 'net-request', 'net-export', 'net-prefix'):
+            with self.subTest(vrf=vrf):
+                self.edit('create_vrf', vrf=vrf, scope=scope)
+                if vrf == 'net-grant':
+                    self.edit('add_grant', vrf=vrf, cidr=scope, department_code=None, group_id='network-view',
+                              actions=['read'])
+                elif vrf == 'net-pool':
+                    self.edit('create_pool', vrf=vrf, cidr=scope, name='기존 상위 대역', policy_version=1, ticket='T1')
+                elif vrf == 'net-addr':
+                    with psycopg.connect() as db:
+                        db.execute("INSERT INTO ipam.address(vrf,ip) VALUES ('net-addr','192.0.2.7')")
+                elif vrf == 'net-source':
+                    with psycopg.connect() as db:
+                        db.execute('''INSERT INTO ipam.observation_scope(scope_id,source,vrf,network)
+                                      VALUES ('scope-a','flow','net-source','192.0.2.0/24')''')
+                elif vrf == 'net-request':
+                    with psycopg.connect() as db:
+                        db.execute('''INSERT INTO ipam.change_request(requester,request_key,payload,original_departments,
+                                      diff_hash,affected_count,requested_at,expires_at)
+                            VALUES ('requester',gen_random_uuid(),'{"vrf":"net-request","action":"POOL_REGISTER"}',
+                                    '{}',repeat('a',64),1,now(),now()+interval '15 minutes')''')
+                elif vrf == 'net-export':
+                    with psycopg.connect() as db:
+                        db.execute('''INSERT INTO ipam.export_job(owner,request_key,request_id,policy_revision,vrf,cidr,reason)
+                            VALUES ('access',gen_random_uuid(),gen_random_uuid(),1,'net-export','192.0.2.0/24','기존 작업')''')
+                else:
+                    self.edit('create_department', code='VRF-D', name='기존 담당')
+                    with psycopg.connect() as db:
+                        db.execute('''INSERT INTO ipam.prefix(vrf,network,department_code,valid_from)
+                                      VALUES ('net-prefix','192.0.2.0/25','VRF-D',now())''')
+                before = self.state
+                denied = self.edit('delete_vrf', 409, vrf=vrf, scope=scope, policy_version=before['pool_versions'][vrf])
+                self.assertEqual(denied['code'], 'VRF_IN_USE')
+                state = self.admin.api('access')
+                for key in ('grants', 'vrfs', 'pool_versions', 'audit'):
+                    self.assertEqual(before[key], state[key])
+
+    def test_delete_vrf_waits_for_address_import_and_rolls_back_on_audit_failure(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from time import monotonic, sleep
+
+        import psycopg
+
+        scope = '192.0.2.0/24'
+        self.edit('create_vrf', vrf='empty-1', scope=scope)
+        target = {'vrf': 'empty-1', 'scope': scope, 'policy_version': 1}
+        with ThreadPoolExecutor(1) as pool, psycopg.connect() as db:
+            db.execute("INSERT INTO ipam.address(vrf,ip) VALUES ('empty-1','192.0.2.7')")
+            deletion = pool.submit(self.edit, 'delete_vrf', 409, **target)
+            deadline = monotonic() + 2
+            while not db.execute('''SELECT 1 FROM pg_locks WHERE relation='ipam.address'::regclass
+                                    AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))''').fetchone():
+                if deletion.done():
+                    deletion.result()
+                    self.fail('deletion did not wait for address insertion')
+                self.assertLess(monotonic(), deadline)
+                sleep(.01)
+            db.commit()
+            self.assertEqual(deletion.result()['code'], 'VRF_IN_USE')
+        self.edit('create_vrf', vrf='empty-2', scope=scope)
+        with psycopg.connect(autocommit=True) as db:
+            db.execute('''CREATE FUNCTION ipam.skip_retirement() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RETURN NULL; END $$;
+                CREATE TRIGGER skip_retirement BEFORE INSERT ON ipam.access_audit
+                FOR EACH ROW WHEN (NEW.op='delete_vrf') EXECUTE FUNCTION ipam.skip_retirement()''')
+            try:
+                self.assertEqual(self.edit('delete_vrf', 503, **dict(target, vrf='empty-2'))['code'], 'AUDIT_UNAVAILABLE')
+                self.assertEqual(db.execute('''SELECT deleted_at,valid_to FROM ipam.vrf JOIN ipam.policy_history USING(vrf)
+                                   WHERE vrf='empty-2' ''').fetchall(), [(None, None)])
+            finally:
+                db.execute('DROP TRIGGER skip_retirement ON ipam.access_audit; DROP FUNCTION ipam.skip_retirement()')
+
+    def test_delete_vrf_fails_closed_on_missing_policy_or_suppressed_write(self):
+        from ipaddress import IPv4Network
+
+        import psycopg
+
+        from api.inputs import Problem
+        from api.vrf_lifecycle import retire
+
+        scope = '192.0.2.7/32'
+        self.edit('create_vrf', vrf='held', scope=scope)
+        with psycopg.connect() as db:
+            db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+            with self.assertRaises(Problem) as failure:
+                retire(db, 'held', IPv4Network(scope), 1)
+            self.assertEqual(failure.exception.code, 'UNSAFE_TRANSACTION')
+            db.rollback()
+            with self.assertRaises(Problem) as failure:
+                retire(db, 'missing', IPv4Network(scope), 1)
+            self.assertEqual(failure.exception.code, 'NOT_FOUND')
+        with psycopg.connect(autocommit=True) as db:
+            db.execute('''CREATE FUNCTION ipam.skip_vrf_update() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RETURN NULL; END $$;
+                CREATE TRIGGER skip_vrf_update BEFORE UPDATE ON ipam.vrf FOR EACH ROW
+                WHEN (NEW.vrf='held') EXECUTE FUNCTION ipam.skip_vrf_update()''')
+            try:
+                self.assertEqual(self.edit('delete_vrf', 503, vrf='held', scope=scope, policy_version=1)['code'],
+                                 'WRITE_FAILED')
+                self.assertEqual(db.execute("SELECT valid_to FROM ipam.policy_history WHERE vrf='held'").fetchall(),
+                                 [(None,)])
+            finally:
+                db.execute('DROP TRIGGER skip_vrf_update ON ipam.vrf; DROP FUNCTION ipam.skip_vrf_update()')
+            db.execute("UPDATE ipam.policy_history SET valid_to=clock_timestamp() WHERE vrf='held'")
+            self.assertEqual(self.edit('delete_vrf', 409, vrf='held', scope=scope, policy_version=1)['code'],
+                             'HISTORY_INCOMPLETE')
+            self.assertIn('held', self.admin.api('access')['vrfs'])
+
     def test_delete_user_removes_memberships_credentials_and_access_not_history(self):
         import psycopg
 
@@ -332,5 +496,9 @@ class Lifecycle(unittest.TestCase):
 
         with psycopg.connect() as db, db.transaction(force_rollback=True):
             db.execute('ALTER TABLE ipam.department RENAME COLUMN deleted_at TO missing_column')
+            with self.assertRaises(psycopg.errors.UndefinedColumn):
+                accounts.ready(db)
+        with psycopg.connect() as db, db.transaction(force_rollback=True):
+            db.execute('ALTER TABLE ipam.vrf RENAME COLUMN deleted_at TO missing_column')
             with self.assertRaises(psycopg.errors.UndefinedColumn):
                 accounts.ready(db)

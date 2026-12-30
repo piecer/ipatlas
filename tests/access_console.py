@@ -1167,6 +1167,60 @@ def inspect_vrf_registration(page):
     page.evaluate('dispose()')
 
 
+def inspect_vrf_deletion(page):
+    page.set_viewport_size({'width': 320, 'height': 690})
+    for case in ('missing-version', 'readonly', 'lost', 'wrong-target', 'changed-grant', 'busy', 'stale', 'success'):
+        data = account_directory(page)
+        data['pool_versions'] = {'core': 1, 'lab': 4}
+        data['grants'].pop()
+        if case == 'missing-version':
+            del data['pool_versions']['lab']
+        data['write_enabled'] = case != 'readonly'
+        reply(page, data)
+        page.locator('#acl-setup summary').click()
+        remove = page.locator('#setup-vrf-delete')
+        assert remove.is_disabled()  # core has a grant
+        page.locator('#setup-vrf').select_option('lab')
+        if case in ('missing-version', 'readonly'):
+            assert remove.is_disabled()
+        else:
+            page.locator('#setup-cidr').fill('10.10.2.0/24')
+            remove.click()
+            page.locator('#acl-confirm-vrf').fill('lab')
+            no_overflow(page)
+            prompt = submit(page, data, 'delete_vrf', confirm=True, vrf='lab', scope='10.10.0.0/16', policy_version=4)
+            assert 'lab' in prompt and '재사용' in prompt
+            before = page.evaluate('calls.length')
+            if case == 'lost':
+                page.evaluate("calls.at(-1).fail('서버 오류', 'VRF_IN_USE', 503)")
+            elif case in ('busy', 'stale'):
+                page.evaluate("code => calls.at(-1).fail('삭제 거절', code, 409)",
+                              'VRF_IN_USE' if case == 'busy' else 'POLICY_STALE')
+            else:
+                data['vrfs'].remove('lab')
+                del data['vrf_scopes']['lab'], data['pool_versions']['lab']
+                data['audit'].insert(0, {'revision': 8, 'op': 'delete_vrf', 'actor': 'access', 'at': TIME,
+                                         'target': 'core' if case == 'wrong-target' else 'lab', 'reason': '조직 개편'})
+                if case == 'changed-grant':
+                    data['grants'][0]['actions'] = ['read']
+                data['revision'] += 1
+                reply(page, data)
+            text = page.locator('#acl-status').inner_text()
+            if case == 'success':
+                assert 'VRF 삭제 완료' in text and 'lab' in text
+                assert page.locator('#setup-vrf').input_value() == ''
+                assert not page.locator('#setup-cidr').input_value() and not page.locator('#setup-handoff').input_value()
+                assert remove.is_disabled()
+                page.locator('#setup-vrf').select_option('core')
+                assert page.locator('#setup-cidr').is_enabled() and remove.is_disabled()
+            elif case in ('busy', 'stale'):
+                assert '삭제 거절' in text
+            else:
+                assert 'lab' in text and '다시 제출하지 말고' in text
+            assert not page.locator('#acl-restore').is_visible() and page.evaluate('calls.length') == before
+        page.evaluate('dispose()')
+
+
 def inspect_vrf_expansion(page):
     data = account_directory(page)
     data['pool_versions'] = {'core': 1, 'lab': 4}
@@ -1671,8 +1725,16 @@ def delete_user(page):
     reply(page, data)
     page.set_viewport_size({'width': 320, 'height': 690})
     page.locator('#acl-users').click()
-    page.locator('[data-user=kim]').click()
+    page.locator('[data-user=access]').click()
+    assert '보호 계정' in page.locator('.acl-detail').inner_text()
+    assert not page.locator('#acl-edit-user,#acl-delete-user,#acl-login,#acl-login-detail').count()
+    no_overflow(page)
+    page.locator('#acl-login-overview [data-state=ALL]').click()
     assert not page.locator('[data-user=access]').count()
+    page.locator('#acl-view-admin').click()
+    assert page.locator('[data-user=access][aria-current=true]').is_visible()
+    assert 'access-admin' in page.locator('.acl-detail').inner_text()
+    page.locator('[data-user=kim]').click()
     remove = page.locator('#acl-delete-user')
     assert remove.is_visible(), '비활성화와 별도로 사용자를 삭제할 수 없습니다.'
     remove.click()
@@ -2063,6 +2125,7 @@ def main():
         reply(page, data)
         assert not page.locator('#access-console > *').count()
         inspect_vrf_registration(page)
+        inspect_vrf_deletion(page)
         inspect_vrf_expansion(page)
         inspect_expansion_recovery(page)
         inspect_pool_boundaries(page)

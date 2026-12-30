@@ -229,6 +229,7 @@ class AccessContractTest(unittest.TestCase):
         group = GROUP | dict(parent_id=None)
         user = dict(subject="user_1", name="사용자", enabled=True, groups=[GROUP["id"]])
         cases = {"create_vrf": {"vrf": "west-hq", "scope": "172.20.0.0/16"},
+                 "delete_vrf": {"vrf": "west-hq", "scope": "172.20.0.0/16", "policy_version": 1},
                  "expand_vrf": {"vrf": "west-hq", "scope": "172.16.0.0/12", "policy_version": 1},
                  "create_pool": {"vrf": "west-hq", "cidr": "172.20.32.0/20", "name": "본사망",
                                  "policy_version": 1, "ticket": "HQ-201"},
@@ -313,6 +314,18 @@ class AccessContractTest(unittest.TestCase):
                     saved | {'cidr': '172.20.0.0/15'}, saved | {'cidr': '172.20.1.0/20'}, saved | {'ticket': ''}]:
             with self.subTest(row=bad), self.assertRaises(ValidationError):
                 validate(ACCESS, 'post', 200, state | {'registered_pool': bad})
+
+    def test_delete_vrf_preserves_only_a_complete_before_snapshot(self):
+        item = {'vrf': 'retired', 'scope': '192.0.2.0/24', 'policy_version': 2}
+        validate_event('delete_vrf', 'retired', item, None)
+        for bad in [*invalid_shapes(item), item | {'vrf': 'other'}, item | {'policy_version': True},
+                    item | {'scope': '192.0.2.1/24'}]:
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                validate_event('delete_vrf', 'retired', bad, None)
+        with self.assertRaises(ValidationError):
+            validate_event('delete_vrf', 'retired', None, item)
+        with self.assertRaises(ValidationError):
+            validate_event('delete_vrf', 'retired', item, item)
 
     def test_create_vrf_scope_required_except_in_legacy_history(self):
         body = {"op": "create_vrf", "revision": 1, "reason": "신규 망", "vrf": "west-hq"}

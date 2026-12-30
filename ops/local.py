@@ -24,7 +24,8 @@ MIGRATIONS = ('db/001_init.sql', 'commands/002_assign.sql', 'db/003_history.sql'
               'db/020_mixed_replay.sql', 'db/021_bulk_mixed_replay.sql', 'db/022_inventory_replay.sql',
               'db/023_change_inbox.sql', 'db/024_export_jobs.sql',
               # 025 and its 027 upgrade are optional observation handoffs.
-              'db/026_vrf_networks.sql', 'db/028_flexible_ipv4.sql', 'db/029_directory_lifecycle.sql')
+              'db/026_vrf_networks.sql', 'db/028_flexible_ipv4.sql', 'db/029_directory_lifecycle.sql',
+              'db/030_vrf_retirement.sql')
 
 
 def docker(*args):

@@ -217,5 +217,9 @@
     "index:department_current": "23f96c1166eb622aaf06651506d327a15950437caec36d47b01ade3f3cc9b8b9",
     "table:access_user": "0ffe57e4c1c29c5979944e831e35dcb62800f63d9b9e37c0a8b525a6ad5afe9c",
     "table:department": "4e3fe262339f183c392046f5a7dbd50f6fe2366fe517ba3aeb96f9228614d8ff"
+  },
+  "030": {
+    "index:vrf_current": "2cb7344f8ba99fb9399ea7ccc21b4cff624cf0c83de808f0c10b408745604e93",
+    "table:vrf": "93897d836b3ad4c226c20caa49af6bc27cb5c4f777d8dd1e6bdb8e0b8cb326a0"
   }
 }

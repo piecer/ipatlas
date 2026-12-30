@@ -15,7 +15,7 @@ def management_scope(db, vrf: str) -> IPv4Network | None:
     from psycopg.rows import tuple_row
 
     with db.cursor(row_factory=tuple_row) as cur:
-        row = cur.execute('SELECT management_cidr FROM ipam.vrf WHERE vrf=%s', (vrf,)).fetchone()
+        row = cur.execute('SELECT management_cidr FROM ipam.vrf WHERE vrf=%s AND deleted_at IS NULL', (vrf,)).fetchone()
     return row[0] if row and isinstance(row[0], IPv4Network) else None
 
 

@@ -45,7 +45,8 @@ def resolve(db, subject, *, edit=False):
     # Take the name from the joined VRF: a filtered row is not a legacy schema.
     rows = db.execute('''SELECT g.group_id, v.vrf, g.cidr, g.department_code, g.actions,
                                 to_jsonb(v)->>'management_cidr'
-                         FROM ipam.access_grant g LEFT JOIN ipam.vrf v USING(vrf)
+                         FROM ipam.access_grant g LEFT JOIN ipam.vrf v
+                           ON v.vrf=g.vrf AND to_jsonb(v)->>'deleted_at' IS NULL
                          WHERE g.group_id=ANY(%s) ORDER BY g.id LIMIT 129''', (sorted(sources),)).fetchall()
     if len(rows) > 128:
         raise RuntimeError('invalid grant count')

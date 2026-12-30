@@ -11,9 +11,16 @@ from tests.lookup import check_lookup
 
 
 def directory(page):
+    expect(page.locator('#actor option[value=access]')).to_contain_text('access')
+    expect(page.locator('#practice-access')).to_contain_text('access')
     page.locator('#practice-access').click()
     expect(page.locator('#actor')).to_have_value('access')
     expect(page.locator('#acl-setup, #acl-login-overview')).to_have_count(0)
+    page.locator('#acl-users').click()
+    page.locator('#acl-search').fill('권한 관리자')
+    expect(page.locator('[data-user=access]')).to_be_visible()
+    expect(page.locator('.acl-detail')).to_contain_text('보호 계정')
+    expect(page.locator('#acl-switch,#acl-edit-user,#acl-delete-user,#setup-vrf-delete')).to_have_count(0)
     page.locator('#acl-teams').click()
     page.locator('#acl-create-department').click()
     page.locator('#acl-id').fill('FIELD')
