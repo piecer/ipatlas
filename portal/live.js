@@ -92,7 +92,7 @@ const credentials = () => accountMode ? identity.headers() :
   pilotMode ? pilot.headers() : {Authorization: 'Bearer demo-' + actor};
 let unmountAccess, reconnectAfterPublish = null;
 let unmountOperations, refreshingExports, jobs = {};
-let unmountPlanning, unmountDashboard, unmountPools;
+let unmountPlanning, unmountDashboard, unmountPools, unmountProbes;
 const channels = new Map();
 const kstOffset = 9 * 3600 * 1000;
 const localTime = iso => new Date(Date.parse(iso) + kstOffset).toISOString().slice(0, 19);
@@ -109,6 +109,7 @@ const validIP = ip => typeof ip === 'string' && ip.split('.').length === 4 &&
 const flagged = row => row.allocation === 'FREE' && row.activity === 'SEEN';
 const incomplete = row => accountMode && !row.covered;
 const allowed = action => Boolean(session?.actions.includes(action));
+const canViewProbes = vrf => accountMode && session?.probes === true && allowed('read') && session.vrfs.includes(vrf);
 const singleOperator = () => accountMode && session?.single_operator === true && session.subject === 'access';
 const isoTime = local => new Date(local + '+09:00').toJSON()?.replace('.000Z', 'Z') ?? '';
 const invalidTime = '연도 네 자리와 시·분·초를 확인하세요.';
@@ -293,8 +294,9 @@ function myAccess() {
 $('permission-filter').onchange = myAccess;
 
 function save(push = false) {
-  const {vrf, view, basis, range} = state;
-  const query = '?' + new URLSearchParams(present(view ? {vrf, view, basis, range} : state));
+  const {vrf, view, basis, range, ip} = state;
+  const values = view === 'probes' ? {vrf, view, ip} : view ? {vrf, view, basis, range} : state;
+  const query = '?' + new URLSearchParams(present(values));
   if (pilotMode) return pilot.save(query, push, session);
   if (query !== location.search) history[push ? 'pushState' : 'replaceState'](null, '', query);
 }
@@ -329,6 +331,20 @@ function restore({deferMap = false, resetReport = false} = {}) {
   if (requested.length > 1 || (requested.length === 1 && requested[0] !== state.vrf)) {
     Object.assign(state, initial, {vrf: state.vrf, cidr: '', ip: ''});
     return load({invalidVrf: true});
+  }
+  if (state.view === 'probes') {
+    // Never widen a malformed point link to the entire VRF, or inherit the demo IP.
+    const {vrf} = state, ip = params.get('ip');
+    if (!canViewProbes(vrf) || requested.length !== 1 || params.size !== (ip === null ? 2 : 3) ||
+        (ip !== null && !validIP(ip))) {
+      Object.assign(state, initial, {vrf, cidr: '', ip: ''});
+      load();
+      $('search-error').textContent = '조회할 수 없는 링크입니다. VRF, IP와 조회 권한을 확인하세요.';
+      return;
+    }
+    Object.assign(state, initialView(vrf, 'probes'), {ip: ip ?? ''});
+    save();
+    return load();
   }
   if (state.view === 'followup') {
     const permitted = session.followup === true && state.vrf === 'lab';
@@ -388,6 +404,8 @@ function showControls() {
   if (practiceMode && actor === 'manager') $('practice-pools').hidden = $('show-pools').hidden || state.view === 'pools';
   $('show-pools').setAttribute('aria-pressed', String(state.view === 'pools'));
   $('show-dashboard').setAttribute('aria-pressed', String(dashboard));
+  $('show-probes').hidden = !canViewProbes(state.vrf);
+  $('show-probes').setAttribute('aria-pressed', String(state.view === 'probes'));
   $('dash-scope').hidden = !dashboard;
   $('show-plan').setAttribute('aria-pressed', String(plan));
   $('show-followup').setAttribute('aria-pressed', String(followup));
@@ -395,6 +413,7 @@ function showControls() {
   revealView($('views'));
   document.querySelector('h1').textContent = dashboard ? 'IP 할당 대시보드' : followup ? '전환 후 점검' : plan ? '부서별 자원 계획' : '주소 탐색';
   if (state.view === 'pools') document.querySelector('h1').textContent = 'IP 자원 관리';
+  if (state.view === 'probes') document.querySelector('h1').textContent = '지점 감시';
   document.title = document.querySelector('h1').textContent + ' · IPAtlas';
   $('plan-scope').hidden = $('plan-basis').hidden = $('plan-time').hidden = !plan;
   const pickRegion = (plan || dashboard) && reportWindows(state.vrf).wide;
@@ -432,6 +451,23 @@ function navigate(values, options) {
   load(options);
 }
 
+// Both directions are bookmarkable. A normal click stays in this authenticated document.
+function probeLink(label, target) {
+  const link = node('a', label);
+  link.href = '?' + new URLSearchParams(target);
+  link.onclick = event => {
+    if (!link.isConnected || !canViewProbes(target.vrf) || state.vrf !== target.vrf) return event.preventDefault();
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    navigate({...initialView(target.vrf, target.view || ''), ...target}, {focusPoint: !target.view});
+    if (target.view) {
+      $('main').focus({preventScroll: true});
+      window.scrollTo(0, 0);
+    }
+  };
+  return link;
+}
+
 function node(tag, text = '', style = '') {
   const element = document.createElement(tag);
   element.textContent = text;
@@ -451,7 +487,7 @@ function cancel(channel) {
 function sameGrants(previous, current) {
   return Array.isArray(current.grants) && validScopes(current) &&
     previous.vrfs.every(v => previous.vrf_scopes[v] === current.vrf_scopes[v]) &&
-    ['subject', 'actions', 'vrfs', 'write_enabled', 'groups', 'grants', 'followup', 'pool_vrfs', 'single_operator'].every(key =>
+    ['subject', 'actions', 'vrfs', 'write_enabled', 'groups', 'grants', 'followup', 'probes', 'pool_vrfs', 'single_operator'].every(key =>
       JSON.stringify(previous[key]) === JSON.stringify(current[key]));
 }
 
@@ -866,6 +902,11 @@ function select(ip, focus = false, push = true) {
     $('usage-next').textContent = `다음 후보 IP · ${nextIP(ips)} →`;
   }
   $('evidence').replaceChildren(...(row ? evidence(row, hold, release) : []));
+  if (row?.allocation === 'ASSIGNED' && !state.as_of && canViewProbes(row.vrf)) {
+    const link = probeLink('이 IP의 지점 감시 →', {vrf: row.vrf, view: 'probes', ip: row.ip});
+    link.id = 'probe-ip-link';
+    $('evidence').querySelector('.tags').append(link);
+  }
   if (row?.timelinePoint) {
     $('evidence').prepend(node('p', `변경 시점 · ${exactStamp(row.mapAt)} 기준으로 다시 조회한 원장입니다.`, 'point-caption'));
   }
@@ -1080,6 +1121,8 @@ function render(data, query, timelinePoint) {
 }
 
 function clearMap() {
+  unmountProbes?.();
+  unmountProbes = null;
   unmountPools?.();
   unmountPools = null;
   unmountDashboard?.();
@@ -1108,7 +1151,7 @@ function clearMap() {
 }
 
 function load({registration = null, appliedPool = null, appliedIp = null, keepReceipt = false, recheck = null,
-               timelinePoint = false, focusUsage = false, invalidVrf = false} = {}) {
+               timelinePoint = false, focusPoint = false, focusUsage = false, invalidVrf = false} = {}) {
   if ($('change').open && !publishing && !keepReceipt) dismissChange();
   cancel('find');
   cancel('map');
@@ -1117,6 +1160,37 @@ function load({registration = null, appliedPool = null, appliedIp = null, keepRe
   if (state.view === 'invalid') {
     clearBlocks();
     $('message').textContent = '상위 대역 등록 링크의 VRF, CIDR 및 신청 권한을 확인하세요. 메뉴에서 다시 시작할 수 있습니다.';
+    return;
+  }
+  if (state.view === 'probes') {
+    clearBlocks();
+    const {vrf, ip} = state, owner = session, root = $('probes');
+    if (!canViewProbes(vrf)) return;
+    // An approval reload invalidates the old ledger, but is not a request for another snapshot.
+    const deferRead = publishing;
+    const lifetime = new AbortController(), {signal} = lifetime;
+    unmountProbes = () => {
+      lifetime.abort();
+      cancel('probes');
+      root.hidden = true;
+      delete root.dataset.snapshot;
+      root.replaceChildren();
+      $('refresh').parentElement.hidden = false;
+    };
+    $('message').textContent = '지점 감시 화면을 불러오고 있습니다.';
+    import('./probes.js').then(({mountProbes}) => {
+      if (signal.aborted || session !== owner || !canViewProbes(vrf)) return;
+      mountProbes(root, {vrf, ip, signal, deferRead, api, node, stamp, requireData, validIP,
+        inScope: address => owner.grants.some(g => g.vrf === vrf && intersects(g.cidr, `${address}/32`)),
+        filter: value => navigate({ip: value}),
+        point: ip => probeLink(ip, {vrf, cidr: `${ip}/32`, ip})});
+      $('refresh').parentElement.hidden = true;
+      $('message').textContent = '';
+    }).catch(() => {
+      if (signal.aborted) return;
+      unmountProbes();
+      $('message').textContent = '지점 감시 화면을 불러오지 못했습니다. 페이지를 다시 열어 주세요.';
+    });
     return;
   }
   if (state.view === 'pools') {
@@ -1203,7 +1277,7 @@ function load({registration = null, appliedPool = null, appliedIp = null, keepRe
   const {vrf, cidr, ip, department_code, allocation, activity, as_of} = state;
   const query = present({vrf, cidr, department_code, allocation, activity, as_of, limit: 500});
   if (reviewMap && !as_of && permits('request')) query.review = 'true';
-  if (timelinePoint || focusUsage) {
+  if (timelinePoint || focusPoint || focusUsage) {
     $('message').tabIndex = -1;
     $('message').focus();
   }
@@ -1217,7 +1291,7 @@ function load({registration = null, appliedPool = null, appliedIp = null, keepRe
       return;
     }
     render(data, query, timelinePoint);
-    if ((timelinePoint || focusUsage) && document.activeElement === $('message')) {
+    if ((timelinePoint || focusPoint || focusUsage) && document.activeElement === $('message')) {
       const target = focusUsage ? $('usage-picker') || $('summary').querySelector('.usage-picker') || $('query') : $('details');
       target.focus({preventScroll: true});
       target.scrollIntoView({block: focusUsage ? 'center' : 'start'});
@@ -1261,6 +1335,8 @@ function clearSession(preserveNotice = false) {
   document.title = '주소 탐색 · IPAtlas';
   $('views').hidden = $('plan-scope').hidden = $('plan-basis').hidden = $('plan-time').hidden = true;
   $('show-pools').hidden = $('show-followup').hidden = $('show-dashboard').hidden = $('dash-scope').hidden = true;
+  $('show-probes').hidden = true;
+  $('show-probes').setAttribute('aria-pressed', 'false');
   $('plan-range').replaceChildren();
   $('find').hidden = false;
   document.querySelector('.toolbar').hidden = false;
@@ -1481,6 +1557,9 @@ $('show-pools').onclick = () => {
 $('show-dashboard').onclick = () => {
   if (!pilotMode && state.view !== 'dashboard') navigate({view: 'dashboard', basis: '', range: state.range});
 };
+$('show-probes').onclick = () => {
+  if (canViewProbes(state.vrf) && state.view !== 'probes') navigate(initialView(state.vrf, 'probes'));
+};
 $('show-plan').onclick = () => {
   if (state.view !== 'plan') navigate({view: 'plan', basis: 'department', range: ''});
 };
@@ -1506,6 +1585,7 @@ $('vrf').onchange = () => {
   const {cidr, ip, group_by} = state.view ? initialView(vrf, state.view) : state;
   const selection = mapSelection(vrf, cidr, ip, group_by);
   if (state.view === 'pools') return navigate({...initial, ...selection, view: canViewPools(vrf) ? 'pools' : ''});
+  if (state.view === 'probes') return navigate(initialView(vrf, 'probes'));
   if (state.view === 'dashboard') return navigate({...initial, ...selection, view: 'dashboard'});
   if (state.view === 'plan') return navigate({...initial, ...selection, view: 'plan', basis: state.basis});
   navigate({...selection, as_of: '', ...noFilter});
