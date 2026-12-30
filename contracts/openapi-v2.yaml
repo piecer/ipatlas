@@ -441,7 +441,8 @@ paths:
         영문자로 시작하는 최대 32자, 새로 입력하는 이름은 등록·수정 모두 최대 60자다.
         update_department는 코드 변경 없이 이름만 바꾼다. delete_department는 직접 권한 규칙, 하위 부서,
         현재 사용 또는 미결 신청에서 참조하는 부서는 삭제하지 않는다. 삭제한 사용자 ID와 부서 코드는 재사용할 수 없다.
-        create_vrf·expand_vrf·create_pool은 계정 모드에서만 가능하다.
+        create_vrf·expand_vrf·delete_vrf·create_pool은 계정 모드에서만 가능하다.
+        delete_vrf는 현재 관리망과 정책 버전이 일치하는 빈 VRF만 삭제한다. ID와 정책·감사 이력을 보존한다.
         create_pool은 선택한 VRF의 pool_versions 값도 policy_version으로 요구한다. 관리망 안의 상위 대역만
         별도 승인 없이 등록한다. 중복·겹침, 정책 버전 불일치와 말단 한도 초과는 409다. 부서 배정이나 IP 생성은 하지 않는다.
         기존 ID나 코드를 덮어쓰지 않는다.
@@ -457,8 +458,8 @@ paths:
         '404': {$ref: '#/components/responses/NotFound'}
         '409':
           description: |
-            버전 불일치 등 변경 충돌. 삭제한 사용자 ID·부서 코드 재사용은 RETIRED_ID,
-            참조 중인 부서 삭제는 DEPARTMENT_IN_USE다. update_grant가 다른 규칙과 중복되면
+            버전 불일치 등 변경 충돌. 삭제한 사용자 ID·부서 코드·VRF ID 재사용은 RETIRED_ID,
+            참조 중인 부서 삭제는 DEPARTMENT_IN_USE, 사용 중인 VRF 삭제는 VRF_IN_USE다. update_grant가 다른 규칙과 중복되면
             ALREADY_EXISTS, 기존 규칙과 동일하면 NO_CHANGE다. 빈 그룹이 아닌 경우 delete_group은 GROUP_IN_USE다.
           content:
             application/json:
@@ -1185,7 +1186,7 @@ components:
         grants:
           - {group_id: ops, group_name: 운영팀, vrf: west, cidr: '172.20.8.1/32', department_code: SEC, actions: [read]}
     retired_id:
-      summary: 삭제한 사용자 ID 또는 부서 코드로 다시 등록 시도
+      summary: 삭제한 사용자 ID, 부서 코드 또는 VRF ID로 다시 등록 시도
       value: {code: RETIRED_ID, request_id: '7655be42-3b73-4e3c-836b-e837c38a1540', as_of: '2026-12-25T08:01:00Z'}
     department_in_use:
       summary: 직접 권한 규칙에 지정된 부서 삭제 시도
@@ -2213,6 +2214,17 @@ components:
             scope: {$ref: '#/components/schemas/VrfScope'}
             policy_version: {type: integer, minimum: 0, maximum: 9007199254740990}
         - type: object
+          description: 계정 모드 권한 관리자 전용. 현재 관리망과 정책 버전으로 빈 VRF 삭제를 확인한다.
+          additionalProperties: false
+          required: [op, revision, reason, vrf, scope, policy_version]
+          properties:
+            op: {const: delete_vrf}
+            revision: {$ref: '#/components/schemas/AccessRevision'}
+            reason: {$ref: '#/components/schemas/AccessReason'}
+            vrf: {$ref: '#/components/schemas/AccessId'}
+            scope: {$ref: '#/components/schemas/VrfScope'}
+            policy_version: {type: integer, minimum: 0, maximum: 9007199254740991}
+        - type: object
           additionalProperties: false
           required: [op, revision, reason, vrf, cidr, name, ticket, policy_version]
           properties:
@@ -2389,7 +2401,7 @@ components:
               target: {type: string}
     AccessOperation:
       type: string
-      enum: [create_vrf, expand_vrf, create_pool, create_department, update_department, delete_department,
+      enum: [create_vrf, expand_vrf, delete_vrf, create_pool, create_department, update_department, delete_department,
              create_group, update_group, delete_group, dissolve_group, create_user, update_user, delete_user,
              add_grant, update_grant, revoke_grant]
     AccessTarget:
@@ -2430,6 +2442,11 @@ components:
             target: {$ref: '#/components/schemas/AccessId'}
             before: {$ref: '#/components/schemas/VrfSnapshot'}
             after: {$ref: '#/components/schemas/VrfSnapshot'}
+        - properties:
+            op: {const: delete_vrf}
+            target: {$ref: '#/components/schemas/AccessId'}
+            before: {$ref: '#/components/schemas/VrfSnapshot'}
+            after: {type: 'null'}
         - properties:
             op: {const: create_vrf}
             before: {type: 'null'}

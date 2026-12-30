@@ -240,6 +240,8 @@ class PracticeHTTP(Client):
                               'revision': state['revision'], 'reason': '등록 확인'}, status=403)
                     self.call('access', role='access', body={'op': 'expand_vrf', 'vrf': 'lab', 'scope': '10.0.0.0/8',
                               'revision': state['revision'], 'policy_version': 1, 'reason': '확장 확인'}, status=403)
+                    self.call('access', role='access', body={'op': 'delete_vrf', 'vrf': 'lab', 'scope': '10.10.0.0/16',
+                              'revision': state['revision'], 'policy_version': 1, 'reason': '삭제 확인'}, status=403)
                     result = self.call('access', role='access', body=data, status=200 if practice else 403)
                     if not practice:
                         self.call('access', role='access', body={**data, 'op': 'update_department'}, status=403)

@@ -274,12 +274,21 @@ def exercise(base, password, *, screenshots=None, tls=False):
         expect(admin.locator('#actor')).to_have_count(0)
         expect(admin.locator('#account-logout')).to_be_visible()
         assert admin.context != viewer.context
+        admin.locator('#acl-users').click()
+        protected = admin.locator('[data-user=access]')
+        expect(protected).to_be_visible()
+        expect(protected).to_contain_text('보호 계정')
+        admin.locator('#acl-search').fill('access')
+        expect(protected).to_have_attribute('aria-current', 'true')
+        expect(admin.locator('.acl-detail')).to_contain_text('access-admin')
+        expect(admin.locator('#acl-edit-user,#acl-delete-user,#acl-login,#acl-switch,#acl-login-detail')).to_have_count(0)
+        admin.locator('#acl-search').fill('')
         if tls:
             assert '합성 데이터' not in admin.locator('header').inner_text()
             assert admin.evaluate('window.isSecureContext')
             expect(admin.locator('#acl-login-overview [data-state="ALL"] strong')).to_have_text('0')
-            admin.locator('#acl-users').click()
-            expect(admin.locator('.acl-detail')).to_contain_text('등록된 사용자가 없습니다')
+            expect(admin.locator('#acl-users')).to_contain_text('사용자 1')
+            expect(admin.locator('.acl-detail')).to_contain_text('권한 관리자')
             from tests.access_lifecycle_browser import exercise as lifecycle
             from tests.setup_browser import exercise as setup
             setup(admin, browser, base, errors, first_login, screenshots)
@@ -300,6 +309,7 @@ def exercise(base, password, *, screenshots=None, tls=False):
         overview = admin.locator('#acl-login-overview')
         expect(overview.locator('[data-state="UNISSUED"] strong')).to_have_text('6')
         overview.locator('[data-state="UNISSUED"]').click()
+        expect(protected).to_have_count(0)
         expect(admin.locator('#acl-users')).to_have_attribute('aria-pressed', 'true')
         admin.locator('#acl-create-user').click()
         admin.locator('#acl-id').fill('branchviewer')

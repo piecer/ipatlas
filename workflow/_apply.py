@@ -151,7 +151,8 @@ def expand_vrf(db, actor, request_id, body, scope):
     # Stabilize imports, independent delegations and pool leaves in the same
     # lock order as registration before checking the proposed boundaries.
     lock_sources(db, {'action': 'POOL_REGISTER'})
-    row = db.execute('SELECT management_cidr FROM ipam.vrf WHERE vrf=%s FOR NO KEY UPDATE', (vrf,)).fetchone()
+    row = db.execute('''SELECT management_cidr FROM ipam.vrf WHERE vrf=%s AND deleted_at IS NULL
+                        FOR NO KEY UPDATE''', (vrf,)).fetchone()
     require(row and row[0] != scope and row[0].subnet_of(scope))
     at, = db.execute('SELECT clock_timestamp()').fetchone()
     _advance_policy(db, body, at)

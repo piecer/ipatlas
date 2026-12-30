@@ -112,6 +112,8 @@
 #access-console #acl-edit-group { margin-left: auto; }
 #acl-login-overview { margin-bottom: 16px; }
 #acl-login-overview h3 { font-size: 15px; }
+#access-console .acl-protected { justify-self: start; color: #144c87; background: #e8f2ff; border-radius: 5px; padding: 3px 7px; font-weight: 600; }
+#acl-login-overview #acl-view-admin { --accent: var(--blue); --tint: var(--pale); color: var(--blue); padding: 6px 10px; }
 #acl-login-overview .acl-row { margin-bottom: 8px; }
 #access-console .acl-login-cards { display: grid; gap: 9px; grid-template-columns: repeat(6, minmax(0, 1fr)); }
 #access-console [data-state] { --accent: var(--navy); --tint: #e9eef3; }

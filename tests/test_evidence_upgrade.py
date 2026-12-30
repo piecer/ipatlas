@@ -100,7 +100,7 @@ class Preflight(unittest.TestCase):
             self.assertEqual(self.check(profile)['next_step'], 'db/027_replacement_network.sql')
         local.install(self.config, ('db/027_replacement_network.sql',))
         self.assertEqual(self.check('replacement', status=0), {
-            'postgres_major': 17, 'profile': 'replacement', 'common_version': '029',
+            'postgres_major': 17, 'profile': 'replacement', 'common_version': '030',
             'options': ['016', '017', '025', '027'], 'status': 'CURRENT', 'next_step': None})
         self.assertEqual(self.db.execute('SELECT count(*) FROM ipam.observation_audit').fetchone(), (0,))
 
@@ -120,7 +120,7 @@ class Preflight(unittest.TestCase):
             local.install(self.config, (path,))
         self.assertEqual(self.check('observations')['next_step'], 'db/027_replacement_network.sql')
         local.install(self.config, ('db/027_replacement_network.sql',))
-        self.assertEqual(self.check('observations', status=0)['common_version'], '029')
+        self.assertEqual(self.check('observations', status=0)['common_version'], '030')
 
     def test_flexible_ipv4_upgrade_with_existing_replacement(self):
         from ops import accounts, local
@@ -141,7 +141,8 @@ class Preflight(unittest.TestCase):
         self.insert_change('POOL_REGISTER', 65536)
 
         def snapshot():
-            return (db.execute('TABLE ipam.vrf').fetchall(), db.execute('TABLE ipam.access_grant').fetchall(),
+            return (db.execute('SELECT vrf,management_cidr FROM ipam.vrf').fetchall(),
+                    db.execute('TABLE ipam.access_grant').fetchall(),
                     db.execute('TABLE ipam.pool').fetchall(), db.execute('TABLE ipam.change_request').fetchall(),
                     db.execute("""SELECT oid,tgfoid FROM pg_trigger WHERE tgrelid='ipam.vrf'::regclass
                                   AND tgname='fixed_management_cidr'""").fetchone())
@@ -152,7 +153,7 @@ class Preflight(unittest.TestCase):
         local.install(self.config, local.MIGRATIONS[end:])
         self.assertEqual(snapshot(), before)
         result = self.check('replacement', status=0)
-        self.assertEqual((result['common_version'], result['options']), ('029', ['016', '017', '025', '027']))
+        self.assertEqual((result['common_version'], result['options']), ('030', ['016', '017', '025', '027']))
 
     def test_directory_upgrade_preserves_accounts_and_history(self):
         from ops import accounts, local
@@ -180,12 +181,20 @@ class Preflight(unittest.TestCase):
             self.assertEqual(self.check(profile), {
                 'postgres_major': 17, 'profile': profile, 'common_version': '028', 'options': ['016'],
                 'status': 'UPGRADE_REQUIRED', 'next_step': 'db/029_directory_lifecycle.sql'})
-        local.install(self.config, local.MIGRATIONS[end:])
+        local.install(self.config, ('db/029_directory_lifecycle.sql',))
         self.assertEqual(db.execute('SELECT * FROM ipam.access_user ORDER BY subject').fetchall(),
                          [(*row, None) for row in users])
         self.assertEqual(db.execute('TABLE ipam.department').fetchall(), [('OPS', 'Operations', None)])
         self.assertEqual(snapshot(), before)
-        self.assertEqual(self.check('accounts', status=0)['common_version'], '029')
+        db.execute("INSERT INTO ipam.vrf VALUES ('keep','192.0.2.0/24')")
+        prior = self.check('accounts')
+        self.assertEqual((prior['common_version'], prior['status'], prior['next_step']),
+                         ('029', 'UPGRADE_REQUIRED', 'db/030_vrf_retirement.sql'))
+        local.install(self.config, (prior['next_step'],))
+        self.assertEqual(db.execute('SELECT vrf,management_cidr::text,deleted_at FROM ipam.vrf').fetchall(),
+                         [('keep', '192.0.2.0/24', None)])
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(self.check('accounts', status=0)['common_version'], '030')
 
     def test_directory_tombstones_without_accounts(self):
         import psycopg

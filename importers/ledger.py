@@ -119,7 +119,7 @@ SELECT i.line_no, h.version,
             THEN 'UNCHANGED'
             ELSE 'CONFLICT' END
 FROM input i CROSS JOIN t
-LEFT JOIN ipam.vrf v ON v.vrf = i.vrf
+LEFT JOIN ipam.vrf v ON v.vrf = i.vrf AND to_jsonb(v)->>'deleted_at' IS NULL
 LEFT JOIN ipam.policy_history h ON h.vrf = i.vrf
     AND tstzrange(h.valid_from, h.valid_to, '[)') @> t.ts
 LEFT JOIN ipam.department_history d ON d.code = i.department_code

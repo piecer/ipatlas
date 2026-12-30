@@ -55,6 +55,7 @@ def ready(db, *, local=False):
     # Do not start a partially upgraded account server or auto-migrate on login.
     db.execute('SELECT deleted_at FROM ipam.access_user LIMIT 0')
     db.execute('SELECT deleted_at FROM ipam.department LIMIT 0')
+    db.execute('SELECT deleted_at FROM ipam.vrf LIMIT 0')
     db.execute('SELECT verifier,must_change,revision FROM ipam.login_user LIMIT 0')
     db.execute('SELECT id,subject,digest,issued_at,last_seen,idle_at,expires_at FROM ipam.login_session LIMIT 0')
     db.execute('SELECT id,at,request_id,action,outcome,actor,target FROM ipam.login_audit LIMIT 0')

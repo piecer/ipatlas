@@ -109,6 +109,10 @@ export function accessHistory(model, read, {el, stamp, actions, operations, pars
         Number.isSafeInteger(before.policy_version) && before.policy_version >= 0 &&
         positive(after.policy_version) && after.policy_version === before.policy_version + 1 &&
         expands(before.scope, after.scope));
+    } else if (row.op === 'delete_vrf') {
+      keys.push('scope');
+      requireValue(identifier(before.vrf) && before.vrf === row.target && Object.keys(before).length === keys.length &&
+        Number.isSafeInteger(before.policy_version) && before.policy_version >= 0 && parseNetwork(before.scope));
     } else if (kind === 'vrf') {
       // Legacy registrations did not record a scope. Never substitute today's value.
       if (Object.hasOwn(after, 'scope')) {

@@ -286,7 +286,7 @@ class RollupVerification(unittest.TestCase):
             GRANT USAGE ON SCHEMA ipam TO verifier;
             GRANT SELECT(version,local_only) ON ipam.login_profile TO verifier;
             GRANT SELECT(subject,must_change) ON ipam.login_user TO verifier;
-            GRANT SELECT(vrf,management_cidr) ON ipam.vrf TO verifier;
+            GRANT SELECT(vrf,management_cidr,deleted_at) ON ipam.vrf TO verifier;
             GRANT SELECT ON ipam.rollup_head, ipam.address, ipam.address_lifecycle, ipam.allocation,
                 ipam.prefix, ipam.policy_history, ipam.department_history, ipam.observation_scope,
                 ipam.coverage_interval, ipam.last_observation, ipam.observation_legacy, ipam.observation_event TO verifier''')

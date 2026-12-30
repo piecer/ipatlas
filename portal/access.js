@@ -3,14 +3,15 @@ import {accessHistory} from './access_history.js';
 
 const actions = {read: '조회·통계', history: '이력', request: '변경 요청', approve: '승인', audit: '감사', export: '내보내기'};
 const operations = {
-  create_vrf: 'VRF 등록', expand_vrf: '관리망 확장', create_department: '부서 등록', create_pool: 'CIDR 직접 등록',
+  create_vrf: 'VRF 등록', expand_vrf: '관리망 확장', delete_vrf: 'VRF 삭제',
+  create_department: '부서 등록', create_pool: 'CIDR 직접 등록',
   update_department: '부서명 수정', delete_department: '부서 삭제',
   create_group: '그룹 생성', update_group: '그룹 수정', delete_group: '그룹 삭제', dissolve_group: '그룹 정리 후 삭제',
   create_user: '사용자 생성', update_user: '사용자 수정', delete_user: '사용자 삭제',
   add_grant: '권한 추가', update_grant: '권한 수정', revoke_grant: '권한 회수',
 };
 // These operations require a fresh review from the directory, never a restored draft.
-const freshReview = new Set(['dissolve_group', 'delete_user', 'update_department', 'delete_department', 'update_grant']);
+const freshReview = new Set(['dissolve_group', 'delete_user', 'update_department', 'delete_department', 'update_grant', 'delete_vrf']);
 const stamp = iso => new Date(Date.parse(iso) + 9 * 3600000).toISOString().slice(0, 19).replace('T', ' ') + ' KST';
 const identity = item => `${item.name} · ${item.subject ?? item.id}`;
 const sameSet = (a, b) => a.length === b.length && a.every(value => b.includes(value));
@@ -22,7 +23,7 @@ const applies = (g, {vrf, action, code, specific}) => (!vrf || g.vrf === vrf) &&
   (!code || g.department_code === code || (!specific && g.department_code === null));
 const effectiveRules = (model, direct, enabled) => enabled ? [...new Set(direct.flatMap(id => model.rules.get(id)))] : [];
 const recipients = (model, group) => model.users.filter(u => u.groups.some(id => model.paths.get(id).includes(group)));
-const loginLabels = {ALL: '전체 사용자', UNISSUED: '비밀번호 미발급', TEMPORARY: '변경 대기',
+const loginLabels = {ALL: '일반 사용자', UNISSUED: '비밀번호 미발급', TEMPORARY: '변경 대기',
   SET: '설정 완료', DISABLED: '비활성', LIVE: '세션 보유'};
 
 function loginIndex(rows, users) {
@@ -96,6 +97,14 @@ function unchangedGrants(previous, next) {
 function matchesChange(previous, next, p) {
   if (next.revision !== p.revision + 1) return false;
   switch (p.op) {
+    case 'delete_vrf': {
+      const receipt = next.audit[0];
+      return receipt?.revision === next.revision && receipt.op === p.op && receipt.target === p.vrf &&
+        receipt.actor === 'access' && receipt.reason === p.reason && !next.scopes.has(p.vrf) &&
+        next.scopes.size === previous.scopes.size - 1 && next.vrfs.every(v => next.scopes.get(v) === previous.scopes.get(v)) &&
+        next.pool_versions && typeof next.pool_versions === 'object' && !Array.isArray(next.pool_versions) &&
+        !Object.hasOwn(next.pool_versions, p.vrf) && unchangedGrants(previous.grants, next.grants);
+    }
     case 'delete_user':
       return !next.users.some(u => u.subject === p.subject) && next.userCount === previous.userCount - 1;
     case 'update_department':
@@ -119,11 +128,11 @@ function matchesChange(previous, next, p) {
 // Keep one extra character so a pasted /320 can't be truncated into a valid /32.
 const cidrInput = (id, props) => el('input', {id, maxLength: 19, required: true, ...props});
 
-function poolVersion(model, vrf) {
+function poolVersion(model, vrf, advancing = true) {
   const versions = model.pool_versions;
   if (!versions || Array.isArray(versions) || !Object.hasOwn(versions, vrf)) return null;
   const value = versions[vrf];
-  return Number.isSafeInteger(value) && value >= 0 && value < Number.MAX_SAFE_INTEGER ? value : null;
+  return Number.isSafeInteger(value) && value >= 0 && (!advancing || value < Number.MAX_SAFE_INTEGER) ? value : null;
 }
 
 function scopeIndex({vrfs, vrf_scopes: values, grants}) {
@@ -175,7 +184,17 @@ function index(data) {
     }
     paths.set(group.id, path);
   }
-  const users = data.users.filter(u => u.subject !== 'access' && u.groups.every(id => byId.has(id)));
+  // The administrator is visible in the directory but is not a grant recipient
+  // or an account that the ordinary login-management API can manage.
+  const admin = data.users.find(u => u.subject === 'access');
+  const protectedGroups = data.groups.filter(g => g.id === 'access-admin');
+  if (admin && (admin.enabled !== true || !Array.isArray(admin.groups) || !sameSet(admin.groups, ['access-admin']) ||
+      protectedGroups.length !== 1 || protectedGroups[0].protected !== true || protectedGroups[0].parent_id !== null)) {
+    throw Error('Invalid administrator');
+  }
+  const users = data.users.filter(u => u.subject !== 'access');
+  if (new Set(data.users.map(u => u.subject)).size !== data.users.length ||
+      !users.every(u => u.groups.every(id => byId.has(id)))) throw Error('Invalid memberships');
   const namesByCode = new Map(data.departments.map(d => [d.code, d.name]));
   const departments = new Map(data.departments.map(d => [d.code, `${d.name} · ${d.code}`]));
   // A missing select option must not turn a designated rule into an unrestricted one.
@@ -187,7 +206,7 @@ function index(data) {
   // Index complete rules, never the Cartesian product of their scopes and actions.
   const rules = new Map(groups.map(g => [g.id, data.grants.filter(r => paths.get(g.id).includes(r.group_id))]));
   const members = new Map(groups.map(g => [g.id, users.filter(u => u.groups.includes(g.id))]));
-  return {...data, scopes, groups, byId, paths, users, departments, namesByCode, rules, members,
+  return {...data, scopes, groups, byId, paths, users, admin, departments, namesByCode, rules, members,
     groupCount: data.groups.length, userCount: data.users.length};
 }
 
@@ -398,15 +417,16 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       if (review) {
         const rejected = httpStatus === 401 || httpStatus === 403 || (httpStatus === 404 && code === 'NOT_FOUND') ||
           (httpStatus === 422 && code === 'INVALID_INPUT') || (httpStatus === 409 &&
-            ['POLICY_STALE', 'NO_CHANGE', 'ALREADY_EXISTS', 'DEPARTMENT_IN_USE', 'GROUP_IN_USE', 'POLICY_LIMIT'].includes(code));
+            (['POLICY_STALE', 'NO_CHANGE', 'ALREADY_EXISTS', 'DEPARTMENT_IN_USE', 'GROUP_IN_USE', 'POLICY_LIMIT'].includes(code) ||
+             (payload.op === 'delete_vrf' && ['VRF_IN_USE', 'VERSION_CONFLICT', 'HISTORY_INCOMPLETE'].includes(code))));
         if (!rejected) {
-          const target = payload.subject ?? payload.code ?? payload.id;
+          const target = payload.subject ?? payload.code ?? payload.id ?? payload.vrf;
           message = `${operations[payload.op]} · ${target} 결과를 확인하지 못했습니다. 다시 제출하지 말고 새로고침 후 변경 이력에서 대상과 사유를 확인하세요.`;
         }
       } else if (accountSetup) {
         // A gateway can return a coded error even after the registration committed.
         const conflict = httpStatus === 409 && ['POLICY_STALE', 'VERSION_CONFLICT', 'POOL_LIMIT',
-          'POOL_OVERLAP', 'POOL_CONFLICT', 'ALREADY_EXISTS', 'POLICY_LIMIT'].includes(code);
+          'POOL_OVERLAP', 'POOL_CONFLICT', 'ALREADY_EXISTS', 'POLICY_LIMIT', 'RETIRED_ID'].includes(code);
         const rejected = conflict || httpStatus === 401 || httpStatus === 403 ||
           (httpStatus === 404 && code === 'NOT_FOUND') || (httpStatus === 422 && code === 'INVALID_INPUT');
         if (payload.op === 'create_pool' && !stale) setupCidr = '';
@@ -491,7 +511,9 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
         if (!model.byId.has(groupId)) {
           groupId = model.byId.has(previousParent) ? previousParent : model.groups.find(g => !g.parent_id)?.id;
         }
-        if (!model.users.some(u => u.subject === subject)) subject = model.users[0]?.subject;
+        if (!model.users.some(u => u.subject === subject) && subject !== model.admin?.subject) {
+          subject = model.users[0]?.subject ?? model.admin?.subject;
+        }
         meta.textContent = `버전 ${data.revision} · ${stamp(data.as_of)} · ${data.write_enabled === true ? '편집 가능' : '읽기 전용'}`;
         render();
         onDirectory?.(data.users);
@@ -511,6 +533,10 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
         status.textContent += ` · ${payload.vrf} · ${payload.scope} · 대역 정책 버전 ${data.pool_versions[payload.vrf]}` +
           ' — 기존 권한은 그대로입니다. 대역 관리에 필요한 새 관리망 전체 권한을 확인하세요.';
         setup.querySelector('#setup-vrf').focus();
+      }
+      if (payload?.op === 'delete_vrf') {
+        status.textContent += ` · ${payload.vrf} · ${payload.scope} — 이력은 보존되며 ID를 재사용할 수 없습니다.`;
+        setup.querySelector(model.vrfs.length ? '#setup-vrf' : '#setup-vrf-add').focus();
       }
       if (payload?.op === 'create_pool') {
         const guidance = model.departments.size ? '신청자는 IP 자원 관리에서 미배정 구간과 활성 부서를 확인하세요.' :
@@ -664,7 +690,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     const fallback = practice ? `기능 검증 · ${operations[op]}` : '';
     const reason = el('textarea', {id: 'acl-reason', required: !practice, maxLength: 200, rows: 2, placeholder: fallback});
     const error = el('p', {id: 'acl-error', role: 'alert'});
-    const destructive = ['delete_group', 'delete_user', 'delete_department', 'dissolve_group', 'revoke_grant', 'expand_vrf'].includes(op);
+    const destructive = ['delete_group', 'delete_user', 'delete_department', 'delete_vrf', 'dissolve_group', 'revoke_grant', 'expand_vrf'].includes(op);
     const save = el('button', {type: 'submit', id: 'acl-save', className: destructive ? 'acl-danger' : 'primary'},
       destructive || op === 'create_pool' ? operations[op] : '저장');
     const form = el('form', {method: 'post', autocomplete: 'off'}, el('fieldset', {},
@@ -783,6 +809,27 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       if (!expands(current, scope.value)) return `${current} 전체를 포함하는 더 넓은 IPv4 상위망을 입력하세요.`;
       return {vrf, scope: scope.value, policy_version: version};
     }, body => `${vrf} 관리망을 확장할까요?\n${current} → ${scopeLabel(body.scope)}\n확장 후 축소할 수 없으며 기존 권한은 그대로입니다.`);
+  }
+
+  function deletionBlock(vrf) {
+    if (!logins || practice || !model.write_enabled) return '읽기 전용입니다.';
+    if (!model.scopes.has(vrf)) return '삭제할 VRF를 선택하세요.';
+    if (poolVersion(model, vrf, false) === null) return '대역 정책을 확인할 수 없어 삭제할 수 없습니다.';
+    if (model.grants.some(g => g.vrf === vrf)) return '권한 규칙이 연결된 VRF는 삭제할 수 없습니다.';
+    return '';
+  }
+
+  function deleteVrf(vrf) {
+    if (vrf !== setupVrf || deletionBlock(vrf)) return;
+    const scope = model.scopes.get(vrf), version = poolVersion(model, vrf, false);
+    const confirmId = el('input', {id: 'acl-confirm-vrf', required: true, spellcheck: false});
+    editor('delete_vrf', [
+      el('p', {}, el('strong', {}, `${vrf} · ${scopeLabel(scope)}`), hint(` · 대역 정책 버전 ${version}`)),
+      el('p', {}, '삭제하면 목록에서 사라집니다. 이력은 보존되며 이 ID는 다시 사용할 수 없습니다.'),
+      hint('대역, IP, 위임, 권한, 관측 범위, 반출 작업이나 미결 신청이 남아 있으면 삭제되지 않습니다.'),
+      el('label', {}, '확인을 위해 VRF ID를 그대로 입력하세요.', confirmId),
+    ], () => confirmId.value === vrf ? {vrf, scope, policy_version: version} : '삭제할 VRF ID와 일치하지 않습니다.',
+    () => `${vrf} (${scope}) VRF를 삭제할까요?\n삭제 후 ID를 재사용할 수 없습니다.`);
   }
 
   function registerPool(vrf, cidr) {
@@ -1058,8 +1105,9 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       card.append(el('span', {}, label), el('div', {}, el('strong', {}, String(count)), '명'));
       cards.append(card);
     }
-    overview.replaceChildren(box('acl-row', el('h3', {}, '로그인 현황'),
-      hint(`활성 세션 ${sessions}개 · 권한 관리자 제외 · 상태별로 사용자 보기`)), cards);
+    const title = box('acl-row', el('h3', {}, '일반 사용자 로그인 현황'), hint(`활성 세션 ${sessions}개 · 보호 계정 제외`));
+    if (model.admin) title.append(button('acl-view-admin', '보호 계정 access 보기', () => choose(false, model.admin.subject)));
+    overview.replaceChildren(title, cards);
   }
 
   function loginDetail(user) {
@@ -1109,7 +1157,10 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       if (entries.some(([id]) => id === selected)) input.value = selected;
       return input;
     };
-    const vrfs = picker('vrf', '설정 VRF', model.vrfs.map(v => [v, v]), setupVrf);
+    const choices = model.vrfs.map(v => [v, v]);
+    // Do not silently retarget setup or a destructive action after retirement.
+    if (choices.length && setupVrf !== undefined && !model.scopes.has(setupVrf)) choices.unshift(['', 'VRF 선택']);
+    const vrfs = picker('vrf', '설정 VRF', choices, setupVrf);
     const depts = picker('department', '등록 부서 목록', [...model.departments], setupDept);
     const teamRights = button('setup-team-rights', '이 부서 권한 보기', () => openTeam(depts.value));
     teamRights.disabled = !model.departments.size;
@@ -1132,6 +1183,9 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     const ready = el('p', {id: 'setup-readiness', role: 'status'});
     const current = hint('');
     const expand = add('vrf-expand', operations.expand_vrf, () => expandVrf(vrfs.value));
+    const remove = editButton('setup-vrf-delete', operations.delete_vrf, () => deleteVrf(vrfs.value), true, 'acl-danger');
+    const removalHelp = el('small', {id: 'setup-vrf-delete-help'});
+    remove.setAttribute('aria-describedby', removalHelp.id);
     const cidr = cidrInput('setup-cidr', {value: setupCidr, className: 'mono', disabled: !setupVrf, required: false});
     const direct = add('pool-add', operations.create_pool, () => registerPool(vrfs.value, cidr.value));
     const guidance = el('small', {id: 'setup-guidance'});
@@ -1154,7 +1208,8 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       const valid = inScope(cidr.value, scope);
       const unavailable = poolVersion(model, setupVrf) === null;
       direct.disabled = !valid || unavailable || model.write_enabled !== true;
-      guidance.textContent = !scope ? '먼저 VRF를 등록하세요.' : !model.write_enabled ? '읽기 전용입니다.' :
+      guidance.textContent = !scope ? (model.vrfs.length ? '설정할 VRF를 선택하세요.' : '먼저 VRF를 등록하세요.') :
+        !model.write_enabled ? '읽기 전용입니다.' :
         unavailable ? '대역 정책을 확인할 수 없어 직접 등록할 수 없습니다.' :
         valid ? `${setupVrf} · 직접 등록하면 별도 승인 없이 적용됩니다.` : cidrHelp(scope);
       setupCidr = cidr.value;
@@ -1168,9 +1223,17 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       setupVrf = vrfs.value;
       const scope = model.scopes.get(setupVrf);
       cidr.placeholder = scope ?? '';
+      cidr.disabled = !scope;
       current.textContent = scope ? `현재 관리망 ${scopeLabel(scope)}` : '';
       expand.disabled = !canExpand(setupVrf);
-      ready.textContent = readiness(model, logins, setupVrf);
+      const block = deletionBlock(setupVrf);
+      remove.disabled = !!block;
+      removalHelp.textContent = scope ? block || '빈 VRF만 삭제할 수 있습니다. 삭제한 ID는 재사용할 수 없습니다.' : '';
+      ready.textContent = !scope && model.vrfs.length ? '설정할 VRF를 선택하세요.' : readiness(model, logins, setupVrf);
+      for (const id of ['request', 'approve']) {
+        const control = setup.querySelector('#setup-' + id);
+        if (control) control.disabled = !scope || !groupId || !model.write_enabled || model.grants.length >= 128;
+      }
       updateRegistration();
     }
     vrfs.onchange = () => { if (vrfs.isConnected) selectVrf(); };
@@ -1178,7 +1241,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     const counts = `VRF ${model.vrfs.length}개 · 부서 ${model.departments.size}개 · 그룹 ${model.groups.length}개`;
     setup.replaceChildren(el('summary', {}, '운영 초기 설정', hint(counts)), box('setup-grid',
       step('01  주소 공간과 부서', row(vrfs, add('vrf-add', 'VRF 등록', () => register('create_vrf'), model.vrfs.length >= 128)),
-        row(current, expand),
+        row(current, expand, remove), removalHelp,
         row(depts, add('department-add', '부서 등록', () => register('create_department'), model.departments.size >= 256), teamRights),
         hint('부서는 모든 VRF에서 공유합니다. 등록만으로 IP가 배정되지는 않습니다.')),
       step('02  상위 대역 등록', el('label', {}, '등록할 CIDR', cidr), guidance, direct,
@@ -1202,24 +1265,24 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       loginOverview();
       renderSetup();
       content.prepend(setup, overview);
-    } else content.prepend(hint('시연에서는 기존 VRF를 사용합니다. VRF 등록과 관리망 확장은 계정 모드의 권한 관리자만 할 수 있습니다.'));
+    } else content.prepend(hint('시연에서는 기존 VRF를 사용합니다. VRF 등록과 관리망 확장은 계정 모드의 권한 관리자만 할 수 있습니다. 빈 VRF 삭제도 계정 모드에서만 가능합니다.'));
     browse();
     openHistory.onclick = history.open;
     openHistory.hidden = false;
   }
 
-  function browse(filter = 'ALL', scope) {
+  function browse(filter = '', scope) {
     // A drill-down owns its filters across row clicks and search results.
     // Never mutate the team bookmark or carry the filters into a new tab.
     directoryScope = scope && {...scope};
     const groups = mode === 'groups';
     sectionTitle.textContent = groups ? '그룹 관리' : mode === 'users' ? '사용자 관리' : '팀별 권한';
 
-    for (const card of overview.querySelectorAll('button')) {
+    for (const card of overview.querySelectorAll('button[data-state]')) {
       card.setAttribute('aria-pressed', String(mode === 'users' && card.dataset.state === filter));
     }
     groupTab.lastElementChild.textContent = `그룹 ${model.groups.length}`;
-    userTab.lastElementChild.textContent = `사용자 ${model.users.length}`;
+    userTab.lastElementChild.textContent = `사용자 ${model.userCount}`;
     groupTab.setAttribute('aria-pressed', String(groups));
     userTab.setAttribute('aria-pressed', String(mode === 'users'));
     teamTab.setAttribute('aria-pressed', String(mode === 'teams'));
@@ -1242,6 +1305,10 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       });
       row.dataset[groups ? 'group' : 'user'] = key;
       row.append(el('strong', {}, item.name), hint(key + (!logins && item.enabled === false ? ' · 비활성' : '')));
+      if (item === model.admin) {
+        row.append(el('small', {className: 'acl-protected'}, '보호 계정'));
+        return el('li', {}, row);
+      }
       if (groups) row.append(hint(`직접 소속 ${model.members.get(key).length}명 · 규칙 ${model.rules.get(key).length}건`));
       else row.append(hint(item.groups.length ? `소속 · ${model.byId.get(item.groups[0]).name}` +
         (item.groups.length > 1 ? ` 외 ${item.groups.length - 1}개` : '') : '소속 없음'));
@@ -1263,7 +1330,8 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       }
       return list;
     }
-    const users = logins ? model.users.filter(user => matches(user, filter)) : model.users;
+    const users = logins && filter ? model.users.filter(user => matches(user, filter)) :
+      model.admin ? [model.admin, ...model.users] : model.users;
     const list = groups ? branch(null) : el('ul', {}, ...users.map(entry));
     list.setAttribute('aria-label', groups ? '그룹 계층' : '사용자 목록');
     search.value = '';
@@ -1432,7 +1500,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     mode = groups ? 'groups' : 'users';
     if (groups) groupId = key;
     else subject = key;
-    browse('ALL', scope);
+    browse('', scope);
     directory.querySelector('[aria-current=true]')?.focus();
   }
 
@@ -1458,9 +1526,18 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     for (const row of directory.querySelectorAll('button')) {
       row.setAttribute('aria-current', String(groups ? row.dataset.group === groupId : row.dataset.user === subject));
     }
+    if (!groups && model.admin && subject === model.admin.subject) {
+      detail.replaceChildren(box('acl-row', el('h3', {}, model.admin.name), el('code', {}, subject),
+        el('small', {className: 'acl-protected'}, '보호 계정')),
+      el('p', {}, '소속 그룹 · ', el('code', {}, model.admin.groups[0])),
+      el('p', {}, '권한과 사용자를 관리하는 전용 계정입니다. IP 조회·신청·승인 권한은 없습니다.'),
+      hint('사용자 정보와 소속을 변경하거나 계정을 삭제할 수 없습니다.' +
+        (logins ? ' 비밀번호와 세션은 내 계정에서 관리하세요.' : '')));
+      return;
+    }
     const item = groups ? group : user;
     if (groups && !item && model.groups.length) return detail.replaceChildren(hint('조건에 맞는 그룹이 없습니다.'));
-    if (!groups && !item && model.users.length) return detail.replaceChildren(hint('조건에 맞는 사용자가 없습니다.'));
+    if (!groups && !item && model.userCount) return detail.replaceChildren(hint('조건에 맞는 사용자가 없습니다.'));
     if (!item) return detail.replaceChildren(hint(groups ? '등록된 그룹이 없습니다.' : '등록된 사용자가 없습니다.'));
     const direct = groups ? [group.id] : user.groups;
     const filters = directoryScope ?? {};

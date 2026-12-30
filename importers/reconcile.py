@@ -69,7 +69,7 @@ def _inventory(cur, targets, when, rows):
     # policy at the chosen instant makes the entire comparison ambiguous.
     roots = dict(cur.execute('''SELECT v.vrf, v.management_cidr FROM ipam.vrf v
         JOIN ipam.policy_history h ON h.vrf=v.vrf
-        WHERE v.vrf=ANY(%s) AND tstzrange(h.valid_from,h.valid_to,'[)') @> %s''',
+        WHERE v.vrf=ANY(%s) AND v.deleted_at IS NULL AND tstzrange(h.valid_from,h.valid_to,'[)') @> %s''',
         (list(targets), when)).fetchall())
     pairs = [(vrf, net) for vrf, nets in targets.items() for net in nets]
     for vrf, net in pairs:
