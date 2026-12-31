@@ -89,8 +89,10 @@ def validate(path: str, method: str, status: int, body) -> None:
     response = SPEC["paths"][path][method]["responses"][str(status)]
     mime, media = _response_media(response)
     if mime == "text/csv":
-        if not isinstance(body, bytes) or not 1 <= len(body) <= 65536:
-            raise ValidationError("CSV 응답은 1~65,536바이트여야 합니다")
+        # 본문만으로는 신청 CIDR을 알 수 없으므로 HTTP 압축 해제 후의 전체 바이트 한도를 검사한다.
+        minimum, maximum = media["schema"]["minLength"], media["schema"]["maxLength"]
+        if not isinstance(body, bytes) or not minimum <= len(body) <= maximum:
+            raise ValidationError(f"CSV 응답은 {minimum:,}~{maximum:,}바이트여야 합니다")
         return
     _validator(media["schema"]).validate(body)
     if status == 200 and path == '/api/v2/access/history':

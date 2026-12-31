@@ -1,4 +1,7 @@
 """One fresh HTTPS administrator, no delegated roles, through actual IP readback."""
+import csv
+import hashlib
+import io
 import os
 from secrets import token_urlsafe
 from urllib.parse import urlsplit
@@ -6,7 +9,7 @@ from urllib.parse import urlsplit
 import psycopg
 from playwright.sync_api import expect, sync_playwright
 
-from ops import accounts
+from ops import accounts, mixed
 from tests.accounts_browser import sign_in
 from tests.test_account_tls import tls_material
 from tests.test_accounts import private_db, server
@@ -118,6 +121,28 @@ def exercise(page, base, secret):
     page.reload()
     expect(page.locator('#details')).to_contain_text('운영 서버')
     expect(page.locator('#release-review')).to_contain_text('반납 후 최소 24시간')
+    page.locator('#allocation').select_option('ASSIGNED')
+    with page.expect_response('**/api/v2/addresses?*allocation=ASSIGNED*') as filtered:
+        page.locator('#filters button').first.click()
+    assert [row['ip'] for row in filtered.value.json()['items']] == ['192.0.2.4'], filtered.value.url
+    page.locator('#ops-export > summary').click()
+    expect(page.locator('#ops-export')).to_contain_text('할당')
+    assert not page.locator('#export-reason').evaluate('el => el.required')
+    with page.expect_download(timeout=12000) as delivery, page.expect_response('**/api/v2/exports') as accepted:
+        page.locator('#export-submit').press('Enter')
+    job = accepted.value.json()['job_id']
+    assert accepted.value.request.post_data_json['allocation'] == 'ASSIGNED'
+    assert writes.count('/api/v2/exports') == writes.count(f'/api/v2/exports/{job}/download') == 1
+    raw = delivery.value.path().read_bytes()
+    assert [row['ip'] for row in csv.DictReader(io.StringIO(raw.decode()))] == ['192.0.2.4']
+    expect(page.locator('#export-receipt')).to_contain_text(hashlib.sha256(raw).hexdigest())
+    with psycopg.connect() as db:
+        assert db.execute('SELECT content,reason FROM ipam.export_job WHERE job_id=%s', (job,)).fetchone() == (
+            raw, '1인 운영 · CSV 내보내기')
+        assert db.execute('SELECT action FROM ipam.export_audit WHERE job_id=%s ORDER BY id', (job,)).fetchall() == [
+            ('REQUESTED',), ('READY',), ('DOWNLOADED',)]
+    assert not page.evaluate('document.documentElement.scrollWidth > innerWidth')
+    page.locator('#ops-export > summary').click()
     page.locator('#review').click()
     expect(page.locator('#lookup')).to_have_text('변경 조회')
     page.locator('#inbox-mine').click()
@@ -137,6 +162,67 @@ def exercise(page, base, secret):
     assert writes.count('/api/v2/auth/login') == 1 and writes.count('/api/v2/operator/apply') == 3
     assert not any(p == '/api/v2/changes' or p.endswith('/approve') or '/practice/' in p for p in writes)
     assert not errors, errors
+
+
+def wide_exports():
+    with private_db(synthetic=True), sync_playwright() as pw:
+        secret = token_urlsafe(32)
+        with psycopg.connect() as db:
+            mixed.populate(db)
+            mixed.drain(db)
+            accounts.install(db, local=True)
+            accounts.bootstrap(db, secret, local=True)
+            ips = [r[0] for r in db.execute("SELECT host(ip) FROM ipam.address WHERE vrf='core' ORDER BY ip")]
+        with server(single_operator=True) as base:
+            browser = pw.chromium.launch(executable_path=os.getenv('IPATLAS_CHROMIUM'))
+            try:
+                page = browser.new_page(viewport={'width': 320, 'height': 780})
+                page.set_default_timeout(6000)
+                saved = []
+                page.on('download', saved.append)
+                page.goto(base)
+                sign_in(page, 'access', secret)
+                expect(page.locator('#pool-meta')).to_contain_text('core')
+                page.locator('#show-map').click()
+                expect(page.locator('#stats-title')).to_contain_text('10.10.0.0/16')
+                summary = page.locator('#ops-export > summary')
+                expect(summary).to_be_visible()
+                summary.click()
+                expect(page.locator('#export-scope')).to_contain_text('core · 10.10.0.0/16')
+                with page.expect_download(timeout=15000) as delivery, page.expect_response('**/api/v2/exports') as accepted:
+                    page.locator('#export-submit').click()
+                job = accepted.value.json()['job_id']
+                raw = delivery.value.path().read_bytes()
+                rows = list(csv.DictReader(io.StringIO(raw.decode())))
+                assert len(raw) > 65536 and len(ips) > 256 and [row['ip'] for row in rows] == ips
+                assert all(row['vrf'] == 'core' for row in rows)
+                expect(page.locator('#export-receipt')).to_contain_text(hashlib.sha256(raw).hexdigest())
+                assert not page.evaluate('document.documentElement.scrollWidth > innerWidth')
+                page.locator('#department').fill('DEV')
+                page.locator('#filters button').first.click()
+                summary.click()
+                expect(page.locator('#export-scope')).to_contain_text('부서 DEV')
+                with page.expect_download(timeout=15000) as filtered:
+                    page.locator('#export-submit').click()
+                subset = list(csv.DictReader(io.StringIO(filtered.value.path().read_text())))
+                assert 0 < len(subset) < len(rows) and subset == [row for row in rows if row['department_code'] == 'DEV']
+                page.locator('#query').fill('10.10.10.0/24')
+                page.locator('#query').press('Enter')
+                expect(page.locator('#export-scope')).to_contain_text('10.10.10.0/24')
+                page.reload()
+                summary.click()
+                page.locator('#export-list').click()
+                page.locator(f'[data-job="{job}"]').click()
+                save = page.locator('#export-download')
+                expect(save).to_be_enabled()
+                expect(save).to_contain_text('10.10.0.0/16')
+                assert len(saved) == 2
+                with page.expect_download() as again:
+                    save.click()
+                assert again.value.path().read_bytes() == raw and len(saved) == 3
+            finally:
+                browser.close()
+    print('PASS CSV: full /16, filtered /16, explicit recovery from /24')
 
 
 def main():
@@ -170,6 +256,7 @@ def main():
             assert db.execute("SELECT count(*) FROM ipam.change_request WHERE approver='single:direct'").fetchone() == (3,)
             assert db.execute("SELECT purpose FROM ipam.allocation WHERE state='ASSIGNED'").fetchall() == [('운영 서버',)]
     print('PASS HTTPS single operator: empty DB → VRF, team, pool, delegation, assignment, GET recovery → standard mode')
+    wide_exports()
 
 
 if __name__ == '__main__':

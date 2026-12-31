@@ -97,6 +97,7 @@ def recover_export(page, first):
         page.locator('#filters button').first.click()
     page.locator('#ops-export > summary').click()
     page.locator('#export-reason').fill('두 번째 작업')
+    page.locator('#export-prepare-only').check()
     with page.expect_response('**/api/v2/exports') as created:
         page.locator('#export-submit').click()
     second = created.value.json()['job_id']
@@ -173,6 +174,7 @@ def operations(manager, reviewer, release, restored):
     expected = [entry['ip'] for entry in page.value.json()['items']]
     manager.locator('#ops-export > summary').click()
     manager.locator('#export-reason').fill('S3 지점별 점검')
+    manager.locator('#export-prepare-only').check()
     accepted = []
 
     def lose_receipt(route):
@@ -194,6 +196,7 @@ def operations(manager, reviewer, release, restored):
         manager.locator('#refresh').click()
     manager.locator('#ops-export > summary').click()
     manager.locator('#export-reason').fill('S3 지점별 점검')
+    manager.locator('#export-prepare-only').check()
     with manager.expect_response('**/api/v2/exports') as created:
         manager.locator('#export-submit').click()
     job_id = created.value.json()['job_id']

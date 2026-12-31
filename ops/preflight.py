@@ -12,7 +12,7 @@ from ops.local import MIGRATIONS
 
 REFERENCE = Path(__file__).with_name('preflight_pg17.json')
 # A partial or mismatched reference must not look like drift in the target DB.
-REFERENCE_SHA256 = 'ba6b82619da677b371d75b60b8529817664c1e21f638cfc031abe26143ef126d'
+REFERENCE_SHA256 = '1bab74a4c6f49863cbd795fb02b3a0ac8cfed4608582ee3cf7fa437862a2f33e'
 COMMON = MIGRATIONS[MIGRATIONS.index('db/015_pools.sql'):]
 PROFILES = {'common': (), 'accounts': ('016',), 'observations': ('016', '017'),
             'replacement': ('016', '017', '025', '027')}

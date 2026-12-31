@@ -1088,6 +1088,10 @@ paths:
     post:
       operationId: downloadExport
       summary: 내보내기 결과 다운로드
+      description: |
+        인증된 신청자 본인의 READY 작업만 다운로드할 수 있다. 서버는 export 권한과 범위,
+        권한 정책 버전, 만료 여부와 파일 내용을 다시 확인한다. 운영 계정은 일치하는 Origin과
+        X-CSRF-Token이 필요하다. 포털은 현재 X-Access-Revision을 보내고 응답의 버전도 대조한다.
       parameters:
         - {$ref: '#/components/parameters/accessRevision'}
         - {$ref: '#/components/parameters/exportId'}
@@ -1098,10 +1102,22 @@ paths:
             schema: {type: object, additionalProperties: false}
       responses:
         '200':
-          description: UTF-8 주소 목록 CSV 파일. 최대 256행(헤더 제외), 65,536바이트.
+          description: |
+            UTF-8 주소 목록 CSV. 헤더를 제외한 행 수는 신청 CIDR의 주소 수를 넘지 않는다.
+            /16~23은 최대 65,536행, 16,777,216바이트이며 /24~32는 최대 256행, 65,536바이트다.
+            크기와 SHA-256은 HTTP 압축을 해제한 CSV 전체 바이트(헤더 포함)를 기준으로 한다.
+            저장 전에 이 바이트의 SHA-256을 같은 작업의 READY 응답에 있는 sha256과 비교한다.
+          headers:
+            X-Access-Revision:
+              required: true
+              schema: {$ref: '#/components/schemas/AccessRevision'}
+            Content-Length:
+              required: false
+              description: 압축 또는 청크 전송 시 생략될 수 있다. 압축 시에는 압축된 길이이므로 CSV 크기 검사를 대신할 수 없다.
+              schema: {type: integer, minimum: 1}
           content:
             text/csv:
-              schema: {type: string, format: binary}
+              schema: {type: string, format: binary, minLength: 1, maxLength: 16777216}
         '401': {$ref: '#/components/responses/Unauthenticated'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
@@ -1186,7 +1202,7 @@ components:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
     ExportReceipt:
-      description: 내보내기 상태와 만료 시각, 행 수 및 파일 해시
+      description: 내보내기 상태와 만료 시각. READY일 때만 신청 CIDR의 주소 수 이하인 데이터 행 수와 CSV 파일 해시를 반환한다.
       headers:
         X-Export-Remaining-Ms:
           required: true
@@ -2034,6 +2050,10 @@ components:
       pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$'
       not: {pattern: '\n'}
     ExportCursor: {type: string, maxLength: 43, pattern: '^[A-Za-z0-9_-]{43}$'}
+    ExportCIDR:
+      $ref: '#/components/schemas/IPv4CIDR'
+      pattern: '/(1[6-9]|2[0-9]|3[0-2])$'
+      description: 네트워크 경계에 정렬된 IPv4 내보내기 대역 /16~32
     ExportPage:
       type: object
       additionalProperties: false
@@ -2053,7 +2073,7 @@ components:
         status: {enum: [QUEUED, READY, FAILED, EXPIRED]}
         requested_at: {$ref: '#/components/schemas/UTC'}
         expires_at: {$ref: '#/components/schemas/UTC'}
-        cidr: {type: string, format: ipv4-cidr, pattern: '/(2[4-9]|3[0-2])$'}
+        cidr: {$ref: '#/components/schemas/ExportCIDR'}
         department_code:
           anyOf: [{$ref: '#/components/schemas/ExportIdentifier'}, {enum: ['-', null]}]
         allocation:
@@ -2065,10 +2085,11 @@ components:
       additionalProperties: false
       required: [vrf, cidr, reason]
       properties:
-        vrf: {type: string, minLength: 1}
-        cidr: {type: string, format: ipv4-cidr, pattern: '/(2[4-9]|3[0-2])$'}
+        vrf: {$ref: '#/components/schemas/ExportIdentifier'}
+        cidr: {$ref: '#/components/schemas/ExportCIDR'}
         reason: {type: string, minLength: 1, maxLength: 200}
-        department_code: {type: string, minLength: 1}
+        department_code:
+          anyOf: [{$ref: '#/components/schemas/ExportIdentifier'}, {const: '-'}]
         allocation: {$ref: '#/components/schemas/Allocation'}
         activity: {$ref: '#/components/schemas/Activity'}
     ExportReceipt:
@@ -2083,7 +2104,7 @@ components:
         job_id: {type: string, format: uuid}
         status: {enum: [QUEUED, READY, FAILED, EXPIRED]}
         expires_at: {$ref: '#/components/schemas/UTC'}
-        row_count: {type: [integer, 'null'], minimum: 0, maximum: 256}
+        row_count: {type: [integer, 'null'], minimum: 0, maximum: 65536}
         sha256: {type: [string, 'null'], maxLength: 64, pattern: '^[0-9a-f]{64}$'}
     AuditPage:
       type: object
@@ -2138,7 +2159,27 @@ components:
       additionalProperties: false
       required: [id, job_id, actor, action, at, cidr, reason, row_count]
       if: {properties: {action: {enum: [READY, DOWNLOADED]}}}
-      then: {properties: {row_count: {type: integer}}}
+      then:
+        properties: {row_count: {type: integer}}
+        description: 헤더를 제외한 데이터 행 수는 신청 CIDR의 주소 수를 넘지 않는다.
+        oneOf:
+          - properties: {cidr: {pattern: '/16$'}, row_count: {maximum: 65536}}
+          - properties: {cidr: {pattern: '/17$'}, row_count: {maximum: 32768}}
+          - properties: {cidr: {pattern: '/18$'}, row_count: {maximum: 16384}}
+          - properties: {cidr: {pattern: '/19$'}, row_count: {maximum: 8192}}
+          - properties: {cidr: {pattern: '/20$'}, row_count: {maximum: 4096}}
+          - properties: {cidr: {pattern: '/21$'}, row_count: {maximum: 2048}}
+          - properties: {cidr: {pattern: '/22$'}, row_count: {maximum: 1024}}
+          - properties: {cidr: {pattern: '/23$'}, row_count: {maximum: 512}}
+          - properties: {cidr: {pattern: '/24$'}, row_count: {maximum: 256}}
+          - properties: {cidr: {pattern: '/25$'}, row_count: {maximum: 128}}
+          - properties: {cidr: {pattern: '/26$'}, row_count: {maximum: 64}}
+          - properties: {cidr: {pattern: '/27$'}, row_count: {maximum: 32}}
+          - properties: {cidr: {pattern: '/28$'}, row_count: {maximum: 16}}
+          - properties: {cidr: {pattern: '/29$'}, row_count: {maximum: 8}}
+          - properties: {cidr: {pattern: '/30$'}, row_count: {maximum: 4}}
+          - properties: {cidr: {pattern: '/31$'}, row_count: {maximum: 2}}
+          - properties: {cidr: {pattern: '/32$'}, row_count: {maximum: 1}}
       else: {properties: {row_count: {type: 'null'}}}
       properties:
         id: {type: integer}
@@ -2146,9 +2187,9 @@ components:
         actor: {type: string}
         action: {enum: [REQUESTED, READY, FAILED, DOWNLOADED]}
         at: {$ref: '#/components/schemas/UTC'}
-        cidr: {type: string, format: ipv4-cidr}
+        cidr: {$ref: '#/components/schemas/ExportCIDR'}
         reason: {type: string}
-        row_count: {type: [integer, 'null'], minimum: 0, maximum: 256}
+        row_count: {type: [integer, 'null'], minimum: 0, maximum: 65536}
     Error:
       type: object
       additionalProperties: false

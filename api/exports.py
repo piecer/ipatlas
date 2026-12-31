@@ -3,6 +3,7 @@ import csv
 import io
 from uuid import UUID
 
+from psycopg.errors import CheckViolation, QueryCanceled
 from psycopg.rows import dict_row
 
 from auth import policy
@@ -13,6 +14,9 @@ from .inputs import AddressQuery, Problem, check_keys
 
 _FILTERS = ('department_code', 'allocation', 'activity')
 _COLUMNS = ('vrf', 'ip', 'allocation', 'department_code', 'activity')
+_MIN_PREFIX = 16
+_MAP_BYTES = 65_536
+_WIDE_BYTES = 16 * 1024 * 1024
 _FIELDS = '''job_id,owner,request_id,policy_revision,vrf,cidr::text,reason,department_code,
              allocation,activity,requested_at,generated_at,expires_at,status,row_count,sha256,
              expires_at <= clock_timestamp() AS expired'''
@@ -43,7 +47,7 @@ def _query(payload):
     if not 1 <= len(reason) <= 200 or not reason.isprintable() or reason != reason.strip():
         raise Problem()
     q = AddressQuery.parse(params)
-    if q.network.prefixlen < 24 or not IDENTIFIER.fullmatch(q.vrf) or not _valid_department(q.department_code):
+    if q.network.prefixlen < _MIN_PREFIX or not IDENTIFIER.fullmatch(q.vrf) or not _valid_department(q.department_code):
         raise Problem()
     return q
 
@@ -104,11 +108,16 @@ def submit(db, actor, payload, key: str, request_id: str) -> dict:
                                     FROM ipam.export_job WHERE status='QUEUED' ''', (actor.subject,)).fetchone()
         if total >= 64 or owned >= 8:
             raise Problem(429, 'EXPORT_BUSY')
-        job = cur.execute(f'''INSERT INTO ipam.export_job
-                (owner,request_key,request_id,policy_revision,vrf,cidr,reason,department_code,allocation,activity)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING {_FIELDS}''',
-                          (actor.subject, key, request_id, actor.revision, q.vrf, q.network,
-                           payload['reason'], q.department_code, q.allocation, q.activity)).fetchone()
+        try:
+            job = cur.execute(f'''INSERT INTO ipam.export_job
+                    (owner,request_key,request_id,policy_revision,vrf,cidr,reason,department_code,allocation,activity)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING {_FIELDS}''',
+                              (actor.subject, key, request_id, actor.revision, q.vrf, q.network,
+                               payload['reason'], q.department_code, q.allocation, q.activity)).fetchone()
+        except CheckViolation as exc:
+            if q.network.prefixlen < 24 and exc.diag.constraint_name == 'export_job_cidr_check':
+                raise Problem(503, 'EXPORT_UPGRADE_REQUIRED') from None
+            raise
         if not job:
             raise Problem(503, 'WRITE_FAILED')
         _audit(db, job['job_id'], 'REQUESTED', request_id)
@@ -173,20 +182,24 @@ def status(db, actor, job_id: str) -> dict:
     return _receipt(job)
 
 
-def _csv(items):
-    if len(items) > 256:
-        raise Problem(409, 'EXPORT_LIMIT')
+def _csv(items, network):
     buffer = io.StringIO(newline='')
     writer = csv.writer(buffer)
     writer.writerow(_COLUMNS)
-    for row in items:
+    count = 0
+    for count, row in enumerate(items, 1):
+        if count > network.num_addresses:
+            raise Problem(409, 'EXPORT_LIMIT')
         # CSV quoting does not neutralize formulas. Even ledger-sourced
         # codes must be bounded, ASCII and alphanumeric in the first cell byte.
         fields = [row[k] for k in _COLUMNS]
         if any(v is not None and not IDENTIFIER.fullmatch(v) for v in fields):
             raise Problem(409, 'EXPORT_UNSAFE')
         writer.writerow(fields)
-    return buffer.getvalue().encode('utf-8')
+    # The identifier grammar is ASCII-only, so character and byte counts agree.
+    if buffer.tell() > (_MAP_BYTES if network.prefixlen >= 24 else _WIDE_BYTES):
+        raise Problem(409, 'EXPORT_LIMIT')
+    return count, buffer.getvalue().encode('utf-8')
 
 
 def _capture(db, q, parts):
@@ -194,11 +207,14 @@ def _capture(db, q, parts):
     # A READ COMMITTED worker transaction can predate the job it claims.
     instant, = db.execute('SELECT clock_timestamp()').fetchone()
     with db.cursor(row_factory=dict_row) as cur:
-        items = cur.execute(f'''SELECT vrf,host(ip) AS ip,allocation,department_code,activity
-                                FROM ({inventory.ADDRESS_SQL}) visible ORDER BY visible.ip LIMIT 257''',
-                            dict(**inventory.parameters(parts), vrf=q.vrf, instant=instant, include_gap=False,
-                                 code=q.department_code, allocation=q.allocation, activity=q.activity)).fetchall()
-    return instant, len(items), _csv(items)
+        # One additional row detects a broken partition without silently truncating.
+        cur.execute(f'''SELECT vrf,host(ip) AS ip,allocation,department_code,activity
+                        FROM ({inventory.ADDRESS_SQL}) visible ORDER BY visible.ip LIMIT %(cap)s''',
+                    dict(**inventory.parameters(parts), vrf=q.vrf, instant=instant, include_gap=False,
+                         code=q.department_code, allocation=q.allocation, activity=q.activity,
+                         cap=q.network.num_addresses + 1))
+        count, data = _csv(cur, q.network)
+    return instant, count, data
 
 
 def run_one(db, *, operator_local=None) -> bool:
@@ -228,11 +244,18 @@ def _process(db, operator_local):
                 from auth.single_operator import inventory_actor
                 actor = inventory_actor(db, actor, local=operator_local)
             q = _query(_payload(job))
-            instant, count, data = _capture(db, q, _scope(actor, q, job))
+            parts = _scope(actor, q, job)
+            # A timed-out capture must not reclaim the front of the queue on
+            # every worker retry. Keep the claim and audit its failure atomically.
+            try:
+                with db.transaction():
+                    instant, count, data = _capture(db, q, parts)
+            except QueryCanceled:
+                raise Problem(503, 'EXPORT_CANCELED') from None
             state = 'READY'
         except (Problem, ValueError, RuntimeError):
-            # Revoked, invalid policy or unsafe artifact. Database and audit
-            # errors instead abort the transaction and release the claim.
+            # Revoked, canceled, invalid policy or unsafe artifact. Other DB
+            # and audit errors abort the transaction and release the claim.
             instant = count = data = None
             state = 'FAILED'
         changed = db.execute('''UPDATE ipam.export_job SET status=%s,generated_at=%s,row_count=%s,content=%s

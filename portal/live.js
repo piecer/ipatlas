@@ -43,6 +43,11 @@ const reasons = {
   POLICY_SEEN: '예약·제외 주소에서 관측 · 정책과 작업 일정을 확인하세요.',
 };
 const labels = {
+  EXPORT_UPGRADE_REQUIRED: '넓은 대역은 DB 갱신(031)이 필요합니다. 운영자에게 문의하거나 /24~32 대역으로 좁혀 요청하세요.',
+  EXPORT_BUSY: '처리 대기 중인 CSV가 많습니다. 내 CSV 작업을 확인한 뒤 잠시 후 다시 요청하세요.',
+  EXPORT_EXPIRED: '파일이 만료됐습니다. 현재 범위를 확인한 뒤 다시 요청하세요.',
+  EXPORT_STALE: '원장이나 관측 결과가 변경됐습니다. 현재 범위를 확인한 뒤 다시 요청하세요.',
+  AUDIT_UNAVAILABLE: '감사 기록을 저장하지 못했습니다. 잠시 후 다시 시도하세요.',
   POOL_IN_USE: '사용·예약·보호 상태 또는 관측 근거를 확인하세요. 사용 이력이 있으면 수집 공백도 해소해야 합니다.',
   POOL_OWNER: '배정 부서가 다릅니다. 관리 대역 변경은 IP 자원 관리에서 신청하세요.',
   POOL_OVERLAP: '이미 등록된 상위 대역과 겹칩니다.',
@@ -615,29 +620,77 @@ async function api(channel, path, params, done, onError, payload, key, previewHa
   }
 }
 
+function exportFailure(code, status) {
+  return Object.assign(new Error('CSV 다운로드 실패'), {code, status});
+}
+
+// Fetch decodes the body. Content-Length, if present, describes the encoded
+// transfer; enforce our cap on bytes actually read, including chunked bodies.
+async function exportBytes(response, limit) {
+  const encoding = response.headers.get('Content-Encoding')?.toLowerCase();
+  const raw = response.headers.get('Content-Length');
+  const fixed = raw !== null && (!encoding || encoding === 'identity');
+  if (!response.body || response.status !== 200 ||
+      response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'text/csv') {
+    throw exportFailure('EXPORT_FORMAT');
+  }
+  if (fixed && (!/^[1-9]\d*$/.test(raw) || Number(raw) > limit)) throw exportFailure('EXPORT_SIZE');
+  const reader = response.body.getReader();
+  let bytes = new Uint8Array(fixed ? Number(raw) : Math.min(limit, 65536)), used = 0;
+  try {
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      const next = used + value.byteLength;
+      if (next > limit || (fixed && next > bytes.length)) throw exportFailure('EXPORT_SIZE');
+      if (next > bytes.length) {
+        const larger = new Uint8Array(Math.min(limit, Math.max(next, bytes.length * 2)));
+        larger.set(bytes);
+        bytes = larger;
+      }
+      bytes.set(value, used);
+      used = next;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (!used || (fixed && used !== bytes.length)) throw exportFailure('EXPORT_SIZE');
+  return bytes.subarray(0, used);
+}
+
 async function download(jobId, signal) {
   const current = jobs.current, owner = session;
   requireData(!pilotMode && !signal.aborted && current?.job_id === jobId && uuid.test(jobId));
+  // A recovered job belongs to its original range, not the active map.
+  const range = network(current.scope.cidr);
+  requireData(range?.bits >= 16);
+  if (!crypto.subtle) throw exportFailure('EXPORT_CONTEXT');
   const headers = {...credentials(), 'Content-Type': 'application/json', 'X-Access-Revision': String(owner.revision)};
+  const transfer = new AbortController();
   const response = await fetch(`/api/v2/exports/${jobId}/download`, {method: 'POST', body: '{}', headers,
-    cache: 'no-store', redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(20000)])});
-  requireData(!signal.aborted && session === owner);
-  if (identity && !response.ok && identity.refused(response.status, (await response.clone().json()).code)) {
-    throw new Error('세션 변경');
+    cache: 'no-store', redirect: 'error', signal: AbortSignal.any([signal, transfer.signal, AbortSignal.timeout(20000)])});
+  let bytes;
+  try {
+    const code = response.ok ? null : (await response.json().catch(() => null))?.code;
+    requireData(!signal.aborted && session === owner && jobs.current === current);
+    if (!response.ok && identity?.refused(response.status, code)) throw exportFailure('SESSION_CHANGED');
+    const rev = response.headers.get('X-Access-Revision');
+    if (response.status === 401 || (rev && rev !== String(owner.revision))) {
+      reconnect(response.status);
+      throw exportFailure('SESSION_CHANGED');
+    }
+    if (!response.ok) throw exportFailure(code, response.status);
+    if (rev !== String(owner.revision)) throw exportFailure('EXPORT_REVISION');
+    bytes = await exportBytes(response, range.bits >= 24 ? 65536 : 16 * 1024 * 1024);
+  } finally {
+    // Stop reading on an early refusal (bad headers, oversize or stale view).
+    transfer.abort();
   }
-  const rev = response.headers.get('X-Access-Revision');
-  if (response.status === 401 || (rev && rev !== String(owner.revision))) {
-    reconnect(response.status);
-    throw new Error('세션 변경');
-  }
-  if (!response.ok) throw Object.assign(new Error('다운로드 실패'), {code: (await response.json()).code});
-  const size = Number(response.headers.get('Content-Length'));
-  requireData(rev === String(owner.revision) && response.headers.get('Content-Type')?.split(';')[0] === 'text/csv' &&
-    integer(size) && size > 0 && size <= 65536);
-  const bytes = await response.arrayBuffer();
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
-  requireData(!signal.aborted && session === owner && jobs.current === current && bytes.byteLength === size &&
-    Array.from(digest, n => n.toString(16).padStart(2, '0')).join('') === current.sha256);
+  requireData(!signal.aborted && session === owner && jobs.current === current);
+  if (Array.from(digest, n => n.toString(16).padStart(2, '0')).join('') !== current.sha256) {
+    throw exportFailure('EXPORT_DIGEST');
+  }
   return new Blob([bytes], {type: 'text/csv'});
 }
 
@@ -1747,6 +1800,8 @@ function renderStats(data, receivedAt) {
 function loadStats() {
   const {vrf, cidr, department_code, group_by} = state;
   save();
+  // Exports use the current ledger, even before the first published rollup.
+  if (!pilotMode && !rehearsal && allowed('export')) showOperations();
   $('stats').hidden = false;
   $('stats-title').textContent = `${vrf} · ${cidr} 통계`;
   $('group-by').value = group_by;

@@ -100,7 +100,7 @@ class Preflight(unittest.TestCase):
             self.assertEqual(self.check(profile)['next_step'], 'db/027_replacement_network.sql')
         local.install(self.config, ('db/027_replacement_network.sql',))
         self.assertEqual(self.check('replacement', status=0), {
-            'postgres_major': 17, 'profile': 'replacement', 'common_version': '030',
+            'postgres_major': 17, 'profile': 'replacement', 'common_version': '031',
             'options': ['016', '017', '025', '027'], 'status': 'CURRENT', 'next_step': None})
         self.assertEqual(self.db.execute('SELECT count(*) FROM ipam.observation_audit').fetchone(), (0,))
 
@@ -120,7 +120,7 @@ class Preflight(unittest.TestCase):
             local.install(self.config, (path,))
         self.assertEqual(self.check('observations')['next_step'], 'db/027_replacement_network.sql')
         local.install(self.config, ('db/027_replacement_network.sql',))
-        self.assertEqual(self.check('observations', status=0)['common_version'], '030')
+        self.assertEqual(self.check('observations', status=0)['common_version'], '031')
 
     def test_flexible_ipv4_upgrade_with_existing_replacement(self):
         from ops import accounts, local
@@ -153,7 +153,7 @@ class Preflight(unittest.TestCase):
         local.install(self.config, local.MIGRATIONS[end:])
         self.assertEqual(snapshot(), before)
         result = self.check('replacement', status=0)
-        self.assertEqual((result['common_version'], result['options']), ('030', ['016', '017', '025', '027']))
+        self.assertEqual((result['common_version'], result['options']), ('031', ['016', '017', '025', '027']))
 
     def test_directory_upgrade_preserves_accounts_and_history(self):
         from ops import accounts, local
@@ -194,7 +194,125 @@ class Preflight(unittest.TestCase):
         self.assertEqual(db.execute('SELECT vrf,management_cidr::text,deleted_at FROM ipam.vrf').fetchall(),
                          [('keep', '192.0.2.0/24', None)])
         self.assertEqual(snapshot(), before)
-        self.assertEqual(self.check('accounts', status=0)['common_version'], '030')
+        self.assertEqual(self.check('accounts')['next_step'], 'db/031_wide_exports.sql')
+        local.install(self.config, ('db/031_wide_exports.sql',))
+        self.assertEqual(self.check('accounts', status=0)['common_version'], '031')
+        self.assertEqual(snapshot(), before)
+
+    def seed_exports(self):
+        db = self.db
+        db.execute("INSERT INTO ipam.vrf VALUES ('east','172.20.0.0/16')")
+        db.execute("INSERT INTO ipam.access_user VALUES ('staff','Staff',true)")
+        db.execute("""INSERT INTO ipam.export_job
+            (owner,request_key,request_id,policy_revision,vrf,cidr,reason,department_code,allocation,activity)
+            SELECT 'staff',gen_random_uuid(),gen_random_uuid(),1,'east',network,'review','OPS','FREE','SEEN'
+            FROM unnest(ARRAY['172.20.0.0/24','172.20.0.1/32']::cidr[]) AS network""")
+        db.execute("""INSERT INTO ipam.export_audit(job_id,request_id,actor,action,vrf,cidr,reason)
+            SELECT job_id,request_id,owner,'REQUESTED',vrf,cidr,reason FROM ipam.export_job""")
+        db.execute("""UPDATE ipam.export_job SET status='READY',generated_at=now(),row_count=256,
+            content=repeat('x',65536)::bytea WHERE masklen(cidr)=24""")
+        db.execute("""INSERT INTO ipam.export_audit(job_id,request_id,actor,action,vrf,cidr,reason,row_count)
+            SELECT job_id,request_id,owner,'READY',vrf,cidr,reason,row_count FROM ipam.export_job WHERE status='READY'""")
+
+    def test_wide_export_upgrade_preserves_jobs_and_audit_with_options(self):
+        from ops import accounts, local
+        from tests.test_observation_ops import invoke
+
+        end = local.MIGRATIONS.index('db/030_vrf_retirement.sql') + 1
+        step = 'db/031_wide_exports.sql'
+        self.assertEqual(local.MIGRATIONS[end], step)
+        local.install(self.config, local.MIGRATIONS[:end])
+        accounts.install(self.db)
+        self.bootstrap()
+        invoke('install')
+        local.install(self.config, ('db/025_scope_replacement.sql', 'db/027_replacement_network.sql'))
+        self.seed_exports()
+
+        def snapshot():
+            return (self.db.execute('SELECT * FROM ipam.export_job ORDER BY job_id').fetchall(),
+                    self.db.execute('SELECT * FROM ipam.export_audit ORDER BY id').fetchall())
+
+        before = snapshot()
+        profiles = ('common', 'accounts', 'observations', 'replacement')
+        for profile in profiles:
+            self.assertEqual(self.check(profile), {
+                'postgres_major': 17, 'profile': profile, 'common_version': '030',
+                'options': ['016', '017', '025', '027'], 'status': 'UPGRADE_REQUIRED', 'next_step': step})
+        local.install(self.config, (step,))
+        self.assertEqual(snapshot(), before)
+        for profile in profiles:
+            self.assertEqual(self.check(profile, status=0), {
+                'postgres_major': 17, 'profile': profile, 'common_version': '031',
+                'options': ['016', '017', '025', '027'], 'status': 'CURRENT', 'next_step': None})
+        self.db.execute('ALTER TABLE ipam.export_job DROP CONSTRAINT export_job_wide_cidr_check')
+        self.db.execute('ALTER TABLE ipam.export_audit DROP CONSTRAINT export_audit_wide_row_count_check')
+        drift = self.check('replacement')
+        self.assertEqual((drift['status'], drift['next_step'], drift['changed']),
+                         ('SCHEMA_MISMATCH', None, ['table:export_audit', 'table:export_job']))
+
+    def test_wide_export_upgrade_rolls_back_on_inconsistent_legacy_audit(self):
+        from ops import local
+
+        step = 'db/031_wide_exports.sql'
+        local.install(self.config, local.MIGRATIONS[:local.MIGRATIONS.index(step)])
+        self.seed_exports()
+        # 030 accepted 256 rows on a /32 event. Never rewrite history to make it fit.
+        self.db.execute("UPDATE ipam.export_audit SET cidr='172.20.0.1/32' WHERE action='READY'")
+        before = self.db.execute('SELECT * FROM ipam.export_audit ORDER BY id').fetchall()
+        failed = subprocess.run(['psql', '-Xq', '-v', 'ON_ERROR_STOP=1', '-f', step],
+                                cwd=local.ROOT, env=local.environment(self.config),
+                                capture_output=True, timeout=15, check=False)
+        self.assertEqual(failed.returncode, 3)
+        self.assertIn(b'export_audit_wide_row_count_check', failed.stderr)
+        self.assertEqual(self.db.execute('SELECT * FROM ipam.export_audit ORDER BY id').fetchall(), before)
+        prior = self.check()
+        self.assertEqual((prior['common_version'], prior['status'], prior['next_step']),
+                         ('030', 'UPGRADE_REQUIRED', step))
+
+    def test_export_cidr_and_row_limits(self):
+        import psycopg
+
+        from ops import local
+
+        local.install(self.config)
+        self.seed_exports()
+        for update in ("UPDATE ipam.export_job SET cidr=%s,row_count=%s WHERE status='READY'",
+                       "UPDATE ipam.export_audit SET cidr=%s,row_count=%s WHERE action='READY'"):
+            for prefix in range(16, 33):
+                cidr = f'172.20.0.0/{prefix}'
+                limit = 1 << (32 - prefix)
+                with self.subTest(update=update, cidr=cidr):
+                    for count in (0, limit):
+                        self.assertEqual(self.db.execute(update, (cidr, count)).rowcount, 1)
+                    for count in (-1, limit + 1, None):
+                        with self.assertRaises(psycopg.errors.CheckViolation):
+                            self.db.execute(update, (cidr, count))
+            for invalid in ('172.20.0.0/15', '::/16', '::1/128'):
+                with self.subTest(update=update, invalid=invalid), self.assertRaises(psycopg.errors.CheckViolation):
+                    self.db.execute(update, (invalid, 1))
+            with self.assertRaises(psycopg.errors.InvalidTextRepresentation):
+                self.db.execute(update, ('172.20.0.1/16', 1))
+
+    def test_export_content_byte_limits_and_digest(self):
+        import hashlib
+
+        import psycopg
+
+        from ops import local
+
+        local.install(self.config)
+        self.seed_exports()
+        update = """UPDATE ipam.export_job SET cidr=%s,row_count=1,content=repeat('x',%s)::bytea
+                    WHERE status='READY' RETURNING octet_length(content),sha256"""
+        for prefix, limit in ((16, 16777216), (23, 16777216), (24, 65536), (32, 65536)):
+            cidr = f'172.20.0.0/{prefix}'
+            with self.subTest(cidr=cidr):
+                for size in (1, limit):
+                    self.assertEqual(self.db.execute(update, (cidr, size)).fetchone(),
+                                     (size, hashlib.sha256(b'x' * size).hexdigest()))
+                for size in (0, limit + 1, None):
+                    with self.assertRaises(psycopg.errors.CheckViolation):
+                        self.db.execute(update, (cidr, size))
 
     def test_directory_tombstones_without_accounts(self):
         import psycopg

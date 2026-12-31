@@ -93,7 +93,7 @@ function validExport(row, session, vrf, asOf) {
     (code === null || code === '-' || (text(code) && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/.test(code))) &&
     (row.allocation === null || known(allocation, row.allocation)) &&
     (row.activity === null || known(activity, row.activity)) &&
-    range?.bits >= 24 && allowed(session, 'export', vrf, range, code);
+    range?.bits >= 16 && allowed(session, 'export', vrf, range, code);
 }
 
 function validExportPage(data, session, vrf, before, boundary) {
@@ -122,11 +122,12 @@ function remaining(clock) {
 }
 
 function receipt(data, previous, scope, clock, raw, budgetFor) {
-  if (!uuid(data?.job_id) || (previous && previous.job_id !== data.job_id) ||
+  const range = network(scope.cidr);
+  if (!range || range.bits < 16 || !uuid(data?.job_id) || (previous && previous.job_id !== data.job_id) ||
       !known(statusNames, data.status) || !utc(data.as_of) || !utc(data.expires_at) ||
       (previous?.requested_at && (timeKey(data.as_of) < timeKey(previous.requested_at) ||
         (data.status !== 'EXPIRED' && timeKey(data.expires_at) !== timeKey(previous.expires_at)))) ||
-      !(data.status === 'READY' ? integer(data.row_count) && data.row_count <= 256 &&
+      !(data.status === 'READY' ? integer(data.row_count) && data.row_count <= range.end - range.first &&
         text(data.sha256) && /^[a-f\d]{64}$/.test(data.sha256) : data.row_count === null && data.sha256 === null)) return null;
   const {job_id, status, as_of, expires_at, row_count, sha256} = data;
   const duration = Date.parse(expires_at) - Date.parse(as_of);
@@ -144,12 +145,35 @@ function receipt(data, previous, scope, clock, raw, budgetFor) {
   return {job_id, status, as_of, expires_at, row_count, sha256, budget, knownTime, scope};
 }
 
+function downloadError({code, status, name}) {
+  const guidance = {
+    EXPORT_EXPIRED: '파일이 만료됐습니다. 현재 범위로 다시 요청하세요.',
+    EXPORT_NOT_READY: '파일이 아직 준비되지 않았습니다. 상태를 다시 확인하세요.',
+    EXPORT_STALE: '원장이나 관측 결과가 변경됐습니다. 현재 범위를 확인하고 CSV를 다시 요청하세요.',
+    EXPORT_DIGEST: '파일 무결성 검사에 실패했습니다. 이 파일을 다시 받고 문제가 계속되면 운영자에게 문의하세요.',
+    EXPORT_SIZE: '파일 크기가 맞지 않거나 한도를 초과했습니다. 범위를 좁혀 다시 요청하세요.',
+    EXPORT_CONTEXT: '파일을 검증하려면 HTTPS 또는 로컬 주소로 다시 접속하세요.',
+    EXPORT_FORMAT: 'CSV 응답 형식이 다릅니다. 접속 주소와 프록시 설정을 확인하세요.',
+    EXPORT_REVISION: '응답에서 권한 버전을 확인할 수 없습니다. 서버와 프록시 설정을 확인하세요.',
+    AUDIT_UNAVAILABLE: '내보내기 감사 기록을 저장하지 못했습니다. 잠시 후 다시 받으세요.',
+    POLICY_STALE: '권한이 변경됐습니다. 새로고침 후 현재 범위로 다시 요청하세요.',
+  };
+  if (status === 410) return guidance.EXPORT_EXPIRED;
+  if (typeof code === 'string' && Object.hasOwn(guidance, code)) return guidance[code];
+  if (status === 403 || status === 404) return '작업 또는 내보내기 권한을 확인할 수 없습니다. 내 CSV 작업을 다시 조회하세요.';
+  if (status === 429 || status === 503) return '서버에서 처리할 수 없습니다. 잠시 후 이 파일을 다시 받으세요.';
+  if (name === 'TimeoutError') return '다운로드 시간이 초과됐습니다. 연결을 확인한 뒤 이 파일을 다시 받으세요.';
+  return '다운로드하지 못했습니다. 연결과 브라우저의 다운로드 설정을 확인하고 이 파일을 다시 받으세요.';
+}
+
 function mountExport(root, context) {
   const {state, session, signal, jobs, download, stamp} = context;
   const {vrf, cidr, as_of, group_by, department_code, allocation: kind, activity: seen} = state;
   const range = network(cidr);
-  const writable = session.write_enabled === true && !as_of && !group_by && range?.bits >= 24;
-  const enabled = writable && allowed(session, 'export', vrf, range, department_code);
+  const writable = session.write_enabled === true && !as_of;
+  const stats = group_by && range?.bits < 24 && !kind && !seen;
+  const enabled = writable && (stats || (!group_by && range?.bits >= 24)) &&
+    range.bits >= 16 && allowed(session, 'export', vrf, range, department_code);
   const scope = {vrf, cidr};
   if (department_code) scope.department_code = department_code;
   if (kind) scope.allocation = kind;
@@ -157,17 +181,23 @@ function mountExport(root, context) {
 
   const section = panel(root, 'ops-export', 'CSV 내보내기');
   const form = node('form'), label = node('label', '내보내기 사유');
-  const reason = node('input', '', 'export-reason'), submit = button('CSV 요청', 'export-submit');
+  const reason = node('input', '', 'export-reason'), submit = button('현재 범위 CSV 받기', 'export-submit');
   reason.autocomplete = 'off';
-  const fallback = context.practiceMode ? '기능 검증 · CSV 내보내기' : '';
-  reason.placeholder = fallback || '1~200자';
+  const fallback = session.single_operator === true && session.subject === 'access' ? '1인 운영 · CSV 내보내기' :
+    context.practiceMode ? '기능 검증 · CSV 내보내기' : '';
+  reason.placeholder = fallback ? `자동 · ${fallback}` : '1~200자';
   reason.required = !fallback;
   reason.maxLength = 200;
   form.noValidate = true;
   label.append(reason);
   submit.type = 'submit';
   submit.className = 'primary';
-  form.append(label, submit);
+  const prepare = node('input', '', 'export-prepare-only'), option = node('label');
+  prepare.type = 'checkbox';
+  prepare.autocomplete = 'off';
+  option.append(prepare, '파일만 준비');
+  prepare.onchange = () => { submit.textContent = prepare.checked ? 'CSV 요청' : '현재 범위 CSV 받기'; };
+  form.append(label, option, submit);
   const message = feedback('status', 'export-status'), error = feedback('alert', 'export-error');
   const info = node('div', '', 'export-receipt'), controls = node('div');
   const refresh = button('상태 다시 확인', 'export-check'), save = button('CSV 다운로드', 'export-download');
@@ -180,11 +210,20 @@ function mountExport(root, context) {
   list.className = 'ops-list';
   pager.append(first, older);
   info.tabIndex = listStatus.tabIndex = message.tabIndex = -1;
-  const hint = session.write_enabled !== true ? '읽기 전용입니다.' : '권한이 있는 현재 /24~32 주소 지도에서 요청하세요.';
-  section.append(node('p', enabled ? `요청 범위 · ${target(scope)} · 조회 가능한 주소만 포함` : hint),
-    form, message, error, info, controls, pager, listStatus, list);
+  const hint = session.write_enabled !== true ? '읽기 전용입니다. 쓰기가 허용된 서버에서 요청하고 내려받으세요.' :
+    as_of ? '과거 시점에서는 내보낼 수 없습니다. 필터에서 현재로 복귀 후 다시 시도하세요.' :
+    range?.bits < 16 ? '한 파일에 최대 /16까지 내보냅니다. /16~32 대역으로 좁혀 조회하세요.' :
+    '이 대역 또는 담당 부서의 내보내기 권한을 확인하세요.';
+  const caption = node('p', enabled ? `요청 범위 · ${target(scope)}` : hint, 'export-scope');
+  submit.setAttribute('aria-describedby', caption.id);
+  section.append(caption);
+  if (enabled) section.append(node('small', (stats ? '발행 통계가 아닌 현재 원장의 주소별 목록입니다. ' : '') +
+    '적용된 필터와 내보내기 권한이 일치하는 주소만 포함합니다.'));
+  section.append(form, message, error, info, controls, pager, listStatus, list);
 
-  let busy = false, pollTimer, expiryTimer, cursor = null, boundary;
+  // An explicit click authorizes at most one automatic download on this mount.
+  // Do not persist that intent with the receipt across navigation or recovery.
+  let automatic = false, busy = false, pollTimer, expiryTimer, cursor = null, boundary;
   // A → B → A, a remount, and a retry after a lost POST share the same limits.
   const budgets = jobs.budgets ??= new Map();
   function budgetFor(id, expires) {
@@ -216,12 +255,15 @@ function mountExport(root, context) {
   function render(notice = '') {
     stop();
     const job = jobs.current;
-    reason.disabled = submit.disabled = busy || !enabled;
+    const left = job?.knownTime ? remaining(job.budget.clock) : 0;
+    if (job && (!left || job.budget.closed)) automatic = false;
+    reason.disabled = prepare.disabled = submit.disabled = busy || automatic || !enabled;
     first.disabled = busy;
     older.disabled = busy || cursor === null;
     for (const row of list.children) row.disabled = busy;
     controls.hidden = !job;
     save.disabled = busy || !ready(job);
+    save.textContent = job ? `CSV 다운로드 · ${target(job.scope)}` : 'CSV 다운로드';
     refresh.disabled = busy || !job || Boolean(job.budget.closed);
     info.replaceChildren();
     message.textContent = notice;
@@ -232,7 +274,6 @@ function mountExport(root, context) {
     }
     const {budget} = job;
     const status = budget.closed ?? job.status;
-    const left = job.knownTime ? remaining(budget.clock) : 0;
     const timed = status === 'QUEUED' || status === 'READY';
     const summary = status === 'STALE' ? '원장 변경 · 재신청 필요' :
       timed && !left ? '다운로드 기한을 다시 확인하세요.' :
@@ -255,8 +296,13 @@ function mountExport(root, context) {
         check();
       }, 1000);
     }
-    if (!notice) message.textContent = status === 'QUEUED' && budget.polls >= 10 ?
-      '자동 확인을 마쳤습니다. 상태를 다시 확인하세요.' : summary;
+    if (!notice) {
+      if (status === 'FAILED') message.textContent = '생성 실패 · 부서와 권한을 확인하고 대역을 좁혀 다시 요청하세요.';
+      else if (status === 'EXPIRED') message.textContent = '파일이 만료됐습니다. 현재 범위로 다시 요청하세요.';
+      else if (status === 'QUEUED' && budget.polls >= 10) message.textContent = '자동 확인을 마쳤습니다. 상태를 다시 확인하세요.';
+      else if (automatic) message.textContent = '파일 준비 중 · 준비되면 다운로드를 시작합니다.';
+      else message.textContent = summary;
+    }
     if (timed) expiryTimer = setTimeout(() => render(), Math.ceil(left));
   }
 
@@ -266,9 +312,10 @@ function mountExport(root, context) {
     const row = button(`${statusNames[status]} · ${target(original)}`);
     row.dataset.job = job_id;
     row.append(node('small', `요청 ${stamp(requested_at)} · 만료 ${stamp(expires_at)}`),
-      node('small', `상태 확인 · ${job_id}`));
+      node('small', `선택하여 상태 확인 · ${job_id}`));
     row.addEventListener('click', () => {
       if (busy || signal.aborted || row.parentNode !== list) return;
+      automatic = false;
       delete jobs.current;
       if (status === 'EXPIRED') budgetFor(job_id, expires_at).closed = 'EXPIRED';
       run({job_id, requested_at, expires_at, scope: original});
@@ -278,6 +325,7 @@ function mountExport(root, context) {
 
   function load(before) {
     if (busy || signal.aborted) return;
+    automatic = false;
     busy = true;
     error.textContent = '';
     list.replaceChildren();
@@ -300,7 +348,7 @@ function mountExport(root, context) {
       boundary = cursor && jobOrder(data.items.at(-1));
       list.replaceChildren(...data.items.map(entry));
       listStatus.textContent = `${vrf} · ${stamp(data.as_of)} 기준 · ` +
-        (data.items.length ? `이 페이지 ${data.items.length}건` : '작업이 없습니다.');
+        (data.items.length ? `이 페이지 ${data.items.length}건 · 작업을 선택하면 다운로드 가능 여부를 확인합니다.` : '작업이 없습니다.');
       busy = false;
       render();
       if (document.activeElement === listStatus) (list.firstElementChild ?? first).focus();
@@ -316,6 +364,7 @@ function mountExport(root, context) {
     render(previous ? '상태 확인 중…' : '요청 중…');
     if (selecting) message.focus();
     function fail(message, code) {
+      automatic = false;
       busy = false;
       if (previous && (code === 'EXPORT_EXPIRED' || code === 'EXPORT_STALE')) {
         budgetFor(previous.job_id, previous.expires_at).closed = code === 'EXPORT_EXPIRED' ? 'EXPIRED' : 'STALE';
@@ -338,6 +387,11 @@ function mountExport(root, context) {
       }
       jobs.current = result;
       busy = false;
+      if (automatic && ready(result)) {
+        automatic = false;
+        return saveFile();
+      }
+      if (result.status !== 'QUEUED' || result.budget.polls >= 10) automatic = false;
       render();
       if (selecting && document.activeElement === message) info.focus();
     }, fail, payload, key);
@@ -351,11 +405,15 @@ function mountExport(root, context) {
   refresh.addEventListener('click', check, {signal});
   form.addEventListener('submit', event => {
     event.preventDefault();
-    if (busy || !enabled) return;
+    if (busy || automatic || !enabled) return;
     const value = reason.value.trim() || fallback;
     if (!value || [...value].length > 200) {
       error.textContent = '내보내기 사유를 1~200자로 입력하세요.';
       reason.focus();
+      return;
+    }
+    if (!crypto.randomUUID || !crypto.subtle) {
+      error.textContent = downloadError({code: 'EXPORT_CONTEXT'});
       return;
     }
     const payload = {...scope, reason: value}, identity = JSON.stringify(payload);
@@ -363,12 +421,14 @@ function mountExport(root, context) {
     // Never let an older poll erase a new submission error or re-enable
     // the previous file as though it belonged to the attempted request.
     delete jobs.current;
+    automatic = !prepare.checked;
     run(null, payload, jobs.pending.key);
   }, {signal});
-  save.addEventListener('click', async () => {
+  async function saveFile() {
     const job = jobs.current;
     if (busy || !ready(job)) return render();
     busy = true;
+    let notice = '';
     error.textContent = '';
     render('다운로드 중…');
     try {
@@ -377,21 +437,27 @@ function mountExport(root, context) {
       const link = node('a');
       link.href = URL.createObjectURL(blob);
       link.download = `ipatlas-${job.job_id}.csv`;
-      try { link.click(); } finally { URL.revokeObjectURL(link.href); }
+      document.body.append(link);
+      try {
+        link.click();
+        notice = '브라우저에 파일을 전달했습니다. 저장되지 않았다면 다운로드 목록과 차단 설정을 확인하세요.';
+      } finally {
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      }
     } catch (err) {
       if (signal.aborted || jobs.current !== job) return;
       if (err?.code === 'EXPORT_EXPIRED' || err?.status === 410) job.budget.closed = 'EXPIRED';
-      if (err?.code === 'EXPORT_STALE') {
-        job.budget.closed = 'STALE';
-        error.textContent = '원장이나 관측 결과가 변경됐습니다. 현재 범위를 확인하고 CSV를 다시 요청하세요.';
-      } else error.textContent = '다운로드하지 못했습니다. 작업 상태를 다시 확인하세요.';
+      else if (err?.code === 'EXPORT_STALE') job.budget.closed = 'STALE';
+      error.textContent = downloadError(err ?? {});
     } finally {
       if (!signal.aborted && jobs.current === job) {
         busy = false;
-        render();
+        render(notice);
       }
     }
-  }, {signal});
+  }
+  save.addEventListener('click', saveFile, {signal});
   render();
 }
 
@@ -408,8 +474,11 @@ function validChange(row) {
 }
 
 function validEvent(row) {
+  const range = network(row?.cidr);
+  const counted = row?.action === 'READY' || row?.action === 'DOWNLOADED';
   return integer(row?.id) && uuid(row.job_id) && text(row.actor) && known(events, row.action) &&
-    utc(row.at) && network(row.cidr) && text(row.reason) && (row.row_count === null || integer(row.row_count));
+    utc(row.at) && range?.bits >= 16 && text(row.reason) &&
+    (counted ? integer(row.row_count) && row.row_count <= range.end - range.first : row.row_count === null);
 }
 
 function auditEntry(row, address, stamp) {
@@ -525,7 +594,7 @@ export function mountOperations(root, {session, state, api, download, stamp, job
   const context = {session, state, api, download, stamp, jobs, practiceMode, signal: owner.signal};
   if (allowed(session, 'export', state.vrf)) mountExport(root, context);
   if (allowed(session, 'audit', state.vrf)) {
-    if (!state.ip || allowed(session, 'audit', state.vrf, network(`${state.ip}/32`))) {
+    if (!state.group_by && (!state.ip || allowed(session, 'audit', state.vrf, network(`${state.ip}/32`)))) {
       mountAudit(root, context, 'audit');
     }
     mountAudit(root, context, 'export-audit');
