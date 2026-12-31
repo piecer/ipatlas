@@ -1,0 +1,11 @@
+[Unit]
+Description=Collect IPAtlas site observations every 90 seconds
+
+[Timer]
+Unit=ipatlas-probes.service
+OnBootSec=15s
+OnUnitActiveSec=90s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

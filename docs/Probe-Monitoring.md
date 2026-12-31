@@ -36,8 +36,30 @@
 
 수집기에만 `IPATLAS_PROBE_<대문자 지점 ID>` 환경 변수를 비밀 관리 도구로 전달한다. 예시에서는 `IPATLAS_PROBE_SEOUL`과 `IPATLAS_PROBE_BUSAN`이다. 16~512자의 Bearer 토큰을 사용하고 설정·CLI 인자·웹 환경·저장소에 값을 남기지 않는다. 자격 증명 하나라도 없으면 실행을 시작하지 않는다. DB 접속 설정은 기존 IPAtlas PostgreSQL 실행 환경을 사용한다.
 
+### 가동 전 확인
+
+수집기용 비밀과 DB 설정이 주입된 **전용 실행 환경**에서 다음 명령을 한 줄씩 실행한다. `--check`는 목록, 지점별 인증 정보 형식, 계정 DB 프로필과 현재 할당을 읽는다. `--status`는 지점 인증 정보 없이도 기존 결과와 현재 할당을 대조한다. 두 옵션 모두 DB 조회는 하지만 **지점 HTTP 요청이나 파일 발행은 하지 않는다**. 전용 운영자용 집계이며 로그인 사용자의 화면과 달리 모든 구성 VRF를 합산한다. `--check` 성공만으로 지점 인증이나 실제 연결, 파일 쓰기 권한까지 확인한 것은 아니다.
+
 ```sh
+python -m ops.probes --probe-dir /var/lib/ipatlas/probes --check
+# 첫 점검이 통과하고 실제 지점 점검이 승인된 경우에만 한 번 수집한다.
 python -m ops.probes --probe-dir /var/lib/ipatlas/probes
+python -m ops.probes --probe-dir /var/lib/ipatlas/probes --status
+```
+
+| 종료 코드 | `--check` | `--status` |
+|---|---|---|
+| 0 | 모든 설정 쌍이 현재 할당과 일치 | 모든 설정 쌍에 유효한 TCP 성공 결과가 있음 |
+| 1 | 설정·인증 정보 형식·DB 등 실행 오류 | 설정·DB 등 실행 오류 |
+| 2 | 잘못된 명령행 | 잘못된 명령행 |
+| 3 | 미할당·범위 밖 등으로 일부 또는 전체 제외 | 미수집·손상·만료·미확인 또는 현재 할당에서 제외된 쌍 존재 |
+| 4 | 해당 없음 | 모든 쌍에 유효한 결과가 있지만 TCP 실패가 있음 |
+
+`configured`는 같은 VRF의 지점과 서비스 조합 수, `eligible`은 현재 원장으로 승인된 조합 수다. `ok + failed + unknown = eligible`이다. 실패와 미확인이 함께 있으면 종료 코드 3을 우선하고 `failed`도 확인한다. `limited`는 경로 추적에만 해당하므로 TCP 결과가 모두 성공이면 코드 0이 가능하다. 수집 명령 자체의 코드 0은 서비스 성공이 아니라 파일 발행 성공이다.
+
+웹 서버는 지점 인증 정보가 없는 별도 환경에서 시작한다.
+
+```sh
 python -m ops.accounts serve --origin https://atlas.example.internal:8443 \
   --cert /etc/ipatlas/server.crt --key /etc/ipatlas/server.key \
   --probe-dir /var/lib/ipatlas/probes
@@ -47,11 +69,29 @@ python -m ops.accounts serve --origin https://atlas.example.internal:8443 \
 
 ## 주기 운영과 장애 대응
 
-수집기를 중앙 한 곳에서만 실행한다. 예를 들어 별도 `Type=oneshot` 서비스에 `WorkingDirectory`를 IPAtlas 설치 경로로, `ExecStart`를 가상환경 Python의 위 수집 명령으로 지정한다. 서비스에는 `TimeoutStartSec=85s`, `TimeoutStopSec=3s`, `UMask=0077`을 적용한다. 대응하는 timer는 `OnBootSec=15s`, `OnUnitActiveSec=90s`, `AccuracySec=1s`로 구성한다. 병렬 실행은 디렉터리 잠금으로 거부한다. 프로그램 전체 제한은 80초, 연결과 DB 쿼리는 각 3초, 지점 준비 2초·보고서 6초다. 네트워크 오류 시 자동 재전송하지 않는다.
+중앙 한 곳에서만 [단발 서비스](../ops/systemd/ipatlas-probes.service)와 [90초 타이머](../ops/systemd/ipatlas-probes.timer)를 사용한다. 브라우저가 닫혀도 수집되며 30초 화면 조회가 이를 대신하지 않는다. `OnBootSec=15s`는 부팅 기준이므로 이미 가동 중인 호스트에서는 타이머를 켜자마자 수집될 수 있다. 프로그램 마감 80초, 서비스 시작 제한 85초·중지 3초, DB 연결·쿼리 각각 3초, 지점 준비 2초·보고서 6초다. 디렉터리 잠금으로 병렬 실행을 막고 실패한 요청은 자동 재시도하지 않는다.
+
+운영 호스트에서 다음 조건을 먼저 확인한다.
+
+1. `ipatlas` 서비스 계정과 `/opt/ipatlas/.venv/bin/python`이 준비돼 있고 서비스 계정이 소스와 가상환경을 수정할 수 없다. `/var/lib/ipatlas/probes`는 이 계정만 쓰며 웹 프로세스에서도 0600 파일을 읽을 수 있어야 한다.
+2. 비밀 관리 도구로 `/etc/ipatlas/probes.env`를 root 전용(0600)으로 공급한다. `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, 필요한 경우 `PGPASSFILE`·`SSL_CERT_FILE`, 지점별 인증 변수만 둔다. 웹 서비스에 이 파일을 연결하지 않는다. `ProtectHome`과 `PrivateTmp` 때문에 인증서·DB 소켓·인증 파일은 홈이나 임시 디렉터리가 아닌 서비스가 읽을 수 있는 경로에 둔다. DB 프로필과 `generation`이 포털과 같은지 확인한다.
+3. 승인된 첫 수집과 포털 확인을 마친 다음에만 타이머를 활성화한다. 아래는 동명 유닛과 별도 스케줄러가 없는 **신규 설치** 예시다. 기존 설치는 덮어쓰지 말고 경로·계정·드롭인을 먼저 대조한다.
+
+```sh
+cd /opt/ipatlas
+systemd-analyze verify ops/systemd/ipatlas-probes.service ops/systemd/ipatlas-probes.timer
+sudo install -m 0644 ops/systemd/ipatlas-probes.service ops/systemd/ipatlas-probes.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now ipatlas-probes.timer
+systemctl list-timers --all ipatlas-probes.timer
+systemctl show ipatlas-probes.service -p Result -p ExecMainStatus -p ExecMainStartTimestamp
+```
+
+첫 실행과 다음 실행의 시작 시각이 달라졌는지, 포털에서 수집 시작 시각이 바뀌는지 함께 확인한다. 단발 서비스는 정상 완료 후에도 `inactive`일 수 있다. 타이머 실패는 `systemctl is-failed ipatlas-probes.timer`로, 마지막 발행과 관측 공백은 독립된 `--status` 점검으로 구분한다. `--check`나 `--status`를 매 주기 `ExecStartPre`로 넣지 않는다. 일부 미할당 주소나 지난 장애가 다음 수집 전체를 막아서는 안 된다.
 
 - 수집 성공 종료는 **발행 완료**이지 모든 서비스가 정상이라는 뜻이 아니다. 스케줄러에서 비정상 종료와 파일 갱신 중단도 감시한다. 개별 지점 장애는 다른 지점과 함께 발행한다. 수집 자체가 실패하면 마지막 완전한 파일만 남고 DB 기준 수집 시작 후 210초에 만료된다.
 - `missing`은 첫 파일 대기, `expired`는 만료, `invalid`는 형식·시각·권한·설정 불일치, `empty`는 현재 표시 대상 없음이다. `fresh`여도 개별 셀이 미확인일 수 있다. 지점 장애 시 게이트웨이 및 인증 → 지점 준비 상태 → 서비스 연결 결과 순으로 확인한다.
-- 내릴 때는 타이머를 중단하고 수집기 종료를 확인한 뒤 웹에서 `--probe-dir`을 제거한다. 원장 마이그레이션은 없다. 최신 파일 한 개만 사용하며 과거 추세·알림·장기 가용률은 제공하지 않는다.
+- 내릴 때는 `sudo systemctl disable --now ipatlas-probes.timer`로 새 실행을 막고, `systemctl is-active ipatlas-probes.service`로 진행 중인 수집의 종료를 확인한 뒤 웹에서 `--probe-dir`을 제거하고 재시작한다. 원장 마이그레이션은 없다. 최신 파일 한 개만 사용하며 과거 추세·알림·장기 가용률은 제공하지 않는다.
 
 ## 격리 연동 시험
 
@@ -59,6 +99,6 @@ CheckNetwork 저장소에서 `make build`로 만든 바이너리의 절대 경�
 
 ```sh
 python -m contracts.check_v2
-IPATLAS_TEST_DOCKER=yes python -m unittest tests.test_probes tests.test_probe_transport tests.test_probe_access
+IPATLAS_TEST_DOCKER=yes python -m unittest tests.test_probes tests.test_probe_transport tests.test_probe_access tests.test_probe_operations
 python -m tests.probes_live /absolute/path/to/checknetwork-api --evidence /new/output/directory
 ```

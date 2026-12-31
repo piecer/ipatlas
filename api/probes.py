@@ -202,6 +202,16 @@ def snapshot(plan, now, raw):
     return 'fresh', utc(start), remaining, data['sites']
 
 
+def observation(latest, status, site, service, binding):
+    """Use the same assignment and expiry rules in the portal and operator status."""
+    cell = latest[site.id]['checks'].get(service.endpoint) if latest else None
+    reason = {'expired': 'expired', 'invalid': 'invalid'}.get(status, 'no_sample')
+    latency = None
+    if cell and cell['binding'] == binding:
+        reason, latency = cell['reason'], cell['latency_ms']
+    return dict(site=site.id, outcome=MEASURED.get(reason, 'unknown'), latency_ms=latency, reason=reason)
+
+
 def report(db, actor, params, plan, raw):
     check_keys(params, ('vrf',), ('ip',))
     vrf = params['vrf']
@@ -221,14 +231,6 @@ def report(db, actor, params, plan, raw):
         state = latest[site.id]['state'] if latest else 'unknown'
         result['sites'].append(dict(id=site.id, name=site.name, state=state))
     for service, binding in visible.items():
-        observations = []
-        for site in sites:
-            cell = latest[site.id]['checks'].get(service.endpoint) if latest else None
-            reason = {'expired': 'expired', 'invalid': 'invalid'}.get(status, 'no_sample')
-            latency = None
-            if cell and cell['binding'] == binding:
-                reason, latency = cell['reason'], cell['latency_ms']
-            observations.append(dict(site=site.id, outcome=MEASURED.get(reason, 'unknown'),
-                                     latency_ms=latency, reason=reason))
+        observations = [observation(latest, status, site, service, binding) for site in sites]
         result['services'].append(dict(ip=service.ip, port=service.port, observations=observations))
     return result
