@@ -1,0 +1,25 @@
+[Unit]
+Description=IPAtlas site checks (one collection cycle)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ipatlas
+WorkingDirectory=/opt/ipatlas
+EnvironmentFile=/etc/ipatlas/probes.env
+ExecStart=/usr/bin/env /opt/ipatlas/.venv/bin/python -B -E -s -m ops.probes --probe-dir /var/lib/ipatlas/probes
+TimeoutStartSec=85s
+TimeoutStopSec=3s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ipatlas/probes
+ReadOnlyPaths=/var/lib/ipatlas/probes/config.json
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+LimitCORE=0

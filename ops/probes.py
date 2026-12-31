@@ -9,6 +9,7 @@ import signal
 import ssl
 import sys
 import tempfile
+from collections import Counter
 from contextlib import closing, contextmanager
 from pathlib import Path
 from time import monotonic
@@ -16,7 +17,8 @@ from time import monotonic
 import psycopg
 
 from api.inventory import utc
-from api.probes import MAX_SNAPSHOT, READY, Plan, decode, ledger, require, validate_snapshot
+from api.probes import (MAX_SNAPSHOT, READY, Plan, capture, decode, ledger, observation,
+                        require, snapshot, validate_snapshot)
 from ops.accounts import _profile
 
 
@@ -170,29 +172,70 @@ def publish(plan, data):
             path.unlink(missing_ok=True)
 
 
+def credentials(plan):
+    tokens = {}
+    if not plan.local:
+        for site in plan.sites:
+            token = os.environ.get('IPATLAS_PROBE_' + site.id.upper(), '')
+            require(re.fullmatch('[A-Za-z0-9._~+/-]{16,512}={0,2}', token))
+            tokens[site.id] = token
+    return tokens
+
+
+def connect():
+    return psycopg.connect(connect_timeout=3, autocommit=True,
+                           options='-c default_transaction_read_only=on -c statement_timeout=3000 '
+                                   '-c lock_timeout=1500 -c timezone=UTC -c jit=off')
+
+
+@contextmanager
+def inventory(db, local):
+    with db.transaction():
+        db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+        db.execute('SET LOCAL row_security = off')
+        _profile(db, local)
+        (now,), = db.execute('SELECT clock_timestamp()').fetchall()
+        yield now
+
+
+def inspect_plan(plan, *, check):
+    """Neither mode sends requests, acquires the writer lock nor publishes a file."""
+    if check:
+        credentials(plan)
+    raw = None if check else capture(plan)  # Pin before the DB transaction, like the portal.
+    with connect() as db, inventory(db, plan.local) as now:
+        scopes = {vrf: ledger(db, plan, vrf, now) for vrf in sorted({s.vrf for s in plan.sites})}
+    require(Plan.load(plan.folder, local=plan.local).digest == plan.digest)
+    configured = sum(site.vrf == service.vrf for site in plan.sites for service in plan.services)
+    eligible = sum(len(scopes[site.vrf]) for site in plan.sites)
+    summary = f'sites={len(plan.sites)} configured={configured} eligible={eligible}'
+    if check:
+        print('Preflight:', summary)
+        return 0 if eligible == configured else 3
+    status, _, remaining, latest = snapshot(plan, now, raw)
+    counts = Counter(observation(latest, status, site, service, binding)['outcome']
+                     for site in plan.sites for service, binding in scopes[site.vrf].items())
+    states = Counter(item['state'] for item in latest.values())
+    print(f'Status: {summary} snapshot={status} remaining_ms={remaining} '
+          f'ready={states["ready"]} limited={states["limited"]} '
+          f'ok={counts["ok"]} failed={counts["failed"]} unknown={counts["unknown"]}')
+    if status != 'fresh' or eligible != configured or counts['unknown']:
+        return 3
+    return 4 if counts['failed'] else 0
+
+
 def collect(folder, *, local=False):
     plan = Plan.load(folder, local=local)
     # Lock the directory inode: neither a stale PID nor replacing latest.json releases the lock.
     fd = os.open(plan.folder, os.O_DIRECTORY | os.O_RDONLY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        tokens = {}
-        if not local:
-            for site in plan.sites:
-                token = os.environ.get('IPATLAS_PROBE_' + site.id.upper(), '')
-                require(re.fullmatch('[A-Za-z0-9._~+/-]{16,512}={0,2}', token))
-                tokens[site.id] = token
+        tokens = credentials(plan)
         observations = {}
-        with psycopg.connect(connect_timeout=3, autocommit=True,
-                             options='-c default_transaction_read_only=on -c statement_timeout=3000 '
-                                     '-c lock_timeout=1500 -c timezone=UTC -c jit=off') as db:
+        with connect() as db:
             (started,), = db.execute('SELECT clock_timestamp()').fetchall()
             for site in plan.sites:
-                with db.transaction():
-                    db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
-                    db.execute('SET LOCAL row_security = off')
-                    _profile(db, local)
-                    (now,), = db.execute('SELECT clock_timestamp()').fetchall()
+                with inventory(db, local) as now:
                     bindings = ledger(db, plan, site.vrf, now)
                 require(Plan.load(plan.folder, local=local).digest == plan.digest)
                 observations[site.id] = observe(site, bindings, tokens.get(site.id))
@@ -206,9 +249,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--probe-dir', type=Path, required=True)
     parser.add_argument('--local-accounts', action='store_true', help='Disposable loopback account database only')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--check', action='store_true', help='Check setup and ledger eligibility without contacting probes')
+    mode.add_argument('--status', action='store_true', help='Read saved coverage and results without contacting probes')
     args = parser.parse_args()
     try:
         with deadline(80, CycleExpired):
+            if args.check or args.status:
+                return inspect_plan(Plan.load(args.probe_dir, local=args.local_accounts), check=args.check)
             observations = collect(args.probe_dir, local=args.local_accounts)
     except (ValueError, OSError, psycopg.Error, RuntimeError, CycleExpired):
         print('Probe cycle failed: check configuration, writer lock, deadline and database.', file=sys.stderr)
