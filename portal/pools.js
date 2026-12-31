@@ -154,7 +154,7 @@ function historyPane(ctx, data, syncDirectory) {
       const detail = entry.approved_at ? `${decision} · ${stamp(entry.approved_at)} · 감사 #${entry.audit_id}` :
         `${stamp(entry.expires_at)} 만료`;
       const context = node('span');
-      context.append(node('strong', actions[p.action]), node('small', `${p.ticket} · ${entry.requester}`));
+      context.append(node('strong', (p.force ? '강제 ' : '') + actions[p.action]), node('small', `${p.ticket} · ${entry.requester}`));
       const facts = node('span');
       facts.append(node('strong', target), node('small', p.reason));
       const when = node('span', stamp(entry.requested_at));
@@ -362,6 +362,9 @@ function editor(ctx, data, canRequest) {
   const {vrf, session, actions, network, numericIP, intersects, openMap, previewPool} = ctx;
   const form = el('edit'), action = el('action'), cidr = el('cidr'), team = el('team');
   const dest = el('destination'), impact = el('impact'), block = el('block');
+  const force = el('force'), confirmation = el('force-target'), reason = el('reason');
+  const reasonHint = reason.placeholder, required = reason.required;
+  const manual = () => !force.disabled && force.checked && action.value === 'POOL_RECLAIM';
   const start = value => numericIP(network(value).ip);
   const scope = network(data.scope);
   const example = scope.bits >= 24 ? data.scope : `${ip(start(data.scope) + (scope.bits <= 16 ? 32 * 256 : 0))}/24`;
@@ -375,6 +378,7 @@ function editor(ctx, data, canRequest) {
     if (!maintain.isConnected || maintain.hidden) return;
     form.hidden = !form.hidden;
     maintain.setAttribute('aria-expanded', String(!form.hidden));
+    if (form.hidden && manual()) fields();
     if (!form.hidden) reveal(action);
   };
   el('explore').onclick = () => {
@@ -384,6 +388,10 @@ function editor(ctx, data, canRequest) {
   function explain() {
     if (!form.isConnected) return false;
     const op = action.value, target = cidr.value.trim(), net = network(target);
+    const forced = manual();
+    confirmation.disabled = confirmation.parentElement.hidden = !forced;
+    reason.required = required || forced;
+    reason.placeholder = forced ? '미사용 확인 방법과 강제 회수 사유 (필수)' : reasonHint;
     let error = '', note = '';
     if (!net || !contains(ctx, data.scope, target)) error = `${data.scope} 안에서 경계에 맞는 CIDR을 입력하세요.`;
     else if (cidr.readOnly && target !== fixedTarget(op)) error = '선택한 작업의 대상 대역을 다시 확인하세요.';
@@ -417,6 +425,9 @@ function editor(ctx, data, canRequest) {
       error = op === 'POOL_TRANSFER' ? '이관할 다른 활성 부서가 없습니다. 권한 관리자에게 부서 등록을 요청하세요.' :
         '배정할 활성 부서가 없습니다. 권한 관리자에게 부서 등록을 요청하세요.';
     }
+    if (!force.disabled) note = '수집 공백만 남은 빈 대역이라면 강제 회수할 수 있습니다. 할당·예약·유예·보호·최근 관측은 건너뛸 수 없습니다.';
+    if (!error && forced && confirmation.value !== `${vrf}/${target}`) error = '강제 회수할 VRF와 대역을 표시된 대로 입력하세요.';
+    if (!error && forced && !reason.value.trim()) error = '직접 확인한 미사용 근거를 변경 사유에 입력하세요.';
     impact.textContent = error || note;
     impact.classList.toggle('invalid', Boolean(error));
     el('preview').disabled = Boolean(error);
@@ -440,9 +451,18 @@ function editor(ctx, data, canRequest) {
     // Split/merge operate on whole leaves, not on the user's narrower allocation draft.
     cidr.readOnly = !['POOL_REGISTER', 'POOL_ALLOCATE', 'POOL_HOLD'].includes(op);
     cidr.value = cidr.readOnly ? fixedTarget(op) : draftCidr;
+    const available = ctx.accountMode && canRequest && session.write_enabled && op === 'POOL_RECLAIM' &&
+      leaf.assigned === 0 && leaf.reserved === 0 && leaf.blocked === size(leaf.cidr) - usable(leaf.cidr);
+    el('manual').hidden = force.disabled = !available;
+    el('force-label').textContent = available ? `${vrf}/${leaf.cidr}` : '';
+    force.checked = false;
+    confirmation.value = '';
     explain();
   }
   action.onchange = fields;
+  force.onchange = () => { confirmation.value = ''; explain(); };
+  confirmation.oninput = explain;
+  reason.oninput = () => { if (manual()) explain(); };
   cidr.oninput = () => { draftCidr = cidr.value; explain(); };
   dest.oninput = explain;
   form.onsubmit = event => {
@@ -454,6 +474,7 @@ function editor(ctx, data, canRequest) {
     if (!dest.disabled) body.destination = dest.value.trim();
     if (!team.disabled) body.department_code = team.value;
     if (leaf?.department_code) body.from_department = leaf.department_code;
+    if (manual()) Object.assign(body, {force: 'MANUAL_UNUSED', confirm_target: confirmation.value, checks: 'ASSET_DNS_SECURITY'});
     if (Object.values(body).includes('')) {
       impact.textContent = '빈 항목을 확인하세요.';
       return;

@@ -179,6 +179,7 @@ def check_browser(config):
     run(config, python, '-m', 'unittest', '-v', 'tests.login_view', 'tests.account_view')
     run(config, python, '-m', 'tests.accounts_browser')
     run(config, python, '-m', 'tests.single_operator_browser')
+    run(config, python, '-m', 'tests.manual_return_browser')
     run(config, python, '-m', 'tests.export_transport_browser')
     # Discovery or the fixtures above can outlast the 300s seed window. Keep the
     # live browser journeys on one fresh ledger without extending stale evidence.

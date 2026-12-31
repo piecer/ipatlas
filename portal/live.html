@@ -217,6 +217,12 @@
               <label>배정 부서<select id="pool-team" required></select></label>
               <label>옮길 CIDR<input id="pool-destination" class="mono" required maxlength="19"></label>
               <p id="pool-impact" role="status"></p>
+              <div id="pool-manual" class="release-step wait" hidden>
+                <label class="attest"><input id="pool-force" type="checkbox" disabled>강제 회수 · 대역 전체의 미사용과 자산·DNS·보안 정책을 직접 확인했습니다.</label>
+                <label hidden>대상 재입력 <code id="pool-force-label"></code>
+                  <input id="pool-force-target" class="mono" required disabled autocomplete="off" spellcheck="false">
+                </label>
+              </div>
               <label>티켓 번호<input id="pool-ticket" required maxlength="100" placeholder="예: NET-500"></label>
               <label>변경 사유<input id="pool-reason" required maxlength="500" placeholder="예: 개발팀 서버 증설"></label>
               <button id="pool-preview" class="primary">영향 미리보기</button>
@@ -496,6 +502,12 @@
         <p id="reservation-guide" class="release-step" role="status" aria-atomic="true" hidden></p>
         <p class="notice" id="release-note" hidden></p>
         <label class="attest"><input type="checkbox" id="release-checks" required>의존 자산·DNS·보안 정책을 확인했습니다.</label>
+        <div id="manual-return" class="release-step wait" hidden>
+          <label class="attest"><input id="force-return" type="checkbox" required disabled>관측 자료 대신 담당자에게 실제 미사용을 확인했으며 강제 처리에 동의합니다.</label>
+          <label>대상 재입력 <code id="force-label"></code>
+            <input id="force-target" class="mono" required disabled autocomplete="off" spellcheck="false">
+          </label>
+        </div>
         <label>변경 사유 <textarea id="reason" required maxlength="500" rows="2" placeholder="예: 신규 서비스 오픈으로 IP 1개 필요"></textarea></label>
         <label>티켓 번호 <input id="ticket" required maxlength="100" placeholder="예: IPAM-1234"></label>
         <button id="preview" class="primary">영향 미리보기</button>

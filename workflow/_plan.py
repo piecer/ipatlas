@@ -7,6 +7,8 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from ipaddress import IPv4Address, IPv4Network
 
+MANUAL_GAPS = ('NO_SCOPE', 'COVERAGE_GAP', 'STALE', 'OUTAGE', 'DELAYED', 'SAMPLED')
+
 
 class ChangeError(Exception):
     def __init__(self, status, code):
@@ -24,6 +26,18 @@ def require(condition, status=422, code="INVALID_INPUT"):
         raise ChangeError(status, code)
 
 
+def force_fields(body, target):
+    """A distinct, target-bound manual attestation, never a generic force flag."""
+    if 'force' not in body:
+        return set()
+    require(body.get('action') in ('RELEASE', 'FINALIZE', 'POOL_RECLAIM')
+            and body['force'] == 'MANUAL_UNUSED' and body.get('checks') == 'ASSET_DNS_SECURITY'
+            and body.get('confirm_target') == f"{body.get('vrf')}/{body.get(target)}")
+    reason = body.get('reason')
+    require(isinstance(reason, str) and 0 < len(reason) <= 500 and reason.isprintable() and reason == reason.strip())
+    return {'force', 'confirm_target', 'checks'}
+
+
 def validate(payload):
     require(isinstance(payload, dict))
     op = payload.get("action")
@@ -32,6 +46,7 @@ def validate(payload):
         return pools.validate(payload)
     require(op in ("ASSIGN", "RELEASE", "RESERVE", "DELEGATE", "FINALIZE", "COMPENSATE"))
     fields = {"action", "vrf", "policy_version", "reason", "ticket"}
+    fields.update(force_fields(payload, 'ip'))
     if op == "DELEGATE":
         fields.update(("cidr", "department_code"))
     else:
@@ -75,13 +90,14 @@ def validate(payload):
 def authorize(actor, action, payload, block, original=()):
     require(action in actor.actions, 403, "FORBIDDEN")
     vrf = payload["vrf"]
-    if payload['action'].startswith('POOL_'):
+    if payload['action'].startswith('POOL_') or 'force' in payload:
         from . import pools
         targets = [block]
         if 'destination' in payload:
             targets.append(IPv4Network(payload['destination']))
         require(pools.permitted(actor, vrf, action, *targets), 404, 'NOT_FOUND')
-        return
+        if payload['action'].startswith('POOL_'):
+            return
     networks = tuple(actor.networks(vrf, action))
     require(all(any(ip in network for network in networks) for ip in block), 404, "NOT_FOUND")
     codes = set(original)
@@ -104,6 +120,9 @@ class Snapshot:
 def snapshot(db, actor, action, payload, original=()):
     block = validate(payload)
     authorize(actor, action, payload, block, original)
+    if 'force' in payload:
+        from .pools import require_full_ledger
+        require_full_ledger(db)
     at, = db.execute("SELECT clock_timestamp()").fetchone()
     if payload['action'].startswith('POOL_'):
         return Snapshot(at, block, [], set(), None)
@@ -112,7 +131,7 @@ def snapshot(db, actor, action, payload, original=()):
         SELECT a.id, host(a.ip) AS ip, i.address_version, i.policy_version,
                i.department_code, i.managing_department_code, i.origin, i.matched_prefix::text,
                i.allocation, i.purpose, i.valid_from, i.valid_to, i.history_complete,
-               i.covered, i.activity, i.future_reserved
+               i.covered, i.activity, i.future_reserved, i.coverage_reason
         FROM ipam.address a LEFT JOIN inventory i ON i.id = a.id
         WHERE a.vrf = %s AND a.ip BETWEEN %s AND %s ORDER BY a.ip
     """, (payload["vrf"], block, at, payload["vrf"], block.network_address, block.broadcast_address))
@@ -121,6 +140,9 @@ def snapshot(db, actor, action, payload, original=()):
     require(rows, 404, "NOT_FOUND")
     departments = set()
     for row in rows:
+        # Keep non-forced hashes stable for pending approvals across upgrades.
+        if 'force' not in payload:
+            del row['coverage_reason']
         for code in (row["department_code"], row["managing_department_code"]):
             require(actor.allows(action, payload["vrf"], IPv4Address(row["ip"]), code),
                     404, "NOT_FOUND")
@@ -213,7 +235,37 @@ def _check_address(db, body, row, at):
     require(db.execute('SELECT 1 FROM ipam.release_blocker WHERE address_id=%s LIMIT 1',
                        (row['id'],)).fetchone() is None, 409, 'DEPENDENCY_BLOCKED')
     require(row["activity"] != "SEEN", 409, "RECENT_EVIDENCE")
-    require(row["covered"] is True and row["activity"] == "QUIET", 409, "COVERAGE_GAP")
+    if 'force' in body:
+        require(row['covered'] is False and row['activity'] == 'UNKNOWN', 409, 'FORCE_NOT_NEEDED')
+        require(row['coverage_reason'] in MANUAL_GAPS, 409, 'COVERAGE_GAP')
+    else:
+        require(row["covered"] is True and row["activity"] == "QUIET", 409, "COVERAGE_GAP")
+
+
+def _check_manual_coverage(db, vrf, block, at):
+    # A map summarizes overlapping scopes and scope_issue returns only one
+    # fault. A newer outage must not hide an older, unrepaired invalid report.
+    # Replay just the blocking faults and their repairs, within each mandatory
+    # source's actual window (optional handoffs can shorten or retire it).
+    managed, = db.execute("SELECT to_regclass('ipam.scope_replacement') IS NOT NULL").fetchone()
+    window = ("ipam.scope_window(s.scope_id, %(at)s)" if managed else
+              "tstzrange(%(at)s - interval '720 hours', %(at)s, '[]')")
+    unresolved = db.execute(f'''
+        WITH windows AS MATERIALIZED (
+            SELECT s.scope_id, {window} AS part FROM ipam.observation_scope s
+            WHERE s.vrf=%(vrf)s AND s.mandatory AND s.network::inet && %(block)s::cidr
+              AND EXISTS (SELECT FROM ipam.coverage_interval c WHERE c.scope_id=s.scope_id
+                          AND c.quality='INVALID' AND c.end_at >= %(at)s - interval '720 hours'
+                          AND c.start_at <= %(at)s)
+        )
+        SELECT FROM windows w CROSS JOIN LATERAL ipam.replay_faults(ARRAY(
+            SELECT (c.quality,c.start_at,c.end_at,c.completed_at)::ipam.replay_fact
+            FROM ipam.coverage_interval c WHERE c.scope_id=w.scope_id
+              AND c.quality IN ('INVALID','COMPLETE') AND c.end_at >= lower(w.part)
+              AND c.start_at <= upper(w.part) AND (upper_inc(w.part) OR c.start_at < upper(w.part))
+        ), lower(w.part), upper(w.part), 1) f LIMIT 1
+    ''', {'vrf': vrf, 'block': block, 'at': at}).fetchone()
+    require(unresolved is None, 409, 'COVERAGE_GAP')
 
 
 def plan(db, requester, payload, current):
@@ -259,6 +311,8 @@ def plan(db, requester, payload, current):
     else:
         _check_address(db, payload, rows[0], at)
         affected = 1
+    if 'force' in payload:
+        _check_manual_coverage(db, payload['vrf'], block, at)
     canonical = json.dumps([requester, payload, rows, exact, affected], sort_keys=True, separators=(",", ":"))
     return {
         "as_of": stamp(at),

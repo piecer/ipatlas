@@ -147,7 +147,7 @@ def apply_direct(db, actor, payload, key, diff_hash):
         raise ChangeError(409, 'VERSION_CONFLICT') from exc
 
 
-def approve(db, actor, change_id, diff_hash):
+def approve(db, actor, change_id, diff_hash, *, force=None):
     from psycopg.errors import ExclusionViolation, UniqueViolation
 
     require("approve" in actor.actions, 403, "FORBIDDEN")
@@ -159,6 +159,8 @@ def approve(db, actor, change_id, diff_hash):
     payload = change["payload"]
     original = change["original_departments"]
     authorize(actor, "approve", payload, validate(payload), original)
+    # An older client must never approve a manual exception as an ordinary return.
+    require(force == payload.get('force'))
     if change["audit_id"] is not None or change["requester"] == actor.subject or change["diff_hash"] != diff_hash:
         snapshot(db, actor, "approve", payload, original)
         require(change["requester"] != actor.subject, 403, "SELF_APPROVAL")

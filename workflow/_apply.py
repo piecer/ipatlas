@@ -213,6 +213,12 @@ def apply(db, change, actor, current, decision):
     else:
         address_id, policy_vrf, before, after = _address(db, body, at, rows[0], change['change_id'])
     trace = str(change["change_id"])
+    if 'force' in body:
+        after.update(force=body['force'], confirm_target=body['confirm_target'], checks=body['checks'])
+        if rows:
+            after['coverage_reason'] = rows[0]['coverage_reason']
+        else:
+            after['gap_digest'] = current.pool.gap_digest
     after.update(requester=change["requester"], requested_at=stamp(change["requested_at"]),
                  approver=decision, ticket=body["ticket"], vrf=body["vrf"],
                  action=body["action"], expected_policy_version=body["policy_version"],

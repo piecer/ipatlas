@@ -1,4 +1,6 @@
 """Current, authorized keyset pages of individual IP requests, not approval decisions."""
+from workflow.pools import permitted
+
 from .inputs import Problem, check_keys
 from .inventory import parameters, scope, utc
 
@@ -7,7 +9,7 @@ from .inventory import parameters, scope, utc
 # Scope partitions are disjoint; never combine department grants across IPs.
 _PAGE = '''
 SELECT c.change_id, c.requester, c.payload->>'action', host(i.ip),
-       c.requested_at, c.expires_at, c.audit_id
+       c.requested_at, c.expires_at, c.audit_id, c.payload->>'force'
 FROM ipam.change_request c
 JOIN unnest(%(nets)s::cidr[], %(departments)s::jsonb[]) AS n(net, codes)
   ON (c.payload->>'ip')::inet <<= n.net
@@ -19,6 +21,7 @@ LEFT JOIN ipam.release_hold h ON h.address_id=i.id AND h.release_id=(c.payload->
 LEFT JOIN ipam.change_request original ON original.change_id=h.release_id
 WHERE c.payload->>'vrf'=%(vrf)s
   AND c.payload->>'action' IN ('ASSIGN','RESERVE','RELEASE','FINALIZE','COMPENSATE')
+  AND (%(whole_scope)s OR NOT (c.payload ? 'force'))
   AND c.requested_at <= %(ceiling)s
   AND (%(before)s::timestamptz IS NULL OR (c.requested_at,c.change_id) < (%(before)s,%(key)s::uuid))
   AND ((%(mine)s AND c.requester=%(subject)s) OR
@@ -56,11 +59,13 @@ def page(db, actor, params, cursors):
         raise Problem(409, 'HISTORY_INCOMPLETE')
     ceiling, (before, key) = cursors.resume(token, binding, query, policy) if token else (at, (None, None))
     rows = db.execute(_PAGE, {**parameters(parts), 'vrf': vrf, 'at': at, 'ceiling': ceiling,
+                              'whole_scope': permitted(actor, vrf, action),
                               'mine': box == 'mine', 'subject': actor.subject, 'before': before, 'key': key}).fetchall()
     items = [{'change_id': str(ident), 'requester': requester, 'action': kind, 'ip': ip,
+              **({'force': force} if force is not None else {}),
               'requested_at': utc(start), 'expires_at': utc(end),
               'status': 'APPLIED' if audit is not None else 'EXPIRED' if end <= at else 'PENDING'}
-             for ident, requester, kind, ip, start, end, audit in rows[:20]]
+             for ident, requester, kind, ip, start, end, audit, force in rows[:20]]
     cursor = None
     if len(rows) > 20:
         cursor = cursors.issue(binding, query, policy, ceiling, (rows[19][4], rows[19][0]))
