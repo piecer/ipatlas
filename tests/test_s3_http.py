@@ -79,6 +79,9 @@ class S3HTTP(SeededHTTP):
         self.call('export-audit', {'vrf': 'core'}, status=403)
         release = dict(point, action='RELEASE', checks='ASSET_DNS_SECURITY', address_version=0,
                        policy_version=1, ticket='S3-HTTP', reason='반납 시험')
+        forced = dict(release, force='MANUAL_UNUSED', confirm_target='core/10.10.10.14')
+        self.call('changes/preview', body=forced, status=403)
+        self.call('changes', body=forced, headers={'Idempotency-Key': str(uuid4())}, status=403)
         blocked = self.call('changes/preview', body=dict(release, ip='10.10.10.7'), status=409)
         self.assertEqual('DEPENDENCY_BLOCKED', blocked['code'])
 

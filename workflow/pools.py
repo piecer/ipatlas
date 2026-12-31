@@ -5,7 +5,7 @@ from ipaddress import IPv4Network
 from auth import management_scope
 
 from . import space
-from ._plan import ChangeError, require
+from ._plan import MANUAL_GAPS, ChangeError, force_fields, require
 
 FIELDS = {
     'POOL_REGISTER': {'name'}, 'POOL_SPLIT': set(), 'POOL_MERGE': set(),
@@ -37,12 +37,13 @@ def permitted(actor, vrf, action, *targets):
 
 def validate(body):
     op = body['action']
-    require(op in FIELDS and body.keys() == FIELDS[op] | {'action', 'vrf', 'cidr', 'policy_version', 'reason', 'ticket'})
+    common = {'action', 'vrf', 'cidr', 'policy_version', 'reason', 'ticket'}
+    require(op in FIELDS and body.keys() == FIELDS[op] | common | force_fields(body, 'cidr'))
     version = body['policy_version']
     require(type(version) is int and 0 <= version < 2**53 - 1)
     for field in body.keys() - {'policy_version'}:
         value = body[field]
-        limit = {'name': 60, 'ticket': 100, 'reason': 500}.get(field, 128)
+        limit = {'name': 60, 'ticket': 100, 'reason': 500, 'confirm_target': 150}.get(field, 128)
         require(isinstance(value, str) and 0 < len(value) <= limit and value.isprintable() and value == value.strip())
     try:
         net = IPv4Network(body['cidr'])
@@ -142,16 +143,24 @@ def check_owner(db, body, block, at):
     require(not conflict, 409, 'POOL_OWNER')
 
 
-def _idle(db, vrf, root, net, at, enrolled):
+def _idle(db, vrf, root, net, at, enrolled, *, manual=False):
     # A never-issued empty subnet is a capacity decision, not a claim of
-    # observed inactivity. Previously used hosts need positive quiet coverage.
-    params = {'vrf': vrf, 'root': root, 'lo': net.network_address, 'hi': net.broadcast_address, 'at': at}
-    active, conflict = db.execute('''
+    # observed inactivity. Used hosts need quiet coverage or explicit manual
+    # confirmation of a gap. Neither path can override positive observations.
+    params = {'vrf': vrf, 'root': root, 'lo': net.network_address, 'hi': net.broadcast_address, 'at': at,
+              'manual': manual, 'gaps': list(MANUAL_GAPS)}
+    active, conflict, gaps = db.execute('''
         WITH hosts AS MATERIALIZED (
             SELECT id,pool_root FROM ipam.address WHERE vrf=%(vrf)s AND ip BETWEEN %(lo)s AND %(hi)s
         ), usage AS MATERIALIZED (
             SELECT l.address_id,l.valid_to FROM ipam.allocation l JOIN hosts h ON h.id=l.address_id
             WHERE NOT l.pool_boundary
+        ), evidence AS MATERIALIZED (
+            SELECT u.address_id,e.coverage_reason,
+                   (e.covered IS TRUE AND e.activity='QUIET') AS quiet,
+                   (e.covered IS FALSE AND e.activity='UNKNOWN' AND e.coverage_reason=ANY(%(gaps)s)) AS gap
+            FROM (SELECT DISTINCT address_id FROM usage) u
+            LEFT JOIN LATERAL ipam.evidence_at(u.address_id,%(at)s) e ON true
         )
         SELECT (SELECT count(*) FROM ipam.address_lifecycle c JOIN hosts h ON h.id=c.address_id
                 WHERE c.valid_from<%(at)s AND c.valid_to IS NULL),
@@ -166,11 +175,14 @@ def _idle(db, vrf, root, net, at, enrolled):
                     WHERE o.observed_at >= %(at)s - interval '720 hours')
           OR EXISTS(SELECT FROM ipam.observation_legacy o JOIN hosts h ON h.id=o.address_id
                     WHERE o.seen_at >= %(at)s - interval '720 hours')
-          OR EXISTS(SELECT FROM (SELECT DISTINCT address_id FROM usage) u
-                    CROSS JOIN LATERAL ipam.evidence_at(u.address_id,%(at)s) e
-                    WHERE e.covered IS NOT TRUE OR e.activity IS DISTINCT FROM 'QUIET')
+          OR EXISTS(SELECT FROM evidence WHERE quiet IS NOT TRUE AND NOT (%(manual)s AND gap IS TRUE)),
+          CASE WHEN %(manual)s THEN (SELECT encode(sha256(string_agg(
+              int8send(address_id) || sha256(convert_to(coverage_reason,'UTF8')), ''::bytea ORDER BY address_id)), 'hex')
+              FROM evidence WHERE gap IS TRUE) END
     ''', params).fetchone()
     require(not conflict and active == (net.num_addresses if enrolled else 0), 409, 'POOL_IN_USE')
+    require(not manual or gaps, 409, 'FORCE_NOT_NEEDED')
+    return gaps
 
 
 def _changes(rows, other):
@@ -183,15 +195,18 @@ class Transition:
     root: IPv4Network
     before: list
     after: list
+    gap_digest: str | None = None
 
     def evidence(self):
         return {'root': str(self.root), 'removed': _changes(self.before, self.after),
-                'added': _changes(self.after, self.before)}
+                'added': _changes(self.after, self.before),
+                **({'gap_digest': self.gap_digest} if self.gap_digest else {})}
 
 
 def prepare(db, body, net, at):
     require_full_ledger(db)
     vrf, op = body['vrf'], body['action']
+    gap_digest = None
     require(db.execute('''SELECT FROM ipam.policy_history WHERE vrf=%s AND version=%s
                           AND valid_from<%s AND valid_to IS NULL''',
                        (vrf, body['policy_version'], at)).fetchone() is not None, 409, 'VERSION_CONFLICT')
@@ -239,11 +254,11 @@ def prepare(db, body, net, at):
                                     AND (valid_to IS NULL OR valid_to>%s) LIMIT 2''', (at, vrf, block, at)).fetchall()
             require(owners == ([(net, body['from_department'], True)] if enrolled else []), 409, 'POOL_CONFLICT')
             if enrolled or block == dest or op == 'POOL_ALLOCATE':
-                _idle(db, vrf, root, block, at, enrolled)
+                gap_digest = _idle(db, vrf, root, block, at, enrolled, manual='force' in body)
             require(not any(block.overlaps(b) for b in protected), 409, 'POOL_CONFLICT')
     count, = db.execute('SELECT count(*) FROM ipam.pool_leaf WHERE vrf=%s', (vrf,)).fetchone()
     require(count <= LIMIT and count + len(after) - len(before) <= LIMIT, 409, 'POOL_LIMIT')
-    return Transition(root, before, after)
+    return Transition(root, before, after, gap_digest)
 
 
 def _enroll(db, vrf, root, net, at):

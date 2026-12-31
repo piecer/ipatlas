@@ -122,6 +122,11 @@ export function mountChangeReceipt(diff, approve, {
       integer(result.affected_count) && typeof result.diff_hash === 'string' && result.diff_hash.length &&
       (result.status === 'PREVIEW' || uuid.test(result.change_id)));
     const pool = p.action.startsWith('POOL_');
+    if (Object.hasOwn(p, 'force')) {
+      requireData(accountMode && p.force === 'MANUAL_UNUSED' && p.checks === 'ASSET_DNS_SECURITY' &&
+        ['RELEASE', 'FINALIZE', 'POOL_RECLAIM'].includes(p.action) &&
+        p.confirm_target === `${p.vrf}/${pool ? p.cidr : p.ip}` && typeof p.reason === 'string' && p.reason.trim());
+    }
     const reservation = accountMode && p.action === 'RESERVE';
     if (reservation) {
       requireData(utc(result.as_of) && utc(p.valid_to) &&
@@ -134,7 +139,7 @@ export function mountChangeReceipt(diff, approve, {
     const title = node('h3', `${statuses[result.status]} · ${impact}`);
     const times = {PREVIEW: '미리보기', PENDING: '신청', APPLIED: reservation && !context.direct ? '승인' : '적용'};
     const parts = [title, node('p', `${times[result.status]} 시각 · ${displayTime(result.as_of)}`), facts([
-        ['작업', actions[p.action]], ['대상', `${p.vrf} · ${p.cidr || p.ip}`],
+        ['작업', (p.force ? '강제 ' : '') + actions[p.action]], ['대상', `${p.vrf} · ${p.cidr || p.ip}`],
         ...(pool ? [['이름', p.name ?? '—'], ['기존 부서', p.from_department ?? '—'], ['이동 위치', p.destination ?? '—']]
           : [['용도', p.purpose ?? '—'], ['주소 버전', p.address_version ?? '—']]),
         ['대상 부서', p.department_code ?? (p.destination ? p.from_department : '—')],
@@ -146,6 +151,8 @@ export function mountChangeReceipt(diff, approve, {
           [['요청자', result.requester], ['승인 만료', utc(result.expires_at) ? displayTime(result.expires_at) : '—']]),
         ['차이 해시', result.diff_hash],
       ])];
+    if (p.force) parts.splice(1, 0, node('p', `강제 처리 · ${p.confirm_target} · 미사용 수동 확인. 관측 공백을 예외 처리하며 사용 이력은 보존합니다.`, 'release-step wait'));
+    if (p.action === 'POOL_RECLAIM') parts.push(node('p', '회수 후 미배정 상태에서는 개별 IP 감사와 내 변경 목록에 해당 주소가 표시되지 않습니다. 회수 기록은 대역 변경 이력에서 확인하세요.', 'notice'));
     if (pool) parts.push(node('p', '대역 단위 변경입니다. 기존 원장은 보호되며 개인별 접근 권한과 개별 IP 할당은 별도입니다.', 'notice'));
     if (p.action === 'ASSIGN' || ['POOL_REGISTER', 'POOL_ALLOCATE'].includes(p.action)) {
       const next = {ASSIGN: '승인 시점에 사용 등록이 적용됐습니다. 신청자는 주소 탐색에서 사용 부서와 용도를 확인할 수 있습니다.',

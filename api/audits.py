@@ -51,7 +51,7 @@ def _page(db, sql, args, key, times, now):
 # Array containment rejects NULL department entries for restricted grants.
 ADDRESS_SQL = """
 SELECT a.id AS audit_id, c.change_id::text, c.payload->>'action' AS action,
-       c.requester, c.approver, c.requested_at, c.approved_at,
+       c.requester, c.approver, c.requested_at, c.approved_at, a.after_data->>'force' AS force,
        c.payload->>'ticket' AS ticket, a.reason, a.version,
        (c.payload->>'policy_version')::bigint AS policy_version,
        a.before_data->>'allocation' AS before, a.after_data->>'allocation' AS after,
@@ -104,6 +104,9 @@ def address(db, actor, params):
         raise Problem(404, 'NOT_FOUND')
     args = dict(vrf=vrf, ip=ip, aid=aid, before=before, codes=sorted(codes) if codes is not None else None)
     page = _page(db, ADDRESS_SQL, args, 'audit_id', ('requested_at', 'approved_at', 'published_at'), now)
+    for item in page['items']:
+        if item['force'] is None:
+            del item['force']
     return dict(page, ip=ip)
 
 

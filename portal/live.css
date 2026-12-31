@@ -326,7 +326,14 @@ dialog .attest { display: flex; color: var(--ink); gap: 10px; }
 #inbox-items :is(small, code) { width: 100%; font-weight: 400; color: var(--dim); }
 #inbox-items code { font-size: .8rem; }
 #inbox-next { width: 100%; margin-top: 10px; }
-#release-checks { width: 19px; height: 19px; min-height: 19px; flex: none; accent-color: var(--teal); }
+#release-checks, #force-return, #pools #pool-force {
+  width: 19px; height: 19px; min-height: 19px; flex: none; accent-color: var(--teal);
+}
+#manual-return label, #pools #pool-manual label { color: inherit; }
+#pools #pool-manual .attest { display: flex; gap: 10px; }
+#pools #pool-manual label + label { margin-top: 12px; }
+#manual-return code, #pool-manual code { user-select: all; font-weight: 700; }
+#force-target, #pool-force-target { min-width: 0; }
 .release-step {
   clear: both; margin: 12px 0; padding: 10px 12px; overflow-wrap: anywhere;
   background: #edf5fc; color: #14466f; border-left: 3px solid var(--blue); border-radius: 4px;

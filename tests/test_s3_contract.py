@@ -84,6 +84,32 @@ class S3ContractTest(unittest.TestCase):
                         with self.assertRaises(ValidationError, msg=key):
                             validate_request(path, full | {key: value})
 
+    def test_force_only_on_return_and_reclaim_with_manual_confirmation(self):
+        core = dict(vrf='core', policy_version=2, reason='담당자와 자산 반납 확인', ticket='NOC-1',
+                    force='MANUAL_UNUSED', checks='ASSET_DNS_SECURITY')
+        release = dict(core, ip=IP, address_version=3, action='RELEASE', confirm_target='core/' + IP)
+        reclaim = dict(core, cidr='10.10.10.0/24', action='POOL_RECLAIM', from_department='OPS',
+                       confirm_target='core/10.10.10.0/24')
+        for path in (CHANGES, CHANGES + '/preview', '/api/v2/operator/apply'):
+            for body in (release, dict(release, action='FINALIZE', release_id=ID), reclaim):
+                validate_request(path, body)
+                for invalid in (dict(body, force=True), dict(body, force='yes'), dict(body, reason=' '),
+                                dict(body, checks='YES'), *invalid_shapes(body)):
+                    with self.subTest(path=path, invalid=invalid), self.assertRaises(ValidationError):
+                        validate_request(path, invalid)
+            for body in (dict(release, action='ASSIGN', purpose='PC', department_code='OPS'),
+                         dict(release, action='COMPENSATE', release_id=ID),
+                         dict(reclaim, action='POOL_TRANSFER', department_code='DEV')):
+                del body['checks']
+                with self.subTest(path=path, body=body), self.assertRaises(ValidationError):
+                    validate_request(path, body)
+        with self.assertRaises(ValidationError):
+            validate_request('/api/v2/practice/apply', release)
+        approval = CHANGES + '/{id}/approve'
+        validate_request(approval, {'diff_hash': 'a' * 64, 'force': 'MANUAL_UNUSED'})
+        with self.assertRaises(ValidationError):
+            validate_request(approval, {'diff_hash': 'a' * 64, 'force': True})
+
     def test_optional_release_hold_is_closed_and_non_null(self):
         path = "/api/v2/addresses"
         page = SPEC["components"]["examples"]["normal"]["value"]
@@ -296,6 +322,10 @@ class S3ContractTest(unittest.TestCase):
                    before="ASSIGNED", after="BLOCKED", before_department="SEC", after_department=None,
                    published_at=None, release_id=ID)
         page = dict(as_of=LATER, vrf="core", ip=IP, items=[row], next_before=8)
+        validate(AUDIT, 'get', 200, page | dict(items=[dict(row, force='MANUAL_UNUSED')]))
+        for change in (dict(force=True), dict(action='ASSIGN', force='MANUAL_UNUSED')):
+            with self.assertRaises(ValidationError):
+                validate(AUDIT, 'get', 200, page | dict(items=[row | change]))
         self.assert_audit_page(AUDIT, page, dict(audit_id=True, change_id="bad", action=None, requester=0,
             approver=None, requested_at="yesterday", approved_at=None, ticket=1, reason=None, version="1",
             policy_version=False, before="QUIET", after="UNKNOWN", before_department=1, after_department=False,

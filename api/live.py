@@ -550,6 +550,8 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
 
     def change_payload(request):
         payload = body(request)
+        if 'force' in payload and (accounts is None or not writes):
+            raise Problem(403, 'FORBIDDEN')
         if app.state.cutover and (payload.get('action') != 'ASSIGN' or 'valid_from' in payload or 'valid_to' in payload):
             raise Problem(403, 'FORBIDDEN')
         return payload
@@ -578,7 +580,12 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
         with authorized(request, 'request', mutate=True) as (db, actor):
             if getattr(request.state, 'operator', None):
                 raise Problem(403, 'FORBIDDEN')
-            return change_receipt(db, workflow.submit(db, actor, change_payload(request), request_key(request)), 202)
+            payload = change_payload(request)
+            expected = preview_hash(request) if 'force' in payload else None
+            receipt = workflow.submit(db, actor, payload, request_key(request))
+            if expected is not None and receipt['diff_hash'] != expected:
+                raise Problem(409, 'DIFF_MISMATCH')
+            return change_receipt(db, receipt, 202)
 
     def preview_hash(request):
         hashes = request.headers.getlist('x-preview-hash')
@@ -666,10 +673,12 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
     def approve(request: Request, change_id: str):
         with authorized(request, 'approve', mutate=True) as (db, actor):
             data = body(request)
-            if (not UUID_PATTERN.fullmatch(change_id) or data.keys() != {'diff_hash'}
+            if (not UUID_PATTERN.fullmatch(change_id) or data.keys() not in ({'diff_hash'}, {'diff_hash', 'force'})
                     or not isinstance(data['diff_hash'], str)):
                 raise Problem()
-            return JSONResponse(workflow.approve(db, actor, change_id, data['diff_hash']))
+            if 'force' in data and not accounts:
+                raise Problem(403, 'FORBIDDEN')
+            return JSONResponse(workflow.approve(db, actor, change_id, data['diff_hash'], force=data.get('force')))
 
     return app
 

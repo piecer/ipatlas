@@ -466,6 +466,7 @@ const events = {REQUESTED: '요청', READY: '준비 완료', FAILED: '실패', D
 
 function validChange(row) {
   return integer(row?.audit_id) && uuid(row.change_id) &&
+    (!Object.hasOwn(row, 'force') || (row.force === 'MANUAL_UNUSED' && ['RELEASE', 'FINALIZE'].includes(row.action))) &&
     [row.action, row.requester, row.approver, row.ticket, row.reason].every(text) &&
     utc(row.requested_at) && utc(row.approved_at) && integer(row.version) && integer(row.policy_version) &&
     known(allocation, row.before) && known(allocation, row.after) &&
@@ -483,7 +484,7 @@ function validEvent(row) {
 
 function auditEntry(row, address, stamp) {
   const entry = node('details');
-  const title = address ? `${stamp(row.approved_at)} · ${known(changes, row.action) ? changes[row.action] : row.action} · ${row.ticket}` :
+  const title = address ? `${stamp(row.approved_at)} · ${row.force ? '강제 ' : ''}${known(changes, row.action) ? changes[row.action] : row.action} · ${row.ticket}` :
     `${stamp(row.at)} · ${events[row.action]} · ${row.cidr}`;
   const summary = node('summary', title);
   entry.append(summary);

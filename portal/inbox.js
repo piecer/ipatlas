@@ -63,6 +63,7 @@ export function mountInbox(root, {session, vrf, api, begin, select, node, stamp,
       const entries = rows.map(row => {
         requireData(typeof row.change_id === 'string' && uuid.test(row.change_id) && !ids.has(row.change_id) &&
           validIP(row.ip) && kinds.includes(row.action) && typeof row.requester === 'string' &&
+          (!Object.hasOwn(row, 'force') || (row.force === 'MANUAL_UNUSED' && ['RELEASE', 'FINALIZE'].includes(row.action))) &&
           /^[a-z][a-z0-9_-]{0,31}$/.test(row.requester) && utc(row.requested_at) && utc(row.expires_at) &&
           timeKey(row.requested_at) <= timeKey(data.as_of) && timeKey(row.requested_at) < timeKey(row.expires_at) &&
           (row.status === 'APPLIED' || row.status === (timeKey(row.expires_at) <= timeKey(data.as_of) ? 'EXPIRED' : 'PENDING')) &&
@@ -70,7 +71,7 @@ export function mountInbox(root, {session, vrf, api, begin, select, node, stamp,
         ids.add(row.change_id);
         const entry = node('li'), button = node('button');
         button.dataset.status = row.status;
-        button.append(node('strong', `${row.ip} · ${actions[row.action]}`), node('span', states[row.status]),
+        button.append(node('strong', `${row.ip} · ${row.force ? '강제 ' : ''}${actions[row.action]}`), node('span', states[row.status]),
           node('small', `${row.requester} · ${session.single_operator ? '변경' : '신청'} ${stamp(row.requested_at)}`), node('code', row.change_id));
         button.onclick = () => {
           if (button.isConnected && !root.disabled) select(row, current);

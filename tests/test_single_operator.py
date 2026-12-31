@@ -170,6 +170,7 @@ class SingleOperator(unittest.TestCase):
         writer.api('operator/apply', root, 403)
         writer.api('operator/receipt', status=403)
         path = 'changes/' + pending['change_id']
+        writer.api(path + '/approve', {'diff_hash': pending['diff_hash'], 'force': None}, 422)
         self.assertEqual('SELF_APPROVAL', writer.api(path + '/approve', {'diff_hash': pending['diff_hash']}, 403)['code'])
         self.admin.api(path + '/approve', {'diff_hash': pending['diff_hash']}, 403)
         self.assertEqual(writer.api(path)['status'], 'PENDING')
@@ -180,6 +181,203 @@ class SingleOperator(unittest.TestCase):
             self.admin.api('operator/apply', root, 403)
             with closing(self.login(restarted)) as fresh:
                 self.assertIs(fresh.api('session')['single_operator'], True)
+
+    def unmonitored(self):
+        import psycopg
+
+        root = self.root()
+        self.edit('create_department', code='OPS', name='운영')
+        self.apply(root)
+        owner = dict(root, action='POOL_ALLOCATE', policy_version=2, department_code='OPS')
+        del owner['name']
+        self.apply(owner)
+        # A real existing allocation on a ledger with no observation source.
+        with psycopg.connect() as db:
+            db.execute("""INSERT INTO ipam.allocation(address_id,state,department_code,purpose,valid_from)
+                SELECT id,'ASSIGNED','OPS','서버',now() FROM ipam.address WHERE vrf='hq' AND ip='192.0.2.4'""")
+        row = self.admin.api('addresses?vrf=hq&ip=192.0.2.4')['items'][0]
+        self.assertEqual((row['activity'], row['coverage_reason']), ('UNKNOWN', 'NO_SCOPE'))
+        return dict(action='RELEASE', vrf='hq', ip=row['ip'], checks='ASSET_DNS_SECURITY',
+                    policy_version=row['policy_version'], address_version=row['address_version'],
+                    ticket='OPS-31', reason='장비 폐기 및 담당자 미사용 확인')
+
+    def test_force_release_without_a_monitor_is_explicit_and_keeps_grace(self):
+        import psycopg
+
+        release = self.unmonitored()
+        self.assertEqual('COVERAGE_GAP', self.admin.api('changes/preview', release, 409)['code'])
+        forced = dict(release, force='MANUAL_UNUSED', confirm_target='hq/192.0.2.4')
+        self.prepare(forced)
+        for patch in ({'force': True}, {'force': 'true'}, {'confirm_target': 'hq/192.0.2.5'},
+                      {'confirm_target': 'lab/192.0.2.4'}, {'checks': 'NO'}, {'reason': ' '}, {'reason': 'x' * 501}):
+            self.admin.api('changes/preview', forced | patch, 422)
+        for field in ('force', 'checks', 'reason', 'confirm_target'):
+            self.admin.api('changes/preview', {k: v for k, v in forced.items() if k != field}, 422)
+        self.admin.api('changes/preview', dict(forced, action='ASSIGN', purpose='서버', department_code='OPS'), 422)
+        self.assertEqual('DIFF_MISMATCH', self.admin.api('operator/apply', forced | {'reason': '다른 사유'}, 409)['code'])
+        applied = self.apply(forced)
+        row = self.admin.api('addresses?vrf=hq&ip=192.0.2.4')['items'][0]
+        self.assertEqual((row['allocation'], row['activity'], row['release_hold']['release_id']),
+                         ('BLOCKED', 'UNKNOWN', applied['change_id']))
+        finish = dict(forced, action='FINALIZE', address_version=row['address_version'], release_id=applied['change_id'])
+        self.assertEqual('RELEASE_GRACE', self.admin.api('changes/preview', finish, 409)['code'])
+        reclaim = dict(action='POOL_RECLAIM', vrf='hq', cidr='192.0.2.0/28', from_department='OPS',
+                       policy_version=3, ticket='OPS-32', reason='유예 확인', checks='ASSET_DNS_SECURITY',
+                       force='MANUAL_UNUSED', confirm_target='hq/192.0.2.0/28')
+        self.assertEqual('POOL_IN_USE', self.admin.api('changes/preview', reclaim, 409)['code'])
+        audit = self.admin.api('audit?vrf=hq&ip=192.0.2.4')['items']
+        self.assertEqual([(r['force'], r['reason'], r['approver']) for r in audit],
+                         [('MANUAL_UNUSED', forced['reason'], 'single:direct')])
+        with psycopg.connect() as db:
+            self.assertEqual(db.execute("""SELECT a.actor,a.after_data->>'force',a.after_data->>'coverage_reason'
+                FROM ipam.audit a JOIN ipam.outbox o ON o.audit_id=a.id WHERE a.id=%s""",
+                                        (applied['audit_id'],)).fetchall(), [('access', 'MANUAL_UNUSED', 'NO_SCOPE')])
+            self.assertEqual(db.execute('SELECT count(*) FROM ipam.observation_scope').fetchone(), (0,))
+
+    def test_force_keeps_positive_evidence_protection_and_schedules(self):
+        import psycopg
+
+        forced = dict(self.unmonitored(), force='MANUAL_UNUSED', confirm_target='hq/192.0.2.4')
+        self.prepare(forced)
+        with psycopg.connect(autocommit=True) as db:
+            (aid,), = db.execute("SELECT id FROM ipam.address WHERE ip='192.0.2.4'").fetchall()
+            db.execute("INSERT INTO ipam.release_blocker VALUES (%s,'DNS')", (aid,))
+            self.assertEqual('DEPENDENCY_BLOCKED', self.admin.api('operator/apply', forced, 409)['code'])
+            db.execute('DELETE FROM ipam.release_blocker WHERE address_id=%s', (aid,))
+            db.execute("UPDATE ipam.allocation SET valid_to=now()+interval '1 day' WHERE address_id=%s", (aid,))
+            db.execute("""INSERT INTO ipam.allocation(address_id,state,valid_from)
+                          VALUES (%s,'RESERVED',now()+interval '2 days')""", (aid,))
+            self.assertEqual('NOT_RELEASABLE', self.admin.api('operator/apply', forced, 409)['code'])
+            db.execute("DELETE FROM ipam.allocation WHERE state='RESERVED' AND address_id=%s", (aid,))
+            db.execute("INSERT INTO ipam.last_observation(address_id,source,seen_at) VALUES (%s,'TEST',now())", (aid,))
+            self.assertEqual('RECENT_EVIDENCE', self.admin.api('operator/apply', forced, 409)['code'])
+            db.execute('DELETE FROM ipam.last_observation WHERE address_id=%s', (aid,))
+            cover(db)
+            self.assertEqual('FORCE_NOT_NEEDED', self.admin.api('changes/preview', forced, 409)['code'])
+            self.assertEqual(db.execute("SELECT count(*) FROM ipam.change_request WHERE payload ? 'force'").fetchone(), (0,))
+
+    def test_force_cannot_ignore_invalid_data_masked_by_another_scope_gap(self):
+        import psycopg
+
+        forced = dict(self.unmonitored(), force='MANUAL_UNUSED', confirm_target='hq/192.0.2.4')
+        reclaim = dict(action='POOL_RECLAIM', vrf='hq', cidr='192.0.2.0/28', from_department='OPS',
+                       policy_version=3, ticket='OPS-33', reason='수집 품질 확인', checks='ASSET_DNS_SECURITY',
+                       force='MANUAL_UNUSED', confirm_target='hq/192.0.2.0/28')
+        with psycopg.connect(autocommit=True) as db:
+            db.execute("""INSERT INTO ipam.observation_scope(scope_id,source,vrf,network)
+                          VALUES ('missing','FLOW','hq','192.0.2.0/24'), ('invalid','ARP','hq','192.0.2.4/32');
+                          INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                          VALUES ('invalid',now()-interval '1 day',now(),now(),'INVALID','BAD')""")
+            # The map summarizes overlapping issues; an exception must check each source.
+            self.assertEqual(self.admin.api('addresses?vrf=hq&ip=192.0.2.4')['items'][0]['coverage_reason'], 'COVERAGE_GAP')
+            with self.subTest(target='ip'):
+                self.assertEqual('COVERAGE_GAP', self.admin.api('changes/preview', forced, 409)['code'])
+            db.execute("UPDATE ipam.allocation SET valid_to=now() WHERE state='ASSIGNED'")
+            with self.subTest(target='pool'):
+                self.assertEqual('COVERAGE_GAP', self.admin.api('changes/preview', reclaim, 409)['code'])
+
+    def test_force_waits_for_repair_even_when_a_newer_outage_hides_invalid_data(self):
+        import psycopg
+
+        forced = dict(self.unmonitored(), force='MANUAL_UNUSED', confirm_target='hq/192.0.2.4')
+        with psycopg.connect(autocommit=True) as db:
+            db.execute("""INSERT INTO ipam.observation_scope(scope_id,source,vrf,network)
+                          VALUES ('site','ARP','hq','192.0.2.0/24');
+                          INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                          VALUES ('site',now()-interval '3 days',now()-interval '2 days',now()-interval '2 days','INVALID','BAD'),
+                                 ('site',now()-interval '1 day',now(),now(),'OUTAGE','OFFLINE')""")
+            self.assertEqual(self.admin.api('addresses?vrf=hq&ip=192.0.2.4')['items'][0]['coverage_reason'], 'OUTAGE')
+            self.assertEqual('COVERAGE_GAP', self.admin.api('changes/preview', forced, 409)['code'])
+            # A partial repair is insufficient; the full union of later repairs is enough.
+            db.execute("""INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                          SELECT scope_id,start_at,start_at+interval '12 hours',now(),'COMPLETE','OK'
+                          FROM ipam.coverage_interval WHERE quality='INVALID'""")
+            self.admin.api('changes/preview', forced, 409)
+            db.execute("""INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                          SELECT scope_id,start_at+interval '12 hours',end_at,now(),'COMPLETE','OK'
+                          FROM ipam.coverage_interval WHERE quality='INVALID'""")
+            self.apply(forced)
+
+    def test_force_reclaim_only_an_empty_previously_used_block(self):
+        import psycopg
+
+        self.unmonitored()
+        reclaim = dict(action='POOL_RECLAIM', cidr='192.0.2.0/28', vrf='hq', from_department='OPS',
+                       policy_version=3, reason='대역 내 모든 서버 퇴역 확인', ticket='NET-30')
+        forced = dict(reclaim, force='MANUAL_UNUSED', confirm_target='hq/192.0.2.0/28', checks='ASSET_DNS_SECURITY')
+        self.assertEqual('POOL_IN_USE', self.admin.api('changes/preview', forced, 409)['code'])
+        with psycopg.connect(autocommit=True) as db:
+            db.execute("UPDATE ipam.allocation SET valid_to=now() WHERE state='ASSIGNED'")
+            self.assertEqual('POOL_IN_USE', self.admin.api('changes/preview', reclaim, 409)['code'])
+            self.prepare(forced)
+            db.execute("INSERT INTO ipam.release_blocker SELECT id,'VIP' FROM ipam.address WHERE ip='192.0.2.8'")
+            self.assertEqual('POOL_IN_USE', self.admin.api('operator/apply', forced, 409)['code'])
+            db.execute("DELETE FROM ipam.release_blocker WHERE kind='VIP'")
+            db.execute("""INSERT INTO ipam.last_observation(address_id,source,seen_at)
+                          SELECT id,'TEST',now() FROM ipam.address WHERE ip='192.0.2.9'""")
+            self.assertEqual('POOL_IN_USE', self.admin.api('operator/apply', forced, 409)['code'])
+            db.execute("DELETE FROM ipam.last_observation WHERE source='TEST'")
+            # Another previously used host now needs attestation. Review the new set first.
+            db.execute("""INSERT INTO ipam.allocation(address_id,state,department_code,purpose,valid_from,valid_to)
+                          SELECT id,'ASSIGNED','OPS','서버',now()-interval '2 hours',now()-interval '1 hour'
+                          FROM ipam.address WHERE ip='192.0.2.8'""")
+            self.assertEqual('DIFF_MISMATCH', self.admin.api('operator/apply', forced, 409)['code'])
+            self.admin.api('changes/preview', forced | {'confirm_target': 'hq/192.0.2.0/29'}, 422)
+            self.admin.api('changes/preview', forced | {'action': 'POOL_TRANSFER', 'department_code': 'DEV'}, 422)
+            applied = self.apply(forced)
+            self.assertEqual(self.admin.api('pools?vrf=hq')['history'][0]['payload'], forced)
+            self.assertEqual(db.execute('SELECT state,department_code FROM ipam.pool_leaf').fetchall(), [('FREE', None)])
+            self.assertEqual(db.execute('SELECT count(*),count(valid_to) FROM ipam.address_lifecycle').fetchone(), (16, 16))
+            self.assertEqual(db.execute("SELECT after_data->>'force' FROM ipam.audit WHERE id=%s",
+                                        (applied['audit_id'],)).fetchone(), ('MANUAL_UNUSED',))
+
+    def test_force_needs_two_whole_scope_accounts_and_explicit_review(self):
+        import psycopg
+
+        forced = dict(self.unmonitored(), force='MANUAL_UNUSED', confirm_target='hq/192.0.2.4')
+
+        def account(name, cidr, department=None):
+            self.edit('create_group', id=name, name=name, parent_id=None)
+            self.edit('add_grant', group_id=name, vrf='hq', cidr=cidr, department_code=department,
+                      actions=['read', 'request', 'approve'])
+            self.edit('create_user', subject=name, name=name, groups=[name], enabled=True)
+            temporary, password = token_urlsafe(24), token_urlsafe(24)
+            self.admin.api('auth/admin/reset', {'subject': name, 'password': temporary})
+            client = self.login(self.url, name, temporary)
+            client.api('auth/password', {'current_password': temporary, 'new_password': password})
+            client.login(name, password)
+            client.headers['Idempotency-Key'] = str(uuid4())
+            return client
+
+        maker = account('maker', '192.0.2.0/24')
+        reviewer = account('checker', '192.0.2.0/24')
+        restricted = [account('partial', '192.0.2.0/28'), account('team', '192.0.2.0/24', 'OPS')]
+        for client in restricted:
+            client.api('changes/preview', forced, 404)
+        preview = maker.api('changes/preview', forced)
+        maker.api('changes', forced, 422)
+        maker.headers.update({'X-Preview-Hash': preview['diff_hash'],
+                              'X-Access-Revision': str(maker.api('session')['revision'])})
+        self.assertEqual('DIFF_MISMATCH', maker.api('changes', forced | {'reason': '재확인'}, 409)['code'])
+        pending = maker.api('changes', forced, 202)
+        path = 'changes/' + pending['change_id']
+        for client in restricted:
+            self.assertEqual([], client.api('changes?vrf=hq&box=review')['items'])
+            client.api(path, status=404)
+        self.assertEqual(reviewer.api('changes?vrf=hq&box=review')['items'][0]['force'], 'MANUAL_UNUSED')
+        self.assertEqual(reviewer.api(path)['payload'], forced)
+        decision = {'diff_hash': pending['diff_hash']}
+        reviewer.api(path + '/approve', decision, 422)
+        decision['force'] = 'MANUAL_UNUSED'
+        maker.api(path + '/approve', decision, 403)
+        with psycopg.connect(autocommit=True) as db:
+            db.execute("INSERT INTO ipam.last_observation SELECT id,'TEST',now() FROM ipam.address WHERE ip='192.0.2.4'")
+            result = reviewer.api(path + '/approve', decision, 409)
+            self.assertEqual(result['code'], 'RECENT_EVIDENCE')
+            db.execute("DELETE FROM ipam.last_observation WHERE source='TEST'")
+            self.assertEqual(reviewer.api(path + '/approve', decision)['status'], 'APPLIED')
+            self.assertEqual(db.execute("SELECT requester,approver FROM ipam.change_request WHERE payload ? 'force'").fetchall(),
+                             [('maker', 'checker')])
 
     def test_one_login_assign_export_and_release_with_ledger_checks(self):
         import psycopg

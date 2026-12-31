@@ -48,7 +48,8 @@ const labels = {
   EXPORT_EXPIRED: '파일이 만료됐습니다. 현재 범위를 확인한 뒤 다시 요청하세요.',
   EXPORT_STALE: '원장이나 관측 결과가 변경됐습니다. 현재 범위를 확인한 뒤 다시 요청하세요.',
   AUDIT_UNAVAILABLE: '감사 기록을 저장하지 못했습니다. 잠시 후 다시 시도하세요.',
-  POOL_IN_USE: '사용·예약·보호 상태 또는 관측 근거를 확인하세요. 사용 이력이 있으면 수집 공백도 해소해야 합니다.',
+  POOL_IN_USE: '할당·예약·유예·보호 상태 또는 최근 관측을 확인하세요. 빈 대역에 수집 공백만 남았다면 대역 회수에서 수동 확인을 검토하세요.',
+  FORCE_NOT_NEEDED: '수동 확인이 필요하지 않습니다. 새로고침 후 일반 반납 또는 대역 회수를 이용하세요.',
   POOL_OWNER: '배정 부서가 다릅니다. 관리 대역 변경은 IP 자원 관리에서 신청하세요.',
   POOL_OVERLAP: '이미 등록된 상위 대역과 겹칩니다.',
   POOL_CONFLICT: '선택한 구간의 상태와 CIDR 경계를 확인하세요. 기존 원장 구간은 변경할 수 없습니다.',
@@ -76,7 +77,7 @@ const labels = {
   ORIGINAL_EXPIRED: '기존 할당·예약 기간이 끝나 복원할 수 없습니다.',
   DEPENDENCY_BLOCKED: '의존 자산 또는 보호 정책이 남아 있어 처리를 보류합니다.',
   RECENT_EVIDENCE: '최근 30일 내 관측 기록이 있어 변경을 보류합니다.',
-  COVERAGE_GAP: '수집 공백이 있어 변경을 보류합니다.',
+  COVERAGE_GAP: '수집 공백이 있어 변경을 보류합니다. 유효하지 않은 필수 관측 자료가 있으면 먼저 수집 오류를 해소하세요.',
   NOT_FREE: '사용 중이거나 예약·유예 중인 주소입니다.',
 };
 const noFilter = {department_code: '', allocation: '', activity: ''};
@@ -726,15 +727,31 @@ function facts(entries) {
 const department = (name, code) => !code ? '미지정' : name ? `${name} · ${code}` : code;
 // Evaluate only the selected, authorized address, using its own ledger snapshot.
 function releaseReview(row) {
-  if (row.pool_managed !== true || row.allocation === 'FREE') return null;
-  const blocked = [...usageHolds(row).values()].join(' ');
+  if (row.allocation === 'FREE') return null;
+  const canForce = accountMode && session.write_enabled && poolGrant(row.vrf, 'request');
+  if (row.pool_managed !== true && !canForce) return null;
+  const issues = usageHolds(row);
+  const manual = canForce &&
+    row.covered === false && row.activity === 'UNKNOWN' && issues.size === 1 && issues.has('수집 불완전') &&
+    ['NO_SCOPE', 'COVERAGE_GAP', 'STALE', 'OUTAGE', 'DELAYED', 'SAMPLED'].includes(row.coverage_reason) &&
+    (['ASSIGNED', 'RESERVED'].includes(row.allocation) || (row.allocation === 'BLOCKED' && row.release_hold));
+  if (row.pool_managed !== true && !manual) return null;
+  const early = Boolean(row.release_hold && timeKey(row.mapAt) < timeKey(row.release_hold.eligible_at));
+  if (manual && !early) {
+    const next = row.release_hold ? `재검증 가능 시각: ${exactStamp(row.release_hold.eligible_at)}. 확정 후에도 새 할당은 관측 요건을 충족해야 합니다.` :
+      '사용 등록·예약만 종료하고 최소 24시간 동안 재사용을 차단합니다.';
+    return {manual: true, title: row.release_hold ? '강제 반납 확정 검토' : '강제 반납 검토',
+      note: `${coverageCheck(row.coverage_reason).label} · 미사용이 확인된 것은 아닙니다. 담당자에게 직접 확인한 경우에만 진행하세요. ${next}`};
+  }
+  const blocked = [...issues.values()].join(' ');
   if (!row.release_hold) {
     return {blocked, title: blocked ? '반납 보류' : '반납 검토',
       note: blocked || `실제 사용 여부와 의존성을 확인하세요. ${singleOperator() ? '반납' : '승인'} 후 최소 24시간은 재사용할 수 없습니다.`};
   }
   const eligible = row.release_hold.eligible_at;
-  const early = timeKey(row.mapAt) < timeKey(eligible);
   const when = exactStamp(eligible);
+  if (manual && early) return {early, blocked, title: '반납 유예 중',
+    note: `재사용할 수 없습니다. ${when} 이후 새로고침한 뒤 미사용을 다시 확인하고 반납 확정을 검토하세요.`};
   if (blocked) return {early, blocked, title: '반납 확정·보상 보류',
     note: early ? `${blocked} 보류 사유를 해소한 뒤 바로 새로고침하세요. 잘못 반납했다면 유예 중에도 보상 변경을 검토할 수 있습니다. 반납 확정은 ${when} 이후 새로고침해 검토하세요.` :
       `${blocked} 확정 재검증 시각: ${when}. 보류 사유를 해소한 뒤 새로고침하세요.`};
@@ -744,7 +761,7 @@ function releaseReview(row) {
 }
 
 function showRelease(target, info) {
-  target.className = info.early || info.blocked ? 'release-step wait' : 'release-step';
+  target.className = info.early || info.blocked || info.manual ? 'release-step wait' : 'release-step';
   target.replaceChildren(node('strong', info.title), node('p', info.note));
 }
 
@@ -903,7 +920,7 @@ $('slice').onchange = () => {
   else showSector(value);
 };
 
-function usageCard(row, permitted, hold) {
+function usageCard(row, permitted, hold, release) {
   const card = $('usage-card'), request = $('request');
   card.replaceChildren();
   card.hidden = !permitted || row.pool_managed !== true;
@@ -911,7 +928,8 @@ function usageCard(row, permitted, hold) {
   request.classList.remove('primary');
   if (card.hidden) return;
   const {allocation: kind} = row;
-  const name = {ASSIGNED: '사용 등록됨', RESERVED: '예약 중', BLOCKED: row.release_hold ? '반납 유예 중' : '할당 제외',
+  const held = release && !release.early ? '반납 확정 대기' : '반납 유예 중';
+  const name = {ASSIGNED: '사용 등록됨', RESERVED: '예약 중', BLOCKED: row.release_hold ? held : '할당 제외',
     FREE: hold ? '사용 등록 보류' : '미할당'}[kind];
   card.append(node('strong', name));
   if (kind === 'ASSIGNED' || kind === 'RESERVED') {
@@ -947,7 +965,8 @@ function select(ip, focus = false, push = true) {
   const permitted = canRequest(row);
   const hold = permitted && assignmentHold(row);
   const release = permitted && releaseReview(row);
-  usageCard(row, permitted, hold);
+  usageCard(row, permitted, hold, release);
+  if (release?.manual) $('request').textContent = release.title;
   const picker = $('usage-picker');
   if (picker && row) {
     const ips = Array.from(picker.options, option => option.value);
@@ -1263,7 +1282,7 @@ function load({registration = null, appliedPool = null, appliedIp = null, keepRe
       if (retired || owner !== session) return;
       mountPools({vrf, session, registration, appliedPool, api, cancel, stamp, timeKey, node, network, intersects, numericIP, requireData,
         actions, previewPool, reviewPool, retire: unmountPools, canRequest: poolGrant(vrf, 'request'),
-        canHandoff: canHandoff(), quickApply: canQuickApply(), changeNotes,
+        canHandoff: canHandoff(), quickApply: canQuickApply(), changeNotes, accountMode,
         openMap: (cidr, focusUsage) => navigate({...initial, vrf, cidr, ip: ''}, {focusUsage})});
     }).catch(() => {
       if (!retired) $('message').textContent = 'IP 자원 관리 화면을 불러오지 못했습니다. 새로고침하세요.';
@@ -2053,8 +2072,12 @@ function dismissChange() {
 
 function draftActions(row) {
   if (rehearsal) return ['ASSIGN'];
+  if (row.release?.manual || row.release?.blocked) {
+    const options = row.pool_managed ? [] : ['DELEGATE'];
+    if (row.release.manual) options.unshift(row.release_hold ? 'FINALIZE' : 'RELEASE');
+    return options;
+  }
   if (row.pool_managed === true) {
-    if (row.release?.blocked) return [];
     if (row.release_hold) return row.release.early ? ['COMPENSATE'] : ['FINALIZE', 'COMPENSATE'];
     return row.allocation === 'FREE' ? ['ASSIGN', 'RESERVE'] : ['RELEASE'];
   }
@@ -2101,9 +2124,27 @@ function changeNotes(action, prefix = '') {
   return {reason: reason || `기능 검증 · ${actions[action]}`, ticket: ticket || `TEST-${crypto.randomUUID()}`};
 }
 
+function manualReturn(action) {
+  return selected.release?.manual && ['RELEASE', 'FINALIZE'].includes(action);
+}
+
+function manualReturnReady(row) {
+  return $('force-return').checked && $('release-checks').checked && $('reason').value.trim() &&
+    $('force-target').value === `${row.vrf}/${row.ip}`;
+}
+
 function actionFields() {
   const action = $('action').value;
   const ready = draftActions(selected).includes(action);
+  const manual = ready && manualReturn(action);
+  $('release-guide').hidden = !selected.release || action === 'DELEGATE';
+  if ($('release-guide').hidden) $('action').removeAttribute('aria-describedby');
+  else $('action').setAttribute('aria-describedby', 'release-guide');
+  $('manual-return').hidden = $('force-return').disabled = $('force-target').disabled = !manual;
+  $('force-label').textContent = manual ? `${selected.vrf}/${selected.ip}` : '';
+  $('reason').required = manual || !(singleOperator() || practiceMode);
+  $('reason').placeholder = manual ? '미사용 확인 방법과 강제 처리 사유 (필수)' :
+    $('reason').required ? '예: 신규 서비스 오픈으로 IP 1개 필요' : '선택 · 비우면 작업명으로 기록';
   const active = {reason: true, ticket: true, delegate: action === 'DELEGATE',
     'target-department': !Object.hasOwn(transitionNotes, action),
     purpose: ['ASSIGN', 'RESERVE'].includes(action), 'valid-to': action === 'RESERVE', 'valid-from': action === 'RESERVE',
@@ -2120,7 +2161,8 @@ function actionFields() {
   $('purpose-help').textContent = action === 'RESERVE' ? '예약 기간에 이 IP를 사용할 서비스명이나 장비명을 적으세요.' :
     '이 IP를 어디에 쓰나요? 서비스명이나 장비명을 적으세요. 적용 후 주소 상세에 표시됩니다.';
   $('usage-guide').hidden = !usage;
-  $('change-title').textContent = usage ? (action === 'ASSIGN' ? 'IP 사용 등록' : 'IP 예약') : '변경 미리보기';
+  $('change-title').textContent = manual ? selected.release.title :
+    usage ? (action === 'ASSIGN' ? 'IP 사용 등록' : 'IP 예약') : '변경 미리보기';
   if (usage) {
     const guide = action === 'ASSIGN' ? (singleOperator() ? 'IP에 사용 부서와 용도를 등록합니다.' : '할당 승인 후 이 IP에 사용 부서와 용도가 등록됩니다.') :
       '예약은 정해진 기간에만 적용됩니다. 사용 등록과는 다릅니다.';
@@ -2130,7 +2172,7 @@ function actionFields() {
       session.write_enabled ? ' 미리보기 후 다른 승인자에게 요청하세요.' : ' 읽기 전용으로 미리보기만 가능합니다.');
   }
   const period = reservationGuide(reserving);
-  $('preview').disabled = !ready || (reserving && !period);
+  $('preview').disabled = !ready || (reserving && !period) || (manual && !manualReturnReady(selected));
 }
 
 function departmentOptions(row) {
@@ -2175,11 +2217,7 @@ function openChange(isRequest, withInbox = false) {
       option.disabled = !options.includes(option.value);
       option.hidden = option.disabled && !(option.value === 'FINALIZE' && selected.release?.early);
     }
-    if (selected.release) {
-      showRelease($('release-guide'), selected.release);
-      $('release-guide').hidden = false;
-      $('action').setAttribute('aria-describedby', 'release-guide');
-    }
+    if (selected.release) showRelease($('release-guide'), selected.release);
     $('target-department').readOnly = managed;
     if (managed) $('target-department').value = selected.managing_department_code;
     $('target').textContent = `${selected.vrf} · ${selected.ip} · ${allocation[selected.allocation]} · ` +
@@ -2273,7 +2311,10 @@ function closeChange() {
 $('close').onclick = closeChange;
 $('change').oncancel = event => { event.preventDefault(); closeChange(); };
 $('draft').oninput = event => {
-  if (event.target === $('action')) $('release-checks').checked = false;
+  if (event.target === $('action')) {
+    $('release-checks').checked = $('force-return').checked = false;
+    $('force-target').value = '';
+  }
   clearDiff();
   actionFields();
 };
@@ -2295,6 +2336,12 @@ $('draft').onsubmit = event => {
     payload.release_id = selected.release_hold.release_id;
   }
   if (['RELEASE', 'FINALIZE'].includes(action) && $('release-checks').checked) payload.checks = 'ASSET_DNS_SECURITY';
+  if (manualReturn(action)) {
+    if (!manualReturnReady(selected)) return;
+    payload.reason = payload.reason.replace(/[\r\n\t]+/g, ' ');
+    payload.force = 'MANUAL_UNUSED';
+    payload.confirm_target = $('force-target').value;
+  }
   if (['ASSIGN', 'RESERVE'].includes(action)) payload.purpose = $('purpose').value.trim();
   if (action === 'RESERVE' && accountMode) {
     const period = reservationGuide(true);
@@ -2349,7 +2396,7 @@ function requestPreview(payload) {
       // The server echoes a flat payload. Never offer to submit a different draft.
       requireData(matchesDraft(result, payload));
     }
-    if (canQuickApply()) requireData(typeof result.diff_hash === 'string' && /^[0-9a-f]{64}$/.test(result.diff_hash));
+    if (canQuickApply() || payload.force) requireData(typeof result.diff_hash === 'string' && /^[0-9a-f]{64}$/.test(result.diff_hash));
     showChange(result);
     preview = {payload, key: crypto.randomUUID(), hash: result.diff_hash, count: result.affected_count, delegation};
     $('submit-change').hidden = singleOperator() || !session.write_enabled;
@@ -2378,7 +2425,8 @@ function lookupChange(entry, vrf) {
     requireData(result.change_id === id && result.status !== 'PREVIEW');
     if (entry) {
       requireData(entry.change_id === id && entry.requester === result.requester &&
-        entry.ip === result.payload.ip && entry.action === result.payload.action && vrf === result.payload.vrf &&
+        entry.ip === result.payload.ip && entry.action === result.payload.action && entry.force === result.payload.force &&
+        vrf === result.payload.vrf &&
         entry.expires_at === result.expires_at && (result.status === 'APPLIED' ||
           (entry.status !== 'APPLIED' && entry.requested_at === result.as_of)));
     }
@@ -2392,10 +2440,15 @@ async function publish(approve, quick = false, lookupOnly = false) {
   if (approve ? !review || !allowed('approve') || $('approve').hidden : !preview || !allowed('request')) return;
   if (quick ? !canQuickApply() || !$(applyButtonId()) : !approve && $('submit-change').hidden) return;
   if (lookupOnly && (!singleOperator() || !quick || !preview.uncertain)) return;
+  const payload = approve ? review.payload : preview.payload;
+  if (payload.force && !lookupOnly) {
+    const step = approve ? '승인' : quick ? '직접 적용' : '신청';
+    if (!window.confirm(`${payload.confirm_target} · 강제 ${actions[payload.action]}\n관측 공백이 있습니다. 미사용과 의존성을 수동 확인한 내용으로 ${step}할까요?`)) return;
+  }
   if (approve && !changeReceipt.beginApproval()) return;
   const path = lookupOnly ? 'operator/receipt' : quick ? (singleOperator() ? 'operator/apply' : 'practice/apply') :
     approve ? `changes/${review.change_id}/approve` : 'changes';
-  const body = approve ? {diff_hash: review.diff_hash} : preview.payload;
+  const body = approve ? {diff_hash: review.diff_hash, ...(payload.force ? {force: payload.force} : {})} : payload;
   const delegation = quick && preview.delegation;
   publishing = true;
   // The write now owns its receipt and any same-key recovery, not the ledger.
@@ -2443,6 +2496,19 @@ async function publish(approve, quick = false, lookupOnly = false) {
           '권한 정책이 변경됐습니다. 입력 내용을 확인한 뒤 다시 미리보기 하세요.';
         return;
       }
+      if (!approve && payload.force && !preview.uncertain && [403, 404, 409, 422].includes(status)) {
+        clearDiff();
+        $('editor').disabled = false;
+        const force = $(payload.ip ? 'force-return' : 'pool-force');
+        if (force) {
+          force.checked = false;
+          force.dispatchEvent(new Event('change'));
+        }
+        const guidance = payload.ip ? ' 미사용을 재확인하고 다시 미리보기 하세요.' :
+          ' 창을 닫고 대역을 재확인한 뒤 다시 미리보기 하세요.';
+        $('change-error').textContent = error + guidance;
+        return;
+      }
       if (quick) {
         if (!preview.uncertain && [403, 404, 409, 422].includes(status)) {
           clearDiff();
@@ -2471,7 +2537,7 @@ async function publish(approve, quick = false, lookupOnly = false) {
         $('submit-change').textContent = '같은 요청 재시도';
         $('submit-change').hidden = false;
       }
-    }, lookupOnly ? null : body, approve ? undefined : preview.key, quick ? preview.hash : undefined);
+    }, lookupOnly ? null : body, approve ? undefined : preview.key, !approve && (quick || payload.force) ? preview.hash : undefined);
     if (applied && !guidedReview) {
       if (delegation) return reloadDelegation(delegation);
       if (quick && body.ip) return navigate({...noFilter, ip: body.ip}, {appliedIp: body.ip});
