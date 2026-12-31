@@ -1,6 +1,7 @@
 """S3 변경·감사·내보내기의 공개 요청과 응답 계약."""
 import unittest
 from importlib.util import find_spec
+from ipaddress import IPv4Network
 
 if not (find_spec("yaml") and find_spec("jsonschema")):
     raise unittest.SkipTest("v2 계약 검사는 requirements-test.txt가 필요합니다")
@@ -22,6 +23,9 @@ EXPORTS = "/api/v2/exports"
 CURSOR = "aB0_-" + "x" * 38
 BAD_CURSORS = ("", CURSOR[:-1], CURSOR + "x", CURSOR + "\n", CURSOR[:-1] + "=", 1)
 BAD_IDENTIFIERS = ("", "_core", "a/b", "core\n", "a" * 65)
+EXPORT_CIDRS = tuple(f"10.10.0.0/{prefix}" for prefix in range(16, 33))
+BAD_EXPORT_CIDRS = ("10.10.0.0/15", "10.10.10.0/16", "10.10.11.0/23", IP + "/24", IP + "/33",
+                    "::/32", IP, "10.10.0.0/016", "10.10.0.0/16\n")
 JOB = EXPORTS + "/{id}"
 DOWNLOAD = JOB + "/download"
 AUDIT = "/api/v2/audit"
@@ -152,6 +156,8 @@ class S3ContractTest(unittest.TestCase):
         page = {"as_of": AT, "vrf": "core", "items": [row], "next_cursor": None}
         validate(EXPORTS, "get", 200, page | {"items": []})
         validate(EXPORTS, "get", 200, page | {"items": [row] * 10, "next_cursor": CURSOR})
+        for cidr in EXPORT_CIDRS:
+            validate(EXPORTS, "get", 200, page | {"items": [row | {"cidr": cidr}]})
         for status in ("READY", "FAILED", "EXPIRED"):
             filtered = row | {"status": status, "cidr": IP + "/32", "department_code": "SEC",
                               "allocation": "ASSIGNED", "activity": "SEEN"}
@@ -167,7 +173,7 @@ class S3ContractTest(unittest.TestCase):
                 validate(EXPORTS, "get", 200, page | {"items": [bad]})
         for patch in ({"job_id": ID.upper()}, {"job_id": ID.replace("-", "")}, {"status": "DONE"},
                       {"requested_at": "2026-01-01T00:00:00+00:00"}, {"expires_at": None},
-                      {"cidr": "10.10.10.0/23"}, {"cidr": IP + "/24"}, {"cidr": "::/32"},
+                      *({"cidr": v} for v in BAD_EXPORT_CIDRS),
                       {"allocation": "SEEN"}, {"activity": "FREE"}, *({"department_code": v} for v in BAD_IDENTIFIERS),
                       {"reason": "확인"}, {"request_key": ID}, {"content": "csv"}, {"owner": "alice"}, {"sha256": "a" * 64}):
             with self.subTest(patch=patch), self.assertRaises(ValidationError):
@@ -176,14 +182,17 @@ class S3ContractTest(unittest.TestCase):
     def test_export_request_scope_and_filters(self):
         body = dict(vrf="core", cidr="10.10.10.0/24", reason="점")
         validate_request(EXPORTS, body)
+        for cidr in EXPORT_CIDRS:
+            validate_request(EXPORTS, body | dict(cidr=cidr))
+        validate_request(EXPORTS, body | dict(department_code="-"))
         validate_request(EXPORTS, body | dict(cidr=IP + "/32", reason="가" * 200, department_code="SEC",
                                               allocation="ASSIGNED", activity="SEEN"))
         for bad in invalid_shapes(body):
             with self.subTest(body=bad), self.assertRaises(ValidationError):
                 validate_request(EXPORTS, bad)
         for patch in (dict(reason=""), dict(reason="가" * 201), dict(vrf=None), dict(department_code=None),
-                      dict(allocation="SEEN"), dict(activity="FREE"), dict(cidr="10.10.10.0/23"),
-                      dict(cidr=IP + "/24"), dict(cidr="::/32"), dict(cidr=IP + "/33")):
+                      dict(vrf="-"), *({key: v} for key in ("vrf", "department_code") for v in BAD_IDENTIFIERS),
+                      dict(allocation="SEEN"), dict(activity="FREE"), *(dict(cidr=v) for v in BAD_EXPORT_CIDRS)):
             with self.subTest(patch=patch), self.assertRaises(ValidationError):
                 validate_request(EXPORTS, body | patch)
 
@@ -195,18 +204,24 @@ class S3ContractTest(unittest.TestCase):
             self.assertTrue(header['required'])
             self.assertEqual(header['schema'], {'type': 'integer', 'minimum': 0, 'maximum': 900000})
         receipt = dict(as_of=AT, job_id=ID, status="QUEUED", expires_at=LATER, row_count=None, sha256=None)
+        ready = receipt | dict(status="READY", row_count=0, sha256="a0" * 32)
         for path, method, status in ((EXPORTS, "post", 202), (JOB, "get", 200)):
             validate(path, method, status, receipt)
-            validate(path, method, status, receipt | dict(status="READY", row_count=0, sha256="a0" * 32))
+            for count in (0, 257, 65536):
+                validate(path, method, status, ready | dict(row_count=count))
+            for count in (None, -1, True, 1.5, "1", 65537):
+                with self.subTest(path=path, count=count), self.assertRaises(ValidationError):
+                    validate(path, method, status, ready | dict(row_count=count))
+            for digest in (None, "a" * 63, "a" * 64 + "\n", "A" * 64, "g" * 64):
+                with self.subTest(path=path, digest=digest), self.assertRaises(ValidationError):
+                    validate(path, method, status, ready | dict(sha256=digest))
             for state in ("FAILED", "EXPIRED"):
                 validate(path, method, status, receipt | dict(status=state))
             for bad in invalid_shapes(receipt):
                 with self.subTest(path=path, body=bad), self.assertRaises(ValidationError):
                     validate(path, method, status, bad)
             for patch in (dict(as_of=None), dict(job_id="bad"), dict(expires_at="2027-01-01"),
-                          dict(status="DONE"), dict(status='READY'), dict(row_count=0), dict(sha256='b' * 64),
-                          dict(status='READY', row_count=257, sha256='b' * 64), dict(row_count=True), dict(sha256="a" * 63),
-                          dict(sha256="a" * 64 + "\n"), dict(sha256="A" * 64), dict(sha256="g" * 64)):
+                          dict(status="DONE"), dict(status='READY'), dict(row_count=0), dict(sha256='b' * 64)):
                 with self.subTest(path=path, patch=patch), self.assertRaises(ValidationError):
                     validate(path, method, status, receipt | patch)
 
@@ -219,11 +234,28 @@ class S3ContractTest(unittest.TestCase):
         self.assertEqual(set(media), {"text/csv"})
         self.assertEqual(media["text/csv"]["schema"]["format"], "binary")
         validate(DOWNLOAD, "post", 200, b"ip\r\n10.10.10.2\r\n")
-        for body in ("ip", {}, None, b'', b'a' * 65537):
+        for body in ("ip", {}, None, b'', bytearray(b"ip")):
             with self.subTest(body=body), self.assertRaises(ValidationError):
                 validate(DOWNLOAD, "post", 200, body)
         with self.assertRaises(ValidationError):
             validate(DOWNLOAD, "post", 404, b"ip")
+
+    def test_download_decoded_byte_limit_without_job_scope(self):
+        for size in (1, 65536, 65537, 16777216):
+            with self.subTest(size=size):
+                validate(DOWNLOAD, "post", 200, b"a" * size)
+        with self.assertRaises(ValidationError):
+            validate(DOWNLOAD, "post", 200, b"a" * 16777217)
+
+    def test_download_headers_and_binary_schema(self):
+        response = _resolve(SPEC["paths"][DOWNLOAD]["post"]["responses"]["200"])
+        headers = response.get("headers", {})
+        self.assertIn("Content-Length", headers)
+        self.assertFalse(headers["Content-Length"].get("required", False))
+        self.assertTrue(headers["X-Access-Revision"]["required"])
+        self.assertEqual(headers["X-Access-Revision"]["schema"], {"$ref": "#/components/schemas/AccessRevision"})
+        schema = response["content"]["text/csv"]["schema"]
+        self.assertEqual((schema["minLength"], schema["maxLength"]), (1, 16777216))
 
     def test_audit_query_parameters(self):
         for path, required in ((AUDIT, {"vrf", "ip"}), (EXPORT_AUDIT, {"vrf"})):
@@ -280,11 +312,24 @@ class S3ContractTest(unittest.TestCase):
         page = dict(as_of=LATER, vrf="core", items=[row], next_before=7)
         self.assert_audit_page(EXPORT_AUDIT, page, dict(id=True, job_id="bad", actor=None, action="QUEUED",
             at="bad", cidr=IP + "/24", reason=None, row_count="1"))
+        for cidr in EXPORT_CIDRS:
+            validate(EXPORT_AUDIT, "get", 200, page | dict(items=[row | dict(cidr=cidr)]))
+        for cidr in BAD_EXPORT_CIDRS:
+            with self.subTest(cidr=cidr), self.assertRaises(ValidationError):
+                validate(EXPORT_AUDIT, "get", 200, page | dict(items=[row | dict(cidr=cidr)]))
         validate(EXPORT_AUDIT, "get", 200, page | dict(items=[row | dict(action='FAILED')]))
-        for action in ("READY", "DOWNLOADED"):
-            validate(EXPORT_AUDIT, "get", 200, page | dict(items=[row | dict(action=action, row_count=1)]))
-            for count in (None, 257):
-                with self.assertRaises(ValidationError):
-                    validate(EXPORT_AUDIT, 'get', 200, page | dict(items=[row | dict(action=action, row_count=count)]))
         with self.assertRaises(ValidationError):
             validate(EXPORT_AUDIT, "get", 200, page | dict(ip=IP))
+
+    def test_export_audit_row_count_follows_cidr(self):
+        page = dict(as_of=LATER, vrf="core", next_before=None)
+        for action in ("READY", "DOWNLOADED"):
+            for cidr in EXPORT_CIDRS:
+                row = dict(id=7, job_id=ID, actor="alice", action=action, at=AT, cidr=cidr, reason="확인")
+                limit = IPv4Network(cidr).num_addresses
+                with self.subTest(action=action, cidr=cidr):
+                    for count in (0, limit):
+                        validate(EXPORT_AUDIT, "get", 200, page | dict(items=[row | dict(row_count=count)]))
+                    for count in (None, -1, True, limit + 1):
+                        with self.assertRaises(ValidationError, msg=str(count)):
+                            validate(EXPORT_AUDIT, "get", 200, page | dict(items=[row | dict(row_count=count)]))

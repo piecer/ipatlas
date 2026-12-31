@@ -159,6 +159,10 @@ class ExportUpgrade(unittest.TestCase):
                 self.assertEqual(first, exports.submit(db, actor, data, key, uid())['job_id'])
                 self.assertEqual(jobs, db.execute('SELECT * FROM ipam.export_job ORDER BY job_id').fetchall())
                 self.assertEqual(audit, db.execute('SELECT * FROM ipam.export_audit ORDER BY id').fetchall())
+                from api.inputs import Problem
+                with self.assertRaisesRegex(Problem, 'EXPORT_UPGRADE_REQUIRED'):
+                    exports.submit(db, actor, dict(data, cidr='10.10.0.0/16'), uid(), uid())
+                self.assertEqual(jobs, db.execute('SELECT * FROM ipam.export_job ORDER BY job_id').fetchall())
                 before = db.execute('SELECT * FROM ipam.access_grant ORDER BY id').fetchall()
                 db.execute("""INSERT INTO ipam.access_audit(revision,request_id,actor,op,target,reason,after_data)
                               VALUES (1,gen_random_uuid(),'access','create_vrf','lab','기존 등록',
@@ -334,9 +338,77 @@ class Exports(unittest.TestCase):
         db.execute('UPDATE ipam.export_job SET department_code=%s WHERE job_id=%s', ('SEC\n', job))
         self.denied('UNAVAILABLE', self.api.page, self.actor, query, cursors)
 
+    def test_wide_export_keeps_network_and_department_together(self):
+        from api.inputs import Cursors
+        from auth.policy import resolve
+
+        db = self.db
+        db.execute("""INSERT INTO ipam.access_grant(group_id,vrf,cidr,department_code,actions)
+                      VALUES ('ex-scope','core','10.10.11.0/24','DEV','{read,export}')""")
+        db.execute("""INSERT INTO ipam.prefix(vrf,network,department_code,valid_from) VALUES
+                      ('core','10.10.11.0/24','DEV','2024-01-01Z'),
+                      ('core','10.10.11.1/32','SEC','2024-01-01Z')""")
+        db.execute("""WITH added AS (INSERT INTO ipam.address(vrf,ip) VALUES
+                      ('core','10.10.11.1'),('core','10.10.11.2') RETURNING id)
+                      INSERT INTO ipam.address_lifecycle(address_id,valid_from) SELECT id,'2024-01-01Z' FROM added""")
+        self.actor = resolve(db, 'ex-one')
+        for cidr, filters, expected in [
+            ('10.10.10.0/23', {}, ['10.10.10.2', '10.10.11.2']),
+            ('10.10.0.0/16', {'department_code': 'DEV', 'allocation': 'FREE'}, ['10.10.11.2']),
+            ('10.10.0.0/16', {'department_code': 'SEC'}, ['10.10.10.2']),
+        ]:
+            with self.subTest(cidr=cidr, filters=filters):
+                job = self.submit(cidr=cidr, **filters)
+                self.assertTrue(self.api.run_one(db))
+                listing = self.api.page(db, self.actor, {'vrf': 'core'}, Cursors())
+                self.assertEqual((job, cidr), (listing['items'][0]['job_id'], listing['items'][0]['cidr']))
+                raw = self.api.download(db, self.actor, job, uid())
+                self.assertEqual(expected, [row['ip'] for row in csv.DictReader(io.StringIO(raw.decode()))])
+                self.assertEqual(self.events(job), ['REQUESTED', 'READY', 'DOWNLOADED'])
+
+    def test_canceled_capture_does_not_block_later_jobs(self):
+        from unittest.mock import patch
+
+        def slow(db, query, parts):
+            db.execute('SET LOCAL statement_timeout=20')
+            db.execute('SELECT pg_sleep(1)')
+
+        first = self.submit(cidr='10.10.0.0/16')
+        second = self.submit()
+        with patch.object(self.api, '_capture', slow):
+            self.assertTrue(self.api.run_one(self.db))
+        self.assertEqual(self.events(first), ['REQUESTED', 'FAILED'])
+        self.assertTrue(self.api.run_one(self.db))
+        self.assertEqual(self.events(second), ['REQUESTED', 'READY'])
+
+    def test_full_16_is_not_truncated_at_256_or_64_kib(self):
+        from auth.policy import resolve
+
+        db = self.db
+        db.execute("""INSERT INTO ipam.vrf(vrf,management_cidr) VALUES ('full','172.17.0.0/16')""")
+        db.execute("INSERT INTO ipam.policy_history(vrf,version,valid_from) VALUES ('full',1,'2024-01-01Z')")
+        db.execute("""INSERT INTO ipam.access_grant(group_id,vrf,cidr,actions)
+                      VALUES ('ex-scope','full','172.17.0.0/16','{read,export}')""")
+        db.execute("""WITH added AS (INSERT INTO ipam.address(vrf,ip)
+                      SELECT 'full','172.17.0.0'::inet+i FROM generate_series(0,65535) i RETURNING id)
+                      INSERT INTO ipam.address_lifecycle(address_id,valid_from) SELECT id,'2024-01-01Z' FROM added""")
+        self.actor = resolve(db, 'ex-one')
+        job = self.submit(vrf='full', cidr='172.17.0.0/16')
+        self.assertTrue(self.api.run_one(db))
+        self.assertEqual(self.api.status(db, self.actor, job)['row_count'], 65_536)
+        raw = self.api.download(db, self.actor, job, uid())
+        self.assertGreater(len(raw), 65_536)
+        self.assertLessEqual(len(raw), 16 * 1024 * 1024)
+        rows = csv.DictReader(io.StringIO(raw.decode()))
+        self.assertEqual([row['ip'] for row in rows], [f'172.17.{n // 256}.{n % 256}' for n in range(65_536)])
+        db.execute("""UPDATE ipam.address_lifecycle SET valid_from=now()+interval '1 hour'
+                      WHERE address_id=(SELECT id FROM ipam.address WHERE vrf='full' AND ip='172.17.255.255')""")
+        self.denied('EXPORT_STALE', self.api.download, self.actor, job, uid())
+        self.assertEqual(self.events(job), ['REQUESTED', 'READY', 'DOWNLOADED'])
+
     def test_closed_payload_and_identifiers(self):
         for change in ({'as_of': '2020-01-01T00:00:00Z'}, {'limit': '2'}, {'cursor': 'x'},
-                       {'ip': '10.10.10.2'}, {'purpose': 'x'}, {'cidr': '10.10.10.0/23'},
+                       {'ip': '10.10.10.2'}, {'purpose': 'x'}, {'cidr': '10.10.0.0/15'},
                        {'cidr': '10.10.10.1/24'}, {'cidr': '::1/128'}, {'cidr': '10.10.10.2'},
                        {'reason': ''}, {'reason': ' '}, {'reason': 'x\ny'}, {'reason': 'x' * 201},
                        {'vrf': '=1+1'}, {'allocation': []}, {'activity': 'INVALID'}, {'department_code': None}):

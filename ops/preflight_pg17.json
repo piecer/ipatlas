@@ -221,5 +221,9 @@
   "030": {
     "index:vrf_current": "2cb7344f8ba99fb9399ea7ccc21b4cff624cf0c83de808f0c10b408745604e93",
     "table:vrf": "93897d836b3ad4c226c20caa49af6bc27cb5c4f777d8dd1e6bdb8e0b8cb326a0"
+  },
+  "031": {
+    "table:export_audit": "aa88eb76ab448fbbda84279967dac5cbe0a432d0f57ea06a88b8c1eba927f18a",
+    "table:export_job": "cf49750bf6b8766c88036b7f87dce65883546905ce2f6d9effb2368f6e4832ed"
   }
 }

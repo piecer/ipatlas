@@ -65,7 +65,7 @@ def receipt(status='QUEUED', **overrides):
 def check_export(page):
     mount(page, dict(actions=[], write_enabled=True))
     assert page.locator('#operations').is_hidden() and not page.locator('#operations button').count()
-    for state in [dict(MAP, as_of=NOW), dict(MAP, group_by='block'), dict(MAP, cidr='10.10.0.0/16'),
+    for state in [dict(MAP, as_of=NOW), dict(MAP, group_by='block'), dict(MAP, cidr='10.10.0.0/15', group_by='total'),
                   dict(MAP, cidr='10.10.10.1/24'), dict(MAP, cidr='bad/32')]:
         mount(page, state=state)
         assert page.locator('#export-submit').is_disabled()
@@ -75,7 +75,7 @@ def check_export(page):
     assert not page.locator('#ops-audit, #ops-export-audit').count()
     page.locator('#ops-export > summary').press('Enter')
     reason = page.get_by_role('textbox', name='내보내기 사유', exact=True)
-    submit = page.get_by_role('button', name='CSV 요청', exact=True)
+    submit = page.get_by_role('button', name='현재 범위 CSV 받기', exact=True)
     reason.fill('   ')
     submit.click()
     assert not page.evaluate('calls.length')
@@ -94,7 +94,7 @@ def check_export(page):
     submit.click()
     assert page.evaluate('calls[1].key') == call['key']
     reply(page, receipt())
-    save = page.get_by_role('button', name='CSV 다운로드')
+    save = page.locator('#export-download')
     assert save.is_disabled() and '대기' in page.locator('#ops-export').inner_text()
     page.clock.run_for(999)
     assert page.evaluate('calls.length') == 2
@@ -104,16 +104,77 @@ def check_export(page):
     page.clock.run_for(5000)
     assert page.evaluate('calls.length') == 3  # no overlapping polls
     reply(page, receipt('READY'))
-    assert save.is_enabled() and not page.evaluate('downloads.length')
+    assert save.is_disabled() and page.evaluate('downloads.length') == 1
     for text in (JOB, '0행', 'b' * 64, '시각 ' + LATER, MAP['cidr'], 'QA'):
         assert text in page.locator('#export-receipt').inner_text(), text
-    save.click()
     assert save.is_disabled() and page.evaluate('downloads[0].id') == JOB
     with page.expect_download() as pending:
         page.evaluate('downloads[0].resolve(new Blob(["ip\\n"], {type:"text/csv"}))')
     assert pending.value.suggested_filename == f'ipatlas-{JOB}.csv'
     assert pending.value.path().read_bytes() == b'ip\n'
+    assert save.is_enabled() and '브라우저' in page.locator('#export-status').inner_text()
     assert page.evaluate('localStorage.length + sessionStorage.length') == 0
+
+
+def check_export_intent(page):
+    owner = dict(EXPORT, subject='access', single_operator=True, revision=4)
+    wide = dict(MAP, cidr='10.10.0.0/16', group_by='department', ip='', activity='', allocation='')
+    summary, submit = page.locator('#ops-export > summary'), page.locator('#export-submit')
+    save, error = page.locator('#export-download'), page.locator('#export-error')
+    start = page.evaluate('downloads.length')
+    mount(page, owner, wide)
+    summary.click()
+    assert not page.locator('#export-reason').evaluate('el => el.required')
+    submit.click()
+    payload = page.evaluate('calls.at(-1).payload')
+    assert payload == dict(vrf='core', cidr=wide['cidr'], department_code='QA', reason='1인 운영 · CSV 내보내기')
+    reply(page, receipt('READY', row_count=65536))
+    assert page.evaluate('downloads.length') == start + 1
+    page.evaluate('downloads.at(-1).reject({code:"EXPORT_DIGEST"})')
+    assert '무결성' in error.inner_text() and save.is_enabled()
+    assert '다시' in error.inner_text()
+    page.evaluate('document.dispatchEvent(new Event("visibilitychange"))')
+    page.locator('#export-check').click()
+    reply(page, receipt('READY', row_count=65536))
+    assert page.evaluate('downloads.length') == start + 1
+    save.click()
+    page.evaluate('downloads.at(-1).reject({code:"EXPORT_SIZE"})')
+    assert '크기' in error.inner_text() and save.is_enabled()
+    count = page.evaluate('downloads.length')
+    for n in (65537, 1.5):
+        submit.click()
+        reply(page, receipt('READY', row_count=n))
+        assert save.is_disabled() and error.inner_text()
+    submit.click()
+    reply(page, receipt('QUEUED'))
+    mount(page, owner, dict(MAP, cidr='10.10.10.1/32'), reset=False)
+    summary.click()
+    page.clock.run_for(1000)
+    reply(page, receipt('READY', row_count=65536))
+    assert save.is_enabled() and '10.10.0.0/16' in save.inner_text()
+    assert page.evaluate('downloads.length') == count, 'changed range must retire automatic saving'
+    submit.click()
+    reply(page, receipt('READY', row_count=2))
+    assert save.is_disabled() and error.inner_text()
+    submit.click()
+    reply(page, receipt('READY', row_count=1), remaining=None)
+    assert save.is_disabled() and page.evaluate('downloads.length') == count
+    assert '다시 확인' in page.locator('#export-status').inner_text()
+    page.locator('#export-check').click()
+    reply(page, receipt('READY', row_count=1))
+    assert save.is_enabled() and page.evaluate('downloads.length') == count
+    mount(page, owner, dict(MAP, as_of=NOW), reset=False)
+    summary.click()
+    assert save.is_disabled() and '현재로 복귀' in page.locator('#ops-export').inner_text()
+    narrow(page)
+    mount(page, owner, wide)
+    summary.click()
+    submit.click()
+    reply(page, receipt(), remaining='450')
+    assert submit.is_disabled()
+    page.clock.run_for(451)
+    assert submit.is_enabled() and save.is_disabled()
+    assert page.evaluate('downloads.length') == count
 
 
 def narrow(page):
@@ -193,7 +254,7 @@ def check_export_list_contract(page):
         {'reason': '비공개'}, {'job_id': JOB.upper()}, {'job_id': '../invalid'}, {'status': 'toString'},
         {'requested_at': '2026-02-30T00:00:00Z'}, {'expires_at': NOW}, {'department_code': '.'},
         {'department_code': 'X' * 65}, {'allocation': 'SEEN'}, {'activity': ['QUIET']},
-        {'cidr': '10.10.11.1/24'}, {'cidr': '10.10.10.0/23'}, {'cidr': MAP['cidr']})]
+        {'cidr': '10.10.11.1/24'}, {'cidr': '10.10.0.0/15'}, {'cidr': MAP['cidr']})]
     bad_items.append({k: v for k, v in ITEM.items() if k != 'activity'})
     for bad in [dict(LIST, vrf='lab'), dict(LIST, as_of='2026-01-02Z'), dict(LIST, extra=1),
                 dict(LIST, next_cursor='a' * 42), dict(LIST, next_cursor='/' * 43),
@@ -262,19 +323,21 @@ def check_recovery_limits(page):
     page.clock.run_for(1)
     assert save.is_disabled(), 'A/B/A 기한 연장'
 
-    for code in ('EXPORT_STALE', 'EXPORT_EXPIRED'):
+    for refusal in ({'code': 'EXPORT_STALE'}, {'code': 'EXPORT_EXPIRED'}, {'status': 410}):
         open_jobs()
         rows.first.click()
         reply(page, receipt('READY'))
         save.click()
         assert rows.last.is_disabled() and load.is_disabled()
-        page.evaluate('code => downloads.at(-1).reject({code})', code)
+        page.evaluate('err => downloads.at(-1).reject(err)', refusal)
+        message = page.locator('#export-error').inner_text()
+        assert ('변경' if refusal.get('code') == 'EXPORT_STALE' else '만료') in message and '다시 요청' in message
         rows.last.click()
         reply(page, receipt('READY', job_id=OTHER))
         assert save.is_enabled()
         rows.first.click()
         reply(page, receipt('READY'))  # A later status read may still say READY.
-        assert save.is_disabled() and refresh.is_disabled(), code
+        assert save.is_disabled() and refresh.is_disabled(), refusal
 
     open_jobs()
     rows.last.click()
@@ -417,10 +480,19 @@ def check_audit(page):
         assert older.is_disabled() and '없습니다' in section.inner_text()
         assert '조회 실패' not in section.inner_text() and not section.locator('details').count()
     for bad in [dict(log, ip=MAP['ip']), dict(log, vrf='lab'),
-                dict(log, items=[dict(record, action='UNKNOWN')])]:
+                dict(log, items=[dict(record, action='UNKNOWN')]),
+                dict(log, items=[dict(record, action='FAILED')]),
+                dict(log, items=[dict(record, cidr='10.10.0.0/15')]),
+                dict(log, items=[dict(record, cidr='10.10.0.0/16', row_count=65537)]),
+                dict(log, items=[dict(record, cidr='10.10.10.1/32', row_count=2)])]:
         exports.get_by_role('button', name='최신 기록').click()
         reply(page, bad)
         assert exports.locator('[role=alert]').inner_text() and not exports.locator('details').count()
+    exports.get_by_role('button', name='최신 기록').click()
+    reply(page, dict(log, items=[dict(record, cidr='10.10.0.0/16', row_count=65536)]))
+    exports.locator('details summary').press('Enter')
+    exports.locator('dl').wait_for(state='visible')
+    assert '65536행' in exports.inner_text()
     refresh = address.get_by_role('button', name='최신 기록')
     for bad in [dict(body, ip='10.10.10.3'), dict(body, vrf='lab'), dict(body, next_before='17'),
                 dict(body, items=[item] * 51), dict(body, items=[dict(item, before='UNKNOWN')])]:
@@ -513,6 +585,7 @@ def check_ownership(page):
     assert JOB not in receipt_area.text_content()
     summary.click()
     for status in ('FAILED', 'READY'):
+        page.locator('#export-prepare-only').check()
         reason.fill('새 작업')
         submit.click()
         assert page.evaluate('calls.at(-1).payload') == dict(vrf='core', cidr='10.10.10.2/32', reason='새 작업')
@@ -534,6 +607,7 @@ def check_ownership(page):
 def check_remaining(page):
     mount(page)
     page.locator('#ops-export > summary').click()
+    page.locator('#export-prepare-only').check()
     submit = page.locator('#export-submit')
     reason = page.locator('#export-reason')
     save = page.locator('#export-download')
@@ -591,6 +665,7 @@ def check_retry_isolation(page):
     mount(page)
     page.locator('#ops-export > summary').click()
     reason, submit = page.locator('#export-reason'), page.locator('#export-submit')
+    page.locator('#export-prepare-only').check()
     reason.fill('이전 신청')
     submit.click()
     reply(page, receipt())
@@ -629,6 +704,7 @@ def check_combined(page):
     assert page.locator('#export-download').is_disabled()
     assert '만료' in page.locator('#export-receipt').inner_text()
     page.locator('#export-reason').fill('범위 확인')
+    page.locator('#export-prepare-only').check()
     page.locator('#export-submit').click()
     reply(page, receipt('READY', job_id=OTHER))
     page.locator('#export-download').click()
@@ -658,6 +734,7 @@ def main():
         assert page.evaluate('typeof window.mount === "function"'), 'operations module did not load'
         check_export(page)
         narrow(page)
+        check_export_intent(page)
         check_ownership(page)
         check_remaining(page)
         check_audit(page)

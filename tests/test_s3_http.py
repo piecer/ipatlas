@@ -220,7 +220,7 @@ class S3HTTP(SeededHTTP):
         self.call('exports', body=data, status=422)
         self.call('exports', body=data, headers=headers, role='auditor', status=403)
         self.call('exports', body=data, headers={**headers, 'X-Access-Revision': '0'}, status=409)
-        self.call('exports', body=dict(data, cidr='10.10.0.0/16'), headers=headers, status=422)
+        self.call('exports', body=dict(data, cidr='10.10.0.0/15'), headers=headers, status=422)
         accepted = self.call('exports', body=data, headers=headers, status=202)
         job_id = accepted['job_id']
         self.assertEqual(job_id, self.call('exports', body=data, headers=headers, status=202)['job_id'])

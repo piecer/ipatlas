@@ -25,7 +25,7 @@ MIGRATIONS = ('db/001_init.sql', 'commands/002_assign.sql', 'db/003_history.sql'
               'db/023_change_inbox.sql', 'db/024_export_jobs.sql',
               # 025 and its 027 upgrade are optional observation handoffs.
               'db/026_vrf_networks.sql', 'db/028_flexible_ipv4.sql', 'db/029_directory_lifecycle.sql',
-              'db/030_vrf_retirement.sql')
+              'db/030_vrf_retirement.sql', 'db/031_wide_exports.sql')
 
 
 def docker(*args):
@@ -179,6 +179,7 @@ def check_browser(config):
     run(config, python, '-m', 'unittest', '-v', 'tests.login_view', 'tests.account_view')
     run(config, python, '-m', 'tests.accounts_browser')
     run(config, python, '-m', 'tests.single_operator_browser')
+    run(config, python, '-m', 'tests.export_transport_browser')
     # Discovery or the fixtures above can outlast the 300s seed window. Keep the
     # live browser journeys on one fresh ledger without extending stale evidence.
     run(config, 'createdb', 'portal_check')
