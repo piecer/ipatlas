@@ -473,6 +473,144 @@ def check_inbox(browser):
     page.close()
 
 
+def check_request_center(browser):
+    page = browser.new_page(viewport={'width': 320, 'height': 740})
+    page.set_default_timeout(3000)
+    errors, queries = [], []
+    page.on('pageerror', lambda exc: errors.append(exc.name))
+    page.route('**/*', Fixture())
+    cursor = 'C' * 43
+    rows = [{'change_id': str(UUID(int=i)), 'requested_at': NOW, 'expires_at': '2026-12-16T23:00:00Z',
+             'status': 'PENDING', 'ip': f'10.10.10.{i}', 'action': 'ASSIGN', 'requester': 'manager'}
+            for i in range(21, 0, -1)]
+
+    def reply(route):
+        assert route.request.method == 'GET'
+        params = dict(parse_qsl(urlsplit(route.request.url).query))
+        queries.append(params)
+        entries = rows[20:] if params.get('cursor') == cursor else rows[:20]
+        if params.get('ip') or params['box'] != 'mine':
+            entries = []
+        route.fulfill(json={'as_of': NOW, 'box': params['box'], 'vrf': params['vrf'], 'items': entries,
+                            'next_cursor': cursor if len(entries) == 20 else None})
+
+    page.route('**/changes?*', reply)
+    page.goto('http://127.0.0.1/')
+    page.locator('#show-requests').click()
+    items = page.locator('#requests-items button')
+    expect(items).to_have_count(20)
+    expect(items.first).to_contain_text('승인 기한')
+    page.locator('#requests-rules summary').press('Enter')
+    rules = page.locator('#requests-rules')
+    for phrase in ('720시간', '자동 해제되지 않습니다', '최소 24시간', '보상 변경', '수동 확인', '의존'):
+        expect(rules).to_contain_text(phrase)
+    page.locator('#requests-rules summary').click()
+    assert 'view=requests' in page.url and 'vrf=core' in page.url
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    assert items.evaluate_all('buttons => buttons.every(b => b.scrollWidth <= b.clientWidth + 1)')
+    page.locator('#requests-next').press('Enter')
+    expect(items).to_have_count(1)
+    expect(items).to_contain_text(rows[-1]['change_id'])
+    expect(page.locator('#requests-next')).to_be_hidden()
+    page.locator('#requests-from').fill('2026-12-16')
+    expect(items).to_have_count(0)
+    page.locator('#requests-to').fill('2026-12-16')
+    page.locator('#requests-ip').fill('10.10.10.64')
+    page.locator('#requests-search').click()
+    expect(page.locator('#requests-status')).to_contain_text('없습니다')
+    assert queries[-1] == {'vrf': 'core', 'box': 'mine', 'ip': '10.10.10.64',
+                           'from': '2026-12-15T15:00:00Z', 'to': '2026-12-16T15:00:00Z'}
+    page.locator('#requests-ip').fill('10.10.10.999')
+    page.locator('#requests-search').click()
+    expect(page.locator('#requests-status')).to_contain_text('IPv4')
+    assert len(queries) == 3
+    page.locator('#requests-reset').click()
+    expect(items).to_have_count(20)
+    # Rows from another actor or an incomplete decision must not become actionable.
+    for bad in (dict(rows[0], requester='other'), dict(rows[0], status='APPLIED')):
+        page.route('**/changes?*', lambda route, *, item=bad: route.fulfill(json={
+            'as_of': NOW, 'box': 'mine', 'vrf': 'core', 'items': [item], 'next_cursor': None}), times=1)
+        page.locator('#requests-search').click()
+        expect(page.locator('#requests-status')).to_contain_text('다시 조회')
+        expect(items).to_have_count(0)
+    page.evaluate('''() => {
+        const consume = Response.prototype.json;
+        Response.prototype.json = async function() {
+            const data = await consume.call(this);
+            if (!this.url.includes('/changes?')) return data;
+            Response.prototype.json = consume;
+            document.body.dataset.list = 'held';
+            await new Promise(resolve => { window.resumeList = resolve; });
+            document.body.dataset.list = 'done';
+            return data;
+        };
+    }''')
+    page.locator('#requests-search').click()
+    expect(page.locator('body')).to_have_attribute('data-list', 'held')
+    page.locator('#requests-review').click()
+    expect(page.locator('#requests-status')).to_contain_text('없습니다')
+    page.evaluate('resumeList()')
+    expect(page.locator('body')).to_have_attribute('data-list', 'done')
+    expect(items).to_have_count(0)
+    page.locator('#vrf').select_option('lab')
+    expect(page.locator('#requests-status')).to_contain_text('lab')
+    page.locator('#actor').select_option('viewer')
+    expect(page.locator('#show-requests')).to_be_hidden()
+    expect(page.locator('#requests')).to_be_empty()
+    assert not errors, errors
+    page.close()
+
+
+def check_changed_review(browser, scenario):
+    page = browser.new_page()
+    page.set_default_timeout(3000)
+    page.route('**/*', Fixture())
+    key = str(UUID(int=42))
+    row = {'change_id': key, 'requester': 'manager', 'requested_at': NOW, 'expires_at': '2026-12-16T23:00:00Z',
+           'status': 'PENDING', 'ip': '10.10.10.8', 'action': 'ASSIGN'}
+    receipt = {'as_of': NOW, 'change_id': key, 'requester': 'manager', 'expires_at': row['expires_at'],
+               'status': 'PENDING', 'diff_hash': 'a' * 64, 'affected_count': 1, 'audit_id': None,
+               'payload': {'action': 'ASSIGN', 'vrf': 'core', 'ip': row['ip'], 'purpose': '회의실',
+                           'address_version': 0, 'policy_version': 1, 'reason': '교체', 'ticket': 'EX-8'}}
+    calls = []
+
+    def respond(route):
+        post = route.request.method == 'POST'
+        calls.append(route.request.method)
+        if scenario == 'denied-read' or (post and scenario == 'denied-write'):
+            return route.fulfill(status=404, json={'as_of': NOW, 'code': 'NOT_FOUND', 'request_id': key})
+        if post:
+            return route.fulfill(status=409, json={'as_of': NOW, 'code': 'APPROVAL_EXPIRED', 'request_id': key})
+        remaining = '0' if scenario == 'expired-read' else '50000'
+        route.fulfill(headers={'X-Approval-Remaining-Ms': remaining}, json=receipt)
+
+    page.route('**/changes?*', lambda r: r.fulfill(json={'as_of': NOW, 'vrf': 'core', 'box': 'review',
+               'items': [] if calls else [row], 'next_cursor': None}))
+    page.route('**/changes/**', respond)
+    try:
+        page.goto('http://127.0.0.1/')
+        page.locator('#actor').select_option('approver')
+        expect(page.locator('#access')).to_contain_text('변경 허용')
+        page.locator('#show-requests').click()
+        entry = page.locator('#requests-items button').filter(has_text=key)
+        entry.click()
+        if scenario.endswith('write'):
+            expect(page.locator('#diff')).to_contain_text('EX-8')
+            page.locator('#approve').click()
+        if scenario.startswith('denied'):
+            expect(page.locator('#change-error')).to_contain_text('NOT_FOUND')
+            expect(page.locator('#diff')).to_be_empty()
+            expect(page.locator('#change-id')).to_have_value('')
+        else:
+            expect(page.locator('#approval-time')).to_contain_text('기한 만료')
+        expect(page.locator('#approve')).to_be_hidden()
+        page.locator('#close').click()
+        expect(entry).to_have_count(0)
+        assert calls == (['GET', 'POST'] if scenario.endswith('write') else ['GET'])
+    finally:
+        page.close()
+
+
 def check_approval_time(browser):
     page = browser.new_page(viewport={'width': 320, 'height': 800})
     page.set_default_timeout(4000)
@@ -585,6 +723,20 @@ def check_approval_time(browser):
     expect(approve).to_be_hidden()
     assert 'POST' not in calls
 
+    receipt['expires_at'] = '2026-12-16T23:00:00Z'
+    remaining = '86400001'
+    lookup.click()
+    expect(clock).to_contain_text('기한을 확인할 수 없습니다')
+    expect(approve).to_be_hidden()
+    remaining = '86400000'
+    lookup.click()
+    expect(clock).to_contain_text('24:00:00')
+    expect(approve).to_be_visible()
+    page.clock.run_for(1000)
+    expect(clock).to_contain_text('23:59:59')
+    assert page.locator('#change').evaluate('el => el.scrollWidth <= el.clientWidth')
+    # Existing receipts still use their original, shorter deadline.
+    receipt['expires_at'] = '2026-12-15T23:15:00Z'
     remaining = '900000'
     lookup.click()
     expect(clock).to_contain_text('15:00')
@@ -814,6 +966,9 @@ def main():
                     check_approval_time(browser)
                     check_receipt_owner(browser)
                     check_inbox(browser)
+                    check_request_center(browser)
+                    for scenario in ('expired-read', 'expired-write', 'denied-read', 'denied-write'):
+                        check_changed_review(browser, scenario)
             assert not errors, errors
             print("PASS", "real v2" if base else "route fixtures", "Chromium", browser.version)
         finally:

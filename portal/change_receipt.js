@@ -27,8 +27,8 @@ export function transitionNote(action, direct) {
 export function reservationNote(period, direct = false) {
   if (direct) return period.valid_from ? '시작 시각 전에 직접 적용하세요. 예약은 지정한 시각부터 시작됩니다.' :
     '직접 적용하면 예약이 바로 시작됩니다. 종료 시각을 확인하세요.';
-  return period.valid_from ? '예약 시작 전까지 승인이 필요합니다. 승인 기한은 신청 후 최대 15분입니다.' :
-    '승인 즉시 예약이 시작됩니다. 종료 전까지 승인이 필요하며 승인 기한은 신청 후 최대 15분입니다.';
+  return period.valid_from ? '예약 시작 전까지 승인이 필요합니다. 승인 기한은 신청 후 최대 24시간입니다.' :
+    '승인 즉시 예약이 시작됩니다. 종료 전까지 승인이 필요하며 승인 기한은 신청 후 최대 24시간입니다.';
 }
 
 export function mountChangeReceipt(diff, approve, {
@@ -79,13 +79,15 @@ export function mountChangeReceipt(diff, approve, {
       }
       const seconds = Math.ceil(left / 1000);
       const digits = n => String(n).padStart(2, '0');
-      counter.textContent = `승인 기한까지 남은 시간 약 ${digits(Math.floor(seconds / 60))}:${digits(seconds % 60)}`;
+      const hours = Math.floor(seconds / 3600);
+      const minutes = digits(Math.floor(seconds / 60) % 60);
+      counter.textContent = `승인 기한까지 남은 시간 약 ${hours ? digits(hours) + ':' : ''}${minutes}:${digits(seconds % 60)}`;
       panel.dataset.state = seconds <= 60 ? 'soon' : 'open';
       timer = setTimeout(update, Math.ceil(left - (seconds - 1) * 1000));
       return true;
     }
-    if (!utc(result.as_of) || !utc(result.expires_at) || duration < 0 || duration > 900000 ||
-        !/^(0|[1-9]\d{0,5})$/.test(raw) || Number(raw) > duration) {
+    if (!utc(result.as_of) || !utc(result.expires_at) || duration < 0 || duration > 86_400_000 ||
+        !/^(0|[1-9]\d{0,7})$/.test(raw) || Number(raw) > duration) {
       return block('기한 미확인', '승인 기한을 확인할 수 없습니다. 요청 ID로 다시 조회하세요.');
     }
     if (raw === '0') return block('기한 만료', '승인 기한 만료 · 적용하려면 새로 신청하세요.');
@@ -99,7 +101,7 @@ export function mountChangeReceipt(diff, approve, {
       };
       notice.append(handoff);
     } else if (own) notice.textContent = !rehearsal && result.payload.ip ?
-      '본인 승인 불가 · 요청 확인 · 승인에서 내 신청을 다시 볼 수 있습니다. 다른 승인자는 같은 VRF의 승인 대기에서 검토하세요.' :
+      '본인 승인 불가 · IP 신청·승인 → 내 신청에서 다시 볼 수 있습니다. 다른 승인자는 같은 VRF의 승인 대기에서 검토하세요.' :
       '본인 승인 불가 · 요청 ID를 복사해 다른 승인자에게 전달하세요.';
     left = Number(raw);
     approvalClock = {stop, update, panel};

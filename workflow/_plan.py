@@ -206,7 +206,7 @@ def _check_hold(db, body, row, at):
 
 
 def approval_boundary(payload, current):
-    """Effective-time boundary for a validated change, besides the 15-minute cap."""
+    """Earlier effective-time boundary, independent of the submission time limit."""
     if payload['action'] == 'COMPENSATE':
         return current.rows[0]['previous']['valid_to']
     if payload['action'] == 'RELEASE':

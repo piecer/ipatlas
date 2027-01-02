@@ -492,16 +492,16 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
     def export_audit(request: Request):
         return read(request, 'audit', audits.exports)
 
-    def remaining_ms(db, expires_at):
+    def remaining_ms(db, expires_at, limit_ms):
         # Receipt timestamps are stable on retry, not a fresh reading of the DB clock.
         (checked_at,) = db.execute('SELECT clock_timestamp()').fetchone()
         remaining = (datetime.fromisoformat(expires_at) - checked_at) // timedelta(milliseconds=1)
-        return str(max(0, min(remaining, 900000)))
+        return str(max(0, min(remaining, limit_ms)))
 
     def export_receipt(db, result, status=200):
         response = JSONResponse(result, status)
         response.headers['X-Export-Remaining-Ms'] = (
-            '0' if result['status'] == 'EXPIRED' else remaining_ms(db, result['expires_at']))
+            '0' if result['status'] == 'EXPIRED' else remaining_ms(db, result['expires_at'], 900_000))
         return response
 
     @app.get('/api/v2/exports')
@@ -570,7 +570,8 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
         # submission, not the current DB clock used to enforce approval expiry.
         response = JSONResponse(result, status)
         if result['status'] == 'PENDING':
-            response.headers['X-Approval-Remaining-Ms'] = remaining_ms(db, result['expires_at'])
+            response.headers['X-Approval-Remaining-Ms'] = remaining_ms(
+                db, result['expires_at'], workflow.APPROVAL_HOURS * 3_600_000)
         return response
 
     @app.get('/api/v2/changes')

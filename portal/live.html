@@ -35,6 +35,9 @@
         <button id="show-pools" aria-pressed="false" title="IP 자원 관리" hidden>
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 2h8v5H6zM2 13h6v5H2zM12 13h6v5h-6zM10 7v3M5 13v-3h10v3"/></svg><span>IP 자원 관리</span>
         </button>
+        <button id="show-requests" aria-pressed="false" title="IP 신청·승인" hidden>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 2h12v16H4zM7 6h6M7 10h6M7 14l2 2 4-4"/></svg><span>IP 신청·승인</span>
+        </button>
         <span class="nav-label">현황 및 분석</span>
         <button id="show-dashboard" aria-pressed="false" title="IP 할당 대시보드" hidden>
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 2h6v9H2zM12 2h6v5h-6zM2 15h6v3H2zM12 11h6v7h-6z"/></svg><span>IP 할당 대시보드</span>
@@ -160,6 +163,48 @@
       <button type="button" id="now" hidden>현재로 복귀</button>
     </form>
     <p role="status" id="message">접근 범위를 확인하고 있습니다.</p>
+    <section id="requests" hidden aria-label="개별 IP 업무"></section>
+    <template id="request-center">
+      <div class="head">
+        <h2>개별 IP 요청 이력</h2>
+        <button type="button" class="primary" id="requests-new">주소 탐색에서 새 신청 →</button>
+      </div>
+      <p id="requests-guide"></p>
+      <details id="requests-rules">
+        <summary>할당과 사용 해제(반납) 기준</summary>
+        <div>
+          <section><h3>할당·예약</h3>
+            <p>미할당은 원장에 현재 사용자가 없다는 뜻입니다. 실제 미사용을 보장하지 않습니다. 관리 대역에서는 배정 부서와 용도를 확인하고, 종료일이 있으면 예약을 선택하세요.</p>
+            <p>최근 720시간(30일)의 필수 관측이 충족되고 사용 흔적이 없어야 합니다. 보호·의존 자산이나 예정 구간이 있으면 먼저 정리하세요. 자료가 부족하면 수집 범위와 공백을 점검하세요.</p>
+          </section>
+          <section><h3>반납 → 유예 → 반납 확정</h3>
+            <p>현재 할당·예약 중인 IP의 사용 종료와 자산·DNS·보안 의존성을 확인하세요. 반납 적용 후 최소 24시간은 재사용할 수 없고 자동 해제되지 않습니다. 이후 관측과 의존성을 다시 검증하고 별도로 반납을 확정해야 미할당이 됩니다.</p>
+            <p>잘못 반납했다면 원래 기한과 버전이 유효한 동안 보상 변경으로 복원을 검토하세요. 이전 이력은 유지됩니다.</p>
+          </section>
+          <section><h3>수동 확인 예외</h3>
+            <p>전체 범위 권한이 있는 계정도 허용된 관측 공백에 한해 반납·확정만 예외를 신청할 수 있습니다. 대상과 미사용 확인 근거를 기록하세요. 최근 관측, 잘못된 자료, 보호·의존성, 유예 또는 새 할당 조건은 생략할 수 없습니다.</p>
+          </section>
+        </div>
+      </details>
+      <div class="inbox-tools" role="group" aria-label="조회 목록">
+        <button id="requests-mine" type="button">내 신청</button>
+        <button id="requests-review" type="button">승인 대기</button>
+        <button id="requests-approved" type="button">내 승인 이력</button>
+      </div>
+      <p id="requests-help"></p>
+      <form id="requests-filters" autocomplete="off" novalidate>
+        <label>IP 주소<input id="requests-ip" placeholder="전체 IPv4" maxlength="16" spellcheck="false"></label>
+        <label>작업<select id="requests-action"><option value="">전체 작업</option></select></label>
+        <label>상태<select id="requests-state"><option value="">전체 상태</option></select></label>
+        <label>신청일 시작 (KST)<input type="date" id="requests-from"></label>
+        <label>신청일 끝 (포함)<input type="date" id="requests-to"></label>
+        <div><button id="requests-search" class="primary">조회</button>
+          <button type="button" id="requests-reset">초기화</button></div>
+      </form>
+      <p id="requests-status" role="status" tabindex="-1"></p>
+      <ol id="requests-items" aria-label="신청일 최신순"></ol>
+      <button id="requests-next" type="button" hidden>다음 페이지</button>
+    </template>
     <section id="pools" hidden aria-label="IP 자원 관리"></section>
     <template id="pool-template">
       <div class="pool-top">

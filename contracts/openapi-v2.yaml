@@ -932,11 +932,16 @@ paths:
   /api/v2/changes:
     get:
       operationId: listAddressChanges
-      summary: VRF별 개별 IP 내 신청 또는 승인 대기 목록
-      description: 현재 권한으로 볼 수 있는 본인 신청 또는 타인의 기한 내 미적용 신청. 신청 시각과 ID 내림차순 20건. 다음 페이지는 첫 조회 시각을 상한으로 현재 상태와 권한을 다시 검사한다. 목록은 승인 권한을 대신하지 않는다.
+      summary: VRF별 개별 IP 내 신청·승인 대기·내 승인 이력
+      description: 현재 권한 내 본인 신청(mine), 타인의 유효한 승인 대기(review), 내가 승인한 건(approved). 상태는 각 목록에서 가능한 값만 허용한다. 필터 적용 후 신청 시각과 ID 내림차순 20건. 다음 페이지는 같은 조건과 첫 조회 시각을 상한으로 현재 상태와 권한을 다시 검사한다. 목록은 승인 권한을 대신하지 않는다.
       parameters:
         - {$ref: '#/components/parameters/vrf'}
-        - {name: box, in: query, required: true, schema: {type: string, enum: [mine, review]}}
+        - {name: box, in: query, required: true, schema: {type: string, enum: [mine, review, approved]}}
+        - {name: ip, in: query, schema: {type: string, format: ipv4}}
+        - {name: action, in: query, schema: {type: string, enum: [ASSIGN, RESERVE, RELEASE, FINALIZE, COMPENSATE]}}
+        - {name: status, in: query, schema: {type: string, enum: [PENDING, EXPIRED, APPLIED]}}
+        - {name: from, in: query, description: 신청 시각 하한 포함, schema: {$ref: '#/components/schemas/RequestTime'}}
+        - {name: to, in: query, description: 신청 시각 상한 제외, schema: {$ref: '#/components/schemas/RequestTime'}}
         - {name: cursor, in: query, schema: {type: string, minLength: 1, maxLength: 128}}
       responses:
         '200':
@@ -1232,8 +1237,8 @@ components:
       description: 변경안과 영향 주소 수. 미리보기는 change_id가 없고 적용 전에는 audit_id가 없다.
       headers:
         X-Approval-Remaining-Ms:
-          description: PENDING 응답에만 포함한다. 원본 as_of는 신청 시각이고 이 값은 DB 확인 시점에 남은 승인 시간을 밀리초 단위로 내림한 값이다. 0이면 승인 시도를 중지한다. 재조회나 재전송은 기한을 연장하지 않는다.
-          schema: {type: integer, minimum: 0, maximum: 900000}
+          description: PENDING 응답에만 포함한다. 신청 후 최대 24시간이며 예약 시작 등 더 이른 마감이 우선한다. 원본 as_of는 신청 시각이고 이 값은 DB 확인 시점에 남은 승인 시간을 밀리초 단위로 내림한 값이다. 0이면 승인 시도를 중지한다. 재조회나 재전송은 기한을 연장하지 않는다.
+          schema: {type: integer, minimum: 0, maximum: 86400000}
       content:
         application/json:
           schema: {$ref: '#/components/schemas/Change'}
@@ -1494,6 +1499,11 @@ components:
       type: string
       format: date-time
       pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+    RequestTime:
+      allOf:
+        - {$ref: '#/components/schemas/UTC'}
+        - {maxLength: 27}
+      description: 신청 시각 검색은 초 아래 최대 6자리(마이크로초)를 허용한다.
     NullableUTC:
       anyOf:
         - {$ref: '#/components/schemas/UTC'}
@@ -2025,7 +2035,7 @@ components:
       properties:
         as_of: {$ref: '#/components/schemas/UTC'}
         vrf: {type: string, minLength: 1, maxLength: 128}
-        box: {type: string, enum: [mine, review]}
+        box: {type: string, enum: [mine, review, approved]}
         next_cursor: {type: [string, 'null'], pattern: '^[A-Za-z0-9_-]{43}$'}
         items:
           type: array
@@ -2034,8 +2044,12 @@ components:
             type: object
             additionalProperties: false
             required: [change_id, requester, ip, action, requested_at, expires_at, status]
-            if: {required: [force]}
-            then: {properties: {action: {enum: [RELEASE, FINALIZE]}}}
+            allOf:
+              - if: {required: [force]}
+                then: {properties: {action: {enum: [RELEASE, FINALIZE]}}}
+              - if: {properties: {status: {const: APPLIED}}}
+                then: {required: [decision]}
+                else: {not: {required: [decision]}}
             properties:
               change_id: {type: string, format: uuid}
               requester: {type: string, pattern: '^[a-z][a-z0-9_-]{0,31}$'}
@@ -2045,8 +2059,19 @@ components:
               requested_at: {$ref: '#/components/schemas/UTC'}
               expires_at: {$ref: '#/components/schemas/UTC'}
               status: {type: string, enum: [PENDING, EXPIRED, APPLIED]}
-      if: {properties: {box: {const: review}}}
-      then: {properties: {items: {items: {properties: {status: {const: PENDING}}}}}}
+              decision:
+                type: object
+                additionalProperties: false
+                required: [approver, approved_at, audit_id]
+                properties:
+                  approver: {type: string, pattern: '^(?:[a-z][a-z0-9_-]{0,31}|single:direct|practice:auto)$'}
+                  approved_at: {$ref: '#/components/schemas/UTC'}
+                  audit_id: {type: integer, minimum: 1}
+      allOf:
+        - if: {properties: {box: {const: review}}}
+          then: {properties: {items: {items: {properties: {status: {const: PENDING}}}}}}
+        - if: {properties: {box: {const: approved}}}
+          then: {properties: {items: {items: {required: [decision], properties: {status: {const: APPLIED}}}}}}
     Change:
       type: object
       additionalProperties: false

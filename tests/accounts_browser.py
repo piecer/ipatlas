@@ -36,12 +36,13 @@ def approval(browser, admin, base, errors):
     auth = base + '/api/v2/auth/'
     headers = {'Origin': base, 'X-CSRF-Token': admin.request.get(auth + 'me').json()['csrf_token']}
     manager, approver = browser.new_page(), browser.new_page()
+    logins = {}
     for page, name in [(manager, 'manager'), (approver, 'approver')]:
         temp = token_urlsafe(24)
         assert admin.request.post(auth + 'admin/reset', headers=headers, data={'subject': name, 'password': temp}).ok
         page.on('pageerror', lambda exc: errors.append(type(exc).__name__))
         page.goto(base)
-        first_login(page, name, temp)
+        logins[name] = first_login(page, name, temp)
         expect(page.locator('#review')).to_be_visible()
     # Recover an accepted CSV after losing the response and the in-tab key.
     # Account cookies, not the demo role picker, must isolate the list.
@@ -91,20 +92,69 @@ def approval(browser, admin, base, errors):
         manager.locator('#preview').click()
         expect(manager.locator('#submit-change')).to_be_visible()
 
-    preview(next(free))
+    first_ip = next(free)
+    preview(first_ip)
     manager.locator('#submit-change').click()
     expect(manager.locator('#diff')).to_contain_text('본인 승인 불가')
     expect(manager.locator('#approval-time')).to_contain_text('내 신청')
     key = manager.locator('#receipt').inner_text()
     manager.locator('#close').click()
+    manager.locator('#show-requests').click()
+    own = manager.locator('#requests-items button').filter(has_text=key)
+    expect(own).to_contain_text('승인 대기')
     approver.locator('#review').click()
     check_lookup(approver, key, own=False)
+    approver.locator('#close').click()
+    approver.locator('#show-requests').click(timeout=3000)
+    expect(approver.locator('#requests-mine')).to_be_hidden()
+    expect(approver.locator('#requests-review')).to_have_attribute('aria-pressed', 'true')
+    entry = approver.locator('#requests-items button').filter(has_text=key)
+    expect(entry).to_contain_text(first_ip)
+    with approver.expect_response(f'**/changes/{key}') as fresh:
+        entry.press('Enter')
+    assert fresh.value.request.method == 'GET' and fresh.value.json()['status'] == 'PENDING'
+    expect(approver.locator('#diff')).to_contain_text('IPAM-14')
+    expect(approver.locator('#approve')).to_be_visible()
     with approver.expect_response(f'**/changes/{key}/approve') as response:
         approver.locator('#approve').click()
     result = response.value.json()
     assert result['status'] == 'APPLIED' and result['requester'] == 'manager'
     expect(approver.locator('#diff')).to_contain_text('적용 완료')
     approver.locator('#close').click()
+    expect(entry).to_have_count(0)
+    approver.locator('#requests-approved').click()
+    expect(entry).to_contain_text('승인자 approver')
+    expect(entry).to_contain_text(f"감사 번호 {result['audit_id']}")
+    # The other context still has the pre-approval list. A newer detail must
+    # retire that stale state without another write or manual list refresh.
+    own.click()
+    expect(manager.locator('#diff')).to_contain_text('적용 완료')
+    manager.locator('#close').click()
+    expect(own).to_contain_text('승인자 approver')
+    manager.locator('#account-logout').click()
+    expect(manager.locator('#login-submit')).to_be_enabled()
+    sign_in(manager, 'manager', logins['manager'])
+    manager.locator('#show-requests').click()
+    manager.reload()
+    expect(manager.locator('#requests-mine')).to_have_attribute('aria-pressed', 'true')
+    manager.locator('#requests-ip').fill(first_ip)
+    manager.locator('#requests-state').select_option('APPLIED')
+    manager.locator('#requests-action').select_option('ASSIGN')
+    with manager.expect_response('**/changes?*') as filtered:
+        manager.locator('#requests-search').click()
+    assert [row['change_id'] for row in filtered.value.json()['items']] == [key]
+    expect(own).to_contain_text('승인자 approver')
+    own.click()
+    expect(manager.locator('#diff')).to_contain_text('신청 사유')
+    expect(manager.locator('#approve')).to_be_hidden()
+    assert key not in manager.url and first_ip not in manager.url
+    manager.locator('#close').click()
+    manager.locator('#requests-new').click()
+    expect(manager.locator('#find')).to_be_visible()
+    manager.locator('#query').fill('10.10.10.0/24')
+    manager.locator('#find button').click()
+    approver.locator('#show-map').click()
+    print('PASS account request center: approved from a fresh read, personal history after reload')
 
     # A lost acknowledgement followed by a full reload must not require replay
     # or copying an ID between the two independent browser contexts.
@@ -371,6 +421,7 @@ def exercise(base, password, *, screenshots=None, tls=False):
         expect(viewer.locator('#coverage-handoff')).to_have_count(0)
         expect(viewer.locator('#show-pools')).to_be_hidden()
         expect(viewer.locator('#review')).to_be_hidden()
+        expect(viewer.locator('#show-requests')).to_be_hidden()
         expect(viewer.locator('#account-open')).to_be_visible()
         assert viewer.evaluate('localStorage.length === 0 && sessionStorage.length === 0 && document.cookie === ""')
         viewer.reload()

@@ -126,14 +126,38 @@ class ContractTest(unittest.TestCase):
             with self.subTest(patch=patch), self.assertRaises(ValidationError):
                 validate(path, "get", 200, body | patch)
 
+    def test_inbox_filter_precision(self):
+        params = SPEC['paths'][CHANGES]['get']['parameters']
+        for name in ('from', 'to'):
+            schema, = (p['schema'] for p in params if p.get('name') == name)
+            validator = jsonschema.Draft202012Validator({'components': SPEC['components'], **schema})
+            with self.subTest(name=name):
+                validator.validate('2027-01-01T00:00:00Z')
+                validator.validate('2027-01-01T00:00:00.123456Z')
+                with self.assertRaises(ValidationError):
+                    validator.validate('2027-01-01T00:00:00.1234567Z')
+
     def test_change_inbox(self):
         self.assertIn('get', SPEC['paths'][CHANGES])
         row = {'change_id': ID, 'requester': 'manager', 'action': 'ASSIGN', 'ip': '10.10.10.8',
                'requested_at': AT, 'expires_at': '2026-12-15T23:15:00Z', 'status': 'PENDING'}
         page = {'as_of': AT, 'vrf': 'core', 'box': 'mine', 'items': [row], 'next_cursor': None}
-        for status in ('PENDING', 'EXPIRED', 'APPLIED'):
+        for status in ('PENDING', 'EXPIRED'):
             validate(CHANGES, 'get', 200, page | {'items': [row | {'status': status}]})
         validate(CHANGES, 'get', 200, page | {'box': 'review'})
+        decision = {'approver': 'reviewer', 'approved_at': AT, 'audit_id': 3}
+        done = row | {'status': 'APPLIED', 'decision': decision}
+        validate(CHANGES, 'get', 200, page | {'items': [done]})
+        with self.assertRaises(ValidationError):
+            validate(CHANGES, 'get', 200, page | {'items': [row | {'status': 'APPLIED'}]})
+        approved = page | {'box': 'approved', 'items': [done]}
+        validate(CHANGES, 'get', 200, approved)
+        for bad in (row, row | {'status': 'APPLIED'}, done | {'decision': decision | {'audit_id': 0}},
+                    done | {'decision': decision | {'reason': 'private'}}, done | {'decision': None}):
+            with self.assertRaises(ValidationError):
+                validate(CHANGES, 'get', 200, approved | {'items': [bad]})
+        with self.assertRaises(ValidationError):
+            validate(CHANGES, 'get', 200, page | {'items': [row | {'decision': decision}]})
         for extra in ({'request_key': ID}, {'reason': '비공개'}, {'payload': {}}, {'action': 'DELEGATE'},
                       {'action': 'POOL_ALLOCATE'}, {'ip': '10.0.0.999'}, {'status': 'PREVIEW'}):
             with self.assertRaises(ValidationError):

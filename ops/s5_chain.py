@@ -3,6 +3,8 @@ import json
 from datetime import UTC, datetime
 from hashlib import sha256
 
+from workflow import APPROVAL_HOURS
+
 
 def _require(condition):
     if not condition:
@@ -100,7 +102,7 @@ def approved(db) -> list[dict]:
         WHERE c.requester = 'manager' AND c.approver = 'approver' AND a.actor = c.approver
           AND c.original_departments = ARRAY['QA'] AND c.affected_count = 1
           AND c.requested_at >= '2020-01-01Z'::timestamptz
-          AND c.expires_at - c.requested_at = interval '15 minutes'
+          AND c.expires_at - c.requested_at = %s * interval '1 hour'
           AND c.approved_at = a.changed_at AND a.changed_at = s.valid_from
           AND (o.published_at IS NULL OR o.published_at BETWEEN a.changed_at AND statement_timestamp())
           AND a.policy_vrf IS NULL AND a.version = 1 AND s.version = a.version
@@ -109,7 +111,7 @@ def approved(db) -> list[dict]:
           AND s.allocation = 'ASSIGNED' AND s.override_code IS NOT NULL AND s.valid_to IS NULL
         ORDER BY a.id
         LIMIT 17
-    ''')
+    ''', (APPROVAL_HOURS,))
     names = [col.name for col in cursor.description]
     rows = [dict(zip(names, row)) for row in cursor]
     _require(len(rows) == applied == len({row['ip'] for row in rows}))

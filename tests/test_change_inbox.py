@@ -1,12 +1,14 @@
 """Individual changes: real HTTP visibility, page boundaries and scope drift."""
 import os
 import unittest
+from datetime import datetime, timedelta
 from uuid import uuid4
 
 from tests.test_live_read import CORE, Client
 
 MINE = {'vrf': 'core', 'box': 'mine'}
 REVIEW = {'vrf': 'core', 'box': 'review'}
+APPROVED = {'vrf': 'core', 'box': 'approved'}
 ASSIGN = {'action': 'ASSIGN', 'vrf': 'core', 'ip': '10.10.10.8', 'department_code': 'DEV',
           'address_version': 0, 'policy_version': 1, 'ticket': 'BOX-8', 'reason': '내부 사유', 'purpose': '업무'}
 
@@ -101,6 +103,74 @@ class ChangeInbox(Client):
         self.db.execute("UPDATE ipam.policy_history SET version=version+1 WHERE vrf='core'")
         stale = self.call('changes', {**REVIEW, 'cursor': refreshed['next_cursor']}, role='viewer', status=409)
         self.assertEqual(stale['code'], 'CURSOR_STALE')
+
+    def test_personal_history_is_scoped_to_decision_maker_and_current_grants(self):
+        first = self.submit(ASSIGN)
+        path = 'changes/' + first['change_id']
+        # Age the receipt without changing the duration set by the real submission.
+        self.db.execute("""UPDATE ipam.change_request SET requested_at=requested_at-interval '1 hour',
+                           expires_at=expires_at-interval '1 hour' WHERE change_id=%s""", (first['change_id'],))
+        aged = self.call(path, route='changes/{id}')
+        self.assertEqual(datetime.fromisoformat(aged['as_of']), datetime.fromisoformat(first['as_of']) - timedelta(hours=1))
+        self.grant('IDC')
+        grant = self.grant('DEV')
+        self.assertEqual([r['change_id'] for r in self.call('changes', REVIEW, role='viewer')['items']],
+                         [first['change_id']])
+        self.assertEqual(self.call('changes', APPROVED, role='viewer')['items'], [])
+        result = self.call(path + '/approve', role='viewer', route='changes/{id}/approve',
+                           body={'diff_hash': first['diff_hash']})
+        decision = {'approver': 'viewer', 'approved_at': result['as_of'], 'audit_id': result['audit_id']}
+        item, = self.call('changes', {**MINE, 'status': 'APPLIED'})['items']
+        self.assertEqual(item['decision'], decision)
+        self.assertEqual(item['requested_at'], aged['as_of'])
+        self.assertEqual(item['expires_at'], aged['expires_at'])
+        self.assertNotIn('ticket', item)
+        self.assertNotIn('reason', item)
+        self.assertEqual(self.call('changes', APPROVED, role='viewer')['items'], [item])
+        self.assertFalse(self.call('changes', APPROVED, role='approver')['items'])
+        self.assertFalse(self.call('changes', APPROVED)['items'])  # requester also has approval rights
+        self.assertFalse(self.call('changes', REVIEW, role='viewer')['items'])
+        self.edit('revoke_grant', id=grant)
+        self.assertFalse(self.call('changes', APPROVED, role='viewer')['items'])
+        self.call(path, role='viewer', route='changes/{id}', status=404)
+
+    def test_history_filters_precede_paging_and_bind_cursor(self):
+        row = self.submit(ASSIGN)
+        start = row['as_of']
+        end = (datetime.fromisoformat(start) + timedelta(microseconds=1)).isoformat().replace('+00:00', 'Z')
+        ids = self.db.execute('''INSERT INTO ipam.change_request
+            (requester,request_key,payload,original_departments,diff_hash,affected_count,requested_at,expires_at)
+            SELECT requester,gen_random_uuid(),payload,original_departments,diff_hash,affected_count,requested_at,expires_at
+            FROM ipam.change_request CROSS JOIN generate_series(1,20) WHERE change_id=%s RETURNING change_id::text''',
+                              (row['change_id'],)).fetchall()
+        self.submit({**ASSIGN, 'ip': '10.10.10.16'})
+        query = {**MINE, 'ip': ASSIGN['ip'], 'action': 'ASSIGN', 'status': 'PENDING', 'from': start, 'to': end}
+        page = self.call('changes', query)
+        self.assertEqual(len(page['items']), 20)
+        self.assertIsNotNone(page['next_cursor'])
+        more = {**query, 'cursor': page['next_cursor']}
+        for field in ('ip', 'action', 'status', 'from', 'to'):
+            with self.subTest(field=field):
+                changed = {k: v for k, v in more.items() if k != field}
+                self.assertEqual(self.call('changes', changed, status=409)['code'], 'CURSOR_STALE')
+        rest = self.call('changes', more)
+        self.assertIsNone(rest['next_cursor'])
+        self.assertEqual([r['change_id'] for r in page['items'] + rest['items']],
+                         sorted([row['change_id'], *(key for key, in ids)], reverse=True))
+        for exclude in ({'ip': '10.10.10.9'}, {'action': 'RESERVE'}, {'to': start}, {'status': 'EXPIRED'}):
+            self.assertEqual(self.call('changes', MINE | exclude)['items'], [])
+        self.db.execute("UPDATE ipam.change_request SET expires_at=clock_timestamp() WHERE change_id=%s",
+                        (row['change_id'],))
+        expired, = self.call('changes', MINE | {'status': 'EXPIRED'})['items']
+        self.assertEqual(expired['change_id'], row['change_id'])
+        self.assertNotIn('decision', expired)
+        for field in ('from', 'to'):
+            self.call('changes', MINE | {field: '2027-01-01T00:00:00.123456Z'})
+            self.call('changes', MINE | {field: '2027-01-01T00:00:00.1234567Z'}, status=422)
+        for bad in ({'status': 'ALL'}, {'action': 'DELEGATE'}, {'ip': '10.10.10.0/24'}, {'from': 'yesterday'},
+                    {'to': start, 'from': start}, {'box': 'review', 'status': 'EXPIRED'},
+                    {'box': 'approved', 'status': 'PENDING'}, {'approver': 'viewer'}):
+            self.call('changes', MINE | bad, status=422)
 
     def test_current_target_and_original_departments_must_all_match_one_ip(self):
         request = self.submit(ASSIGN)

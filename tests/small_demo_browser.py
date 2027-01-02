@@ -81,6 +81,21 @@ def check(browser, base):
     row = client.call('addresses', {'vrf': 'branch', 'ip': ip}, role='reader1')['items'][0]
     assert row['allocation'] == 'ASSIGNED' and row['purpose'] == '회의실 노트북'
 
+    page.locator('#show-requests').click()
+    expect(page.locator('#requests-review')).to_be_hidden()
+    mine = page.locator('#requests-items button').filter(has_text=change)
+    expect(mine).to_contain_text('승인자 checker')
+    decision = client.call('changes', {'vrf': 'branch', 'box': 'mine', 'ip': ip}, role='maker')['items'][0]['decision']
+    expect(mine).to_contain_text(f"감사 번호 {decision['audit_id']}")
+    picker.select_option('checker')
+    page.locator('#show-requests').click()
+    expect(page.locator('#requests-new')).to_be_hidden()
+    page.locator('#requests-approved').click()
+    expect(page.locator('#requests-items button').filter(has_text=change)).to_contain_text(f"감사 번호 {decision['audit_id']}")
+    picker.select_option('reader1')
+    expect(page.locator('#show-requests')).to_be_hidden()
+    expect(page.locator('#requests')).to_be_empty()
+
     # A disabled default must not silently switch to a different identity on reload.
     picker.select_option('access')
     page.locator('#acl-users').click()
