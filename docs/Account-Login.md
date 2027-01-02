@@ -29,7 +29,7 @@ python -m ops.accounts serve --origin https://atlas.example.internal:8443 \
 
 `--enable-writes` 생략 시 원장·권한 편집과 다른 사용자 비밀번호 초기화·세션 일괄 종료는 막지만 본인 비밀번호 변경, 세션 관리 및 인증 감사 기록은 계속 동작한다. 실행 DB 역할에 필요한 테이블·시퀀스 권한을 별도 부여한다. 인증 테이블과 백업은 공개하거나 일반 조회 사용자와 공유하지 않는다. 운영 데이터·조직·VRF·정책의 최초 등록, 관측 수집 및 집계 발행은 계정 설치와 별개다. 빈 DB에는 체험 부서나 대역 권한이 자동 생성되지 않는다.
 
-조회 웹도 기동과 요청 처리 시 `ipam.access_state`의 정책 버전을 `FOR SHARE`로 잠근다. `SELECT` 외에 `UPDATE(revision)` 열 권한이 필요하다. 정책 행이 없으면 기동하지 않는다. [소규모 전용 DB 역할 예시](Small-Site-Roles.sql)는 016·017 설치 후의 조회 웹용이며 설정·승인 쓰기용 역할이 아니다.
+조회 웹도 기동과 요청 처리 시 `ipam.access_state`의 정책 버전을 `FOR SHARE`로 잠근다. `SELECT` 외에 `UPDATE(revision)` 열 권한이 필요하다. 정책 행이 없으면 기동하지 않는다. 소규모 전용 DB는 016·017 설치 후 [조회 웹·발행·점검](Small-Site-Roles.sql)을 분리한다. [설정·승인 웹](Small-Site-Writer.sql)과 [인계 대조](Small-Site-Handover.sql)는 별도 선택 권한이다. [설치 순서와 역할 전환](Small-Site.md#2-초기-설정-후-조회-전용으로-열기)을 먼저 확인한다.
 
 기본 권한 분리 모드에서는 최초 로그인 후 **접근 권한 관리 → 운영 초기 설정**에서 [VRF·부서 등록부터 첫 대역 배정까지](Initial-Setup.md) 진행한다. 빈 DB에서는 별도 시연 데이터 적재가 필요 없다.
 

@@ -147,12 +147,15 @@ def _publication_matches(db, plan, generation):
     return not different
 
 
-def inspect(db, plan):
+def inspect(db, plan, *, handover=False, source=None):
     from ops import observations, preflight
     from projections.verification import compare_block
 
+    _require(source is None or handover)
     report = summary(plan) | {'mode': 'read_only', 'status': 'REVIEW'}
-    with preflight.snapshot(db, 'observations') as schema:
+    if source is not None:
+        report['ledger'] = None
+    with preflight.snapshot(db, 'observations', pin_time=handover) as schema:
         if schema['status'] != 'CURRENT':
             return report | {'issues': [schema['status']], 'next_step': schema['next_step']}
         scopes = db.execute('SELECT vrf,management_cidr::text FROM ipam.vrf WHERE deleted_at IS NULL LIMIT 2').fetchall()
@@ -160,10 +163,26 @@ def inspect(db, plan):
             return report | {'issues': ['VRF_MISMATCH']}
         enabled, matched = _accounts(db, plan)
         state = observations._status(db, diagnose=True)
+        if handover:
+            checked = schema['checked_at']
+            published = datetime.fromisoformat(state['as_of']) if state['as_of'] else None
+            state.update(checked_at=checked.isoformat(),
+                         publication=observations._publication_state(checked, published))
+        else:
+            checked = datetime.fromisoformat(state['checked_at'])
         report.update(enabled_accounts=enabled, matched_accounts=matched, generation=state['generation'],
                       checked_at=state['checked_at'], publication=state['publication'], backlog=state['backlog'])
-        report.update(_inventory(db, plan, datetime.fromisoformat(state['checked_at'])))
+        report.update(_inventory(db, plan, checked))
         issues = report['issues']
+        if handover:
+            from ops.site_handover import inspect_changes
+
+            report['handover'] = inspect_changes(db, checked, issues)
+            report['as_of'] = state['as_of'].replace('+00:00', 'Z') if state['as_of'] else None
+            if source is not None:
+                from ops.site_ledger import compare_snapshot
+
+                report['ledger'] = compare_snapshot(db, plan, state, source, issues)
         if matched != enabled or matched != report['accounts']:
             issues.append('ACCOUNT_MISMATCH')
         # A scope without its registration receipt cannot accept new evidence.
@@ -191,20 +210,31 @@ def inspect(db, plan):
 
 
 def main():
-    if sys.argv[1:] in (['--help'], ['-h']):
-        print(__doc__, 'Offline by default; --check-db reads the dedicated DB. See docs/Small-Site.md.')
+    args = sys.argv[1:]
+    if args in (['--help'], ['-h']):
+        print(__doc__, 'Offline by default. See docs/Small-Site.md.\n'
+              '  --check-db [--handover]\n'
+              '  --manifest-only --as-of UTC --expect-generation N CSV...\n'
+              '  --check-db --handover --as-of UTC --expect-generation N --expect-batch SHA256 CSV...')
         return 0
+    offline = args[:1] == ['--manifest-only']
+    handover = args[:2] == ['--check-db', '--handover']
+    source = None
     try:
-        _require(sys.argv[1:] in ([], ['--check-db']) and sys.stdin is not None)
+        _require((args in ([], ['--check-db']) or offline or handover) and sys.stdin is not None)
         plan = load(sys.stdin.buffer)
-    except (OSError, ValueError, RecursionError):
-        print('INVALID_INPUT', file=sys.stderr)
-        return 1
-    report = summary(plan)
-    if sys.argv[1:]:
-        if os.getenv('IPAM_DISPOSABLE') == 'yes':
+        if args and not offline and os.getenv('IPAM_DISPOSABLE') == 'yes':
             print('PROFILE_REQUIRED', file=sys.stderr)
             return 1
+        if offline or (handover and len(args) > 2):
+            from ops.site_ledger import prepare
+
+            source = prepare(plan, args[1:] if offline else args[2:], offline=offline)
+    except (OSError, ValueError, RecursionError) as exc:
+        print('BATCH_MISMATCH' if str(exc) == 'BATCH_MISMATCH' else 'INVALID_INPUT', file=sys.stderr)
+        return 1
+    report = source.manifest if offline and source is not None else summary(plan)
+    if args and not offline:
         try:
             import psycopg
         except ImportError:
@@ -213,8 +243,8 @@ def main():
 
         try:
             with psycopg.connect(autocommit=True, connect_timeout=5) as db:
-                report = inspect(db, plan)
-        except (OSError, ValueError, KeyError, TypeError, psycopg.Error):
+                report = inspect(db, plan, handover=handover, source=source)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, psycopg.Error):
             print('CHECK_FAILED', file=sys.stderr)
             return 1
     print(json.dumps(report, sort_keys=True))
