@@ -166,7 +166,7 @@ def _inventory(db, profile):
 
 
 @contextmanager
-def snapshot(db, profile):
+def snapshot(db, profile, *, pin_time=False):
     """Keep any follow-up inspection in the same read-only catalog snapshot."""
     with db.transaction():
         db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
@@ -174,7 +174,14 @@ def snapshot(db, profile):
         db.execute("SET LOCAL lock_timeout='5s'")
         db.execute('SET LOCAL search_path = pg_catalog')
         db.execute('SET LOCAL row_security = off')
-        yield _inventory(db, profile)
+        if pin_time:
+            # The first SELECT establishes the snapshot, before even the schema inventory.
+            db.execute("SET LOCAL TIME ZONE 'UTC'")
+            db.execute("SET LOCAL DateStyle = 'ISO, YMD'")
+            checked, = db.execute('SELECT statement_timestamp()').fetchone()
+            yield {**_inventory(db, profile), 'checked_at': checked}
+        else:
+            yield _inventory(db, profile)
 
 
 def inspect(db, profile):
