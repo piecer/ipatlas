@@ -71,6 +71,7 @@ const labels = {
   ALREADY_EXISTS: '동일한 ID 또는 권한이 이미 등록되어 있습니다.',
   NO_CHANGE: '기존 설정과 같습니다. 변경할 항목을 확인하세요.',
   REQUESTER_REVOKED: '신청자의 현재 권한으로는 적용할 수 없습니다. 새로 신청하세요.',
+  CLOCK_SKEW: 'DB 시각이 이전 기록보다 이릅니다. 운영자에게 시각 동기화를 요청하세요.',
   APPROVAL_EXPIRED: '승인 기한이 지났습니다. 적용하려면 새로 신청하세요.',
   RELEASE_GRACE: '반납 유예 중입니다. 주소 상세의 재검증 가능 시각을 확인하세요.',
   HOLD_MISMATCH: '원래 반납 기록과 현재 상태가 다릅니다. 주소와 위임 이력을 확인하세요.',
@@ -2592,7 +2593,9 @@ async function publish(approve, quick = false, lookupOnly = false) {
         }
         preview.uncertain = true;
         if (singleOperator()) {
-          $('change-error').textContent = '결과를 확인하지 못했습니다. 먼저 적용 결과 확인을 누르세요. 재시도는 같은 내용과 번호를 사용합니다.';
+          $('change-error').textContent = lookupOnly ?
+            '영수증을 확인할 수 없습니다. 미적용을 뜻하지 않습니다. 권한과 변경 이력을 확인한 뒤 필요할 때만 같은 변경을 재시도하세요.' :
+            '결과를 확인하지 못했습니다. 먼저 적용 결과 확인을 누르세요. 재시도는 같은 내용과 번호를 사용합니다.';
           if (delegation) setDelegationHint({key: preview.key, hash: preview.hash, count: preview.count,
             target: delegation, cidr: body.cidr, department: body.department_code, policy: body.policy_version});
         } else if (delegation) {
@@ -2601,6 +2604,7 @@ async function publish(approve, quick = false, lookupOnly = false) {
             department: body.department_code, policy: body.policy_version});
           $('change-error').textContent = '즉시 적용 결과를 확인하지 못했습니다. 같은 키로 재시도하거나 창을 닫고 ‘위임 결과 확인’을 선택하세요.';
         } else $('change-error').textContent = '즉시 적용 결과를 확인하지 못했습니다. 이력을 확인하거나 같은 키로 재시도하세요.';
+        if (status === 503 && code === 'CLOCK_SKEW') $('change-error').prepend(error + ' ');
         offerQuickApply(preview);
         return;
       }

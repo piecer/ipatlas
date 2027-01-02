@@ -13,7 +13,7 @@ from ops import accounts, mixed
 from tests.accounts_browser import sign_in
 from tests.test_account_tls import tls_material
 from tests.test_accounts import private_db, server
-from tests.test_single_operator import cover
+from tests.test_single_operator import before_department_start, cover
 
 
 def exercise(page, base, secret):
@@ -66,6 +66,25 @@ def exercise(page, base, secret):
         draft = preview(button)
         assert draft['payload']['action'] == action and draft['payload']['ticket'].startswith('SOLO-')
         assert page.locator('#change').evaluate('el => el.scrollWidth <= el.clientWidth')
+        if action == 'POOL_ALLOCATE':
+            with before_department_start(), page.expect_response('**/api/v2/operator/apply') as refused:
+                direct.click()
+            assert refused.value.status == 503 and refused.value.json()['code'] == 'CLOCK_SKEW'
+            expect(page.locator('#change-error')).to_contain_text('DB 시각')
+            expect(page.locator('#change-error')).to_contain_text('적용 결과 확인')
+            expect(direct).to_have_text('같은 변경 재시도')
+            count = len(writes)
+            with page.expect_response('**/api/v2/operator/receipt') as lookup:
+                page.locator('#operator-receipt').click()
+            assert lookup.value.status == 404 and len(writes) == count
+            expect(page.locator('#change-error')).to_contain_text('미적용을 뜻하지 않습니다')
+            expect(page.locator('#change-error')).to_contain_text('변경 이력')
+            expect(page.locator('#change-error')).not_to_contain_text('먼저 적용 결과 확인')
+            expect(direct).to_have_text('같은 변경 재시도')
+            with psycopg.connect() as db:
+                assert db.execute('''SELECT state,(SELECT count(*) FROM ipam.change_request
+                    WHERE request_key=%s) FROM ipam.pool_leaf''',
+                                  (refused.value.request.headers['idempotency-key'],)).fetchall() == [('FREE', 0)]
         if lose:
             committed = []
 
@@ -87,6 +106,9 @@ def exercise(page, base, secret):
             with page.expect_response('**/api/v2/operator/apply') as received:
                 direct.press('Enter')
             assert received.value.request.headers['x-preview-hash'] == draft['diff_hash']
+            if action == 'POOL_ALLOCATE':
+                assert refused.value.request.post_data_buffer == received.value.request.post_data_buffer
+                assert len({r.value.request.headers['idempotency-key'] for r in (refused, lookup, received)}) == 1
         result = received.value.json()
         assert received.value.status == 200 and result['payload'] == draft['payload'] and result['status'] == 'APPLIED'
         expect(page.locator('#diff')).to_contain_text('직접 적용')
@@ -159,7 +181,7 @@ def exercise(page, base, secret):
     expect(page.locator('#acl-edit-user,#acl-delete-user')).to_have_count(0)
     directory = page.request.get(base + '/api/v2/access').json()
     assert directory['grants'] == [] and [u['subject'] for u in directory['users']] == ['access']
-    assert writes.count('/api/v2/auth/login') == 1 and writes.count('/api/v2/operator/apply') == 3
+    assert writes.count('/api/v2/auth/login') == 1 and writes.count('/api/v2/operator/apply') == 4
     assert not any(p == '/api/v2/changes' or p.endswith('/approve') or '/practice/' in p for p in writes)
     assert not errors, errors
 
