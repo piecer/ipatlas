@@ -119,6 +119,8 @@ python -m ops.probes --probe-dir /var/lib/ipatlas/probes --review
 
 `configured`는 같은 VRF의 지점과 서비스 조합 수, `eligible`은 설치망과 현재 할당 조건을 통과한 조합 수다. `ok + failed + unknown = eligible`이다. 실패와 미확인이 함께 있으면 종료 코드 3을 우선하고 `failed`도 확인한다. `limited`는 경로 추적에만 해당하므로 TCP 결과가 모두 성공이면 코드 0이 가능하다. 수집 명령 자체의 코드 0은 서비스 성공이 아니다. 버전 2에서는 활성 지점이 없거나 설정이 동시에 바뀌면 발행 없이 종료할 수 있다. `Published`의 실제 지점 수와 `--status`를 확인한다.
 
+버전 2 정책에서 VRF를 통째로 제거해도 DB에서 활성화된 RevealNetwork 지점은 남는다. 이 경우 `--check`, `--status`, `--review`는 해당 VRF의 활성 수와 `authorized=0`을 표시하고 검토 필요(3)로 처리한다. 그 VRF의 파일이나 인증 정보는 확인하지 않고 연결도 하지 않는다. 정책을 복구하거나 관리 화면에서 해당 지점을 중지·삭제한다. 비활성 지점과 ARP·임대 연결은 이 검사에 포함하지 않는다.
+
 설치망을 등록하면 `outside`는 관리망 밖인 지점 수다. `--status`는 등록망이 있는 유효 조합의 `source_match`, `source_mismatch`, `source_unknown` 수도 제공하되 기존 TCP 종료 코드는 유지한다. **`--status`가 0이어도 출발지는 불일치할 수 있다.**
 
 `--review`는 지점 인증 정보 없이 현재 원장과 저장 파일만 읽는다. 지점 ID, VRF와 등록망을 출력하므로 운영자 전용 터미널에서 실행한다. 모든 지점이 `match`이면 0, 그 외 검토 필요는 3이다. 실행 오류는 1, 구문 오류는 2다. 아래 순서로 판정하며, 집계 대상은 현재 유효한 조합이다.
@@ -148,7 +150,7 @@ python -m ops.accounts serve --origin https://atlas.example.internal:8443 \
 운영 호스트에서 다음 조건을 먼저 확인한다.
 
 1. `ipatlas` 서비스 계정과 `/opt/ipatlas/.venv/bin/python`이 준비돼 있고 서비스 계정이 소스와 가상환경을 수정할 수 없다. `/var/lib/ipatlas/probes`는 이 계정만 쓰며 웹 프로세스에서도 0600 파일을 읽을 수 있어야 한다.
-2. 비밀 관리 도구로 `/etc/ipatlas/probes.env`를 root 전용(0600)으로 공급한다. `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, 필요한 경우 `PGPASSFILE`·`SSL_CERT_FILE`, 지점별 인증 변수만 둔다. 웹 서비스에 이 파일을 연결하지 않는다. `ProtectHome`과 `PrivateTmp` 때문에 인증서·DB 소켓·인증 파일은 홈이나 임시 디렉터리가 아닌 서비스가 읽을 수 있는 경로에 둔다. DB 프로필과 `generation`이 포털과 같은지 확인한다.
+2. 비밀 관리 도구로 `/etc/ipatlas/probes.env`를 root 전용(0600)으로 공급한다. `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, 필요한 경우 `PGPASSFILE`·`SSL_CERT_FILE`을 둔다. 인증은 **버전 1**의 지점별 `IPATLAS_PROBE_<대문자 지점 ID>` 또는 **버전 2**의 `IPATLAS_COLLECTOR_PRIVATE_KEY` 중 해당 방식만 사용한다. 제공된 서비스 유닛은 이 환경 파일 하나만 읽으므로 버전 2에서는 앞서 생성한 수집기 키를 비밀 관리 도구로 이 파일에 포함한다. 웹 서비스에 이 파일을 연결하지 않는다. `ProtectHome`과 `PrivateTmp` 때문에 인증서·DB 소켓·인증 파일은 홈이나 임시 디렉터리가 아닌 서비스가 읽을 수 있는 경로에 둔다. DB 프로필과 `generation`이 포털과 같은지 확인한다.
 3. 승인된 첫 수집과 포털 확인을 마친 다음에만 타이머를 활성화한다. 아래는 동명 유닛과 별도 스케줄러가 없는 **신규 설치** 예시다. 기존 설치는 덮어쓰지 말고 경로·계정·드롭인을 먼저 대조한다.
 
 ```sh
@@ -163,7 +165,7 @@ systemctl show ipatlas-probes.service -p Result -p ExecMainStatus -p ExecMainSta
 
 첫 실행과 다음 실행의 시작 시각이 달라졌는지, 포털에서 수집 시작 시각이 바뀌는지 함께 확인한다. 단발 서비스는 정상 완료 후에도 `inactive`일 수 있다. 타이머 실패는 `systemctl is-failed ipatlas-probes.timer`로, 마지막 발행과 관측 공백은 독립된 `--status` 점검으로 구분한다. `--check`나 `--status`를 매 주기 `ExecStartPre`로 넣지 않는다. 일부 미할당 주소나 지난 장애가 다음 수집 전체를 막아서는 안 된다.
 
-- 수집 성공 종료는 **발행 완료**이지 모든 서비스가 정상이라는 뜻이 아니다. 스케줄러에서 비정상 종료와 파일 갱신 중단도 감시한다. 개별 지점 장애는 다른 지점과 함께 발행한다. 수집 자체가 실패하면 마지막 완전한 파일만 남고 DB 기준 수집 시작 후 210초에 만료된다.
+- 수집 성공 종료만으로는 모든 지점의 발행이나 서비스 정상을 보장하지 않는다. 스케줄러에서 비정상 종료와 파일 갱신 중단도 감시한다. 버전 2의 발행 단위는 VRF이며 한 VRF가 실패하기 전에 다른 VRF의 발행이 끝날 수 있다. 파일은 각각 DB 기준 수집 시작 후 210초에 만료된다.
 - `missing`은 첫 파일 대기, `expired`는 만료, `invalid`는 형식·시각·권한·설정 불일치, `empty`는 현재 표시 대상 없음이다. `fresh`여도 개별 셀이 미확인일 수 있다. 지점 장애 시 게이트웨이 및 인증 → 지점 준비 상태 → 서비스 연결 결과 순으로 확인한다.
 - 내릴 때는 `sudo systemctl disable --now ipatlas-probes.timer`로 새 실행을 막고, `systemctl is-active ipatlas-probes.service`로 진행 중인 수집의 종료를 확인한 뒤 웹에서 `--probe-dir`을 제거하고 재시작한다. 설정 이력은 유지한다. 지점 감시는 최신 파일만 사용하며 과거 추세·알림·장기 가용률은 제공하지 않는다.
 

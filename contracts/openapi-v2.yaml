@@ -3057,7 +3057,13 @@ components:
         single_operator: {const: true, description: '권한 관리자 한 명이 새 변경을 직접 적용하는 계정 서버'}
         pool_vrfs: {type: array, items: {type: string}, minItems: 1, maxItems: 128, uniqueItems: true}
         probes: {const: true, description: 계정 서버에서 지점별 감시 상태 조회를 허용함}
-        probe_vrfs: {type: array, items: {$ref: '#/components/schemas/AccessId'}, minItems: 1, maxItems: 128, uniqueItems: true}
+        probe_vrfs:
+          description: 현재 Probe 관리가 가능한 VRF 목록. 없으면 생략한다. 관리망 확장 후 기존 대역에만 해당하는 manage_probes는 세션의 actions와 grants에서도 제외한다. 1인 운영은 저장된 위임 없이 모든 활성 VRF를 포함한다.
+          type: array
+          items: {$ref: '#/components/schemas/AccessId'}
+          minItems: 1
+          maxItems: 128
+          uniqueItems: true
         followup: {const: true, description: '단일 합성 대역의 전환 후 점검 권한 보유. 미지원·권한 밖은 생략한다.'}
         revision: {$ref: '#/components/schemas/AccessRevision'}
         name: {$ref: '#/components/schemas/AccessName'}

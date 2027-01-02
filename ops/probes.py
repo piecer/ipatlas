@@ -21,7 +21,7 @@ from api.inventory import utc
 from api.probe_settings import LOCK_DOMAIN, TOKEN, entries, managed_plan
 from api.probes import (MAX_SNAPSHOT, READY, Managed, Plan, capture, decode, ledger, load_policy,
                         observation, require, snapshot, validate_snapshot)
-from auth import management_scope
+from auth import IDENTIFIER, management_scope
 from ops.accounts import _profile
 
 
@@ -311,21 +311,31 @@ def inspect_plan(plan, *, check, review=False):
         require(Plan.load(plan.folder, local=plan.local).digest == plan.digest)
         return result
     results = []
-    with connect() as db:
-        for vrf in sorted({g.vrf for g in plan.gateways}):
-            raw = None if check else capture(plan, vrf)
-            with inventory(db, plan.local) as now:
-                rows = entries(db, vrf)
-                scoped = managed_plan(plan, vrf, rows)
-                active = {r.id: r for r in rows if r.enabled and r.kind == 'revealnetwork'}
-                print(f'vrf={vrf} active={len(active)} authorized={len(scoped.sites)}')
-                if len(active) != len(scoped.sites) or not active:
-                    results.append(3)
-                if scoped.sites:
-                    if check:
-                        for site in scoped.sites:
-                            open_token(plan, site, active[site.id].sealed)
-                    results.append(_inspect(db, scoped, now, raw, check=check, review=review))
+    vrfs = sorted({g.vrf for g in plan.gateways})
+    snapshots = {v: None if check else capture(plan, v) for v in vrfs}
+    with connect() as db, inventory(db, plan.local) as now:
+        # A whole VRF may have been removed from the policy while its sites
+        # are still enabled. Report the gap without reading files or keys for it.
+        omitted = db.execute('''SELECT vrf,count(*) FROM ipam.probe
+                                WHERE enabled AND kind='revealnetwork' AND vrf <> ALL(%s::text[])
+                                GROUP BY vrf ORDER BY vrf LIMIT 129''', (vrfs,)).fetchall()
+        require(len(omitted) <= 128)
+        for vrf, count in omitted:
+            require(IDENTIFIER.fullmatch(vrf))
+            print(f'vrf={vrf} active={count} authorized=0')
+            results.append(3)
+        for vrf in vrfs:
+            rows = entries(db, vrf)
+            scoped = managed_plan(plan, vrf, rows)
+            active = {r.id: r for r in rows if r.enabled and r.kind == 'revealnetwork'}
+            print(f'vrf={vrf} active={len(active)} authorized={len(scoped.sites)}')
+            if len(active) != len(scoped.sites) or not active:
+                results.append(3)
+            if scoped.sites:
+                if check:
+                    for site in scoped.sites:
+                        open_token(plan, site, active[site.id].sealed)
+                results.append(_inspect(db, scoped, now, snapshots[vrf], check=check, review=review))
     require(load_policy(plan.folder, local=plan.local).digest == plan.digest)
     return 3 if 3 in results else max(results)
 

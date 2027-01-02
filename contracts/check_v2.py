@@ -123,10 +123,13 @@ def validate(path: str, method: str, status: int, body) -> None:
         scopes, vrfs = body["vrf_scopes"], body["vrfs"]
         if len(scopes) != len(vrfs) or scopes.keys() != set(vrfs):
             raise ValidationError("vrf_scopes 키와 vrfs는 중복 없이 정확히 일치해야 합니다")
-        if 'probe_vrfs' in body:
-            owned = {g['vrf'] for g in body['grants'] if 'manage_probes' in g['actions'] and
-                     g['department_code'] is None and scopes.get(g['vrf']) == g['cidr']}
-            if set(body['probe_vrfs']) != (set(vrfs) if body.get('single_operator') else owned):
+        if path == '/api/v2/session':
+            delegated = [g for g in body.get('grants', []) if 'manage_probes' in g['actions']]
+            if any(g['department_code'] is not None or scopes.get(g['vrf']) != g['cidr'] for g in delegated):
+                raise ValidationError('Probe 관리 규칙이 현재 관리망 전체와 일치하지 않습니다')
+            owned = set(vrfs) if body.get('single_operator') else {g['vrf'] for g in delegated}
+            if (set(body.get('probe_vrfs', [])) != owned or
+                    ('manage_probes' in body['actions']) != bool(delegated)):
                 raise ValidationError('Probe 관리 범위와 위임 규칙이 다릅니다')
         if body.get('single_operator'):
             actions = ['audit', 'export', 'history', 'manage_access', 'read', 'request'] if vrfs else ['manage_access']

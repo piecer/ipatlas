@@ -1,7 +1,7 @@
 """Immutable authorization snapshots. Demo claims identify a subject, not a role."""
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from ipaddress import IPv4Address, IPv4Network
 
 IDENTIFIER = re.compile('[a-z][a-z0-9_-]{0,31}')
@@ -64,6 +64,16 @@ class Principal:
     vrfs: tuple[str, ...] = field(init=False)
 
     def __post_init__(self):
+        # Expanding a VRF preserves its stored rules, but a formerly whole-VRF
+        # delegation no longer grants Probe management, even on the old subnet.
+        if any('manage_probes' in g.actions for g in self.grants):
+            scopes = dict(self.vrf_scopes)
+            effective = tuple(
+                replace(g, actions=g.actions - {'manage_probes'})
+                if 'manage_probes' in g.actions and (g.department_code is not None or
+                    'read' not in g.actions or g.cidr != scopes.get(g.vrf)) else g
+                for g in self.grants)
+            object.__setattr__(self, 'grants', effective)
         actions = frozenset(action for grant in self.grants for action in grant.actions)
         if any(g.id == ADMIN_GROUP for g in self.groups):
             actions = frozenset({'manage_access'})
