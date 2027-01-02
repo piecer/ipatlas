@@ -56,6 +56,9 @@ def ready(db, *, local=False):
     db.execute('SELECT deleted_at FROM ipam.access_user LIMIT 0')
     db.execute('SELECT deleted_at FROM ipam.department LIMIT 0')
     db.execute('SELECT deleted_at FROM ipam.vrf LIMIT 0')
+    db.execute('SELECT vrf,id,kind,name,local_cidr,enabled,origin,scope_id,version,sealed FROM ipam.probe LIMIT 0')
+    db.execute('''SELECT vrf,id,kind,actor,op,at,request_id,reason,token_changed,before_data,after_data
+                  FROM ipam.probe_audit LIMIT 0''')
     db.execute('SELECT verifier,must_change,revision FROM ipam.login_user LIMIT 0')
     db.execute('SELECT id,subject,digest,issued_at,last_seen,idle_at,expires_at FROM ipam.login_session LIMIT 0')
     db.execute('SELECT id,at,request_id,action,outcome,actor,target FROM ipam.login_audit LIMIT 0')
@@ -118,7 +121,7 @@ def main():
     serve.add_argument('--key', required=True)
     serve.add_argument('--bind', default='127.0.0.1')
     serve.add_argument('--enable-writes', action='store_true')
-    serve.add_argument('--probe-dir', type=Path, help='Read pre-collected CheckNetwork service snapshots')
+    serve.add_argument('--probe-dir', type=Path, help='CheckNetwork snapshots and static sites (v1) or gateway policy (v2)')
     serve.add_argument('--single-operator', action='store_true',
                        help='Let access directly manage all active VRFs after a fresh login (requires --enable-writes)')
     args = parser.parse_args()

@@ -20,6 +20,7 @@ const readiness = {
   denied: '인증 거부', invalid: '응답 오류', unknown: '준비 상태 미확인',
 };
 const failures = {connection_failed: '연결 실패', timeout: '검사 제한시간 초과'};
+const sources = {match: '출발지 일치', mismatch: '출발지 불일치', unknown: '출발지 미확인'};
 const unknowns = {
   no_sample: '측정값 없음', expired: '결과 만료', not_ready: '지점 준비 안 됨', offline: '지점 응답 없음',
   denied: '인증 거부', invalid: '결과 오류', unavailable: '측정 불가',
@@ -28,7 +29,7 @@ const member = (labels, key) => typeof key === 'string' && Object.hasOwn(labels,
 const bounded = (n, max) => Number.isInteger(n) && n >= 0 && n <= max;
 
 // Reject the whole matrix before publishing a partial or misaligned result.
-function validate(data, {vrf, ip, validIP, inScope, requireData}) {
+function validate(data, {vrf, ip, validIP, inScope, canInspect, requireData}) {
   const {snapshot, sites, services, collected_at, remaining_ms} = data;
   const fresh = snapshot === 'fresh', empty = snapshot === 'empty';
   requireData(data.vrf === vrf && utc(data.as_of) && member(snapshots, snapshot) &&
@@ -36,10 +37,11 @@ function validate(data, {vrf, ip, validIP, inScope, requireData}) {
   requireData(fresh || snapshot === 'expired' ? utc(collected_at) && micros(collected_at) <= micros(data.as_of) : collected_at === null);
   for (const list of [sites, services]) requireData(Array.isArray(list) && list.length <= 8 && (list.length === 0) === empty);
   const ids = new Set(), targets = new Set();
-  for (const {id, name, state} of sites) {
+  for (const {id, name, state, local_cidr} of sites) {
     requireData(typeof id === 'string' && /^[a-z][a-z0-9_]{0,31}$/.test(id) && !ids.has(id) &&
       typeof name === 'string' && /^[\p{L}\p{M}\p{N}\p{P}\p{S} ]{1,40}$/u.test(name) && name.trim() &&
       member(readiness, state) && (fresh || state === 'unknown'));
+    if (local_cidr !== undefined) requireData(snapshot !== 'invalid' && canInspect(local_cidr));
     ids.add(id);
   }
   for (const service of services) {
@@ -47,13 +49,49 @@ function validate(data, {vrf, ip, validIP, inScope, requireData}) {
     requireData(validIP(address) && inScope(address) && (!ip || address === ip) && bounded(port, 65535) && port > 0 &&
       !targets.has(`${address}:${port}`) && Array.isArray(observations) && observations.length === sites.length);
     targets.add(`${address}:${port}`);
-    observations.forEach(({site, outcome, latency_ms, reason}, index) => {
+    observations.forEach(({site, outcome, latency_ms, reason, source_check}, index) => {
       requireData(site === sites[index].id);
+      if (sites[index].local_cidr === undefined) requireData(source_check === undefined);
+      else requireData(member(sources, source_check) && (outcome === 'ok' || source_check === 'unknown'));
       if (outcome === 'unknown') requireData(latency_ms === null && member(unknowns, reason));
       else requireData(fresh && ['ready', 'limited'].includes(sites[index].state) && bounded(latency_ms, 60000) &&
         (outcome === 'ok' ? reason === 'connected' : outcome === 'failed' && member(failures, reason)));
     });
   }
+}
+
+function locations({sites, services, vrf}, {node, localLink}, expired) {
+  const panel = node('section', '', 'probe-locations');
+  const title = node('h3', 'RevealNetwork 설치 위치 검토');
+  title.id = 'probe-location-title';
+  panel.setAttribute('aria-labelledby', title.id);
+  const top = node('div', '', 'probe-top'), cards = node('div', '', 'probe-cards');
+  top.append(title, node('span', `등록 VRF · ${vrf}`));
+  panel.append(top, cards);
+  let mismatch = false;
+  sites.forEach(({id, name, local_cidr}, index) => {
+    const card = node('article'), head = node('div', '', 'probe-top');
+    head.append(node('strong', name), node('small', id));
+    card.append(head);
+    cards.append(card);
+    if (!local_cidr) {
+      card.append(node('small', '설치망 정보 없음 · 등록 설정과 대역 조회 권한을 확인하세요.'));
+      return;
+    }
+    const count = {match: 0, mismatch: 0, unknown: 0};
+    for (const row of services) count[expired ? 'unknown' : row.observations[index].source_check]++;
+    const result = count.mismatch ? 'mismatch' : !count.match ? 'unknown' : count.unknown ? 'partial' : 'match';
+    mismatch ||= result === 'mismatch';
+    card.dataset.review = result;
+    head.append(node('b', result === 'partial' ? '일부 일치' : sources[result]));
+    const network = node('div', '등록 로컬망 '), link = localLink(local_cidr);
+    link.dataset.service = `network:${id}:${local_cidr}`;
+    network.append(link);
+    card.append(network, node('small', `일치 ${count.match} · 불일치 ${count.mismatch} · 미확인 ${count.unknown}`));
+  });
+  if (mismatch) panel.append(node('p', '등록망 밖에서 출발한 연결이 있습니다. 해당 지점의 인터페이스와 라우팅 설정을 확인하세요.', 'probe-warning'));
+  panel.append(node('p', '현재 표시된 서비스의 TCP 출발지만 비교합니다. VRF와 로컬망은 등록값이며 출발지가 일치해도 실제 VRF를 확정할 수 없습니다.', 'probe-note'));
+  return panel;
 }
 
 function matrix({sites, services}, {node, point}, expired) {
@@ -95,6 +133,9 @@ function matrix({sites, services}, {node, point}, expired) {
         result.append(node('b', '미확인'), node('small', unknowns[expired ? 'expired' : sample.reason]));
       } else {
         result.append(node('b', outcome === 'ok' ? '연결 성공' : failures[sample.reason]), node('small', `${sample.latency_ms} ms`));
+        if (outcome === 'ok' && sample.source_check) {
+          result.append(node('small', sources[sample.source_check], sample.source_check === 'mismatch' ? 'probe-warning' : ''));
+        }
       }
       cell.append(site, result);
     });
@@ -139,7 +180,8 @@ export function mountProbes(root, ctx) {
     const focus = results.contains(document.activeElement) ? document.activeElement.dataset.service : null;
     root.dataset.snapshot = snapshot;
     status.textContent = snapshots[snapshot];
-    results.replaceChildren(...(data.services.length ? matrix(data, ctx, snapshot === 'expired') : []));
+    const expired = snapshot === 'expired';
+    results.replaceChildren(...(data.services.length ? [locations(data, ctx, expired), ...matrix(data, ctx, expired)] : []));
     if (focus) {
       const link = [...results.querySelectorAll('a')].find(item => item.dataset.service === focus);
       if (link) link.focus({preventScroll: true});

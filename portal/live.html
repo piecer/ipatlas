@@ -38,6 +38,9 @@
         <button id="show-requests" aria-pressed="false" title="IP 신청·승인" hidden>
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 2h12v16H4zM7 6h6M7 10h6M7 14l2 2 4-4"/></svg><span>IP 신청·승인</span>
         </button>
+        <button id="show-probe-settings" aria-pressed="false" title="Probe 관리" hidden>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 5h4m4 0h8M2 15h8m4 0h4"/><circle cx="8" cy="5" r="2"/><circle cx="12" cy="15" r="2"/></svg><span>Probe 관리</span>
+        </button>
         <span class="nav-label">현황 및 분석</span>
         <button id="show-dashboard" aria-pressed="false" title="IP 할당 대시보드" hidden>
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 2h6v9H2zM12 2h6v5h-6zM2 15h6v3H2zM12 11h6v7h-6z"/></svg><span>IP 할당 대시보드</span>
@@ -123,6 +126,7 @@
             <option value="">모든 기능</option><option value="read">조회 · 통계</option>
             <option value="history">이력</option><option value="request">신청</option><option value="approve">승인</option>
             <option value="audit">감사</option><option value="export">내보내기</option>
+            <option value="manage_probes" hidden>Probe 관리</option>
           </select>
         </label>
         <small id="access-scope-help">소속 그룹과 상위 그룹의 허용 범위입니다. 대역을 누르면 해당 VRF로 이동합니다.</small>
@@ -366,6 +370,7 @@
       </div>
     </template>
     <section id="probes" hidden aria-label="지점 감시"></section>
+    <section id="probe-settings" hidden aria-label="Probe 관리"></section>
     <template id="probe-template">
       <div class="panel">
         <div class="probe-top">

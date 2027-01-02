@@ -1,7 +1,8 @@
 // The parent owns authentication and cancellation. A mount owns just one access snapshot.
 import {accessHistory} from './access_history.js';
 
-const actions = {read: '조회·통계', history: '이력', request: '변경 요청', approve: '승인', audit: '감사', export: '내보내기'};
+const actions = {read: '조회·통계', history: '이력', request: '변경 요청', approve: '승인', audit: '감사', export: '내보내기',
+  manage_probes: 'Probe 관리'};
 const operations = {
   create_vrf: 'VRF 등록', expand_vrf: '관리망 확장', delete_vrf: 'VRF 삭제',
   create_department: '부서 등록', create_pool: 'CIDR 직접 등록',
@@ -820,7 +821,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     if (!logins || practice || !model.write_enabled) return '읽기 전용입니다.';
     if (!model.scopes.has(vrf)) return '삭제할 VRF를 선택하세요.';
     if (poolVersion(model, vrf, false) === null) return '대역 정책을 확인할 수 없어 삭제할 수 없습니다.';
-    if (model.grants.some(g => g.vrf === vrf)) return '권한 규칙이 연결된 VRF는 삭제할 수 없습니다.';
+    if (model.grants.some(g => g.vrf === vrf)) return '권한 규칙이 연결된 VRF는 삭제할 수 없습니다. 마지막 담당자 권한을 회수하기 전에 Probe를 정리하세요.';
     return '';
   }
 
@@ -831,7 +832,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     editor('delete_vrf', [
       el('p', {}, el('strong', {}, `${vrf} · ${scopeLabel(scope)}`), hint(` · 대역 정책 버전 ${version}`)),
       el('p', {}, '삭제하면 목록에서 사라집니다. 이력은 보존되며 이 ID는 다시 사용할 수 없습니다.'),
-      hint('대역, IP, 위임, 권한, 관측 범위, 반출 작업이나 미결 신청이 남아 있으면 삭제되지 않습니다.'),
+      hint('등록된 Probe(비활성 포함), 대역, IP, 위임, 권한, 관측 범위, 반출 작업이나 미결 신청이 남아 있으면 삭제되지 않습니다.'),
       el('label', {}, '확인을 위해 VRF ID를 그대로 입력하세요.', confirmId),
     ], () => confirmId.value === vrf ? {vrf, scope, policy_version: version} : '삭제할 VRF ID와 일치하지 않습니다.',
     () => `${vrf} (${scope}) VRF를 삭제할까요?\n삭제 후 ID를 재사용할 수 없습니다.`);
@@ -1014,8 +1015,10 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
     };
     vrf.onchange();
     const choices = el('fieldset', {id: 'acl-actions'}, el('legend', {}, '허용 작업'),
-      ...Object.entries(actions).map(([key, label]) => checkbox(key, label, grant ? grant.actions.includes(key) : key === 'read')));
+      ...Object.entries(actions).filter(([key]) => key !== 'manage_probes' || (logins && !fromTeam))
+        .map(([key, label]) => checkbox(key, label, grant ? grant.actions.includes(key) : key === 'read')));
     choices.querySelector('[value=read]').disabled = true;
+    if (logins && !fromTeam) choices.append(hint('Probe 관리는 선택한 VRF의 관리망 전체와 전체 부서로 위임하세요. 관리망 확장 후에는 규칙을 다시 검토하세요.'));
     if (grant) cidr.value = grant.cidr;
     if (preset) {
       cidr.value = model.scopes.get(vrf.value);
@@ -1030,6 +1033,9 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       if (!inScope(network, scope)) return cidrHelp(scope);
       const selected = Array.from(choices.querySelectorAll('input:checked'), input => input.value);
       const code = fromTeam ? filteredDepartment : department.value || null;
+      if (selected.includes('manage_probes') && (code !== null || network !== scope)) {
+        return `Probe 관리는 ${vrf.value} 관리망 전체(${scope})와 전체 부서를 선택해야 합니다.`;
+      }
       const existing = model.grants.find(g => g.group_id === target.id && g.vrf === vrf.value && g.cidr === network &&
         g.department_code === code && sameSet(g.actions, selected));
       if (existing) return existing === grant ? '변경된 내용이 없습니다.' : '이 그룹에 이미 등록된 권한입니다.';

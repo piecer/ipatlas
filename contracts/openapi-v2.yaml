@@ -660,11 +660,55 @@ paths:
         '422': {$ref: '#/components/responses/InvalidInput'}
         '429': {$ref: '#/components/responses/RateLimited'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v2/probe-settings:
+    get:
+      operationId: listProbeSettings
+      summary: 담당 VRF의 Probe 설정, 저장된 상태, 최근 변경 이력 조회
+      description: 계정 서버 전용. 해당 VRF 관리망 전체와 모든 부서에 대한 단일 manage_probes 규칙 또는 명시적 1인 운영 권한이 필요하다. 외부 통신을 실행하지 않는다.
+      parameters:
+        - {$ref: '#/components/parameters/vrf'}
+        - name: scope_after
+          in: query
+          description: 이전 응답의 next_scope 다음 원천부터 최대 256개. 등록 목록과 이력에는 영향을 주지 않는다.
+          schema: {$ref: '#/components/schemas/ProbeSource'}
+      responses:
+        '200': &probeSettingsResponse
+          description: 해당 VRF의 설정과 최근 20건. 원본 인증 정보·암호문은 반환하지 않는다.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProbeSettings'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    post:
+      operationId: editProbeSettings
+      summary: 담당 VRF의 Probe 한 건 등록·수정·삭제 및 감사 기록
+      description: 계정 쓰기 모드와 현재 관리 권한을 검사한다. 수정·삭제 시 기존 version이 필요하다. VRF·ID·종류는 변경할 수 없다. 수집은 다음 별도 실행에서만 수행한다.
+      parameters:
+        - {name: X-Access-Revision, in: header, required: true, schema: {$ref: '#/components/schemas/AccessRevision'}}
+        - {name: X-CSRF-Token, in: header, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ProbeEdit'}
+      responses:
+        '200': *probeSettingsResponse
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/InvalidInput'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /api/v2/probes:
     get:
       operationId: getProbeSnapshot
       summary: 계정 서버의 지점별 TCP 관측 조회 (선택 기능, 실행 요청 아님)
-      description: 현재 할당과 조회 권한을 모두 만족하는 서비스만 대상으로 한다. 지점의 준비 상태는 서비스 접속 결과와 별개이다.
+      description: 현재 할당과 조회 권한을 모두 만족하는 서비스만 대상으로 한다. 지점 준비 상태, TCP 결과 및 등록 설치망과 출발지 대조는 별개다. VRF와 서브넷은 운영자 등록값이다.
       parameters:
         - {$ref: '#/components/parameters/vrf'}
         - {name: ip, in: query, required: false, schema: {type: string, format: ipv4}}
@@ -1688,6 +1732,140 @@ components:
                 uniqueItems: true
                 maxItems: 5
                 items: {enum: [managing_department_code, using_department_code, department_code, allocation, activity]}
+    ProbeId: {type: string, pattern: '^[a-z][a-z0-9_]{0,31}(?![\s\S])'}
+    ProbeKind: {enum: [revealnetwork, arp, lease]}
+    ProbeSource: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}(?![\s\S])'}
+    ProbeOrigin:
+      type: string
+      description: 승인된 게이트웨이의 IPv4 및 포트. HTTP는 격리된 로컬 계정 모드의 루프백에서만 허용한다.
+      pattern: '^https?://(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9]):(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])(?![\s\S])'
+    ProbeEdit:
+      type: object
+      additionalProperties: false
+      required: [op, vrf, id, reason]
+      properties:
+        op: {enum: [create, update, delete]}
+        vrf: {$ref: '#/components/schemas/AccessId'}
+        id: {$ref: '#/components/schemas/ProbeId'}
+        reason: {$ref: '#/components/schemas/AccessReason'}
+        version: {type: string, format: uuid}
+        name: {type: string, minLength: 1, maxLength: 40}
+        kind: {$ref: '#/components/schemas/ProbeKind'}
+        local_cidr: {$ref: '#/components/schemas/IPv4CIDR'}
+        enabled: {type: boolean}
+        scope_id: {$ref: '#/components/schemas/ProbeSource'}
+        origin: {$ref: '#/components/schemas/ProbeOrigin'}
+        token:
+          type: string
+          writeOnly: true
+          pattern: '^[A-Za-z0-9._~+/-]{16,512}={0,2}(?![\s\S])'
+          description: 운영용 RevealNetwork 신규 등록 및 접속 주소 변경 시 필수. 같은 주소에서 생략하면 기존 값을 유지한다. 로컬 모드에서는 금지한다.
+      allOf:
+        - if: {properties: {op: {const: create}}}
+          then: {not: {required: [version]}}
+          else: {required: [version]}
+        - if: {properties: {op: {const: delete}}}
+          then: {maxProperties: 5}
+          else:
+            required: [name, kind, local_cidr, enabled]
+            if: {properties: {kind: {const: revealnetwork}}}
+            then:
+              required: [origin]
+              not: {required: [scope_id]}
+              if: {properties: {origin: {pattern: '^http:'}}}
+              then:
+                properties: {origin: {pattern: '^http://127\.'}}
+                not: {required: [token]}
+              else:
+                if: {properties: {op: {const: create}}}
+                then: {required: [token]}
+            else:
+              required: [scope_id]
+              not: {anyOf: [{required: [origin]}, {required: [token]}]}
+    ProbeSettings:
+      type: object
+      additionalProperties: false
+      required: [as_of, vrf, management_cidr, write_enabled, local, gateways, services, networks, scopes, next_scope, items, history]
+      properties:
+        as_of: {$ref: '#/components/schemas/UTC'}
+        vrf: {$ref: '#/components/schemas/AccessId'}
+        management_cidr: {$ref: '#/components/schemas/IPv4CIDR'}
+        write_enabled: {type: boolean}
+        local: {type: boolean}
+        gateways:
+          type: array
+          maxItems: 8
+          items:
+            type: object
+            additionalProperties: false
+            required: [cidr, port]
+            properties:
+              cidr: {$ref: '#/components/schemas/IPv4CIDR'}
+              port: {type: integer, minimum: 1, maximum: 65535}
+        services:
+          type: array
+          maxItems: 8
+          items:
+            type: object
+            additionalProperties: false
+            required: [ip, port]
+            properties:
+              ip: {type: string, format: ipv4}
+              port: {type: integer, minimum: 1, maximum: 65535}
+        networks:
+          type: array
+          maxItems: 256
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/IPv4CIDR'}
+        next_scope: {anyOf: [{$ref: '#/components/schemas/ProbeSource'}, {type: 'null'}]}
+        scopes:
+          type: array
+          maxItems: 256
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, kind, network]
+            properties:
+              id: {$ref: '#/components/schemas/ProbeSource'}
+              kind: {enum: [arp, lease]}
+              network: {$ref: '#/components/schemas/IPv4CIDR'}
+        items:
+          type: array
+          maxItems: 32
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, kind, name, enabled, local_cidr, origin, scope_id, version, has_token, state, last_at]
+            properties:
+              id: {$ref: '#/components/schemas/ProbeId'}
+              name: {type: string, minLength: 1, maxLength: 40}
+              kind: {$ref: '#/components/schemas/ProbeKind'}
+              enabled: {type: boolean}
+              local_cidr: {$ref: '#/components/schemas/IPv4CIDR'}
+              version: {type: string, format: uuid}
+              origin: {anyOf: [{$ref: '#/components/schemas/ProbeOrigin'}, {type: 'null'}]}
+              scope_id: {anyOf: [{$ref: '#/components/schemas/ProbeSource'}, {type: 'null'}]}
+              has_token: {type: boolean}
+              state: {enum: [disabled, pending, expired, invalid, offline, ready, limited, not_ready, denied, received, outside, unavailable]}
+              last_at: {$ref: '#/components/schemas/NullableUTC'}
+            if: {properties: {kind: {const: revealnetwork}}}
+            then: {properties: {origin: {type: string}, scope_id: {type: 'null'}}}
+            else: {properties: {origin: {type: 'null'}, scope_id: {type: string}, has_token: {const: false}}}
+        history:
+          type: array
+          maxItems: 20
+          items:
+            type: object
+            additionalProperties: false
+            required: [at, actor, id, kind, op, reason, token_changed]
+            properties:
+              at: {$ref: '#/components/schemas/UTC'}
+              actor: {$ref: '#/components/schemas/AccessId'}
+              id: {$ref: '#/components/schemas/ProbeId'}
+              kind: {$ref: '#/components/schemas/ProbeKind'}
+              op: {enum: [create, update, delete]}
+              reason: {$ref: '#/components/schemas/AccessReason'}
+              token_changed: {type: boolean}
     ProbeSnapshot:
       type: object
       additionalProperties: false
@@ -1709,6 +1887,9 @@ components:
               id: {type: string, pattern: '^[a-z][a-z0-9_]{0,31}(?![\s\S])'}
               name: {type: string, minLength: 1, maxLength: 40}
               state: {enum: [ready, limited, not_ready, offline, denied, invalid, unknown]}
+              local_cidr:
+                $ref: '#/components/schemas/IPv4CIDR'
+                description: 이 VRF의 등록 설치망. 부서 제한 없이 설치망 전체를 포함하는 단일 조회 권한이 있을 때만 제공한다. 설정·결과가 유효하지 않으면 생략한다.
         services:
           type: array
           maxItems: 8
@@ -1731,7 +1912,12 @@ components:
                     site: {type: string, pattern: '^[a-z][a-z0-9_]{0,31}(?![\s\S])'}
                     latency_ms: {type: [integer, 'null'], minimum: 0, maximum: 60000}
                     outcome: {enum: [ok, failed, unknown]}
+                    source_check:
+                      enum: [match, mismatch, unknown]
+                      description: 같은 순서의 지점에 local_cidr가 있을 때만 제공한다. TCP 출발지가 등록망 안인지 대조하며 실제 VRF를 증명하지 않는다.
                     reason: {enum: [connected, connection_failed, timeout, no_sample, expired, not_ready, offline, denied, invalid, unavailable]}
+                  if: {properties: {outcome: {enum: [failed, unknown]}}}
+                  then: {properties: {source_check: {const: unknown}}}
                   oneOf:
                     - properties: {outcome: {const: ok}, reason: {const: connected}, latency_ms: {type: integer}}
                     - properties: {outcome: {const: failed}, reason: {enum: [connection_failed, timeout]}, latency_ms: {type: integer}}
@@ -2567,6 +2753,8 @@ components:
         - type: object
           additionalProperties: false
           required: [op, revision, reason, group_id, vrf, cidr, department_code, actions]
+          if: {properties: {actions: {contains: {const: manage_probes}}}}
+          then: {properties: {department_code: {type: 'null'}}}
           properties:
             op: {const: add_grant}
             revision: {$ref: '#/components/schemas/AccessRevision'}
@@ -2579,6 +2767,8 @@ components:
         - type: object
           additionalProperties: false
           required: [op, revision, reason, id, vrf, cidr, department_code, actions]
+          if: {properties: {actions: {contains: {const: manage_probes}}}}
+          then: {properties: {department_code: {type: 'null'}}}
           properties:
             op: {const: update_grant}
             revision: {$ref: '#/components/schemas/AccessRevision'}
@@ -2867,6 +3057,7 @@ components:
         single_operator: {const: true, description: '권한 관리자 한 명이 새 변경을 직접 적용하는 계정 서버'}
         pool_vrfs: {type: array, items: {type: string}, minItems: 1, maxItems: 128, uniqueItems: true}
         probes: {const: true, description: 계정 서버에서 지점별 감시 상태 조회를 허용함}
+        probe_vrfs: {type: array, items: {$ref: '#/components/schemas/AccessId'}, minItems: 1, maxItems: 128, uniqueItems: true}
         followup: {const: true, description: '단일 합성 대역의 전환 후 점검 권한 보유. 미지원·권한 밖은 생략한다.'}
         revision: {$ref: '#/components/schemas/AccessRevision'}
         name: {$ref: '#/components/schemas/AccessName'}
@@ -2898,6 +3089,8 @@ components:
               cidr: {$ref: '#/components/schemas/GrantCIDR'}
               department_code: {$ref: '#/components/schemas/GrantDepartment'}
               actions: {$ref: '#/components/schemas/GrantActions'}
+      dependentRequired:
+        probe_vrfs: [grants, vrf_scopes, revision]
       if: {properties: {subject: {const: access}}}
       then:
         properties:
@@ -2945,8 +3138,8 @@ components:
       description: null이면 모든 부서에 적용한다.
     GrantActions:
       type: array
-      description: read는 필수이며 통계 조회를 포함한다. 관리 권한은 부여할 수 없다.
+      description: read는 필수다. 관리망 전체·부서 제한 없음에만 manage_probes를 부여한다. 권한 관리 권한은 부여할 수 없다.
       minItems: 1
       uniqueItems: true
-      items: {type: string, enum: [read, history, request, approve, audit, export]}
+      items: {type: string, enum: [read, history, request, approve, audit, export, manage_probes]}
       contains: {const: read}

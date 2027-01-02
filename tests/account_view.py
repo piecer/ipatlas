@@ -450,6 +450,81 @@ class AccountView(unittest.TestCase):
         p.route('**/api/v2/session', lambda r: r.fulfill(json=session))
         return p, session
 
+    def test_probe_settings_require_matching_vrf_grant_and_retire_on_switch(self):
+        page, session = self.scoped_page(core='10.10.0.0/16', lab='10.10.0.0/16')
+        session['probe_vrfs'] = ['core']
+        session['actions'] = [*session['actions'], 'manage_probes']
+        session['grants'][0]['actions'] = session['actions']
+        calls = []
+
+        def settings(route):
+            calls.append(route.request.url)
+            route.fulfill(json={'as_of': NOW, 'vrf': 'core', 'management_cidr': '10.10.0.0/16', 'write_enabled': True,
+                                'local': False, 'gateways': [], 'services': [], 'networks': ['10.10.0.0/16'],
+                                'scopes': [], 'next_scope': None, 'items': [], 'history': []})
+
+        page.route('**/api/v2/probe-settings*', settings)
+        page.route('**/api/v2/rollups?*', lambda r: r.fulfill(status=503, json={'code': 'ROLLUP_NOT_READY'}))
+        page.route('**/api/v2/addresses?*', lambda r: r.fulfill(status=503, json={'code': 'UNAVAILABLE'}))
+        page.goto(ORIGIN + '/?vrf=core&view=probe-settings')
+        expect(page.locator('#show-probe-settings')).to_be_visible(timeout=2000)
+        expect(page.locator('#ps-add')).to_be_visible()
+        expect(page.locator('#refresh')).to_be_hidden(timeout=1500)
+        page.locator('#vrf').select_option('lab')
+        expect(page.locator('#show-probe-settings')).to_be_hidden()
+        expect(page.locator('#ps-add')).to_have_count(0)
+        expect(page.locator('#refresh')).to_be_visible()
+        page.goto(ORIGIN + '/?vrf=lab&view=probe-settings')
+        expect(page.locator('#search-error')).to_contain_text('Probe')
+        session['grants'][0]['department_code'] = 'SEC'
+        page.goto(ORIGIN + '/?vrf=core&view=probe-settings')
+        expect(page.locator('#search-error')).to_contain_text('Probe')
+        self.assertEqual(calls, [ORIGIN + '/api/v2/probe-settings?vrf=core'])
+
+    def test_probe_network_link_never_selects_the_demo_address_on_restore(self):
+        from tests.portal_browser import address
+
+        p, session = self.scoped_page(core='10.10.0.0/16')
+        session['probes'] = True
+        p.set_viewport_size({'width': 320, 'height': 800})
+        sites = [{'id': chr(97 + i) * 32, 'name': '지' * 40, 'state': 'ready', 'local_cidr': net}
+                 for i, net in enumerate(('10.10.10.0/24', '10.10.10.0/23', '10.10.10.2/32'))]
+        cells = [{'site': s['id'], 'outcome': 'ok', 'reason': 'connected', 'latency_ms': 0,
+                  'source_check': 'match'} for s in sites]
+        p.route('**/api/v2/probes?*', lambda r: r.fulfill(json={
+            'as_of': NOW, 'vrf': 'core', 'snapshot': 'fresh', 'collected_at': NOW, 'remaining_ms': 210000,
+            'sites': sites, 'services': [{'ip': '10.10.10.2', 'port': 443, 'observations': cells}]}))
+
+        def addresses(route):
+            network = parse_qs(urlsplit(route.request.url).query)['cidr'][0]
+            indexes = (2,) if network.endswith('/32') else (1, 2)
+            route.fulfill(json={'as_of': NOW, 'vrf': 'core', 'items': [address('core', i) for i in indexes],
+                                'next_cursor': None, 'restrictions': []})
+
+        p.route('**/api/v2/addresses?*', addresses)
+        p.route('**/api/v2/rollups?*', lambda r: r.fulfill(status=503, json={'code': 'ROLLUP_NOT_READY'}))
+        url = ORIGIN + '/?vrf=core&view=probes'
+        p.goto(url)
+        panel = p.locator('.probe-locations')
+        expect(panel.locator('a')).to_have_count(3)
+        self.assertTrue(p.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+        with p.expect_request('**/api/v2/rollups?*') as stats:
+            panel.get_by_text('10.10.10.0/23', exact=True).click()
+        self.assertEqual(parse_qs(urlsplit(stats.value.url).query),
+                         {'vrf': ['core'], 'cidr': ['10.10.10.0/23'], 'group_by': ['block']})
+        p.goto(url)
+        panel.get_by_text('10.10.10.2/32', exact=True).click()
+        expect(p.locator('#ip')).to_have_text('10.10.10.2')
+        p.goto(url)
+        link = panel.get_by_text('10.10.10.0/24', exact=True)
+        bookmark = link.evaluate('a => a.href')
+        link.click()
+        expect(p.locator('#ip')).to_have_text('10.10.10.1')
+        p.goto(bookmark)
+        expect(p.locator('#ip')).to_have_text('10.10.10.1')
+        p.goto(bookmark + '&ip=10.10.10.2')
+        expect(p.locator('#ip')).to_have_text('10.10.10.2')
+
     def test_session_requires_exact_canonical_vrf_scopes_before_any_reads(self):
         scope = '172.20.0.0/16'
         p, session = self.scoped_page(core=scope)

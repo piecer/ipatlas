@@ -11,9 +11,10 @@ from tests.test_accounts import DOCKER, Browser, private_db, server
 from tests.test_probes import config
 
 
-def seed_hosts(db):
+def seed_hosts(db, *, isolated_scope='127.0.0.0/24'):
     for name in ('edge', 'isolated'):
-        db.execute("INSERT INTO ipam.vrf(vrf,management_cidr) VALUES (%s,'127.0.0.0/24')", (name,))
+        scope = isolated_scope if name == 'isolated' else '127.0.0.0/24'
+        db.execute('INSERT INTO ipam.vrf(vrf,management_cidr) VALUES (%s,%s)', (name, scope))
         db.execute("INSERT INTO ipam.policy_history(vrf,version,valid_from) VALUES (%s,1,'2020-01-01Z')", (name,))
         for i, department in enumerate(('SEC', 'NET', None), start=1):
             (key,), = db.execute('INSERT INTO ipam.address(vrf,ip) VALUES (%s,%s) RETURNING id',
@@ -28,6 +29,94 @@ def seed_hosts(db):
 
 @unittest.skipUnless(DOCKER, 'requires private PostgreSQL')
 class ProbeAccess(unittest.TestCase):
+    def test_location_needs_whole_network_permission_in_addition_to_visible_target(self):
+        import psycopg
+        from jsonschema import ValidationError
+
+        from contracts.check_v2 import validate
+        from ops import accounts, probes
+
+        self.enterContext(private_db(synthetic=True))
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = config()
+        cfg['sites'][0].update(vrf='edge', local_cidr='127.0.0.128/25')
+        cfg['sites'][1].update(vrf='edge', local_cidr='127.0.0.0/23')
+        cfg['services'] = [{'vrf': 'edge', 'ip': f'127.0.0.{i}', 'port': 443} for i in (1, 2)]
+        settings = folder / 'config.json'
+        settings.write_text(json.dumps(cfg))
+        password = token_urlsafe(24)
+        with psycopg.connect() as db:
+            accounts.install(db, local=True)
+            accounts.bootstrap(db, password, local=True)
+            seed_hosts(db)
+            # A department rule, a narrower rule and an unrelated VRF cannot be combined.
+            db.execute("""INSERT INTO ipam.access_grant(group_id,vrf,cidr,actions) VALUES
+                           ('security-team','edge','127.0.0.128/26',ARRAY['read']),
+                           ('security-team','isolated','127.0.0.0/24',ARRAY['read'])""")
+        base = self.enterContext(server(probe_dir=folder))
+        admin = self.enterContext(closing(Browser(base)))
+        admin.login('access', password)
+        temp, new = token_urlsafe(24), token_urlsafe(24)
+        admin.api('auth/admin/reset', {'subject': 'security', 'password': temp})
+        user = self.enterContext(closing(Browser(base)))
+        user.login('security', temp)
+        user.api('auth/password', {'current_password': temp, 'new_password': new})
+        user.login('security', new)
+
+        def read(query=''):
+            result = user.api('probes?vrf=edge' + query)
+            validate('/api/v2/probes', 'get', 200, result)
+            return result
+
+        def sample(site, bindings, _token):
+            checks = {s.endpoint: {'binding': key, 'reason': 'connected', 'latency_ms': 0,
+                                   'source_check': 'match' if s.ip.endswith('.1') else 'mismatch'}
+                      for s, key in bindings.items()}
+            return {'state': 'ready', 'checks': checks}
+
+        with patch.object(probes, 'observe', sample):
+            probes.collect(folder, local=True)
+        limited = read()
+        self.assertNotIn('local_cidr', json.dumps(limited))
+        self.assertNotIn('source_check', json.dumps(limited))
+        self.assertEqual(limited['services'][0]['observations'][0]['outcome'], 'ok')
+        self.assertEqual(limited['sites'][1]['state'], 'unknown')
+        self.assertEqual(read('&ip=127.0.0.2')['sites'], [])
+        with psycopg.connect() as db:
+            db.execute("""INSERT INTO ipam.access_grant(group_id,vrf,cidr,actions)
+                          VALUES ('security-team','edge','127.0.0.128/25',ARRAY['read'])""")
+            db.execute('UPDATE ipam.access_state SET revision=revision+1')
+        visible = read()
+        self.assertEqual(visible['sites'][0].get('local_cidr'), '127.0.0.128/25')
+        self.assertNotIn('local_cidr', visible['sites'][1])
+        self.assertNotIn('mismatch', json.dumps(visible))
+        self.assertEqual(len(visible['services']), 1)
+        first, other = visible['services'][0]['observations']
+        self.assertEqual(first['source_check'], 'match')
+        self.assertNotIn('source_check', other)
+        # Even 'unknown' needs an authorized location, and vice versa.
+        for value in ('unknown', 'match'):
+            other['source_check'] = value
+            with self.subTest(source=value), self.assertRaises(ValidationError):
+                validate('/api/v2/probes', 'get', 200, visible)
+        del other['source_check'], first['source_check']
+        with self.assertRaises(ValidationError):
+            validate('/api/v2/probes', 'get', 200, visible)
+        settings.write_text(json.dumps(dict(cfg, generation='replacement')))
+        invalid = read()
+        self.assertEqual(invalid['snapshot'], 'invalid')
+        self.assertNotIn('local_cidr', json.dumps(invalid))
+        self.assertNotIn('source_check', json.dumps(invalid))
+        settings.write_text(json.dumps(cfg))
+        with psycopg.connect() as db:
+            db.execute("UPDATE ipam.address SET version=version+1 WHERE vrf='edge' AND ip='127.0.0.1'")
+        moved = read()['services'][0]['observations'][0]
+        self.assertEqual((moved['outcome'], moved['source_check']), ('unknown', 'unknown'))
+        with psycopg.connect() as db:
+            db.execute("DELETE FROM ipam.access_grant WHERE vrf='edge' AND cidr='127.0.0.128/25'")
+            db.execute('UPDATE ipam.access_state SET revision=revision+1')
+        self.assertNotIn('local_cidr', json.dumps(read()))
+
     def test_scope_and_per_site_reassignment_on_the_same_ledger(self):
         import psycopg
         from contracts.check_v2 import validate

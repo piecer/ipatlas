@@ -100,7 +100,7 @@ class Preflight(unittest.TestCase):
             self.assertEqual(self.check(profile)['next_step'], 'db/027_replacement_network.sql')
         local.install(self.config, ('db/027_replacement_network.sql',))
         self.assertEqual(self.check('replacement', status=0), {
-            'postgres_major': 17, 'profile': 'replacement', 'common_version': '031',
+            'postgres_major': 17, 'profile': 'replacement', 'common_version': '032',
             'options': ['016', '017', '025', '027'], 'status': 'CURRENT', 'next_step': None})
         self.assertEqual(self.db.execute('SELECT count(*) FROM ipam.observation_audit').fetchone(), (0,))
 
@@ -120,7 +120,7 @@ class Preflight(unittest.TestCase):
             local.install(self.config, (path,))
         self.assertEqual(self.check('observations')['next_step'], 'db/027_replacement_network.sql')
         local.install(self.config, ('db/027_replacement_network.sql',))
-        self.assertEqual(self.check('observations', status=0)['common_version'], '031')
+        self.assertEqual(self.check('observations', status=0)['common_version'], '032')
 
     def test_flexible_ipv4_upgrade_with_existing_replacement(self):
         from ops import accounts, local
@@ -153,7 +153,7 @@ class Preflight(unittest.TestCase):
         local.install(self.config, local.MIGRATIONS[end:])
         self.assertEqual(snapshot(), before)
         result = self.check('replacement', status=0)
-        self.assertEqual((result['common_version'], result['options']), ('031', ['016', '017', '025', '027']))
+        self.assertEqual((result['common_version'], result['options']), ('032', ['016', '017', '025', '027']))
 
     def test_directory_upgrade_preserves_accounts_and_history(self):
         from ops import accounts, local
@@ -196,8 +196,160 @@ class Preflight(unittest.TestCase):
         self.assertEqual(snapshot(), before)
         self.assertEqual(self.check('accounts')['next_step'], 'db/031_wide_exports.sql')
         local.install(self.config, ('db/031_wide_exports.sql',))
-        self.assertEqual(self.check('accounts', status=0)['common_version'], '031')
         self.assertEqual(snapshot(), before)
+        self.assertEqual(self.check('accounts')['next_step'], 'db/032_probe_registry.sql')
+        local.install(self.config, ('db/032_probe_registry.sql',))
+        self.assertEqual(self.check('accounts', status=0)['common_version'], '032')
+        self.assertEqual(snapshot(), before)
+
+    def test_probe_upgrade_preserves_grants_and_requires_unrestricted_read(self):
+        import psycopg
+
+        from ops import local
+
+        end = local.MIGRATIONS.index('db/031_wide_exports.sql') + 1
+        local.install(self.config, local.MIGRATIONS[:end])
+        db = self.db
+        db.execute("INSERT INTO ipam.vrf VALUES ('east','192.0.2.0/24')")
+        db.execute("INSERT INTO ipam.department VALUES ('OPS','Operations')")
+        db.execute("INSERT INTO ipam.access_group(id,name) VALUES ('east','East')")
+        grant = """INSERT INTO ipam.access_grant(group_id,vrf,cidr,department_code,actions)
+                   VALUES ('east','east','192.0.2.0/24',%s,%s)"""
+        old = ['read', 'history', 'request', 'approve', 'audit', 'export']
+        db.execute(grant, ('OPS', old))
+        before = db.execute('TABLE ipam.access_grant').fetchall()
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            db.execute(grant, (None, ['read', 'manage_probes']))
+        step = 'db/032_probe_registry.sql'
+        self.assertEqual(local.MIGRATIONS[end:end + 1], (step,))
+        local.install(self.config, (step,))
+        self.assertEqual(db.execute('TABLE ipam.access_grant').fetchall(), before)
+        db.execute(grant, (None, ['read', 'manage_probes']))
+        db.execute(grant, (None, old + ['manage_probes']))
+        for dept, actions in (('OPS', ['read', 'manage_probes']), (None, ['manage_probes']),
+                              (None, ['read', 'unknown']), (None, old + ['manage_probes', 'read'])):
+            with self.subTest(dept=dept, actions=actions), self.assertRaises(psycopg.errors.CheckViolation):
+                db.execute(grant, (dept, actions))
+
+    def test_probe_registry_sources_and_limits_without_options(self):
+        import psycopg
+
+        from ops import local
+
+        local.install(self.config)
+        db = self.db
+        self.assertEqual(db.execute("SELECT to_regclass('ipam.probe') IS NOT NULL").fetchone(), (True,))
+        db.execute("INSERT INTO ipam.vrf VALUES ('east','192.0.2.0/24'),('west','192.0.2.0/24')")
+        db.execute("""INSERT INTO ipam.observation_scope(scope_id,source,vrf,network,evidence_type)
+                      VALUES ('a','lan','east','192.0.2.0/24','ARP'),('b','dhcp','east','192.0.2.0/24','LEASE')""")
+        insert = """INSERT INTO ipam.probe(vrf,id,kind,name,local_cidr,enabled,origin,scope_id,sealed,version)
+                    VALUES (%s,%s,%s,%s,%s,true,%s,%s,%s,gen_random_uuid())"""
+        origin = 'https://east.example'
+        remote = ('east', 'p_1', 'revealnetwork', '지' * 40, '192.0.2.0/24', origin, None, b'x' * 2048)
+        db.execute(insert, remote)
+        db.execute(insert, ('west', *remote[1:-1], None))
+        db.execute(insert, ('east', 'a', 'arp', 'A', '192.0.2.0/24', None, 'a', None))
+        db.execute(insert, ('east', 'b' * 32, 'lease', 'B', '192.0.2.0/24', None, 'b', None))
+        for probe_id, src, scope in (('p_1', 'https://other.example', None), ('other', origin, None),
+                                     ('other', None, 'a')):
+            with self.subTest(id=probe_id, scope=scope), self.assertRaises(psycopg.errors.UniqueViolation):
+                db.execute(insert, ('east', probe_id, 'arp' if scope else 'revealnetwork', 'X',
+                                    '192.0.2.0/24', src, scope, None))
+        for change in ("id='X'", "id='a-b'", "id=repeat('a',33)", "name=''", "name=repeat('x',41)",
+                       "local_cidr='::/0'", "kind='other'", 'origin=NULL', "scope_id='a'",
+                       "sealed=repeat('x',2049)::bytea"):
+            with self.subTest(change=change), self.assertRaises(psycopg.errors.CheckViolation):
+                db.execute(f"UPDATE ipam.probe SET {change} WHERE vrf='east' AND id='p_1'")
+        for change in ('scope_id=NULL', "origin='https://other.example'", "sealed='x'::bytea", "kind='other'"):
+            with self.subTest(change=change), self.assertRaises(psycopg.errors.CheckViolation):
+                db.execute(f"UPDATE ipam.probe SET {change} WHERE kind='arp'")
+        with self.assertRaises(psycopg.errors.ForeignKeyViolation):
+            db.execute("UPDATE ipam.probe SET scope_id='missing' WHERE kind='lease'")
+        with self.assertRaises(psycopg.errors.NotNullViolation):
+            db.execute("UPDATE ipam.probe SET version=NULL WHERE kind='lease'")
+
+    def test_probe_audit_snapshots_and_lookup_indexes(self):
+        import psycopg
+
+        from ops import local
+
+        local.install(self.config)
+        db = self.db
+        indexes = db.execute("""SELECT tablename,split_part(indexdef,' USING btree ',2)
+            FROM pg_indexes WHERE schemaname='ipam' AND indexname IN ('observation_event_probe','probe_audit_history')
+            ORDER BY tablename""").fetchall()
+        self.assertEqual(indexes, [('observation_event', '(scope_id, received_at DESC)'),
+                                   ('probe_audit', '(vrf, at DESC, request_id DESC)')])
+        db.execute("INSERT INTO ipam.vrf VALUES ('east','192.0.2.0/24')")
+        db.execute("INSERT INTO ipam.access_user VALUES ('staff','Staff',true)")
+        insert = """INSERT INTO ipam.probe_audit
+                    (request_id,vrf,id,kind,actor,op,reason,before_data,after_data,token_changed)
+                    VALUES (gen_random_uuid(),'east','a','arp','staff',%s,%s,%s,%s,false) RETURNING at"""
+        for op, before, after in (('create', None, '{}'), ('update', '{}', '{}'), ('delete', '{}', None)):
+            (at,), = db.execute(insert, (op, '가' * 200, before, after)).fetchall()
+            self.assertIsNotNone(at)
+        for args in (('delete', 'x', None, None), ('other', 'x', '{}', None),
+                     ('create', '', None, '{}'), ('create', 'x' * 201, None, '{}')):
+            with self.subTest(args=args), self.assertRaises(psycopg.errors.CheckViolation):
+                db.execute(insert, args)
+        with self.assertRaises(psycopg.errors.ForeignKeyViolation):
+            db.execute("UPDATE ipam.probe_audit SET actor='missing'")
+        with self.assertRaises(psycopg.errors.UniqueViolation):
+            db.execute('INSERT INTO ipam.probe_audit SELECT * FROM ipam.probe_audit LIMIT 1')
+
+    def test_probe_web_roles_read_ciphertext_and_only_append_audit(self):
+        import psycopg
+
+        from ops import accounts, local
+        from tests.test_observation_ops import invoke
+
+        local.install(self.config)
+        db = self.db
+        accounts.install(db)
+        self.bootstrap()
+        with psycopg.connect() as web:
+            accounts.ready(web)
+        for column in ('before_data', 'after_data'):
+            with self.subTest(column=column), psycopg.connect() as web, web.transaction(force_rollback=True):
+                web.execute(f'ALTER TABLE ipam.probe_audit RENAME COLUMN {column} TO missing_column')
+                with self.assertRaises(psycopg.errors.UndefinedColumn):
+                    accounts.ready(web)
+        invoke('install')
+        local.install(self.config, ('docs/Small-Site-Roles.sql', 'docs/Small-Site-Writer.sql',
+                                    'docs/Small-Site-Handover.sql'))
+        db.execute("INSERT INTO ipam.vrf VALUES ('east','192.0.2.0/24')")
+        for role in ('ipatlas_web_read', 'ipatlas_web_write', 'ipatlas_publish', 'ipatlas_inspect', 'ipatlas_handover'):
+            for table in ('ipam.probe', 'ipam.probe_audit'):
+                with self.subTest(role=role, table=table):
+                    rights = db.execute("""SELECT has_table_privilege(%s,%s,'SELECT'),
+                        has_any_column_privilege(%s,%s,'SELECT'),
+                        has_any_column_privilege(%s,%s,'INSERT'), has_any_column_privilege(%s,%s,'UPDATE'),
+                        has_table_privilege(%s,%s,'DELETE'), has_table_privilege(%s,%s,'TRUNCATE,TRIGGER,MAINTAIN')""",
+                                        (role, table) * 6).fetchone()
+                    writer = role == 'ipatlas_web_write'
+                    read = writer or role == 'ipatlas_web_read'
+                    edit = writer and table == 'ipam.probe'
+                    self.assertEqual(rights, (read, read, writer, edit, edit, False))
+        with db.transaction():
+            db.execute('SET LOCAL ROLE ipatlas_web_write')
+            db.execute("""INSERT INTO ipam.probe(vrf,id,kind,name,local_cidr,enabled,origin,sealed,version)
+                VALUES ('east','p','revealnetwork','P','192.0.2.0/24',true,
+                        'https://east.example','x',gen_random_uuid())""")
+            db.execute("UPDATE ipam.probe SET enabled=false WHERE id='p'")
+            db.execute("""INSERT INTO ipam.probe_audit(request_id,vrf,id,kind,actor,op,reason,after_data,token_changed)
+                VALUES (gen_random_uuid(),'east','p','revealnetwork','access','create','등록','{}',true)""")
+        with db.transaction():
+            db.execute('SET LOCAL ROLE ipatlas_web_read')
+            self.assertEqual(db.execute('SELECT enabled,sealed FROM ipam.probe').fetchall(), [(False, b'x')])
+            self.assertEqual(db.execute('SELECT token_changed FROM ipam.probe_audit').fetchall(), [(True,)])
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege), db.transaction():
+                db.execute('DELETE FROM ipam.probe')
+        with db.transaction():
+            db.execute('SET LOCAL ROLE ipatlas_web_write')
+            self.assertEqual(db.execute('DELETE FROM ipam.probe').rowcount, 1)
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege), db.transaction():
+                db.execute('DELETE FROM ipam.probe_audit')
+        self.assertEqual(db.execute('SELECT count(*) FROM ipam.probe_audit').fetchone(), (1,))
 
     def seed_exports(self):
         db = self.db
@@ -241,8 +393,15 @@ class Preflight(unittest.TestCase):
         local.install(self.config, (step,))
         self.assertEqual(snapshot(), before)
         for profile in profiles:
-            self.assertEqual(self.check(profile, status=0), {
+            self.assertEqual(self.check(profile), {
                 'postgres_major': 17, 'profile': profile, 'common_version': '031',
+                'options': ['016', '017', '025', '027'], 'status': 'UPGRADE_REQUIRED',
+                'next_step': 'db/032_probe_registry.sql'})
+        local.install(self.config, ('db/032_probe_registry.sql',))
+        self.assertEqual(snapshot(), before)
+        for profile in profiles:
+            self.assertEqual(self.check(profile, status=0), {
+                'postgres_major': 17, 'profile': profile, 'common_version': '032',
                 'options': ['016', '017', '025', '027'], 'status': 'CURRENT', 'next_step': None})
         self.db.execute('ALTER TABLE ipam.export_job DROP CONSTRAINT export_job_wide_cidr_check')
         self.db.execute('ALTER TABLE ipam.export_audit DROP CONSTRAINT export_audit_wide_row_count_check')
@@ -538,7 +697,7 @@ class Preflight(unittest.TestCase):
 
         cid = recovery._private_container(self.config)
         start = 0
-        for version in ('015', '030', '031'):
+        for version in ('015', '030', '031', '032'):
             end = next(i + 1 for i, path in enumerate(local.MIGRATIONS) if path[3:6] == version)
             local.install(self.config, local.MIGRATIONS[start:end])
             start = end
@@ -558,6 +717,15 @@ class Preflight(unittest.TestCase):
                     drift = preflight.inspect(restored, 'common')
                     self.assertEqual((drift['status'], drift['next_step']), ('SCHEMA_MISMATCH', None))
                     self.assertEqual(drift['changed'], ['table:access_grant', 'table:export_audit', 'table:export_job'])
+                if version == '032':
+                    restored.execute('ALTER TABLE ipam.access_grant DROP CONSTRAINT access_grant_actions_check')
+                    restored.execute('ALTER TABLE ipam.probe DROP CONSTRAINT probe_sealed_check')
+                    restored.execute('ALTER TABLE ipam.probe_audit ALTER COLUMN token_changed DROP NOT NULL')
+                    restored.execute('DROP INDEX ipam.observation_event_probe, ipam.probe_audit_history')
+                    drift = preflight.inspect(restored, 'common')
+                    self.assertEqual((drift['status'], drift['next_step']), ('SCHEMA_MISMATCH', None))
+                    self.assertEqual(drift['changed'], ['table:access_grant', 'table:probe', 'table:probe_audit'])
+                    self.assertEqual(drift['missing'], ['index:observation_event_probe', 'index:probe_audit_history'])
 
     def test_pg17_reference_matches_fresh_migrations(self):
         from ops import accounts, local, preflight
