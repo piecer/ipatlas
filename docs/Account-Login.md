@@ -29,6 +29,8 @@ python -m ops.accounts serve --origin https://atlas.example.internal:8443 \
 
 `--enable-writes` 생략 시 원장·권한 편집과 다른 사용자 비밀번호 초기화·세션 일괄 종료는 막지만 본인 비밀번호 변경, 세션 관리 및 인증 감사 기록은 계속 동작한다. 실행 DB 역할에 필요한 테이블·시퀀스 권한을 별도 부여한다. 인증 테이블과 백업은 공개하거나 일반 조회 사용자와 공유하지 않는다. 운영 데이터·조직·VRF·정책의 최초 등록, 관측 수집 및 집계 발행은 계정 설치와 별개다. 빈 DB에는 체험 부서나 대역 권한이 자동 생성되지 않는다.
 
+조회 웹도 기동과 요청 처리 시 `ipam.access_state`의 정책 버전을 `FOR SHARE`로 잠근다. `SELECT` 외에 `UPDATE(revision)` 열 권한이 필요하다. 정책 행이 없으면 기동하지 않는다. [소규모 전용 DB 역할 예시](Small-Site-Roles.sql)는 016·017 설치 후의 조회 웹용이며 설정·승인 쓰기용 역할이 아니다.
+
 기본 권한 분리 모드에서는 최초 로그인 후 **접근 권한 관리 → 운영 초기 설정**에서 [VRF·부서 등록부터 첫 대역 배정까지](Initial-Setup.md) 진행한다. 빈 DB에서는 별도 시연 데이터 적재가 필요 없다.
 
 ### 1인 운영
@@ -69,6 +71,8 @@ JSON 한 건의 `common_version`은 공통 단계, `options`는 확인한 선택
 점검 역할에는 DB 접속과 `ipam` 스키마 사용, 시스템 카탈로그 조회가 필요하다. 016이 있으면 목표와 무관하게 `login_profile(version,local_only)`와 `login_user(subject,must_change)`를 조회한다. 017 설치 전 범위 확인에는 `observation_scope(scope_id)` 조회도 허용한다. 이 조회에 행 필터가 적용되면 불완전한 결과 대신 실패한다. 비밀번호 검증값·세션·관측 본문 조회나 DDL 권한은 필요 없다.
 
 별도 설치 이력표가 없으므로 PostgreSQL 17의 `ipam` 객체 이름과 정의를 `ops/preflight_pg17.json`에 대조한다. 열·제약, 인덱스 정의와 유효 상태, 뷰, 함수 본문, 사용자 트리거와 활성 상태 등을 확인한다. 이름이 같은 함수 교체도 구분하며 정의의 표기 차이로도 불일치할 수 있다. 객체가 512개를 넘거나 이름이 중복되어 구분할 수 없으면 실패한다. 기준 파일은 `tests/test_evidence_upgrade.py`의 `test_pg17_reference_matches_fresh_migrations`에서 격리된 새 DB로 재생성해 바이트 단위로 비교한다. 점검은 과거 SQL 실행 증명이나 데이터 정합성·관리자 권한·시퀀스 값·운영 준비 검사가 아니다.
+
+PostgreSQL 17의 `pg_dump` → `pg_restore`는 일부 `BETWEEN` 조건을 펼쳐 `AND` 괄호를 바꾼다. `access_grant`(015·028), `export_job`·`export_audit`(031)는 격리 복원으로 재현한 테이블 전체 지문만 추가로 인정한다. 제약을 삭제하거나 임의로 바꾸면 여전히 불일치다. [소규모 운영 점검](Small-Site.md)은 이 구조 검사와 원장·계정·발행 대조를 같은 읽기 전용 트랜잭션에서 실행한다.
 
 ### 기존 원장 갱신
 

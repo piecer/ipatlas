@@ -114,7 +114,9 @@ def _approve(db, **fields):
             'audit_id': result['audit_id'], 'diff_hash': request['diff_hash']}
 
 
-def _archive(cid, db, point):
+def _archive(cid, db, point, *, primary=PRIMARY):
+    if primary not in (PRIMARY, f'{WORK}/primary') or db.execute('SHOW data_directory').fetchone() != (primary,):
+        raise RuntimeError('Wrong synthetic WAL source')
     # The base contains streamed WAL only through backup completion. Switch
     # *after* the second commit so the archive includes even the unwanted work.
     last, = db.execute('SELECT pg_walfile_name(pg_switch_wal())').fetchone()
@@ -125,19 +127,24 @@ def _archive(cid, db, point):
     segments = [row[0] for row in rows]
     if not segments or segments[-1] != last:
         raise RuntimeError('Missing completed WAL')
-    _exec(cid, 'cp', *(f'{PRIMARY}/pg_wal/{name}' for name in segments), WAL)
+    _exec(cid, 'cp', *(f'{primary}/pg_wal/{name}' for name in segments), WAL)
     return segments
 
 
 @contextmanager
-def _restore(cid):
-    # Keep the verified base immutable. The second postmaster shares neither
-    # PGDATA nor the primary's host-mounted socket. Wait for promotion, not
-    # just hot-standby readiness.
+def _restore(cid, *, resume=False):
+    # Default: in-container verification only. The separate R2 container needs
+    # a different Unix socket from its own seed for the loopback account server.
+    if resume:
+        from ops.failover import STANDBY
+        socket, port = recovery.SOCKET, STANDBY
+    else:
+        socket, port = SOCKET, '5432'
     _exec(cid, 'cp', '-a', BASE, COPY)
     settings = f"""
 listen_addresses = ''
-unix_socket_directories = '{SOCKET}'
+unix_socket_directories = '{socket}'
+port = {port}
 timezone = 'UTC'
 hot_standby = off
 restore_command = 'cp {WAL}/%f %p'
@@ -152,8 +159,8 @@ recovery_target_action = 'promote'
         # pg_ctl can return at consistency, while the server still rejects
         # connections. Retry only that status (1), bounded inside the container.
         _exec(cid, 'timeout', '60', 'sh', '-ec',
-              'until pg_isready -q -t 2 -h "$1" -p 5432 -U postgres -d ipatlas; '
-              'do [ "$?" -eq 1 ] || exit 1; sleep 0.2; done', 'wait', SOCKET)
+              'until pg_isready -q -t 2 -h "$1" -p "$2" -U postgres -d ipatlas; '
+              'do [ "$?" -eq 1 ] || exit 1; sleep 0.2; done', 'wait', socket, port)
         yield
     finally:
         _exec(cid, *ctl, '-m', 'fast', 'stop')

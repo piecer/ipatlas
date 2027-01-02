@@ -50,6 +50,20 @@ class ReceiptTests(unittest.TestCase):
 
 
 class OwnershipTests(unittest.TestCase):
+    def test_wrong_wal_source_stops_before_switch_or_copy(self):
+        from unittest.mock import Mock
+
+        from ops import pitr
+
+        db = Mock()
+        db.execute.return_value.fetchone.return_value = (pitr.PRIMARY,)
+        with patch.object(pitr, '_exec') as execute:
+            for invalid in (f'{pitr.WORK}/primary', '/tmp/other'):
+                with self.assertRaisesRegex(RuntimeError, 'Wrong synthetic WAL source'):
+                    pitr._archive('a' * 64, db, {}, primary=invalid)
+            db.execute.assert_called_once_with('SHOW data_directory')
+            execute.assert_not_called()
+
     def test_started_copy_is_stopped_if_not_ready_after_pg_ctl_returns(self):
         from ops import pitr
 
@@ -57,12 +71,12 @@ class OwnershipTests(unittest.TestCase):
             if 'pg_isready' in ' '.join(args):
                 raise RuntimeError('not ready')
 
-        with patch.object(pitr, '_exec', side_effect=command) as execute:
-            with self.assertRaisesRegex(RuntimeError, 'not ready'):
-                with pitr._restore('a' * 64):
+        for resume in (False, True):
+            with self.subTest(resume=resume), patch.object(pitr, '_exec', side_effect=command) as execute:
+                with self.assertRaisesRegex(RuntimeError, 'not ready'), pitr._restore('a' * 64, resume=resume):
                     self.fail('Do not read before promotion')
-            self.assertEqual('stop', execute.call_args.args[-1])
-            self.assertIn(pitr.COPY, execute.call_args.args)
+                self.assertEqual('stop', execute.call_args.args[-1])
+                self.assertIn(pitr.COPY, execute.call_args.args)
 
     def test_refuse_wrong_container_or_non_synthetic_primary_before_backup(self):
         from ops import pitr
@@ -91,6 +105,19 @@ class OwnershipTests(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv('IPATLAS_PITR_TEST') == 'yes', 'opt in to a new private PostgreSQL')
 class PhysicalRecoveryTests(unittest.TestCase):
+    def test_resume_after_crash_in_separate_container(self):
+        from tests.recovery_resume import exercise
+
+        report = exercise()
+        self.assertEqual(report['target_lsn'], report['replay_lsn'])
+        self.assertEqual(report['sessions_retired'], 2)
+        self.assertEqual(report['recovered_approvals'], 1)
+        self.assertEqual(report['excluded_approvals'], 1)
+        self.assertEqual(report['linked_after_resume'], 2)
+        self.assertGreater(report['approval_age_ms'], 0)
+        self.assertGreater(report['business_resume_ms'], report['database_ready_ms'])
+        print('PASS R2 synthetic:', json.dumps(report, sort_keys=True))
+
     def test_physical_replay_cli(self):
         result = subprocess.check_output([sys.executable, '-B', '-m', 'ops.pitr'],
                                          cwd=local.ROOT, timeout=180)

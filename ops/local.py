@@ -176,6 +176,7 @@ def check_browser(config):
     run(config, python, '-m', 'unittest', '-v', 'tests.pool_tree_view')
     run(config, python, '-m', 'tests.pools_browser')
     run(config, python, '-m', 'tests.practice_browser')
+    run(config, python, '-m', 'tests.small_demo_browser')
     run(config, python, '-m', 'unittest', '-v', 'tests.login_view', 'tests.account_view')
     run(config, python, '-m', 'tests.accounts_browser')
     run(config, python, '-m', 'tests.single_operator_browser')
@@ -260,6 +261,10 @@ def main():
                       help='Guided single-browser verification with writes on disposable four-VRF data')
     demo.add_argument('--quick-apply', action='store_true',
                       help='Offer one-step changes after preview for the demo manager (requires --practice)')
+    small = sub.add_parser('small-site', allow_abbrev=False, help='Disposable 10-user, ten-/24 office on loopback')
+    small.add_argument('--port', type=int, default=18772)
+    small.add_argument('--no-monitoring', action='store_true', help='No simulated coverage on any block')
+    small.set_defaults(enable_writes=True, practice=False, accounts=False, read_workers=1)
     pilot = sub.add_parser('pilot', help='S2 read-only core pilot with synthetic SSO')
     pilot.add_argument('--port', type=int, default=18767)
     pilot.add_argument('--subject', choices=('soc', 'security'), default='soc')
@@ -289,9 +294,19 @@ def main():
         parser.error('Do not disable Python assertions')
     if args.mode == 'pilot' and (args.browser and not args.check or args.outage and args.check):
         parser.error('use --browser only with --check, --outage only without --check')
-    serving = args.mode == 'demo' or (args.mode == 'pilot' and not args.check)
+    if args.mode == 'small-site' and not 1024 <= args.port <= 65535:
+        parser.error('small-site requires an unprivileged port (1024..65535)')
+    serving = args.mode in ('demo', 'small-site') or (args.mode == 'pilot' and not args.check)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
+        if args.mode == 'small-site':
+            from ops.small_demo import seed
+
+            with private_engine(), private_postgres() as config:
+                install(config)
+                seed(config, monitoring=not args.no_monitoring)
+                print('합성 데이터 · 종료 시 초기화 · 외부 수집 없음', flush=True)
+                return demo_server(config, args)
         with private_postgres() as config:
             install(config)
             if args.mode == 'pilot':

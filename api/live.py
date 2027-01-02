@@ -272,12 +272,14 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
 
     def demo_roles():
         # Only the fixed picker IDs, never directory names or custom users.
-        choices = [subject for subject, _, _ in USERS]
         with pool.connection() as db:
+            (small_site,), = db.execute("SELECT to_regclass('ipam_demo.small_site') IS NOT NULL").fetchall()
+            choices = (['maker', 'checker', 'access', *(f'reader{i}' for i in range(1, 8))]
+                       if small_site else [subject for subject, _, _ in USERS])
             rows = db.execute('''SELECT subject FROM ipam.access_user
                                  WHERE enabled AND deleted_at IS NULL AND subject=ANY(%s)''', (choices,))
             enabled = {row[0] for row in rows}
-            return ' '.join(subject for subject in choices if subject in enabled)
+            return ' '.join(subject for subject in choices if subject in enabled), small_site
 
     @app.get('/')
     async def portal(request: Request):
@@ -288,8 +290,10 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
         if pilot or app.state.cutover:
             mode = 'data-pilot="core"' if pilot else 'data-rehearsal="lab"'
         elif writes:
-            roles = await run_in_threadpool(demo_roles)
+            roles, small_site = await run_in_threadpool(demo_roles)
             mode = f'data-demo-roles="{roles}"'
+            if small_site:
+                mode += ' data-small-site="true"'
             if practice:
                 mode += ' data-practice="true"'
                 if quick_apply:

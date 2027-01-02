@@ -1,0 +1,26 @@
+[Unit]
+Description=IPAtlas audited rollup publication (one scheduler per database)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=ipatlas-publish
+WorkingDirectory=/opt/ipatlas
+EnvironmentFile=/etc/ipatlas/publish.env
+ExecStart=/usr/bin/env /opt/ipatlas/.venv/bin/python -B -E -s -m ops.observations schedule --ticket ${ATLAS_TICKET} --interval-seconds 60 --diagnose
+Restart=no
+TimeoutStopSec=360s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
