@@ -729,6 +729,34 @@ def preview_revoke(page):
     ])
 
 
+def preview_expanded_probe_grants(page):
+    page.reload()
+    data = account_directory(page)
+    current = '10.10.0.0/15'
+    data['vrf_scopes']['core'] = current
+    data['grants'][0]['actions'] = ['read', 'manage_probes']
+    data['grants'].append(dict(data['grants'][0], id=3, group_id='ops', cidr=current))
+    reply(page, data)
+    page.locator('#acl-groups').click()
+    page.locator('[data-group=ops]').click()
+    page.locator('[data-revoke-grant="3"]').click()
+    rows = page.locator('#acl-impact li').all_inner_texts()
+    assert [row for row in rows if 'Probe 관리' in row] == [f'잃음 · core · {current} · 전체 부서 · Probe 관리'], rows
+    assert '다른 경로로 유지 · core · 10.10.0.0/16 · 전체 부서 · 조회·통계' in rows
+    no_overflow(page)
+    page.keyboard.press('Escape')
+    assert '재위임 필요' in page.locator('[data-grant="1"]').inner_text()
+    page.locator('#acl-action').select_option('manage_probes')
+    assert page.locator('[data-grant]').evaluate_all('els => els.map(e => e.dataset.grant)') == ['3']
+    page.locator('#acl-action').select_option('')
+    page.locator('[data-group=net]').click()
+    page.locator('[data-revoke-grant="1"]').click()
+    assert 'Probe 관리' not in page.locator('#acl-impact').inner_text()
+    assert page.evaluate('calls.every(c => !c.payload)')
+    page.keyboard.press('Escape')
+    page.evaluate('dispose()')
+
+
 def preview_move(page):
     page.reload()
     data = snapshot()
@@ -927,6 +955,21 @@ def review_conflicts(page):
         else:
             assert '이전 초안' in page.locator('#acl-status').inner_text()
     assert restored == ['sibling'], restored
+
+    # A wider VRF can change the effect of a revoke without changing any rule ID or field.
+    page.reload()
+    data = account_directory(page)
+    data['grants'][0]['actions'].append('manage_probes')
+    reply(page, data)
+    page.locator('#acl-groups').click()
+    page.locator('[data-group=net]').click()
+    page.locator('[data-revoke-grant="1"]').click()
+    assert 'Probe 관리' in page.locator('#acl-impact').inner_text()
+    submit(page, data, 'revoke_grant', confirm=True, id=1)
+    data['vrf_scopes']['core'] = '10.10.0.0/15'
+    conflict()
+    assert not page.locator('dialog[open]').count()
+    assert '이전 초안' in page.locator('#acl-status').inner_text()
 
     for operation in ('revoke', 'move', 'rename'):
         restored = []
@@ -2141,6 +2184,7 @@ def main():
         inspect_scope_setup(page)
         inspect_setup(page)
         preview_revoke(page)
+        preview_expanded_probe_grants(page)
         preview_move(page)
         preview_limits(page)
         review_conflicts(page)

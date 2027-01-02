@@ -77,6 +77,48 @@ class OperatorChecks(unittest.TestCase):
         self.assertFalse((self.folder / 'latest.json').exists())
 
     @unittest.skipUnless(DOCKER, 'requires private PostgreSQL')
+    def test_managed_inspection_reports_active_sites_when_whole_vrf_leaves_policy(self):
+        import psycopg
+
+        from ops import accounts, probes
+        from tests.test_probe_settings import policy
+
+        self.enterContext(private_db(synthetic=True))
+        with psycopg.connect() as db:
+            accounts.install(db, local=True)
+            seed_hosts(db)
+            db.execute("""INSERT INTO ipam.probe(vrf,id,name,kind,enabled,local_cidr,origin,version)
+                          SELECT vrf,'office','지점','revealnetwork',true,'127.0.0.0/24'::cidr,
+                                 'http://127.0.0.1:9091',gen_random_uuid()
+                          FROM ipam.vrf WHERE vrf IN ('edge','isolated')""")
+        (self.folder / 'config.json').write_text(json.dumps(policy()))
+
+        def sample(site, bindings, _token):
+            self.assertEqual(site.vrf, 'edge')
+            return {'state': 'ready', 'checks': {s.endpoint: {'binding': key, 'reason': 'connected',
+                    'latency_ms': 0, 'source_check': 'match'} for s, key in bindings.items()}}
+
+        with patch.object(probes, 'observe', sample):
+            probes.collect(self.folder, local=True)
+        latest = self.folder / 'latest-edge.json'
+        before = latest.read_bytes()
+        for flag in ('--check', '--status', '--review'):
+            with self.subTest(flag=flag):
+                code, text = self.invoke('--local-accounts', flag)
+                self.assertEqual(code, 3, text)
+                self.assertIn('vrf=isolated active=1 authorized=0', text)
+                self.assertIn('vrf=edge active=1 authorized=1', text)
+                self.assertNotIn('9091', text)
+        with psycopg.connect() as db:
+            db.execute("UPDATE ipam.probe SET enabled=false WHERE vrf='isolated'")
+        for flag in ('--check', '--status', '--review'):
+            code, text = self.invoke('--local-accounts', flag)
+            self.assertEqual(code, 0, text)
+            self.assertNotIn('isolated', text)
+        self.assertEqual(before, latest.read_bytes())
+        self.assertFalse((self.folder / 'latest-isolated.json').exists())
+
+    @unittest.skipUnless(DOCKER, 'requires private PostgreSQL')
     def test_only_sites_inside_their_own_active_management_network_can_run(self):
         import psycopg
 

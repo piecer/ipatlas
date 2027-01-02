@@ -204,6 +204,36 @@ class Registry(unittest.TestCase):
         user.api('probe-settings?vrf=edge', status=404)
         user.api('probe-settings', {'vrf': 'edge'}, status=404)
 
+    def test_expanded_vrf_keeps_stored_grant_but_requires_new_delegation(self):
+        from jsonschema import ValidationError
+
+        from contracts.check_v2 import validate
+
+        self.delegate()
+        user = self.operator()
+        original = self.admin.api('access')
+        self.assertIn('edge', user.api('session')['probe_vrfs'])
+        change = {'op': 'expand_vrf', 'vrf': 'edge', 'scope': '127.0.0.0/23', 'reason': '지점 확장',
+                  'revision': original['revision'], 'policy_version': original['pool_versions']['edge']}
+        saved = self.admin.api('access', change)
+        self.assertEqual(saved['grants'], original['grants'])
+        validate('/api/v2/access', 'post', 200, saved)
+        session = user.api('session')
+        user.headers['X-Access-Revision'] = str(session['revision'])
+        self.assertNotIn('probe_vrfs', session)
+        user.api('probe-settings?vrf=edge', status=404)
+        self.assertNotIn('manage_probes', session['actions'])
+        grant, = [g for g in session['grants'] if g['vrf'] == 'edge']
+        self.assertEqual((grant['cidr'], grant['actions']), ('127.0.0.0/24', ['read']))
+        validate('/api/v2/session', 'get', 200, session)
+        with self.assertRaises(ValidationError):
+            validate('/api/v2/session', 'get', 200, dict(session, actions=[*session['actions'], 'manage_probes']))
+        self.delegate(cidr='127.0.0.0/23')
+        renewed = self.operator().api('session')
+        validate('/api/v2/session', 'get', 200, renewed)
+        self.assertEqual(renewed['probe_vrfs'], ['edge'])
+        self.assertEqual([g['cidr'] for g in renewed['grants'] if 'manage_probes' in g['actions']], ['127.0.0.0/23'])
+
     def test_single_operator_can_manage_passive_links_without_monitoring(self):
         base = self.enterContext(server(single_operator=True))
         user = self.enterContext(closing(Browser(base)))

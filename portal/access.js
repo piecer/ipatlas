@@ -16,11 +16,15 @@ const freshReview = new Set(['dissolve_group', 'delete_user', 'update_department
 const stamp = iso => new Date(Date.parse(iso) + 9 * 3600000).toISOString().slice(0, 19).replace('T', ' ') + ' KST';
 const identity = item => `${item.name} · ${item.subject ?? item.id}`;
 const sameSet = (a, b) => a.length === b.length && a.every(value => b.includes(value));
-const grantActions = grant => grant.actions.map(key => actions[key]).join(', ');
+// Keep the stored rule editable after expansion; only a whole VRF confers management.
+const effective = (model, g, key) => g.actions.includes(key) && (key !== 'manage_probes' ||
+  (g.department_code === null && g.cidr === model.scopes.get(g.vrf)));
+const actionLabel = (model, g, key) => effective(model, g, key) ? actions[key] : `${actions[key]} (재위임 필요)`;
+const grantActions = (model, grant) => grant.actions.map(key => actionLabel(model, grant, key)).join(', ');
 const groupPath = (model, id) => model.paths.get(id).map(key => model.byId.get(key).name).join(' › ');
 const scopeName = (model, g) => model.departments.get(g.department_code) ?? g.department_code ?? '전체 부서';
-const ruleDescription = (model, g) => `${g.vrf} · ${g.cidr} · ${scopeName(model, g)} · ${grantActions(g)}`;
-const applies = (g, {vrf, action, code, specific}) => (!vrf || g.vrf === vrf) && (!action || g.actions.includes(action)) &&
+const ruleDescription = (model, g) => `${g.vrf} · ${g.cidr} · ${scopeName(model, g)} · ${grantActions(model, g)}`;
+const applies = (model, g, {vrf, action, code, specific}) => (!vrf || g.vrf === vrf) && (!action || effective(model, g, action)) &&
   (!code || g.department_code === code || (!specific && g.department_code === null));
 const effectiveRules = (model, direct, enabled) => enabled ? [...new Set(direct.flatMap(id => model.rules.get(id)))] : [];
 const recipients = (model, group) => model.users.filter(u => u.groups.some(id => model.paths.get(id).includes(group)));
@@ -252,7 +256,7 @@ function departmentNames(model, codes) {
 
 // Slice only at rule boundaries, independently for each VRF/action, even for /0.
 // Merge adjacent runs even if a redundant grant introduced another boundary.
-function scopeChanges(removed, added, other) {
+function scopeChanges(model, removed, added, other) {
   const changes = {gain: [], loss: [], kept: []};
   const ranges = Object.entries({removed, added, other}).flatMap(([side, grants]) => grants.map(g => {
     const {start, end} = parseNetwork(g.cidr);
@@ -260,7 +264,7 @@ function scopeChanges(removed, added, other) {
   }));
   for (const vrf of new Set([...removed, ...added].map(g => g.vrf))) {
     for (const [action, label] of Object.entries(actions)) {
-      const rules = ranges.filter(r => r.g.vrf === vrf && r.g.actions.includes(action));
+      const rules = ranges.filter(r => r.g.vrf === vrf && effective(model, r.g, action));
       if (!rules.some(r => r.side !== 'other')) continue;
       const edges = [...new Set(rules.flatMap(r => [r.start, r.end]))].sort((a, b) => a - b);
       for (let i = 1; i < edges.length; i++) {
@@ -336,7 +340,7 @@ function impactPreview(model, group, {grant, parent, dissolve}) {
     const other = effectiveRules(model, user.groups, true).filter(g => !removed.includes(g) ||
       (!grant && outside.some(id => model.rules.get(id).includes(g))));
     const ids = other.map(g => g.id).join(',');
-    if (!byRules.has(ids)) byRules.set(ids, scopeChanges(removed, added, other));
+    if (!byRules.has(ids)) byRules.set(ids, scopeChanges(model, removed, added, other));
     const changes = byRules.get(ids);
     for (const key of Object.keys(counts)) if (changes[key].length) counts[key]++;
     if (removed.length || added.length) list.append(impactUser(model, user, changes, !list.childElementCount, active > 1));
@@ -351,7 +355,7 @@ function impactPreview(model, group, {grant, parent, dissolve}) {
 function ruleRow(model, grant, inherited, directLabel = '직접 부여') {
   const source = model.byId.get(grant.group_id);
   return box('acl-grant', box('acl-scope', el('strong', {}, grant.vrf, hint(` · #${grant.id}`)), el('code', {}, grant.cidr), hint(scopeName(model, grant))),
-    box('acl-row acl-badges', ...Object.keys(actions).filter(k => grant.actions.includes(k)).map(k => el('span', {}, actions[k]))),
+    box('acl-row acl-badges', ...Object.keys(actions).filter(k => grant.actions.includes(k)).map(k => el('span', {}, actionLabel(model, grant, k)))),
     box('acl-source', el('b', {className: inherited ? 'acl-inherited' : ''}, inherited ? '상속' : directLabel), hint(identity(source))));
 }
 
@@ -535,7 +539,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       if (payload?.op === 'expand_vrf') {
         status.textContent += ` · ${payload.vrf} · ${payload.scope} · 대역 정책 버전 ${data.pool_versions[payload.vrf]}` +
           (operator ? ' — IP 자원 관리에서 확장된 관리망을 확인하세요.' :
-            ' — 기존 권한은 그대로입니다. 대역 관리에 필요한 새 관리망 전체 권한을 확인하세요.');
+            ' — 기존 규칙은 그대로입니다. 대역 관리와 Probe 관리에 필요한 새 관리망 전체 권한을 확인하세요.');
         setup.querySelector('#setup-vrf').focus();
       }
       if (payload?.op === 'delete_vrf') {
@@ -548,7 +552,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
         status.textContent += ` · ${payload.vrf} · ${payload.cidr} · ${payload.name} — ${guidance}`;
         setup.querySelector('#setup-cidr').focus();
       }
-      if (mode === 'teams' && ['add_grant', 'update_grant'].includes(payload?.op) && !applies(payload, team)) {
+      if (mode === 'teams' && ['add_grant', 'update_grant'].includes(payload?.op) && !applies(model, payload, team)) {
         status.textContent += payload.department_code && payload.department_code !== team.code
           ? ` · 변경한 권한은 현재 부서 필터와 다릅니다. ${scopeName(model, payload)}에서 확인하세요.`
           : ' · 저장한 권한은 현재 필터와 일치하지 않습니다. 조건 초기화로 확인하세요.';
@@ -590,8 +594,9 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       }
       people = members.map(u => [u.subject, u.groups, u.enabled]);
     }
+    const grants = model.grants.filter(g => sources.has(g.group_id) || alternatePaths.has(g.group_id));
     return JSON.stringify([target, model.scopes.get(p.vrf), model.groups.filter(g => sources.has(g.id)), [...alternatePaths],
-      model.grants.filter(g => sources.has(g.group_id) || alternatePaths.has(g.group_id)), people]);
+      grants, grants.filter(g => effective(model, g, 'manage_probes')).map(g => g.id), people]);
   }
 
   function restoreDraft() {
@@ -809,12 +814,12 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       el('p', {}, el('strong', {}, `${vrf} · 현재 관리망 ${current}`), hint(` · 대역 정책 버전 ${version}`)),
       el('label', {}, '새 관리망 (IPv4 CIDR)', scope),
       hint('현재 관리망 전체를 포함하는 더 넓은 상위망만 입력하세요. 확장 후 축소할 수 없습니다.'),
-      el('p', {}, '기존 권한은 자동으로 확대되지 않습니다. 대역 관리에는 부서 제한 없이 새 관리망 전체에 대한 권한이 필요합니다.'),
+      el('p', {}, '기존 권한은 자동으로 확대되지 않습니다. 대역 관리와 Probe 관리에는 부서 제한 없이 새 관리망 전체에 대한 권한이 필요합니다.'),
       el('p', {}, '이 VRF에서 승인 대기 중인 변경은 다시 신청해야 합니다.'),
     ], () => {
       if (!expands(current, scope.value)) return `${current} 전체를 포함하는 더 넓은 IPv4 상위망을 입력하세요.`;
       return {vrf, scope: scope.value, policy_version: version};
-    }, body => `${vrf} 관리망을 확장할까요?\n${current} → ${scopeLabel(body.scope)}\n확장 후 축소할 수 없으며 기존 권한은 그대로입니다.`);
+    }, body => `${vrf} 관리망을 확장할까요?\n${current} → ${scopeLabel(body.scope)}\n확장 후 축소할 수 없으며 Probe 관리 권한은 다시 위임해야 합니다.`);
   }
 
   function deletionBlock(vrf) {
@@ -947,7 +952,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       for (const g of rules) {
         const origin = direct.includes(g.group_id) ? '소속 그룹' : '상속';
         list.append(el('li', {}, el('strong', {}, `${g.vrf} · ${g.cidr} · ${scopeName(model, g)}`),
-          el('span', {}, grantActions(g)), hint(`${origin} · ${identity(model.byId.get(g.group_id))}`)));
+          el('span', {}, grantActions(model, g)), hint(`${origin} · ${identity(model.byId.get(g.group_id))}`)));
       }
       preview.replaceChildren(summary, rules.length ? list : hint('현재 선택으로는 적용되는 IP 권한이 없습니다.'));
     }
@@ -1460,7 +1465,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       choose(groups, key, team);
     }
     function draw() {
-      const matches = model.groups.map(group => ({group, rules: model.rules.get(group.id).filter(g => applies(g, team))}))
+      const matches = model.groups.map(group => ({group, rules: model.rules.get(group.id).filter(g => applies(model, g, team))}))
         .filter(m => m.rules.length);
       const priority = m => m.rules.some(g => g.department_code === team.code && g.group_id === m.group.id) ? 0 :
         m.rules.some(g => g.department_code === team.code) ? 1 : 2;
@@ -1667,7 +1672,7 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
       only.hidden = !model.departments.has(dept.value);
       if (only.hidden) specific.checked = false;
       Object.assign(scope, {vrf: vrf.value, action: action.value, code: dept.value, specific: specific.checked});
-      const matches = grants.filter(g => applies(g, scope));
+      const matches = grants.filter(g => applies(model, g, scope));
       rights.replaceChildren();
       count.textContent = `${matches.length} / ${grants.length}건`;
       const own = matches.filter(g => direct.includes(g.group_id)).length;
