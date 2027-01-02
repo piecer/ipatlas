@@ -69,6 +69,30 @@ class Boundaries(unittest.TestCase):
         with self.assertRaises((OSError, ValueError)):
             create_app(probe_dir=self.folder, accounts=Origin('https://atlas.example'))
 
+    def test_register_local_network_without_changing_service_destinations(self):
+        cfg = config()
+        original = self.load(cfg)
+        cfg['sites'][0]['local_cidr'] = '127.0.0.128/25'
+        current = self.load(cfg)
+        self.assertEqual(str(current.sites[0].local_cidr), '127.0.0.128/25')
+        self.assertIsNone(current.sites[1].local_cidr)
+        self.assertEqual(current.services, original.services)
+        self.assertNotEqual(current.digest, original.digest)
+        for bad in (None, True, 1, [], '', '127.0.0.1', '127.0.0.1/24', '127.0.0.0/024',
+                    '127.0.0.0/255.255.255.0', '::1/128', '10.0.0.0/24', '126.0.0.0/7'):
+            cfg['sites'][0]['local_cidr'] = bad
+            with self.subTest(cidr=bad), self.assertRaises(ValueError):
+                self.load(cfg)
+        for site in cfg['sites']:
+            site['origin'] = site['origin'].replace('http://127.0.0.1', 'https://192.0.2.10')
+        cfg['services'][0]['ip'] = '10.0.0.1'
+        cfg['sites'][0]['local_cidr'] = '10.20.0.0/16'
+        self.assertEqual(str(self.load(cfg, local=False).sites[0].local_cidr), '10.20.0.0/16')
+        for bad in ('127.0.0.0/8', '0.0.0.0/0', '126.0.0.0/7', '169.0.0.0/8', '224.0.0.0/4'):
+            cfg['sites'][0]['local_cidr'] = bad
+            with self.subTest(cidr=bad), self.assertRaises(ValueError):
+                self.load(cfg, local=False)
+
     def test_report_must_match_order_identity_status_and_counts(self):
         from ops.probes import parse_report
         targets = ['127.0.0.1:443', '127.0.0.1:8443']
@@ -91,6 +115,49 @@ class Boundaries(unittest.TestCase):
                 parse_report(invalid, targets)
         data['results'][1]['error_code'] = 'checker_capacity_unavailable'
         self.assertEqual(parse_report(data, targets)[1], ('unavailable', None))
+
+    def test_compare_only_successful_local_sockets_and_discard_raw_sources(self):
+        from api import probes
+        from ops.probes import observe
+
+        cfg = config()
+        cfg['sites'][0]['local_cidr'] = '127.0.0.128/25'
+        cfg['services'] = [{'vrf': 'core', 'ip': '127.0.0.1', 'port': p} for p in range(443, 447)]
+        plan = self.load(cfg)
+        bindings = dict.fromkeys(plan.services, 'a' * 64)
+        rows: list[dict] = [{'kind': 'tcp', 'address': s.endpoint, 'status': 'healthy', 'latency_ms': 0,
+                             'details': {'remote_address': s.endpoint}} for s in bindings]
+        rows[0]['details']['local_address'] = '127.0.0.160:54321'
+        rows[1]['details']['local_address'] = '127.0.0.50:54322'
+        rows[3].update(status='unreachable', error_code='timeout', details={'local_address': '127.0.0.160:54321'})
+        body = {'status': 'degraded', 'results': rows, 'summary': {'total': 4, 'passed': 3, 'failed': 1}}
+
+        def sample(site):
+            with patch('ops.probes.exchange', side_effect=[(200, {'status': 'ready'}), (200, body)]):
+                return observe(site, bindings, None)
+
+        east, west = map(sample, plan.sites)
+        self.assertEqual([(c['reason'], c.get('source_check')) for c in east['checks'].values()],
+                         [('connected', 'match'), ('connected', 'mismatch'), ('connected', 'unknown'),
+                          ('timeout', 'unknown')])
+        payload: dict = {'plan': plan.digest, 'collected_at': '2026-10-01T00:00:00Z', 'sites': {'east': east, 'west': west}}
+        probes.validate_snapshot(payload, plan)
+        for forbidden in ('127.0.0.160', '127.0.0.50', '54322', 'local_address'):
+            self.assertNotIn(forbidden, json.dumps(payload))
+        self.assertNotIn('source_check', json.dumps(west))
+        for i, key, value in [(3, 'source_check', 'match'), (0, 'source_check', None),
+                              (1, 'source_check', 'other'), (0, 'local_address', '127.0.0.160:54321')]:
+            invalid = deepcopy(payload)
+            invalid['sites']['east']['checks'][plan.services[i].endpoint][key] = value
+            with self.assertRaises(ValueError):
+                probes.validate_snapshot(invalid, plan)
+        for bad in (None, {}, 1, 'localhost:25', '::1:25', '127.0.0.1', '127.0.0.1:0',
+                    '127.0.0.1:65536', '127.0.0.1:08', '127.0.0.1:80\n', '0.0.0.0:443'):
+            rows[1]['details']['local_address'] = bad
+            with self.subTest(bad=bad):
+                rejected = sample(plan.sites[0])
+                self.assertEqual({(c['reason'], c['source_check']) for c in rejected['checks'].values()},
+                                 {('invalid', 'unknown')})
 
     def test_distinguish_not_ready_from_failed_checks_and_bad_reports(self):
         from ops.probes import observe

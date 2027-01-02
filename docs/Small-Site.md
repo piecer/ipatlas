@@ -56,7 +56,7 @@ python -BS -m ops.small_site < "${SITE_FILE:?}"
 
 ## 2. 초기 설정 후 조회 전용으로 열기
 
-1. [설치와 최초 기동](Account-Login.md#설치와-최초-기동)에 따라 Python 3.12 가상환경과 전용 DB의 libpq 설정을 준비한다. `python -m ops.preflight --profile observations`로 먼저 대상과 적용 단계를 확인한다. 신규 빈 DB에서만 공통 SQL 031까지, `python -m ops.accounts install`(016), 관리 터미널에서 `python -m ops.accounts bootstrap`, [관측 작업](Observation-Intake.md)의 `python -m ops.observations install`(017)을 순서대로 한 번씩 실행한다. 아래 DB 역할을 준비한다. 기존 DB는 설치를 반복하지 않는다. 017은 수집기를 설치하지 않는다.
+1. [설치와 최초 기동](Account-Login.md#설치와-최초-기동)에 따라 Python 3.12 가상환경과 전용 DB의 libpq 설정을 준비한다. `python -m ops.preflight --profile observations`로 먼저 대상과 적용 단계를 확인한다. 신규 빈 DB에서만 공통 SQL 032까지, `python -m ops.accounts install`(016), 관리 터미널에서 `python -m ops.accounts bootstrap`, [관측 작업](Observation-Intake.md)의 `python -m ops.observations install`(017)을 순서대로 한 번씩 실행한다. 아래 DB 역할을 준비한다. 기존 DB는 설치를 반복하지 않는다. 017은 수집기를 설치하지 않는다.
 2. 초기 설정 시간에만 접속을 담당자에게 제한하고 `ipatlas_web_write` 소속의 별도 DB 로그인으로 계정 HTTPS 서버를 `--enable-writes`와 함께 실행한다. `--single-operator`는 사용하지 않는다. [운영 초기 설정](Initial-Setup.md)에서 `access`가 VRF와 부서를 만들고 승인된 `/24` 하나를 직접 등록한다. **직접 등록은 즉시 반영되며 상위 대역을 삭제할 수 없다.** 다른 사람이 CIDR과 티켓을 먼저 대조한다.
 3. 서로 독립된 그룹을 만든다. 신청자는 해당 VRF 관리망 전체·전 부서의 `read + request`, 승인자는 `read + approve`를 받는다. 이 범위는 미등록 구간을 포함하므로 전체 관리망에 대한 권한 승인이 필요하다. 조회자는 담당 `/24`별 `read`만 부여한다. 추가 상속·감사·내보내기 등 다른 규칙은 이 양식에 포함되지 않는다. 정당한 권한을 점검 통과용으로 변경하지 않는다.
 4. 신청자가 **IP 자원 관리 → 부서 배정**에서 그 `/24` 전체를 한 부서에 신청하고 승인자가 대상·티켓·영향을 확인해 승인한다. 각자 별도 브라우저 프로필로 로그인해 본인 승인 거부, 조회자의 범위 밖 주소와 쓰기 차단, 승인 결과를 확인한다. 설정 서버를 중지한다.
@@ -65,7 +65,7 @@ python -BS -m ops.small_site < "${SITE_FILE:?}"
 
 ### 웹 조회·발행·점검 DB 역할 분리
 
-신규 PostgreSQL 17 전용 DB의 **1단계(031 + 016 + 017) 직후, 웹 기동 전** DB 관리자가 클러스터 전체의 역할 이름 충돌과 기존 권한을 확인한다. 승인된 새 환경에서 [기본 세 그룹](Small-Site-Roles.sql)을 먼저 설치한다. 아래 두 선택 파일은 각각 설정·승인용 웹과 인계 점검을 사용할 때만 필요하다. 각 파일은 한 번만 실행하며 기존 역할을 덮어쓰지 않는다.
+신규 PostgreSQL 17 전용 DB의 **1단계(032 + 016 + 017) 직후, 웹 기동 전** DB 관리자가 클러스터 전체의 역할 이름 충돌과 기존 권한을 확인한다. 승인된 새 환경에서 [기본 세 그룹](Small-Site-Roles.sql)을 먼저 설치한다. 아래 두 선택 파일은 각각 설정·승인용 웹과 인계 점검을 사용할 때만 필요하다. 각 파일은 한 번만 실행하며 기존 역할을 덮어쓰지 않는다.
 
 ```sh
 psql -X -v ON_ERROR_STOP=1 -f docs/Small-Site-Roles.sql
@@ -74,6 +74,16 @@ psql -X -v ON_ERROR_STOP=1 -f docs/Small-Site-Handover.sql
 ```
 
 모두 로그인 불가 그룹이다. DB 관리자가 별도 비소유자 로그인마다 해당 그룹 하나와 전용 DB 접속 권한만 부여하고, 다른 그룹·PUBLIC으로 불필요한 권한이 상속되지 않는지 확인한다. 포털 사용자에게 DB 로그인을 제공하지 않는다.
+
+**기존 역할로 [032를 적용](Account-Login.md#기존-원장-갱신)한 경우** 위 파일 전체를 다시 실행하지 않는다. 032는 두 새 테이블의 `PUBLIC` 권한을 회수하지만 서비스 역할에 권한을 부여하지 않는다. 아래 `GRANT`만 실제 역할 이름에 맞춰 소유자가 실행한다. 설정·승인 웹을 쓰지 않으면 첫 줄만 적용한다.
+
+```sql
+GRANT SELECT ON ipam.probe, ipam.probe_audit TO ipatlas_web_read;
+GRANT INSERT, UPDATE, DELETE ON ipam.probe TO ipatlas_web_write;
+GRANT INSERT ON ipam.probe_audit TO ipatlas_web_write;
+```
+
+조회 웹은 암호문인 `probe.sealed`까지 읽는다. 복호화 키는 DB와 백업에서 분리하고 토큰이나 암호문은 감사 사유·변경 전후 기록에 남기지 않는다. 설정·승인 웹은 조회 권한을 상속하고 프로브 변경 이력은 추가만 할 수 있다. 발행·점검·인계 역할에는 두 테이블의 조회나 쓰기 권한을 주지 않는다. 사전 점검은 `GRANT`를 검사하지 않으므로 재기동 전에 실제 서비스 로그인별로 확인한다. 웹의 DB 권한과 사용자에게 부여하는 `manage_probes`는 별개다.
 
 | DB 그룹 | 용도와 주의점 |
 |---|---|

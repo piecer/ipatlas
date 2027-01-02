@@ -1,4 +1,4 @@
--- Example for a NEW dedicated PG17 account DB (031 + 016 + 017).
+-- Example for a NEW dedicated PG17 account DB (032 + 016 + 017).
 -- Review cluster-wide role names and existing privileges before running once.
 -- No logins, credentials, memberships, ownership or application writes are installed.
 BEGIN;
@@ -28,6 +28,8 @@ GRANT SELECT(operation,scope_id,generation,as_of) ON ipam.observation_audit TO i
 GRANT UPDATE(revision) ON ipam.access_state TO ipatlas_web_read;
 GRANT SELECT ON ipam.access_audit, ipam.release_hold, ipam.release_blocker, ipam.change_request,
     ipam.audit TO ipatlas_web_read;
+-- 암호문(sealed) 포함. 발행·점검 역할에는 허용하지 않는다.
+GRANT SELECT ON ipam.probe, ipam.probe_audit TO ipatlas_web_read;
 GRANT SELECT, INSERT, UPDATE ON ipam.login_user TO ipatlas_web_read;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ipam.login_session, ipam.login_attempt TO ipatlas_web_read;
 GRANT SELECT, INSERT(request_id,action,actor,target,outcome) ON ipam.login_audit TO ipatlas_web_read;

@@ -6,7 +6,7 @@ import re
 import stat
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 
 from auth import IDENTIFIER
@@ -18,6 +18,9 @@ FRESH = timedelta(seconds=210)
 READY = ('ready', 'limited')
 UNREADY = ('not_ready', 'offline', 'denied', 'invalid')
 MEASURED = {'connected': 'ok', 'connection_failed': 'failed', 'timeout': 'failed'}
+LOOPBACK = IPv4Network('127.0.0.0/8')
+NON_SITE = (LOOPBACK, IPv4Network('0.0.0.0/8'), IPv4Network('169.254.0.0/16'),
+            IPv4Network('224.0.0.0/4'), IPv4Network('240.0.0.0/4'))
 
 
 def require(condition):
@@ -61,6 +64,23 @@ def address(text, local):
     return str(ip)
 
 
+def installation_network(text, local):
+    require(isinstance(text, str))
+    net = IPv4Network(text)
+    require(str(net) == text)
+    require(net.subnet_of(LOOPBACK) if local else not any(net.overlaps(block) for block in NON_SITE))
+    return net
+
+
+def endpoint(origin, local):
+    scheme = 'http' if local else 'https'
+    require(isinstance(origin, str))
+    match = re.fullmatch(scheme + r'://([0-9.]+):([1-9][0-9]{0,4})', origin)
+    if not match or int(match[2]) > 65535:
+        raise ValueError('Invalid probe origin')
+    return address(match[1], local), int(match[2])
+
+
 @dataclass(frozen=True)
 class Site:
     id: str
@@ -68,6 +88,10 @@ class Site:
     vrf: str
     host: str
     port: int
+    local_cidr: IPv4Network | None = None
+
+    def in_scope(self, management):
+        return self.local_cidr is None or (management is not None and self.local_cidr.subnet_of(management))
 
 
 @dataclass(frozen=True)
@@ -82,46 +106,117 @@ class Service:
 
 
 @dataclass(frozen=True)
+class Gateway:
+    vrf: str
+    cidr: IPv4Network
+    port: int
+    limit: int
+
+
+@dataclass(frozen=True)
+class Managed:
+    """Deployment-owned egress ceiling. Browser writes cannot change it."""
+    folder: Path
+    local: bool
+    digest: str
+    services: tuple[Service, ...]
+    gateways: tuple[Gateway, ...]
+    public_key: bytes | None
+
+    def gateway(self, vrf, origin):
+        host, port = endpoint(origin, self.local)
+        for rule in self.gateways:
+            if rule.vrf == vrf and rule.port == port and IPv4Address(host) in rule.cidr:
+                return rule
+        raise ValueError('Gateway not authorized')
+
+
+def _services(items, local):
+    require(isinstance(items, list) and 1 <= len(items) <= 8)
+    services = []
+    for item in items:
+        exact(item, 'vrf', 'ip', 'port')
+        require(isinstance(item['vrf'], str) and IDENTIFIER.fullmatch(item['vrf']))
+        require(type(item['port']) is int and 1 <= item['port'] <= 65535)
+        services.append(Service(item['vrf'], address(item['ip'], local), item['port']))
+    require(len(set(services)) == len(services))
+    return tuple(services)
+
+
+def load_policy(folder, *, local):
+    folder = Path(folder).resolve(strict=True)
+    raw = bounded(folder / 'config.json', 16384)
+    obj = decode(raw)
+    require(isinstance(obj, dict) and type(obj.get('version')) is int)
+    require(isinstance(obj.get('generation'), str) and re.fullmatch('[a-zA-Z0-9_-]{1,64}', obj['generation']))
+    digest = hashlib.sha256((b'local:' if local else b'account:') + raw).hexdigest()
+    if obj['version'] == 1:
+        return Plan.from_file(folder, local, digest, obj)
+    exact(obj, 'version', 'generation', 'gateways', 'services', 'public_key')
+    require(obj['version'] == 2)
+    key = obj['public_key']
+    if local:
+        require(key is None)
+    else:
+        require(isinstance(key, str) and re.fullmatch('[0-9a-f]{64}', key))
+        key = bytes.fromhex(key)
+        from nacl.public import PublicKey, SealedBox
+        # Reject an unusable deployment key before accepting any credential.
+        try:
+            SealedBox(PublicKey(key)).encrypt(b'probe-key-check')
+        except RuntimeError as exc:
+            raise ValueError('Invalid public key') from exc
+    services = _services(obj['services'], local)
+    require(isinstance(obj['gateways'], list) and 1 <= len(obj['gateways']) <= 8)
+    rules = []
+    for item in obj['gateways']:
+        exact(item, 'vrf', 'cidr', 'port', 'limit')
+        require(isinstance(item['vrf'], str) and IDENTIFIER.fullmatch(item['vrf']))
+        require(type(item['port']) is int and 1 <= item['port'] <= 65535)
+        net = installation_network(item['cidr'], local)
+        require(net.prefixlen >= 24 and type(item['limit']) is int and 1 <= item['limit'] <= net.num_addresses)
+        require(not any(r.port == item['port'] and r.cidr.overlaps(net) for r in rules))
+        rules.append(Gateway(item['vrf'], net, item['port'], item['limit']))
+    require(sum(r.limit for r in rules) <= 8 and {r.vrf for r in rules} == {s.vrf for s in services})
+    return Managed(folder, local, digest, services, tuple(rules), key)
+
+
+@dataclass(frozen=True)
 class Plan:
     folder: Path
     local: bool
     digest: str
     sites: tuple[Site, ...]
     services: tuple[Service, ...]
+    managed_vrf: str | None = None
+
+    @property
+    def publication(self):
+        return self.folder / (f'latest-{self.managed_vrf}.json' if self.managed_vrf else 'latest.json')
 
     @classmethod
     def load(cls, folder, *, local):
-        folder = Path(folder).resolve(strict=True)
-        raw = bounded(folder / 'config.json', 16384)
-        obj = decode(raw)
+        plan = load_policy(folder, local=local)
+        require(isinstance(plan, cls))
+        return plan
+
+    @classmethod
+    def from_file(cls, folder, local, digest, obj):
         exact(obj, 'version', 'generation', 'sites', 'services')
-        require(type(obj['version']) is int and obj['version'] == 1)
-        require(isinstance(obj['generation'], str) and re.fullmatch('[a-zA-Z0-9_-]{1,64}', obj['generation']))
-        for items in (obj['sites'], obj['services']):
-            require(isinstance(items, list) and 1 <= len(items) <= 8)
-            for item in items:
-                require(isinstance(item, dict) and isinstance(item.get('vrf'), str) and IDENTIFIER.fullmatch(item['vrf']))
+        services = _services(obj['services'], local)
+        require(isinstance(obj['sites'], list) and 1 <= len(obj['sites']) <= 8)
         sites = []
         for item in obj['sites']:
+            require(isinstance(item, dict) and isinstance(item.get('vrf'), str) and IDENTIFIER.fullmatch(item['vrf']))
+            network = installation_network(item.pop('local_cidr'), local) if 'local_cidr' in item else None
             exact(item, 'id', 'vrf', 'origin', 'name')
             name = item['name']
             require(isinstance(name, str) and name.isprintable() and name.strip() == name and 1 <= len(name) <= 40)
             require(isinstance(item['id'], str) and re.fullmatch('[a-z][a-z0-9_]{0,31}', item['id']))
-            scheme = 'http' if local else 'https'
-            require(isinstance(item['origin'], str))
-            match = re.fullmatch(scheme + r'://([0-9.]+):([1-9][0-9]{0,4})', item['origin'])
-            if not match or int(match[2]) > 65535:
-                raise ValueError('Invalid probe origin')
-            sites.append(Site(item['id'], name, item['vrf'], address(match[1], local), int(match[2])))
-        services = []
-        for item in obj['services']:
-            exact(item, 'vrf', 'ip', 'port')
-            require(type(item['port']) is int and 1 <= item['port'] <= 65535)
-            services.append(Service(item['vrf'], address(item['ip'], local), item['port']))
+            sites.append(Site(item['id'], name, item['vrf'], *endpoint(item['origin'], local), network))
         require(len({s.id for s in sites}) == len({(s.host, s.port) for s in sites}) == len(sites))
-        require(len(set(services)) == len(services) and {s.vrf for s in services} == {s.vrf for s in sites})
-        digest = hashlib.sha256((b'local:' if local else b'account:') + raw).hexdigest()
-        return cls(folder, local, digest, tuple(sites), tuple(services))
+        require({s.vrf for s in services} == {s.vrf for s in sites})
+        return cls(folder, local, digest, tuple(sites), services)
 
 
 def ledger(db, plan, vrf, now, actor=None, ip=None):
@@ -156,11 +251,19 @@ def validate_snapshot(data, plan):
         item = data['sites'][site.id]
         exact(item, 'state', 'checks')
         state, checks = item['state'], item['checks']
+        if state == 'scope_error':
+            require(site.local_cidr is not None and checks == {})
+            continue
         require(state in READY + UNREADY)
         allowed = {s.endpoint for s in plan.services if s.vrf == site.vrf}
         require(isinstance(checks, dict) and checks.keys() <= allowed)
         for cell in checks.values():
-            exact(cell, 'binding', 'reason', 'latency_ms')
+            if site.local_cidr is None:
+                exact(cell, 'binding', 'reason', 'latency_ms')
+            else:
+                exact(cell, 'binding', 'reason', 'latency_ms', 'source_check')
+                require(cell['source_check'] == 'unknown' or
+                        (cell['reason'] == 'connected' and cell['source_check'] in ('match', 'mismatch')))
             require(isinstance(cell['binding'], str) and re.fullmatch('[0-9a-f]{64}', cell['binding']))
             reason, ms = cell['reason'], cell['latency_ms']
             require(isinstance(reason, str))
@@ -173,13 +276,19 @@ def validate_snapshot(data, plan):
     return start
 
 
-def capture(plan):
+def capture(plan, vrf=None):
     """Pin the complete publication before the reader acquires its ledger snapshot."""
     try:
-        if Plan.load(plan.folder, local=plan.local).digest != plan.digest:
+        if load_policy(plan.folder, local=plan.local).digest != plan.digest:
             return b''
+        if isinstance(plan, Managed):
+            if not isinstance(vrf, str) or vrf not in {r.vrf for r in plan.gateways}:
+                return None
+            path = plan.folder / f'latest-{vrf}.json'
+        else:
+            path = plan.publication
         try:
-            return bounded(plan.folder / 'latest.json', MAX_SNAPSHOT)
+            return bounded(path, MAX_SNAPSHOT)
         except FileNotFoundError:
             return None
     except (ValueError, OSError):
@@ -191,6 +300,10 @@ def snapshot(plan, now, raw):
         return 'missing', None, 0, {}
     try:
         data = decode(raw)
+        # An earlier version is not a result for the current set of probes.
+        if (plan.managed_vrf and isinstance(data, dict) and isinstance(data.get('plan'), str)
+                and re.fullmatch('[0-9a-f]{64}', data['plan']) and data['plan'] != plan.digest):
+            return 'missing', None, 0, {}
         start = validate_snapshot(data, plan)
         require(now >= start)
     except (ValueError, OverflowError):
@@ -202,21 +315,31 @@ def snapshot(plan, now, raw):
     return 'fresh', utc(start), remaining, data['sites']
 
 
-def observation(latest, status, site, service, binding):
+def observation(latest, status, site, service, binding, *, show_source=False):
     """Use the same assignment and expiry rules in the portal and operator status."""
-    cell = latest[site.id]['checks'].get(service.endpoint) if latest else None
+    cell = latest[site.id]['checks'].get(service.endpoint) if site.id in latest else None
     reason = {'expired': 'expired', 'invalid': 'invalid'}.get(status, 'no_sample')
     latency = None
+    source = 'unknown'
     if cell and cell['binding'] == binding:
         reason, latency = cell['reason'], cell['latency_ms']
-    return dict(site=site.id, outcome=MEASURED.get(reason, 'unknown'), latency_ms=latency, reason=reason)
+        source = cell.get('source_check', 'unknown')
+    item = {'site': site.id, 'outcome': MEASURED.get(reason, 'unknown'), 'latency_ms': latency, 'reason': reason}
+    if show_source:
+        item['source_check'] = source
+    return item
 
 
 def report(db, actor, params, plan, raw):
     check_keys(params, ('vrf',), ('ip',))
     vrf = params['vrf']
-    if not actor.matching(vrf, 'read'):
+    grants = actor.matching(vrf, 'read')
+    if not grants:
         raise Problem(404, 'NOT_FOUND')
+    if isinstance(plan, Managed):
+        from .probe_settings import entries, managed_plan
+        db.execute('SET LOCAL row_security = off')
+        plan = managed_plan(plan, vrf, entries(db, vrf))
     ip = str(host(params['ip'])) if 'ip' in params else None
     now, = db.execute('SELECT clock_timestamp()').fetchone()
     visible = ledger(db, plan, vrf, now, actor, ip)
@@ -227,10 +350,24 @@ def report(db, actor, params, plan, raw):
     status, start, remaining, latest = snapshot(plan, now, raw)
     result.update(snapshot=status, collected_at=start, remaining_ms=remaining)
     sites = [s for s in plan.sites if s.vrf == vrf]
+    # Reading one target does not authorize the installation network, nor can
+    # the source checks of other departments be used for a site-wide verdict.
+    management = actor.management_scope(vrf)
+    networks = [IPv4Network(g.cidr) for g in grants if g.department_code is None]
+    locations = set()
     for site in sites:
-        state = latest[site.id]['state'] if latest else 'unknown'
-        result['sites'].append(dict(id=site.id, name=site.name, state=state))
+        current = site.in_scope(management)
+        if not current or (latest.get(site.id, {}).get('state') == 'scope_error'):
+            latest.pop(site.id, None)
+        state = latest[site.id]['state'] if site.id in latest else 'unknown'
+        item = {'id': site.id, 'name': site.name, 'state': state}
+        net = site.local_cidr
+        if current and status != 'invalid' and net is not None and any(net.subnet_of(n) for n in networks):
+            item['local_cidr'] = str(net)
+            locations.add(site.id)
+        result['sites'].append(item)
     for service, binding in visible.items():
-        observations = [observation(latest, status, site, service, binding) for site in sites]
+        observations = [observation(latest, status, site, service, binding, show_source=site.id in locations)
+                        for site in sites]
         result['services'].append(dict(ip=service.ip, port=service.port, observations=observations))
     return result

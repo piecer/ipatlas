@@ -7,6 +7,7 @@ def _in_use(db, vrf, at):
     # A completed change itself is history, not a pending resource reservation.
     return db.execute('''
         SELECT EXISTS (SELECT FROM ipam.access_grant WHERE vrf=%(vrf)s)
+            OR EXISTS (SELECT FROM ipam.probe WHERE vrf=%(vrf)s)
             OR EXISTS (SELECT FROM ipam.pool WHERE vrf=%(vrf)s)
             OR EXISTS (SELECT FROM ipam.address WHERE vrf=%(vrf)s)
             OR EXISTS (SELECT FROM ipam.prefix WHERE vrf=%(vrf)s)

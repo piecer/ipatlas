@@ -77,6 +77,100 @@ class OperatorChecks(unittest.TestCase):
         self.assertFalse((self.folder / 'latest.json').exists())
 
     @unittest.skipUnless(DOCKER, 'requires private PostgreSQL')
+    def test_only_sites_inside_their_own_active_management_network_can_run(self):
+        import psycopg
+
+        from ops import accounts, probes
+
+        self.enterContext(private_db(synthetic=True))
+        with psycopg.connect() as db:
+            accounts.install(db, local=True)
+            seed_hosts(db, isolated_scope='127.0.0.0/23')
+        cfg = config()
+        for s in cfg['sites']:
+            s.update(vrf='edge', local_cidr='127.0.0.0/25')
+        cfg['sites'][1]['local_cidr'] = '127.0.0.0/23'  # Fits isolated, only intersects edge.
+        cfg['services'][0]['vrf'] = 'edge'
+        (self.folder / 'config.json').write_text(json.dumps(cfg))
+        code, message = self.invoke('--local-accounts', '--check')
+        self.assertEqual(code, 3, message)
+        self.assertIn('outside=1', message)
+        self.assertNotIn('127.0.0.', message)
+        with patch.object(probes, 'exchange', return_value=(403, None)) as request:
+            sites = probes.collect(self.folder, local=True)
+        self.assertEqual([call.args[0].id for call in request.call_args_list], ['east'])
+        self.assertEqual(sites['west'], {'state': 'scope_error', 'checks': {}})
+        self.assertEqual(sites['east']['state'], 'denied')
+        code, text = self.invoke('--local-accounts', '--review')
+        self.assertEqual(code, 3, text)
+        self.assertIn('site=west vrf=edge local_cidr=127.0.0.0/23 review=outside', text)
+        self.assertIn('site=east vrf=edge local_cidr=127.0.0.0/25 review=unknown', text)
+
+    @unittest.skipUnless(DOCKER, 'requires private PostgreSQL')
+    def test_review_is_read_only_and_separate_from_service_health(self):
+        import psycopg
+
+        from ops import accounts, probes
+
+        self.enterContext(private_db(synthetic=True))
+        with psycopg.connect() as db:
+            accounts.install(db, local=True)
+            seed_hosts(db)
+        cfg = config()
+        for site in cfg['sites']:
+            site.update(vrf='edge', local_cidr='127.0.0.0/24')
+        cfg['services'] = [{'vrf': 'edge', 'ip': f'127.0.0.{i}', 'port': 443} for i in (1, 2)]
+        settings = self.folder / 'config.json'
+        settings.write_text(json.dumps(cfg))
+        latest = self.folder / 'latest.json'
+
+        def review(expected, *parts):
+            before = latest.read_bytes() if latest.exists() else None
+            code, text = self.invoke('--local-accounts', '--review')
+            self.assertEqual(code, expected, text)
+            self.assertEqual(before, latest.read_bytes() if latest.exists() else None)
+            self.assertNotIn('9091', text)
+            self.assertNotIn('127.0.0.1:', text)
+            for part in parts:
+                self.assertIn(part, text)
+
+        review(3, 'snapshot=missing', 'review=unknown')
+
+        def sample(site, bindings, _token):
+            checks = {s.endpoint: {'binding': key, 'reason': 'connected', 'latency_ms': 0, 'source_check': 'match'}
+                      for s, key in bindings.items()}
+            return {'state': 'ready', 'checks': checks}
+
+        with patch.object(probes, 'observe', sample):
+            probes.collect(self.folder, local=True)
+        review(0, 'site=east vrf=edge local_cidr=127.0.0.0/24 review=match', 'match=2 mismatch=0 unknown=0')
+        data = json.loads(latest.read_bytes())
+        data['sites']['west']['checks']['127.0.0.2:443']['source_check'] = 'unknown'
+        latest.write_text(json.dumps(data))
+        review(3, 'review=partial match=1 mismatch=0 unknown=1')
+        data['sites']['west']['checks']['127.0.0.2:443']['source_check'] = 'mismatch'
+        latest.write_text(json.dumps(data))
+        review(3, 'site=west vrf=edge local_cidr=127.0.0.0/24 review=mismatch', 'match=1 mismatch=1 unknown=0')
+        code, text = self.invoke('--local-accounts', '--status')
+        self.assertEqual(code, 0, text)
+        self.assertIn('ok=4', text)
+        self.assertIn('source_mismatch=1', text)
+        self.assertNotIn('127.0.0.', text)
+        latest.write_text(json.dumps(dict(data, collected_at='2020-01-01T00:00:00Z')))
+        review(3, 'snapshot=expired', 'match=0 mismatch=0 unknown=2')
+        latest.write_text(json.dumps(data))
+        with psycopg.connect() as db:
+            db.execute("UPDATE ipam.address SET version=version+1 WHERE vrf='edge'")
+        review(3, 'snapshot=fresh', 'review=unknown', 'match=0 mismatch=0 unknown=2')
+        with psycopg.connect() as db:
+            db.execute("""UPDATE ipam.allocation SET valid_to=clock_timestamp() WHERE valid_to IS NULL
+                          AND address_id IN (SELECT id FROM ipam.address WHERE vrf='edge')""")
+        review(3, 'eligible=0', 'review=unknown match=0 mismatch=0 unknown=0')
+        del cfg['sites'][1]['local_cidr']
+        settings.write_text(json.dumps(cfg))
+        review(3, 'snapshot=invalid', 'site=west vrf=edge local_cidr=- review=unregistered')
+
+    @unittest.skipUnless(DOCKER, 'requires private PostgreSQL')
     def test_preflight_active_scope_and_publication_lifecycle(self):
         import psycopg
         from ops import accounts, probes

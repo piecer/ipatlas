@@ -388,6 +388,8 @@ def _grant(db, data, op, p):
     _check(type(p['cidr']) is str and network(p['cidr']).subnet_of(IPv4Network(data['vrf_scopes'][vrf])))
     _list(p['actions'], len(DATA_ACTIONS))
     _check('read' in p['actions'] and set(p['actions']) <= DATA_ACTIONS)
+    if 'manage_probes' in p['actions']:
+        _check(code is None and p['cidr'] == data['vrf_scopes'][vrf])
     actions = sorted(p['actions'])
     if op == 'update_grant':
         for rule in data['grants']:
@@ -467,6 +469,9 @@ def update(db, actor, payload, request_id, *, setup=False):
             raise Problem(403, 'FORBIDDEN')
         db.execute('SET LOCAL row_security = off')
     data = catalog(db, True)
+    if (not setup and op in ('add_grant', 'update_grant') and
+            isinstance(payload['actions'], list) and 'manage_probes' in payload['actions']):
+        raise Problem(403, 'FORBIDDEN')
     if op == 'create_pool':
         from workflow._apply import register_pool
 

@@ -12,6 +12,8 @@ GRANT INSERT(group_id,vrf,cidr,department_code,actions), UPDATE(vrf,cidr,departm
     ON ipam.access_grant TO ipatlas_web_write;
 GRANT INSERT(revision,request_id,actor,op,target,reason,before_data,after_data)
     ON ipam.access_audit TO ipatlas_web_write;
+GRANT INSERT, UPDATE, DELETE ON ipam.probe TO ipatlas_web_write;
+GRANT INSERT ON ipam.probe_audit TO ipatlas_web_write;
 GRANT INSERT(vrf,management_cidr), UPDATE(management_cidr,deleted_at) ON ipam.vrf TO ipatlas_web_write;
 GRANT INSERT(code,name), UPDATE(name,deleted_at) ON ipam.department TO ipatlas_web_write;
 GRANT INSERT(code,name,parent_code,valid_from), UPDATE(valid_to) ON ipam.department_history TO ipatlas_web_write;

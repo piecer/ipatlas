@@ -225,5 +225,16 @@
   "031": {
     "table:export_audit": "aa88eb76ab448fbbda84279967dac5cbe0a432d0f57ea06a88b8c1eba927f18a",
     "table:export_job": "cf49750bf6b8766c88036b7f87dce65883546905ce2f6d9effb2368f6e4832ed"
+  },
+  "032": {
+    "index:observation_event_probe": "99b6efa3d20d8f966c9c96e07ceba48b5ea6b624d4ce3553cfd424a28fd28295",
+    "index:probe_audit_history": "cad9eb61329f0932f234ab88c1bea52304cfc43c2429f5b7a9e0c71ac74a0eec",
+    "index:probe_audit_pkey": "607c19297654ef6329c0ff55810aa17e8f3e118720d439809499db056b5a5d59",
+    "index:probe_pkey": "e1605a3e703f46378534f6726c4cc15bfb5a0ab1e6465aba42ee8b2839d464a9",
+    "index:probe_vrf_origin_key": "4a96ce72cc0ebfe379813a22682c365de19441b71e0a4299dff48f69fb72b1cc",
+    "index:probe_vrf_scope_id_key": "3687f225f87921789e9b0ca28f25695e317105265df634a77534851653f39bfd",
+    "table:access_grant": "1d0dbd335d764202cd03e4ef9757857933bd96dbe9417b898f7b84000be22aee",
+    "table:probe": "3348ac8f8fbac61bb73b9e41606dbb2be800a73d22d7d20ddb2f27993c9e29cc",
+    "table:probe_audit": "4103cb0c0194f81aa26ba64c5edeffa865a02a3daa60c768adfe852770c1f491"
   }
 }

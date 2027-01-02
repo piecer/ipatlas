@@ -16,7 +16,8 @@ psql -X -v ON_ERROR_STOP=1 -f db/001_init.sql -f commands/002_assign.sql \
   -f db/018_evidence_replay.sql -f db/019_bulk_replay.sql \
   -f db/020_mixed_replay.sql -f db/021_bulk_mixed_replay.sql -f db/022_inventory_replay.sql \
   -f db/023_change_inbox.sql -f db/024_export_jobs.sql -f db/026_vrf_networks.sql -f db/028_flexible_ipv4.sql \
-  -f db/029_directory_lifecycle.sql -f db/030_vrf_retirement.sql -f db/031_wide_exports.sql
+  -f db/029_directory_lifecycle.sql -f db/030_vrf_retirement.sql -f db/031_wide_exports.sql \
+  -f db/032_probe_registry.sql
 ```
 
 3. 접속 대상과 백업을 확인하고 `python -m ops.accounts install`로 016 계정 스키마를 한 번 설치한다. 이어서 관리 터미널에서 `python -m ops.accounts bootstrap`을 실행하고 처음 사용할 관리자 비밀번호를 두 번 입력한다. 계정 ID는 기존 권한 원장의 보호된 `access`다. 관리자 비밀번호는 실행 인수나 환경 변수로 전달할 수 없다. 설치·최초 설정 재실행은 거부된다.
@@ -54,7 +55,7 @@ python -m ops.accounts serve --origin https://atlas.example.internal:8443 \
 
 | `--profile` | 신규 설치 순서 | 기존 설치에서 주의할 점 |
 |---|---|---|
-| `common` | 위 초기 설치 명령의 001–015(002는 `commands/`) → 018 → 019 → 020 → 021 → 022 → 023 → 024 → 026 → 028 → 029 → 030 → 031 | 015부터 표에 적은 각 공통 단계의 커밋 직후를 구분한다. 015 다음은 018, 019 다음은 020, 022 다음은 023이다. |
+| `common` | 위 초기 설치 명령의 001–015(002는 `commands/`) → 018 → 019 → 020 → 021 → 022 → 023 → 024 → 026 → 028 → 029 → 030 → 031 → 032 | 015부터 표에 적은 각 공통 단계의 커밋 직후를 구분한다. 015 다음은 018, 019 다음은 020, 022 다음은 023이다. |
 | `accounts` | 공통 → `python -m ops.accounts install`(016) → `python -m ops.accounts bootstrap` | 015부터 별도로 설치된 016을 인식한다. 이미 설치했다면 재설치하지 않는다. |
 | `observations` | 계정 초기 설정 → [관측 감사 설치](Observation-Intake.md#1-db-운영자-관측-이력-설치와-범위-등록) `python -m ops.observations install`(017) | 017 설치 직전에 기존 범위가 있으면 `REVIEW_SCOPES`에서 중단한다. 먼저 이관 계획을 확인한다. |
 | `replacement` | 관측 감사까지 갖춘 **격리 시험 원장만** → [025 → 027](Observation-Intake.md#필수-원천-교체-모의-승인) | 024에서 025를 설치한 원장은 026 → 027 순이다. 025와 026이 모두 있으면 낮은 목표로 점검해도 027을 요구한다. |
@@ -72,11 +73,11 @@ JSON 한 건의 `common_version`은 공통 단계, `options`는 확인한 선택
 
 별도 설치 이력표가 없으므로 PostgreSQL 17의 `ipam` 객체 이름과 정의를 `ops/preflight_pg17.json`에 대조한다. 열·제약, 인덱스 정의와 유효 상태, 뷰, 함수 본문, 사용자 트리거와 활성 상태 등을 확인한다. 이름이 같은 함수 교체도 구분하며 정의의 표기 차이로도 불일치할 수 있다. 객체가 512개를 넘거나 이름이 중복되어 구분할 수 없으면 실패한다. 기준 파일은 `tests/test_evidence_upgrade.py`의 `test_pg17_reference_matches_fresh_migrations`에서 격리된 새 DB로 재생성해 바이트 단위로 비교한다. 점검은 과거 SQL 실행 증명이나 데이터 정합성·관리자 권한·시퀀스 값·운영 준비 검사가 아니다.
 
-PostgreSQL 17의 `pg_dump` → `pg_restore`는 일부 `BETWEEN` 조건을 펼쳐 `AND` 괄호를 바꾼다. `access_grant`(015·028), `export_job`·`export_audit`(031)는 격리 복원으로 재현한 테이블 전체 지문만 추가로 인정한다. 제약을 삭제하거나 임의로 바꾸면 여전히 불일치다. [소규모 운영 점검](Small-Site.md)은 이 구조 검사와 원장·계정·발행 대조를 같은 읽기 전용 트랜잭션에서 실행한다.
+PostgreSQL 17의 `pg_dump` → `pg_restore`는 일부 `BETWEEN` 조건을 펼쳐 `AND` 괄호를 바꾼다. `access_grant`(015·028·032), `export_job`·`export_audit`(031)는 격리 복원으로 재현한 테이블 전체 지문만 추가로 인정한다. 제약을 삭제하거나 임의로 바꾸면 여전히 불일치다. [소규모 운영 점검](Small-Site.md)은 이 구조 검사와 원장·계정·발행 대조를 같은 읽기 전용 트랜잭션에서 실행한다.
 
 ### 기존 원장 갱신
 
-015까지 설치한 원장은 아래 아홉 명령을 순서대로 실행한다. **019까지 적용했다면 두 번째부터, 022까지는 세 번째부터, 023까지는 네 번째부터, 024까지는 다섯 번째부터, 026까지는 여섯 번째부터, 028까지는 일곱 번째부터, 029까지는 여덟 번째부터, 030까지는 마지막 명령만** 실행한다. 018·019는 주소 판정과 대량 집계에서 완료 구간을 재사용한다. 020은 부분 복구 판정과 `ipam.evidence_at`, 021은 `ipam.refresh_rollup_bulk`, 022는 `ipam.inventory_at`을 갱신한다. 023은 개별 IP 신청 목록용 인덱스 두 개를, 024는 본인 CSV 작업 조회용 인덱스 하나를 추가한다. 026은 VRF별 관리망을 저장하고 028은 IPv4 접두 길이 제한을 해제한다. 029는 사용자와 부서, 030은 VRF의 삭제 시각을 추가한다. 031은 CSV를 내보낼 수 있는 대역을 `/16`까지 넓힌다. **계정(016)·관측 감사(017) 설치와 독립적**이다. 신규 설치 명령에 이미 포함된 경우에는 다시 실행하지 않는다.
+015까지 설치한 원장은 아래 명령을 순서대로 실행한다. 일부를 이미 적용했다면 사전 점검의 `next_step`에 표시된 파일부터 시작한다. **030까지 적용했다면 031과 032, 031까지 적용했다면 032만** 실행한다. 018·019는 주소 판정과 대량 집계에서 완료 구간을 재사용한다. 020은 부분 복구 판정과 `ipam.evidence_at`, 021은 `ipam.refresh_rollup_bulk`, 022는 `ipam.inventory_at`을 갱신한다. 023은 개별 IP 신청 목록용 인덱스 두 개를, 024는 본인 CSV 작업 조회용 인덱스 하나를 추가한다. 026은 VRF별 관리망을 저장하고 028은 IPv4 접두 길이 제한을 해제한다. 029는 사용자와 부서, 030은 VRF의 삭제 시각을 추가한다. 031은 CSV를 내보낼 수 있는 대역을 `/16`까지 넓히고 032는 지점 감시용 프로브 등록부와 변경 이력을 추가한다. **계정(016)·관측 감사(017) 설치와 독립적**이다. 신규 설치 명령에 이미 포함된 경우에는 다시 실행하지 않는다.
 
 대상 DB와 백업을 확인하고 반입·발행을 중지한 뒤 변경 시간에 기존 함수 소유자 권한으로 실행한다. 각 파일을 실행하는 역할에는 기존 함수를 교체할 때도 `ipam` 스키마의 `CREATE` 권한이 필요하다. 023은 `ipam.change_request` 소유자 권한으로 신청·승인 쓰기를 중지한 상태에서 실행한다. 024는 CSV 신청·처리·다운로드를 중지한 상태에서 `ipam.export_job` 소유자 권한으로 실행한다. 각 파일은 별도 트랜잭션이다. 실패 시 원인을 해결하고 실패한 파일부터 재개한다. 예를 들어 021에서 실패했다면 020의 자료형과 함수는 이미 생성됐으므로 021부터 재개한다. 기존 초기 설치 SQL이나 계정·감사 설치 명령을 다시 실행하지 않는다.
 
@@ -90,6 +91,7 @@ psql -X -v ON_ERROR_STOP=1 -f db/028_flexible_ipv4.sql
 psql -X -v ON_ERROR_STOP=1 -f db/029_directory_lifecycle.sql
 psql -X -v ON_ERROR_STOP=1 -f db/030_vrf_retirement.sql
 psql -X -v ON_ERROR_STOP=1 -f db/031_wide_exports.sql
+psql -X -v ON_ERROR_STOP=1 -f db/032_probe_registry.sql
 ```
 
 029는 웹과 작업자·조직 반입을 중지하고 `ipam.access_user`, `ipam.department` 소유자로 적용한다. 기존 행의 `deleted_at`은 `NULL`이다. 웹 역할에는 해당 열의 조회·변경, 소속 해제, 직접 규칙 변경·회수, 하위 그룹 이동, 사용자 삭제에 필요한 `login_session`·`login_user` 삭제 및 감사 기록 권한이 필요하다. 부서 이력 갱신과 삭제 전 사용 여부 대조가 가능해야 한다. 열 단위로 허용한 역할을 확인하고 사전 점검을 다시 실행한다. 이전 서버와 동시에 쓰지 않는다. [수정과 삭제](Group-Access.md#수정과-삭제)
@@ -100,7 +102,11 @@ psql -X -v ON_ERROR_STOP=1 -f db/031_wide_exports.sql
 
 030은 웹·작업자·원장 반입을 중지하고 `ipam.vrf` 소유자로 적용한다. 기존 VRF는 모두 유지된다. 웹·권한 판정·CSV 작업자에는 `ipam.vrf(vrf,management_cidr,deleted_at)` 조회, 등록 역할에는 `vrf,management_cidr`의 `INSERT` 권한이 필요하다. [빈 VRF 삭제](Initial-Setup.md#잘못-등록한-빈-vrf를-삭제하려면)에는 `deleted_at`과 `policy_history.valid_to` 변경 및 참조 테이블의 조회·잠금 권한이 필요하다. `vrf` 행 삭제 권한은 필요 없다. 열별 권한과 사전 점검 결과를 확인하고 웹·작업자를 함께 갱신한다.
 
-031은 웹과 CSV 작업자를 모두 중지하고 `ipam.export_job`과 `ipam.export_audit`의 소유자 권한으로 적용한다. 기존 작업과 감사 기록은 유지된다. 사전 점검으로 `common_version`이 `031`인지 확인하고 웹과 작업자를 함께 갱신한다. 이전 작업자와 혼용하지 않는다. 갱신 전에는 `/24`~`/32` 대역으로 나눠 내보낸다. [CSV 내려받기](../portal/live.md#csv-내려받기)
+031은 웹과 CSV 작업자를 모두 중지하고 `ipam.export_job`과 `ipam.export_audit`의 소유자 권한으로 적용한다. 기존 작업과 감사 기록은 유지된다. 갱신 전에는 `/24`~`/32` 대역으로 나눠 내보낸다. [CSV 내려받기](../portal/live.md#csv-내려받기)
+
+032는 `common_version`이 `031`이고 `next_step`이 `db/032_probe_registry.sql`일 때 적용한다. 웹·작업자와 관측 반입을 중지한다. `ipam.access_grant`와 `ipam.observation_event`의 소유자 권한, `ipam` 스키마의 `CREATE`, `vrf`·`access_user`·`observation_scope`의 `REFERENCES`가 필요하다. 관측 범위별 최근 수신 내역을 찾는 `observation_event_probe` 인덱스를 만드는 동안 쓰기가 차단되므로 이벤트 규모에 맞춰 시간과 디스크 공간을 확보한다.
+
+기존 규칙은 그대로 두고 `ipam.probe`와 `ipam.probe_audit`는 빈 상태로 시작한다. `manage_probes`는 자동 부여되지 않는다. 부서 제한 없이 `read`와 함께 부여하며, 해당 VRF의 관리망 전체인지 애플리케이션에서 확인한다. [웹 DB 역할에 필요한 권한](Small-Site.md#2-초기-설정-후-조회-전용으로-열기)은 별도로 반영한다. 같은 목표로 사전 점검을 다시 실행해 `common_version`이 `032`인지 확인하고, 남은 `next_step`이 있으면 먼저 처리한다. `CURRENT`와 실제 역할 권한을 확인한 뒤 웹과 작업자를 함께 갱신한다. 이전 버전과 혼용하지 않는다.
 
 관리자 목록은 권한 규칙이 없는 활성 VRF도 포함해야 한다. DB 역할에 `ipam.vrf` 행 수준 보안이 적용되면 일부만 목록으로 제공하지 않고 `503 UNAVAILABLE`로 중단한다. 일반 사용자 세션은 여전히 해당 사용자의 권한으로 제한된다.
 

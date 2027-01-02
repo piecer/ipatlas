@@ -36,6 +36,7 @@ from . import (
     inbox,
     inventory,
     pools,
+    probe_settings,
     probes,
     signin,
 )
@@ -133,7 +134,8 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
     if probe_dir is not None:
         if accounts is None:
             raise ValueError('Probe monitoring requires account login')
-        monitoring = probes.Plan.load(probe_dir, local=accounts.local)
+        monitoring = probes.load_policy(probe_dir, local=accounts.local)
+    managed = monitoring if isinstance(monitoring, probes.Managed) else None
     if accounts is None and os.environ.get('IPAM_DISPOSABLE') != 'yes':
         raise RuntimeError('Only isolated IPAtlas demo databases are supported')
     if pilot is not None and (writes or pilot not in ('soc', 'security')):
@@ -312,7 +314,8 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
         if monitoring:
             assets += ('probes.js', 'probes.css')
         if accounts:
-            assets += ('login.js', 'login.css', 'account.js', 'account.css', 'identity.js')
+            assets += ('login.js', 'login.css', 'account.js', 'account.css', 'identity.js',
+                       'probe_settings.js', 'probe_settings.css')
         if asset not in assets and not (pilot and asset == 'pilot.js'):
             raise Problem(404, 'NOT_FOUND')
         return FileResponse(PORTAL / asset)
@@ -382,6 +385,10 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
                 info['followup'] = True
             if monitoring and 'read' in actor.actions:
                 info['probes'] = True
+            if accounts:
+                owned = [v for v in actor.vrfs if admin or probe_settings.permitted(actor, v)]
+                if owned:
+                    info['probe_vrfs'] = owned
             if not pilot and not app.state.cutover:
                 permitted = [v for v in actor.vrfs if pools.eligible(actor, v)]
                 if permitted:
@@ -466,7 +473,45 @@ def create_app(*, writes=False, pilot=None, shared_cursors=None, accounts=None, 
             raise Problem(404, 'NOT_FOUND')
         # A concurrent replacement must not be joined to an older owner snapshot,
         # even if collection started before this GET. Reuse the same bytes on retry.
-        return read(request, 'read', probes.report, monitoring, probes.capture(monitoring))
+        raw = probes.capture(monitoring, request.state.params.get('vrf')) if managed else probes.capture(monitoring)
+        return read(request, 'read', probes.report, monitoring, raw)
+
+    @app.get('/api/v2/probe-settings')
+    def get_probe_settings(request: Request):
+        if not accounts:
+            raise Problem(404, 'NOT_FOUND')
+        params = request.state.params
+        raw = probes.capture(managed, params.get('vrf')) if managed else None
+
+        def load():
+            with authorized(request, 'read', query=True) as (db, actor):
+                return JSONResponse(probe_settings.catalog(
+                    db, actor, params, managed, raw, local=accounts.local, writes=writes,
+                    solo=hasattr(request.state, 'operator')))
+        return retry_read(load)
+
+    @app.post('/api/v2/probe-settings')
+    def edit_probe_settings(request: Request):
+        if not accounts:
+            raise Problem(404, 'NOT_FOUND')
+        with authorized(request, 'read', mutate=True) as (db, actor):
+            if not request.headers.getlist('x-access-revision'):
+                raise Problem(409, 'POLICY_STALE')
+            data = body(request, policy=True)
+            vrf = data.get('vrf')
+            solo = hasattr(request.state, 'operator')
+            raw = probes.capture(managed, vrf) if managed else None
+            if managed and raw == b'':
+                # A broken result file must not block edits; a changed authorization policy must.
+                try:
+                    current = probes.load_policy(managed.folder, local=managed.local)
+                except (ValueError, OSError) as exc:
+                    raise Problem(503, 'UNAVAILABLE') from exc
+                if current.digest != managed.digest:
+                    raise Problem(503, 'UNAVAILABLE')
+            probe_settings.update(db, actor, data, request.state.request_id, managed, solo=solo)
+            return JSONResponse(probe_settings.catalog(
+                db, actor, {'vrf': vrf}, managed, raw, local=accounts.local, writes=writes, solo=solo))
 
     @app.get('/api/v2/dashboard/verification')
     def verify_dashboard(request: Request):

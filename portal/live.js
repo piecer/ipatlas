@@ -67,7 +67,7 @@ const labels = {
   PROTECTED_GROUP: '보호된 관리자 계정과 그룹은 변경하거나 삭제할 수 없습니다.',
   DEPARTMENT_IN_USE: '사용 중인 부서입니다. 부서 지정 권한·하위 부서·대역 배정·사용 또는 예약 IP·미결 신청을 먼저 확인하세요.',
   RETIRED_ID: '삭제 이력이 있는 사용자 ID, 부서 코드 또는 VRF ID입니다. 기존 기록 보호를 위해 다른 값을 사용하세요.',
-  VRF_IN_USE: '사용 중인 VRF는 삭제할 수 없습니다. 권한 규칙, 대역, IP, 위임, 관측 범위, 반출 작업과 미결 신청을 확인하세요.',
+  VRF_IN_USE: '사용 중인 VRF는 삭제할 수 없습니다. 등록된 Probe, 권한 규칙, 대역, IP, 위임, 관측 범위, 반출 작업과 미결 신청을 확인하세요.',
   ALREADY_EXISTS: '동일한 ID 또는 권한이 이미 등록되어 있습니다.',
   NO_CHANGE: '기존 설정과 같습니다. 변경할 항목을 확인하세요.',
   REQUESTER_REVOKED: '신청자의 현재 권한으로는 적용할 수 없습니다. 새로 신청하세요.',
@@ -130,6 +130,9 @@ const allowed = action => Boolean(session?.actions.includes(action));
 const canViewRequests = () => !pilotMode && !rehearsal && (allowed('request') || allowed('approve'));
 const canViewProbes = vrf => accountMode && session?.probes === true && allowed('read') && session.vrfs.includes(vrf);
 const singleOperator = () => accountMode && session?.single_operator === true && session.subject === 'access';
+const managesProbes = vrf => accountMode && Array.isArray(session?.probe_vrfs) && session.probe_vrfs.includes(vrf) &&
+  session.vrfs.includes(vrf) && (singleOperator() || session.grants.some(g => g.vrf === vrf &&
+    g.cidr === session.vrf_scopes[vrf] && g.department_code === null && g.actions.includes('manage_probes')));
 const isoTime = local => new Date(local + '+09:00').toJSON()?.replace('.000Z', 'Z') ?? '';
 const invalidTime = '연도 네 자리와 시·분·초를 확인하세요.';
 const day = 86400000;
@@ -149,7 +152,8 @@ function inside(ip, cidr) {
     octet(ip) < octet(net.ip) + 2 ** (32 - net.bits);
 }
 
-const rights = {read: '조회 · 통계', history: '이력', request: '신청', approve: '승인', audit: '감사', export: '내보내기'};
+const rights = {read: '조회 · 통계', history: '이력', request: '신청', approve: '승인', audit: '감사', export: '내보내기',
+  manage_probes: 'Probe 관리'};
 const numericIP = ip => ip.split('.').reduce((n, part) => n * 256 + Number(part), 0);
 function intersects(left, right) {
   const a = network(left), b = network(right);
@@ -294,7 +298,8 @@ function myAccess() {
   const list = $('access-rules');
   list.replaceChildren();
   for (const g of session.grants) {
-    if (filter && !g.actions.includes(filter)) continue;
+    const actions = singleOperator() && managesProbes(g.vrf) ? [...g.actions, 'manage_probes'] : g.actions;
+    if (filter && !actions.includes(filter)) continue;
     const source = session.groups.some(group => group.id === g.group_id) ? '소속' : '상속';
     const card = node('article'), jump = node('button', `${g.vrf} · ${g.cidr}`);
     jump.onclick = () => {
@@ -302,8 +307,10 @@ function myAccess() {
       navigate({...initial, vrf: g.vrf, cidr: g.cidr, ip: '', department_code: g.department_code ?? '',
         group_by: network(g.cidr).bits < 24 ? defaultGroup(g.cidr) : ''});
     };
-    const labels = Object.keys(rights).filter(k => g.actions.includes(k)).map(k =>
-      singleOperator() && k === 'request' ? '직접 적용' : rights[k]);
+    const labels = Object.keys(rights).filter(k => actions.includes(k)).map(k => {
+      if (k === 'manage_probes' && !managesProbes(g.vrf)) return 'Probe 관리 (관리망 전체 규칙 필요)';
+      return singleOperator() && k === 'request' ? '직접 적용' : rights[k];
+    });
     card.append(node('b', singleOperator() ? '서버 설정 · 1인 운영' : `${source} · ${g.group_name} (${g.group_id})`), jump,
       node('p', `${g.department_code ?? '모든 부서'}  /  ${labels.join(' · ')}`));
     list.append(card);
@@ -320,7 +327,7 @@ function save(push = false) {
   if (query !== location.search) history[push ? 'pushState' : 'replaceState'](null, '', query);
 }
 
-function restore({deferMap = false, resetReport = false} = {}) {
+function restore({deferMap = false, resetReport = false, probeRejected = false} = {}) {
   if (!allowed('read') || !session.vrfs.length) return;
   $('search-error').textContent = '';
   const params = new URLSearchParams(pilotMode ? pilot.restore(session) : location.search);
@@ -350,6 +357,17 @@ function restore({deferMap = false, resetReport = false} = {}) {
   if (requested.length > 1 || (requested.length === 1 && requested[0] !== state.vrf)) {
     Object.assign(state, initial, {vrf: state.vrf, cidr: '', ip: ''});
     return load({invalidVrf: true});
+  }
+  if (state.view === 'probe-settings') {
+    const {vrf} = state;
+    if (!managesProbes(vrf) || requested.length !== 1 || params.size !== 2) {
+      Object.assign(state, initial, {vrf, cidr: '', ip: ''});
+      load();
+      $('search-error').textContent = 'Probe 관리 링크의 VRF와 담당 권한을 확인하세요.';
+      return;
+    }
+    Object.assign(state, initialView(vrf, 'probe-settings'));
+    return load({probeRejected});
   }
   if (state.view === 'requests') {
     if (!canViewRequests() || requested.length !== 1 || params.size !== 2) {
@@ -394,6 +412,8 @@ function restore({deferMap = false, resetReport = false} = {}) {
   }
   Object.assign(state, mapView);
   if (state.mode !== 'activity') state.mode = 'allocation';
+  // A bookmarked installation network selects the same first visible row as a direct click.
+  if (accountMode && params.has('cidr') && !params.has('ip')) state.ip = '';
   if (!params.has('cidr')) state.cidr = params.has('ip') ? mapBlock(state.vrf, state.ip) : initialBlock(state.vrf, state.cidr);
   if (!contains(session.vrf_scopes[state.vrf], state.cidr) ||
       (params.has('ip') && (!validIP(state.ip) || !inside(state.ip, state.cidr)))) {
@@ -436,6 +456,8 @@ function showControls() {
   $('show-requests').setAttribute('aria-pressed', String(state.view === 'requests'));
   $('show-dashboard').setAttribute('aria-pressed', String(dashboard));
   $('show-probes').hidden = !canViewProbes(state.vrf);
+  $('show-probe-settings').hidden = !managesProbes(state.vrf);
+  $('show-probe-settings').setAttribute('aria-pressed', String(state.view === 'probe-settings'));
   $('show-probes').setAttribute('aria-pressed', String(state.view === 'probes'));
   $('dash-scope').hidden = !dashboard;
   $('show-plan').setAttribute('aria-pressed', String(plan));
@@ -446,6 +468,7 @@ function showControls() {
   if (state.view === 'pools') document.querySelector('h1').textContent = 'IP 자원 관리';
   if (state.view === 'requests') document.querySelector('h1').textContent = $('show-requests').title;
   if (state.view === 'probes') document.querySelector('h1').textContent = '지점 감시';
+  if (state.view === 'probe-settings') document.querySelector('h1').textContent = 'Probe 관리';
   document.title = document.querySelector('h1').textContent + ' · IPAtlas';
   $('plan-scope').hidden = $('plan-basis').hidden = $('plan-time').hidden = !plan;
   const pickRegion = (plan || dashboard) && reportWindows(state.vrf).wide;
@@ -491,8 +514,9 @@ function probeLink(label, target) {
     if (!link.isConnected || !canViewProbes(target.vrf) || state.vrf !== target.vrf) return event.preventDefault();
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
-    navigate({...initialView(target.vrf, target.view || ''), ...target}, {focusPoint: !target.view});
-    if (target.view) {
+    const focusPoint = !target.view && Boolean(target.ip);
+    navigate({...initialView(target.vrf, target.view || ''), ...target}, {focusPoint});
+    if (!focusPoint) {
       $('main').focus({preventScroll: true});
       window.scrollTo(0, 0);
     }
@@ -519,7 +543,7 @@ function cancel(channel) {
 function sameGrants(previous, current) {
   return Array.isArray(current.grants) && validScopes(current) &&
     previous.vrfs.every(v => previous.vrf_scopes[v] === current.vrf_scopes[v]) &&
-    ['subject', 'actions', 'vrfs', 'write_enabled', 'groups', 'grants', 'followup', 'probes', 'pool_vrfs', 'single_operator'].every(key =>
+    ['subject', 'actions', 'vrfs', 'write_enabled', 'groups', 'grants', 'followup', 'probes', 'probe_vrfs', 'pool_vrfs', 'single_operator'].every(key =>
       JSON.stringify(previous[key]) === JSON.stringify(current[key]));
 }
 
@@ -550,7 +574,9 @@ async function api(channel, path, params, done, onError, payload, key, previewHa
   let code, status;
   try {
     const headers = credentials();
-    if ((channel === 'publish' || (payload && key)) && session?.revision) headers['X-Access-Revision'] = String(session.revision);
+    if ((channel === 'publish' || (payload && (key || path === 'probe-settings'))) && session?.revision) {
+      headers['X-Access-Revision'] = String(session.revision);
+    }
     if (key) headers['Idempotency-Key'] = key;
     const options = {headers, signal: owner.signal, cache: 'no-store', redirect: 'error'};
     if (payload) {
@@ -593,7 +619,8 @@ async function api(channel, path, params, done, onError, payload, key, previewHa
       }
       if (!confirmed || session !== previous) {
         if (publishing) reconnectAfterPublish = response.status;
-        else reconnect(response.status, channel);
+        else reconnect(response.status, channel, channel === 'probe-settings' && Boolean(payload) &&
+          response.status === 409 && body.code === 'POLICY_STALE');
         return;
       }
       // A late permission check must not roll back a newer revision or name.
@@ -1252,7 +1279,7 @@ function clearMap() {
   for (const id of ['map', 'summary', 'ip', 'evidence', 'as-of', 'scope-count', 'vrf-name', 'scope', 'codes', 'next', 'to-detail']) $(id).replaceChildren();
 }
 
-function load({registration = null, appliedPool = null, appliedIp = null, keepReceipt = false, recheck = null,
+function load({registration = null, appliedPool = null, appliedIp = null, keepReceipt = false, recheck = null, probeRejected = false,
                timelinePoint = false, focusPoint = false, focusUsage = false, invalidVrf = false} = {}) {
   if ($('change').open && !publishing && !keepReceipt) dismissChange();
   cancel('find');
@@ -1283,6 +1310,36 @@ function load({registration = null, appliedPool = null, appliedIp = null, keepRe
     });
     return;
   }
+  if (state.view === 'probe-settings') {
+    clearBlocks();
+    const {vrf} = state, owner = session, root = $('probe-settings');
+    if (!managesProbes(vrf)) return;
+    const lifetime = new AbortController(), {signal} = lifetime;
+    unmountProbes = () => {
+      lifetime.abort();
+      cancel('probe-settings');
+      cancel('probe-scopes');
+      root.hidden = true;
+      root.replaceChildren();
+      $('refresh').parentElement.hidden = false;
+    };
+    $('message').textContent = 'Probe 설정을 불러오고 있습니다.';
+    import('./probe_settings.js').then(({mountProbeSettings}) => {
+      if (signal.aborted || session !== owner || !managesProbes(vrf)) return;
+      mountProbeSettings(root, {vrf, session, signal, api, node, stamp, requireData, validIP, contains, network,
+        rejected: probeRejected, cancelScopes: () => cancel('probe-scopes'),
+        monitor: () => {
+          if (!signal.aborted && canViewProbes(vrf)) navigate(initialView(vrf, 'probes'));
+        }});
+      $('refresh').parentElement.hidden = true;
+      $('message').textContent = '';
+    }).catch(() => {
+      if (signal.aborted) return;
+      unmountProbes();
+      $('message').textContent = 'Probe 관리 화면을 열지 못했습니다. 페이지를 다시 열어 주세요.';
+    });
+    return;
+  }
   if (state.view === 'probes') {
     clearBlocks();
     const {vrf, ip} = state, owner = session, root = $('probes');
@@ -1303,6 +1360,9 @@ function load({registration = null, appliedPool = null, appliedIp = null, keepRe
       if (signal.aborted || session !== owner || !canViewProbes(vrf)) return;
       mountProbes(root, {vrf, ip, signal, deferRead, api, node, stamp, requireData, validIP,
         inScope: address => owner.grants.some(g => g.vrf === vrf && intersects(g.cidr, `${address}/32`)),
+        canInspect: cidr => contains(owner.vrf_scopes[vrf], cidr) && owner.grants.some(g =>
+          g.vrf === vrf && g.department_code === null && g.actions.includes('read') && contains(g.cidr, cidr)),
+        localLink: cidr => probeLink(cidr, {vrf, cidr, group_by: network(cidr).bits < 24 ? defaultGroup(cidr) : ''}),
         filter: value => navigate({ip: value}),
         point: ip => probeLink(ip, {vrf, cidr: `${ip}/32`, ip})});
       $('refresh').parentElement.hidden = true;
@@ -1457,6 +1517,8 @@ function clearSession(preserveNotice = false) {
   $('views').hidden = $('plan-scope').hidden = $('plan-basis').hidden = $('plan-time').hidden = true;
   $('show-pools').hidden = $('show-followup').hidden = $('show-dashboard').hidden = $('dash-scope').hidden = true;
   $('show-probes').hidden = true;
+  $('show-probe-settings').hidden = true;
+  $('show-probe-settings').setAttribute('aria-pressed', 'false');
   $('show-requests').hidden = true;
   $('show-requests').setAttribute('aria-pressed', 'false');
   $('show-probes').setAttribute('aria-pressed', 'false');
@@ -1482,7 +1544,7 @@ function clearSession(preserveNotice = false) {
   $('access').textContent = '';
 }
 
-function reconnect(status, channel) {
+function reconnect(status, channel, probeRejected = false) {
   if (status === 401) publishNotice.hidden = true;
   else if (channel === 'publish') publishNotice.hidden = false;
   // A guided practice return owns the target. A policy change must discard
@@ -1495,9 +1557,9 @@ function reconnect(status, channel) {
   }
   // Retire drafts and export jobs, but revalidate the same user's explicit
   // map or report link against the new session before selecting anything.
-  const keepLink = status !== 401 && !pilotMode && ['', 'dashboard', 'plan', 'requests'].includes(state.view) &&
+  const keepLink = status !== 401 && !pilotMode && ['', 'dashboard', 'plan', 'requests', 'probe-settings'].includes(state.view) &&
     new URLSearchParams(location.search).has('vrf');
-  connect(true, null, {keepLink});
+  connect(true, null, {keepLink, probeRejected});
 }
 
 function operatorView(data) {
@@ -1515,7 +1577,7 @@ function operatorView(data) {
   return null;
 }
 
-function connect(reset = false, afterConnect, {keepLink = false} = {}) {
+function connect(reset = false, afterConnect, {keepLink = false, probeRejected = false} = {}) {
   // A toolbar refresh is not an identity switch. Retire all old callbacks
   // immediately; restore the receipt or unresolved key only after reauth.
   if (reset || pilotMode) refreshingExports = null;
@@ -1584,6 +1646,7 @@ function connect(reset = false, afterConnect, {keepLink = false} = {}) {
       $('lookup').textContent = '변경 조회';
       $('change-id').placeholder = '변경 ID';
     }
+    $('permission-filter').querySelector('[value=manage_probes]').hidden = !data.vrfs.some(managesProbes);
     myAccess();
     if (!allowed('read') || !data.vrfs.length) {
       $('message').textContent = '조회 권한이 없습니다. 권한 관리자에게 그룹 소속을 확인하세요.';
@@ -1597,7 +1660,8 @@ function connect(reset = false, afterConnect, {keepLink = false} = {}) {
     $('vrf').replaceChildren(...data.vrfs.map(vrf => new Option(vrf, vrf)));
     $('vrf').disabled = false;
     $('access').textContent = singleOperator() ? '1인 운영' :
-      data.write_enabled && (allowed('request') || allowed('approve')) ? '변경 허용' : '읽기 전용';
+      data.write_enabled && (allowed('request') || allowed('approve')) ? '변경 허용' :
+        data.write_enabled && data.vrfs.some(managesProbes) ? 'Probe 운영' : '읽기 전용';
     if (rehearsal) {
       $('access').textContent = data.write_enabled ? '전환 훈련 · lab 10.10.10.128/28 제한 할당' : '전환 훈련 · 읽기 전용';
       $('review').hidden = !data.write_enabled;
@@ -1605,7 +1669,7 @@ function connect(reset = false, afterConnect, {keepLink = false} = {}) {
     pilot?.status();
     // Guided navigation owns the first read. A concurrent default map could
     // retire the receipt or silently replace an inaccessible return target.
-    restore({deferMap: Boolean(afterConnect || practiceTransfer), resetReport: reset && keepLink});
+    restore({deferMap: Boolean(afterConnect || practiceTransfer), resetReport: reset && keepLink, probeRejected});
     if (practiceTransfer) {
       const own = actor === practiceTransfer.requester;
       if (allowed(own ? 'request' : 'approve')) reviewPool(practiceTransfer.id, true);
@@ -1688,6 +1752,9 @@ $('show-requests').onclick = () => {
 $('show-probes').onclick = () => {
   if (canViewProbes(state.vrf) && state.view !== 'probes') navigate(initialView(state.vrf, 'probes'));
 };
+$('show-probe-settings').onclick = () => {
+  if (managesProbes(state.vrf) && state.view !== 'probe-settings') navigate(initialView(state.vrf, 'probe-settings'));
+};
 $('show-plan').onclick = () => {
   if (state.view !== 'plan') navigate({view: 'plan', basis: 'department', range: ''});
 };
@@ -1713,6 +1780,9 @@ $('vrf').onchange = () => {
   const {cidr, ip, group_by} = state.view ? initialView(vrf, state.view) : state;
   const selection = mapSelection(vrf, cidr, ip, group_by);
   if (state.view === 'pools') return navigate({...initial, ...selection, view: canViewPools(vrf) ? 'pools' : ''});
+  if (state.view === 'probe-settings') {
+    return navigate({...initial, ...selection, view: managesProbes(vrf) ? 'probe-settings' : ''});
+  }
   if (state.view === 'probes') return navigate(initialView(vrf, 'probes'));
   if (state.view === 'requests') return navigate(initialView(vrf, 'requests'));
   if (state.view === 'dashboard') return navigate({...initial, ...selection, view: 'dashboard'});

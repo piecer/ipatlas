@@ -95,6 +95,13 @@ def validate(path: str, method: str, status: int, body) -> None:
             raise ValidationError(f"CSV 응답은 {minimum:,}~{maximum:,}바이트여야 합니다")
         return
     _validator(media["schema"]).validate(body)
+    if status == 200 and path == '/api/v2/probes':
+        sites = [(s['id'], 'local_cidr' in s) for s in body['sites']]
+        if len({key for key, _ in sites}) != len(sites) or (body['snapshot'] == 'invalid' and any(v for _, v in sites)):
+            raise ValidationError('지점 ID가 중복되거나 무효 결과에 설치망이 포함됐습니다')
+        for service in body['services']:
+            if [(c['site'], 'source_check' in c) for c in service['observations']] != sites:
+                raise ValidationError('지점 순서 또는 설치망과 출발지 대조 항목이 일치하지 않습니다')
     if status == 200 and path == '/api/v2/access/history':
         for item in body['items']:
             old, new = item['before'], item['after']
@@ -116,6 +123,11 @@ def validate(path: str, method: str, status: int, body) -> None:
         scopes, vrfs = body["vrf_scopes"], body["vrfs"]
         if len(scopes) != len(vrfs) or scopes.keys() != set(vrfs):
             raise ValidationError("vrf_scopes 키와 vrfs는 중복 없이 정확히 일치해야 합니다")
+        if 'probe_vrfs' in body:
+            owned = {g['vrf'] for g in body['grants'] if 'manage_probes' in g['actions'] and
+                     g['department_code'] is None and scopes.get(g['vrf']) == g['cidr']}
+            if set(body['probe_vrfs']) != (set(vrfs) if body.get('single_operator') else owned):
+                raise ValidationError('Probe 관리 범위와 위임 규칙이 다릅니다')
         if body.get('single_operator'):
             actions = ['audit', 'export', 'history', 'manage_access', 'read', 'request'] if vrfs else ['manage_access']
             if (body['actions'] != actions or body.get('pool_vrfs', []) != vrfs or
