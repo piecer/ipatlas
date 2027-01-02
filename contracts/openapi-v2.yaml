@@ -448,6 +448,7 @@ paths:
         delete_vrf는 현재 관리망과 정책 버전이 일치하는 빈 VRF만 삭제한다. ID와 정책·감사 이력을 보존한다.
         create_pool은 선택한 VRF의 pool_versions 값도 policy_version으로 요구한다. 관리망 안의 상위 대역만
         별도 승인 없이 등록한다. 중복·겹침, 정책 버전 불일치와 말단 한도 초과는 409다. 부서 배정이나 IP 생성은 하지 않는다.
+        create_pool·expand_vrf의 발행 이벤트 기록 시각이 변경 시각보다 이르면 503 CLOCK_SKEW로 중단한다.
         기존 ID나 코드를 덮어쓰지 않는다.
       requestBody:
         required: true
@@ -820,6 +821,7 @@ paths:
         쓰기와 --single-operator를 켠 계정 서버에 새로 로그인한 access 전용이다. 미리보기와 같은 본문·해시를
         현재 원장으로 재검증한다. 별도 승인 없이 변경·감사·발행 이벤트를 함께 저장한다. 기존 미결 신청의
         승인 경로가 아니다. 동일 키·본문·해시로 다시 보내면 이미 적용된 결과만 돌려준다.
+        신청·결정·이벤트 기록·최종 검사 사이에 DB 시각 역행이 확인되면 503 CLOCK_SKEW로 중단한다.
       security: [{sessionCookie: []}]
       parameters:
         - {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
@@ -900,6 +902,7 @@ paths:
         --practice --quick-apply로 실행한 임시 원장의 manager 전용이다. 기존 대기 신청은 처리하지 않는다.
         미리보기 본문과 차이 해시를 그대로 보낸다. 새 변경은 미리보기 발급 이력 대신 현재 원장으로 다시 계산한 해시와 대조한다.
         신청과 검증용 승인 및 감사를 함께 저장한다.
+        승인 중 DB 시각 역행이 확인되면 503 CLOCK_SKEW로 중단한다.
         응답 유실 시 같은 키·본문·해시로 재시도하면 기존 적용 결과를 반환한다.
       security: [{bearerAuth: []}]
       parameters:
@@ -1009,7 +1012,9 @@ paths:
     post:
       operationId: approveChange
       summary: 별도 승인자가 검토한 차이 해시로 변경 승인
-      description: 쓰기 활성화가 필요하다. 자기 승인을 금지하며 만료·권한·버전·관측 상태를 재검증한다.
+      description: >
+        쓰기 활성화가 필요하다. 자기 승인을 금지하며 만료·권한·버전·관측 상태를 재검증한다.
+        신청·결정·이벤트 기록·최종 검사 사이에 DB 시각 역행이 확인되면 503 CLOCK_SKEW로 중단한다.
       parameters:
         - {$ref: '#/components/parameters/changeId'}
         - {$ref: '#/components/parameters/accessRevision'}

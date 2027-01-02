@@ -434,7 +434,8 @@ export function mountAccess(root, api, switchUser, manageAccount, navigation, pr
         if (!rejected) {
           const check = payload.op === 'create_pool' ? '새로고침 → 변경 이력에서 CIDR과 티켓 번호를' : '새로고침 후 목록과 변경 이력을';
           const action = payload.op === 'expand_vrf' ? '관리망 확장' : '등록';
-          message = `${action} 결과를 확인하지 못했습니다. 다시 제출하지 말고 ${check} 확인하세요.`;
+          const clock = httpStatus === 503 && code === 'CLOCK_SKEW' ? message + ' ' : '';
+          message = `${clock}${action} 결과를 확인하지 못했습니다. 다시 제출하지 말고 ${check} 확인하세요.`;
         } else if (conflict && code === 'VERSION_CONFLICT') {
           message += ' 대역 정책이 변경됐습니다.';
         } else if (conflict && code === 'POOL_CONFLICT') {

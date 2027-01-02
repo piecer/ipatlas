@@ -2,6 +2,7 @@
 
 import json
 import re
+from datetime import UTC
 from uuid import UUID
 
 from ._apply import apply, lock_sources
@@ -105,16 +106,24 @@ def _require_writer(db, diff_hash):
 
 
 def _commit(db, change, actor, current, decision):
+    # Rechecking a recipient before the request existed could misreport a
+    # freshly created department as missing. Never move the ledger clock up.
+    require(current.at >= change['requested_at'].astimezone(UTC), 503, 'CLOCK_SKEW')
     proposed = plan(db, change['requester'], change['payload'], current)
     require(proposed['diff_hash'] == change['diff_hash'], 409, 'DIFF_MISMATCH')
-    audit_id = apply(db, change, actor, current, decision)
+    audit_id, recorded_at = apply(db, change, actor, current, decision)
+    # Use the same final DB instant for expiry and ordering. Both callers hold
+    # the request lock and roll back the entire write on a failed check.
     applied = _record(db.execute('''
-        UPDATE ipam.change_request SET approver = %s, approved_at = %s, audit_id = %s
+        WITH tick AS MATERIALIZED (SELECT clock_timestamp() AS checked_at)
+        UPDATE ipam.change_request c SET approver = %s, approved_at = %s, audit_id = %s
+        FROM tick
         WHERE change_id = %s AND audit_id IS NULL
-          AND least(expires_at, %s::timestamptz) > clock_timestamp()
-        RETURNING *
+          AND least(expires_at, %s::timestamptz) > tick.checked_at
+        RETURNING c.*, tick.checked_at
     ''', (decision, current.at, audit_id, change['change_id'], approval_boundary(change['payload'], current))))
     require(applied, 409, 'APPROVAL_EXPIRED')
+    require(recorded_at <= applied['checked_at'].astimezone(UTC), 503, 'CLOCK_SKEW')
     require(applied['approver'] == decision and applied['audit_id'] == audit_id, 503, 'WRITE_FAILED')
     return _result(applied)
 

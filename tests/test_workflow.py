@@ -187,6 +187,65 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.db.execute(
             "SELECT count(*) FROM ipam.prefix WHERE vrf = %s", (self.vrf,)).fetchone(), (2,))
 
+    def test_approval_clock_cannot_retreat_during_a_write(self):
+        from unittest.mock import patch
+
+        run = self.db.execute
+        # The first Sunday in November has two local 01:00 hours. Use the
+        # fixture year so the delegation and its history are already in force.
+        (now,), = run('SELECT now()').fetchall()
+        november = datetime(now.year, 11, 1, 6, tzinfo=UTC)
+        start = november + timedelta(days=6 - november.weekday())
+        run('''SET LOCAL TIME ZONE 'America/New_York';
+               CREATE SCHEMA test_decision;
+               CREATE FUNCTION test_decision.clock_timestamp() RETURNS timestamptz LANGUAGE sql AS $$
+                   SELECT current_setting('test_decision.at')::timestamptz $$;
+               SET LOCAL search_path=test_decision,pg_catalog,public''')
+
+        def clock(micros):
+            at = start + timedelta(microseconds=micros)
+            run("SELECT set_config('test_decision.at',%s,true)", (at.isoformat(),))
+
+        apply = self.w.apply
+
+        def record(*args):
+            clock(event)
+            result = apply(*args)
+            clock(finish)
+            return result
+
+        clock(0)
+        change = self.submit()
+        first = -3_600_000_000  # 01:00 EDT, one hour before 01:00 EST.
+        for decision, event, finish in ((-1, 0, 0), (1, 0, 2), (1, 2, 1),
+                                        (first, 0, 0), (0, first, 0), (0, 0, first)):
+            with self.subTest(times=(decision, event, finish)), self.db.transaction(force_rollback=True):
+                clock(decision)
+                with patch.object(self.w, 'apply', record):
+                    self.denied(503, 'CLOCK_SKEW', self.w.approve, self.approver,
+                                change['change_id'], change['diff_hash'])
+                # Check inside the caller transaction, before its own rollback.
+                self.assertEqual(self.w.get_change(self.db, self.approver, change['change_id']), change)
+                self.assertEqual(run('SELECT version FROM ipam.policy_history WHERE vrf=%s',
+                                     (self.vrf,)).fetchall(), [(1,)])
+                self.assertEqual(run('SELECT id FROM ipam.audit WHERE policy_vrf=%s', (self.vrf,)).fetchall(), [])
+                self.assertEqual(run("SELECT audit_id FROM ipam.outbox WHERE event->>'trace_id'=%s",
+                                     (change['change_id'],)).fetchall(), [])
+
+        # A forward step from the end of 01:59 EDT to 01:00 EST is valid.
+        with self.db.transaction(force_rollback=True):
+            clock(-1)
+            earlier = self.submit(key=str(uuid4()))
+            clock(0)
+            self.assertEqual(self.approve(earlier)['as_of'], change['as_of'])
+
+        clock(0)  # Equality is legal at every checkpoint, even for an applied replay.
+        result = self.approve(change)
+        self.assertEqual(result['as_of'], change['as_of'])
+        self.assertEqual(self.audit(result)[2]['recorded_at'], result['as_of'])
+        clock(-1)
+        self.assertEqual(self.approve(change), result)
+
     def test_delegation(self):
         change = self.submit()
         result = self.approve(change)

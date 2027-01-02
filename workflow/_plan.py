@@ -124,6 +124,9 @@ def snapshot(db, actor, action, payload, original=()):
         from .pools import require_full_ledger
         require_full_ledger(db)
     at, = db.execute("SELECT clock_timestamp()").fetchone()
+    # Same-zone datetime ordering ignores the fold of a repeated local hour.
+    # Compare every ledger boundary against an unambiguous snapshot instant.
+    at = at.astimezone(UTC)
     if payload['action'].startswith('POOL_'):
         return Snapshot(at, block, [], set(), None)
     cursor = db.execute("""

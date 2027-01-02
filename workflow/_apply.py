@@ -1,6 +1,7 @@
 """Short, serialized ledger writes. No commit in this module."""
 
 import json
+from datetime import UTC
 
 from ._plan import require, stamp
 
@@ -199,6 +200,7 @@ def register_pool(db, actor, request_id, *, vrf, cidr, name, ticket, reason, ver
 
 
 def apply(db, change, actor, current, decision):
+    """Write the change and return the audit ID and event recording instant."""
     at, block, rows = current.at, current.block, current.rows
     body = change["payload"]
     if body['action'].startswith('POOL_') or body['action'] == 'DELEGATE':
@@ -234,6 +236,8 @@ def _record_event(db, actor, body, at, block, address_id, policy_vrf, before, af
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id, clock_timestamp()
     """, (address_id, policy_vrf, after["version"], actor.subject, body["reason"], at,
           json.dumps(before), json.dumps(after))).fetchone()
+    recorded = recorded.astimezone(UTC)
+    require(recorded >= at.astimezone(UTC), 503, 'CLOCK_SKEW')
     event = {
         "event_id": audit_id,
         "schema_version": 1,
@@ -248,4 +252,4 @@ def _record_event(db, actor, body, at, block, address_id, policy_vrf, before, af
     }
     _insert(db, "INSERT INTO ipam.outbox(audit_id, event) VALUES (%s, %s)",
             (audit_id, json.dumps(event)))
-    return audit_id
+    return audit_id, recorded

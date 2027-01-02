@@ -441,24 +441,48 @@ class RollupSchedule(unittest.TestCase):
             INSERT INTO ipam.address_lifecycle(address_id,valid_from) SELECT id,now() - interval '40 days' FROM added''')
         db.execute('''INSERT INTO ipam.observation_scope(scope_id,source,vrf,network,freshness_seconds)
             VALUES ('test','fixture','west-hq','10.10.32.0/24',4)''')
-        with scheduler(bulk=True) as worker:
-            publication(worker)
-            self.assertEqual(db.execute('SELECT activity FROM ipam.rollup').fetchall(), [('UNKNOWN',)])
-            # Start the freshness window only after Docker preflight and the worker's first commit.
-            (expires,), = db.execute('''INSERT INTO ipam.coverage_interval
-                (scope_id,start_at,end_at,completed_at,quality,reason)
-                VALUES ('test',now() - interval '31 days',now(),now(),'COMPLETE','OK')
-                RETURNING end_at + interval '4 seconds' ''').fetchall()
-            self.assertLessEqual(datetime.fromisoformat(publication(worker)['as_of']), expires)
-            self.assertEqual(db.execute('SELECT activity FROM ipam.rollup').fetchall(), [('QUIET',)])
-            for _ in range(6):
-                if datetime.fromisoformat(publication(worker)['as_of']) > expires:
-                    break
-            else:
-                self.fail('no scheduled pass after expiry')
-            self.assertEqual(db.execute('SELECT activity FROM ipam.rollup').fetchall(), [('UNKNOWN',)])
-            self.assertEqual(db.execute('SELECT count(*) FROM ipam.coverage_interval').fetchone(), (1,))
-            self.assertEqual(db.execute('SELECT count(*) FROM ipam.outbox').fetchone(), (0,))
+        # No promise that a tick arrives within four seconds. Supply one report at
+        # the second generation's inclusive boundary, before the bulk source read.
+        db.execute('''CREATE FUNCTION ipam.seed_interval() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
+                VALUES ('test',NEW.as_of - interval '31 days',NEW.as_of - interval '4 seconds',
+                        NEW.as_of,'COMPLETE','OK');
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER seed_interval AFTER INSERT ON ipam.rollup_head
+            FOR EACH ROW WHEN (NEW.generation=2) EXECUTE FUNCTION ipam.seed_interval()''')
+        # A delayed stdout reader may already be several generations behind the
+        # live head. Preserve the actual rollup alongside each committed receipt.
+        db.execute('''CREATE TABLE ipam.tick_activity(generation bigint PRIMARY KEY, activity text NOT NULL);
+            CREATE FUNCTION ipam.capture_tick() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO ipam.tick_activity SELECT generation,activity FROM ipam.rollup;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER capture_tick AFTER INSERT ON ipam.observation_audit
+            FOR EACH ROW EXECUTE FUNCTION ipam.capture_tick()''')
+
+        def check_tick(receipt, generation, expected):
+            at = datetime.fromisoformat(receipt['as_of'])
+            self.assertEqual(receipt['generation'], generation)
+            self.assertEqual(db.execute('''SELECT generation,as_of,activity FROM ipam.observation_audit
+                JOIN ipam.tick_activity USING (generation) WHERE id=%s''', (receipt['audit_id'],)).fetchall(),
+                             [(generation, at, expected)])
+            return at
+
+        # Force a delay longer than the TTL and let the head advance again
+        # before checking the fresh generation, without sleeping in the reader.
+        with scheduler(5, bulk=True) as worker:
+            first, second, third = (publication(worker) for _ in range(3))
+        check_tick(first, 1, 'UNKNOWN')
+        fresh = check_tick(second, 2, 'QUIET')
+        (expires,), = db.execute("SELECT end_at + interval '4 seconds' FROM ipam.coverage_interval").fetchall()
+        self.assertEqual(fresh, expires)
+        self.assertGreater(check_tick(third, 3, 'UNKNOWN'), expires)
+        self.assertEqual(db.execute('SELECT activity FROM ipam.rollup').fetchall(), [('UNKNOWN',)])
+        self.assertEqual(db.execute('SELECT count(*) FROM ipam.coverage_interval').fetchone(), (1,))
+        self.assertEqual(db.execute('SELECT count(*) FROM ipam.outbox').fetchone(), (0,))
 
     def test_empty_queue_does_not_prove_publication_after_expiry(self):
         from projections.worker import refresh

@@ -1504,6 +1504,9 @@ def inspect_registration_feedback(page, case):
         else:
             if case == 'lost':
                 page.evaluate("calls.at(-1).fail('연결 상태를 확인하고 다시 시도하세요.')")
+            elif case == 'clock':
+                page.evaluate("calls.at(-1).fail('DB 시각 확인 (CLOCK_SKEW)', 'CLOCK_SKEW', 503)")
+                assert 'DB 시각' in status.inner_text()
             else:
                 page.evaluate("pair => calls.at(-1).fail('다시 시도하세요.', ...pair)", case)
             notice = status.inner_text()
@@ -2132,7 +2135,7 @@ def main():
         inspect_pool_registration(page)
         for op in ('create_vrf', 'create_department'):
             inspect_setup_failure(page, op)
-        for case in ('lost', 'no-department', 'conflict', 'overlap', ['UPSTREAM_TIMEOUT', 503],
+        for case in ('lost', 'clock', 'no-department', 'conflict', 'overlap', ['UPSTREAM_TIMEOUT', 503],
                      ['POLICY_STALE', 503], ['UNKNOWN', 409]):
             inspect_registration_feedback(page, case)
         inspect_scope_setup(page)

@@ -278,6 +278,37 @@ class Setup(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM ipam.audit WHERE policy_vrf='legacy'").fetchone(), (1,))
             self.assertEqual(db.execute("SELECT pool_root FROM ipam.address WHERE vrf='legacy'").fetchall(), [(None,)])
 
+    def test_setup_rejects_an_event_recorded_before_its_change(self):
+        from unittest.mock import patch
+
+        import psycopg
+
+        from workflow import _apply
+
+        admin = self.admin()
+        pool = self.pool_draft(admin, 'skew')
+        expand = dict(op='expand_vrf', vrf='skew', revision=pool['revision'], policy_version=1,
+                      scope='0.0.0.0/0', reason='주소 공간 확장')
+        record = _apply._record_event
+
+        def step(db, *args):
+            db.execute('''CREATE SCHEMA test_event;
+                CREATE FUNCTION test_event.clock_timestamp() RETURNS timestamptz LANGUAGE sql AS $$
+                    SELECT pg_catalog.clock_timestamp() - interval '1 day' $$;
+                SET LOCAL search_path=test_event,pg_catalog,public''')
+            return record(db, *args)
+
+        with patch.object(_apply, '_record_event', step):
+            for body in (pool, expand):
+                self.assertEqual(admin.api('access', body, 503)['code'], 'CLOCK_SKEW')
+        state = admin.api('access')
+        self.assertEqual((state['revision'], state['pool_versions']['skew'], state['vrf_scopes']['skew']),
+                         (pool['revision'], 1, '172.20.0.0/16'))
+        with psycopg.connect() as db:
+            self.assertEqual(db.execute('''SELECT (SELECT count(*) FROM ipam.pool WHERE vrf='skew'),
+                (SELECT count(*) FROM ipam.audit WHERE policy_vrf='skew'),
+                (SELECT count(*) FROM ipam.outbox WHERE event->>'vrf'='skew')''').fetchone(), (0, 0, 0))
+
     def test_direct_pool_write_failures_roll_back_both_policies(self):
         import psycopg
         from psycopg import sql

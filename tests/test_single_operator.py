@@ -3,7 +3,7 @@ import os
 import ssl
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, redirect_stderr
+from contextlib import closing, contextmanager, redirect_stderr
 from io import StringIO
 from secrets import token_urlsafe
 from time import monotonic, sleep
@@ -19,6 +19,25 @@ def cover(db):
                   VALUES ('hq-source','IPFIX','hq','192.0.2.0/24',300)''')
     db.execute('''INSERT INTO ipam.coverage_interval(scope_id,start_at,end_at,completed_at,quality,reason)
                   VALUES ('hq-source',now()-interval '120 days',now(),now(),'COMPLETE','OK')''')
+
+
+@contextmanager
+def before_department_start():
+    """Step only the disposable writer's clock back after the real source locks."""
+    import workflow
+
+    lock = workflow.lock_sources
+
+    def step(db, payload):
+        lock(db, payload)
+        assert payload['action'] == 'POOL_ALLOCATE'
+        db.execute('''CREATE SCHEMA test_operator_clock;
+            CREATE FUNCTION test_operator_clock.clock_timestamp() RETURNS timestamptz LANGUAGE sql AS $$
+                SELECT valid_from - interval '1 microsecond' FROM ipam.department_history WHERE code='OPS'
+            $$; SET LOCAL search_path=test_operator_clock,pg_catalog,public''')
+
+    with patch.object(workflow, 'lock_sources', step):
+        yield
 
 
 class Profile(unittest.TestCase):
@@ -182,15 +201,48 @@ class SingleOperator(unittest.TestCase):
             with closing(self.login(restarted)) as fresh:
                 self.assertIs(fresh.api('session')['single_operator'], True)
 
-    def unmonitored(self):
-        import psycopg
-
+    def free_pool(self):
         root = self.root()
         self.edit('create_department', code='OPS', name='운영')
         self.apply(root)
         owner = dict(root, action='POOL_ALLOCATE', policy_version=2, department_code='OPS')
         del owner['name']
-        self.apply(owner)
+        return owner
+
+    def test_clock_reversal_after_submission_is_not_a_missing_department(self):
+        import psycopg
+
+        from contracts.check_v2 import validate
+
+        owner = self.free_pool()
+        self.prepare(owner)
+        for wrong in (dict(owner, department_code='missing'), dict(owner, cidr='192.0.3.0/28')):
+            self.assertEqual(self.admin.api('operator/apply', wrong, 404)['code'], 'NOT_FOUND')
+        with before_department_start():
+            error = self.admin.api('operator/apply', owner, 503)
+        validate('/api/v2/operator/apply', 'post', 503, error)
+        self.assertEqual(error['code'], 'CLOCK_SKEW')
+        self.admin.api('operator/receipt', status=404)
+        sql = '''SELECT state,department_code,(SELECT count(*) FROM ipam.change_request),
+            (SELECT count(*) FROM ipam.audit),(SELECT count(*) FROM ipam.outbox),
+            (SELECT version FROM ipam.policy_history WHERE valid_to IS NULL) FROM ipam.pool_leaf'''
+        with psycopg.connect(autocommit=True) as db:
+            self.assertEqual(db.execute(sql).fetchall(), [('FREE', None, 1, 1, 1, 2)])
+            result = self.admin.api('operator/apply', owner)
+            self.assertEqual(result['status'], 'APPLIED')
+            self.assertEqual(self.admin.api('operator/apply', owner), result)
+            self.assertEqual(self.admin.api('operator/receipt'), result)
+            self.assertEqual(db.execute(sql).fetchall(), [('DELEGATED', 'OPS', 2, 2, 2, 3)])
+            self.assertEqual(db.execute('''SELECT c.change_id::text,a.id,a.after_data->>'action',
+                    o.event->>'trace_id',o.published_at FROM ipam.change_request c
+                JOIN ipam.audit a ON a.id=c.audit_id JOIN ipam.outbox o ON o.audit_id=a.id
+                WHERE c.request_key=%s''', (self.admin.headers['Idempotency-Key'],)).fetchall(),
+                             [(result['change_id'], result['audit_id'], 'POOL_ALLOCATE', result['change_id'], None)])
+
+    def unmonitored(self):
+        import psycopg
+
+        self.apply(self.free_pool())
         # A real existing allocation on a ledger with no observation source.
         with psycopg.connect() as db:
             db.execute("""INSERT INTO ipam.allocation(address_id,state,department_code,purpose,valid_from)

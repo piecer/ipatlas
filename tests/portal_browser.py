@@ -752,6 +752,16 @@ def check_approval_time(browser):
     page.clock.fast_forward(1000)
     expect(approve).to_be_hidden()
     assert calls.count('POST') == 1
+    lookup.click()
+    expect(approve).to_be_visible()
+    page.route('**/api/v2/changes/*/approve', lambda route: route.fulfill(
+        status=503, json={'as_of': NOW, 'code': 'CLOCK_SKEW', 'request_id': key}), times=1)
+    approve.click()
+    expect(page.locator('#change-error')).to_contain_text('DB 시각')
+    expect(page.locator('#change-error')).to_contain_text('다시 조회')
+    expect(approve).to_be_hidden()
+    expect(clock).to_have_count(0)
+    expect(page.locator('#receipt')).to_have_text(key)
     remaining = '1250'
     lookup.click()
     expect(approve).to_be_visible()
