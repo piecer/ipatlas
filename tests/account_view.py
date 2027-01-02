@@ -4569,6 +4569,9 @@ class AccountView(unittest.TestCase):
         expect(p.locator('#change-title')).to_have_text('IP 사용 등록')
         expect(p.locator('#purpose')).to_be_focused()
         expect(p.locator('#usage-guide')).to_contain_text('승인 후')
+        expect(p.locator('#usage-guide')).to_contain_text('720시간')
+        expect(p.locator('#usage-guide')).to_contain_text('예정 구간')
+        expect(p.locator('#usage-guide')).to_contain_text('최대 24시간')
         expect(p.locator('#target-department')).to_have_value('IDC')
         expect(p.locator('#target-department')).to_have_accessible_name('사용 부서 코드 (배정 부서로 고정)')
         expect(p.locator('#target-department')).not_to_be_editable()
@@ -4756,7 +4759,7 @@ class AccountView(unittest.TestCase):
         start.fill('2026-12-18T01:00:01')
         expect(button).to_be_enabled()
         expect(guide).to_contain_text('예약 시작 전')
-        expect(guide).to_contain_text('최대 15분')
+        expect(guide).to_contain_text('최대 24시간')
         expect(start).to_have_accessible_description(guide.inner_text())
         expect(end).to_have_accessible_description(guide.inner_text())
         for width in (1280, 320):

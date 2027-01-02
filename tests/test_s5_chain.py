@@ -2,7 +2,7 @@
 import os
 import sys
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 import workflow
@@ -48,6 +48,8 @@ class ApprovalChain(unittest.TestCase):
         from projections.worker import refresh
 
         request = self.submit('10.10.10.131')
+        self.assertEqual(datetime.fromisoformat(request['expires_at']) - datetime.fromisoformat(request['as_of']),
+                         timedelta(hours=24))
         ack = workflow.approve(self.db, resolve(self.db, 'approver'), request['change_id'], request['diff_hash'])
         refresh(self.db, datetime.fromisoformat(ack['as_of']))
         self.assertEqual(cutover._confirmed(self.db, [ack]), approved(self.db))
@@ -87,6 +89,7 @@ class ApprovalChain(unittest.TestCase):
             'original': "UPDATE ipam.change_request SET original_departments=ARRAY['DEV']",
             'affected': 'UPDATE ipam.change_request SET affected_count=2',
             'expiry': "UPDATE ipam.change_request SET expires_at=expires_at + interval '1 second'",
+            'shortened expiry': "UPDATE ipam.change_request SET expires_at=requested_at + interval '15 minutes'",
             'effective': "UPDATE ipam.audit SET changed_at=changed_at - interval '1 second'",
             'version': 'UPDATE ipam.audit SET version=2',
             'current version': 'UPDATE ipam.address SET version=2 WHERE id IN (SELECT address_id FROM ipam.audit)',

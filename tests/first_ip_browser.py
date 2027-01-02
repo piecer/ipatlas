@@ -141,7 +141,7 @@ def reserve(manager, approver, ip, start, end, *, capped, unrelated_edit=None):
         assert datetime.fromisoformat(payload['valid_from']) == start
     else:
         assert 'valid_from' not in payload
-    cap = datetime.fromisoformat(receipt['as_of']) + timedelta(minutes=15)
+    cap = datetime.fromisoformat(receipt['as_of']) + timedelta(hours=24)
     boundary = start or end
     assert boundary > cap if capped else boundary < cap
     deadline = cap if capped else boundary
@@ -810,6 +810,12 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         print('PASS HTTPS approval deadline: requester and reviewer see expired receipt without approval')
         previous, key = key, submit()
         assert previous != key
+        approver.locator('#show-requests').click()
+        approver.locator('#vrf').select_option(vrf)
+        approver.locator('#requests-review').click()
+        expect(approver.locator('#requests-items')).to_contain_text(key)
+        expect(approver.locator('#requests-items')).not_to_contain_text(previous)
+        approver.locator('#show-map').click()
         approver.locator('#review').click()
         approver.locator('#inbox-vrf').select_option(vrf)
         approver.locator('#inbox-review').click()
@@ -1723,12 +1729,12 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
         print('PASS address-coverage: /32 outage blocks one host despite healthy /24; replay restores HTTPS review')
 
         for host, future, delay, edit in [(neighbour, True, 10, None), ('172.20.32.10', False, 10, None),
-                                          ('172.20.32.11', True, 30, unrelated_edit)]:
+                                          ('172.20.32.11', True, 25 * 60, unrelated_edit)]:
             select(host)
             boundary = clock().astimezone(UTC).replace(microsecond=0) + timedelta(minutes=delay)
             start = boundary if future else None
             end = boundary + timedelta(hours=2) if future else boundary
-            ident, approved = reserve(manager, approver, host, start, end, capped=delay > 15, unrelated_edit=edit)
+            ident, approved = reserve(manager, approver, host, start, end, capped=delay > 24 * 60, unrelated_edit=edit)
             assert db.execute('''SELECT change_id::text FROM ipam.change_request
                 WHERE payload->>'action'='RESERVE' AND payload->>'vrf'=%s AND payload->>'ip'=%s''',
                               (vrf, host)).fetchall() == [(ident,)]
@@ -1760,4 +1766,4 @@ def exercise(manager, approver, base, screenshots, unrelated_edit, inspector):
             else:
                 expect(manager.locator('#release-review')).to_contain_text('반납 검토')
         print('PASS HTTPS reservations: KST → separate approval → immediate/future intervals, duplicate refusal and outbox')
-        print('PASS HTTPS reservation retry: lost 202 → stale revision → same receipt, one request and 15-minute cap')
+        print('PASS HTTPS reservation retry: lost 202 → stale revision → same receipt, one request and 24-hour cap')

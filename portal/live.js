@@ -1,6 +1,6 @@
 // The server selects the authentication profile and enforces directory permissions.
 import {mountAccess} from './access.js';
-import {mountInbox} from './inbox.js';
+import {mountInbox, mountRequests} from './inbox.js';
 import {actions, mountChangeReceipt, reservationNote, transitionNote, transitionNotes} from './change_receipt.js';
 import {mountOperations} from './operations.js';
 import {mountPlanning} from './planning.js';
@@ -109,6 +109,7 @@ const credentials = () => accountMode ? identity.headers() :
 let unmountAccess, reconnectAfterPublish = null;
 let unmountOperations, refreshingExports, jobs = {};
 let unmountPlanning, unmountDashboard, unmountPools, unmountProbes;
+let requestCenter;
 const channels = new Map();
 const kstOffset = 9 * 3600 * 1000;
 const localTime = iso => new Date(Date.parse(iso) + kstOffset).toISOString().slice(0, 19);
@@ -125,6 +126,7 @@ const validIP = ip => typeof ip === 'string' && ip.split('.').length === 4 &&
 const flagged = row => row.allocation === 'FREE' && row.activity === 'SEEN';
 const incomplete = row => accountMode && !row.covered;
 const allowed = action => Boolean(session?.actions.includes(action));
+const canViewRequests = () => !pilotMode && !rehearsal && (allowed('request') || allowed('approve'));
 const canViewProbes = vrf => accountMode && session?.probes === true && allowed('read') && session.vrfs.includes(vrf);
 const singleOperator = () => accountMode && session?.single_operator === true && session.subject === 'access';
 const isoTime = local => new Date(local + '+09:00').toJSON()?.replace('.000Z', 'Z') ?? '';
@@ -348,6 +350,16 @@ function restore({deferMap = false, resetReport = false} = {}) {
     Object.assign(state, initial, {vrf: state.vrf, cidr: '', ip: ''});
     return load({invalidVrf: true});
   }
+  if (state.view === 'requests') {
+    if (!canViewRequests() || requested.length !== 1 || params.size !== 2) {
+      Object.assign(state, initial, {vrf: state.vrf, cidr: '', ip: ''});
+      load();
+      $('search-error').textContent = '신청·승인 링크의 VRF와 권한을 확인하세요.';
+      return;
+    }
+    Object.assign(state, initialView(state.vrf, 'requests'));
+    return load();
+  }
   if (state.view === 'probes') {
     // Never widen a malformed point link to the entire VRF, or inherit the demo IP.
     const {vrf} = state, ip = params.get('ip');
@@ -419,6 +431,8 @@ function showControls() {
   $('show-pools').hidden = !canViewPools(state.vrf);
   if (practiceMode && actor === 'manager') $('practice-pools').hidden = $('show-pools').hidden || state.view === 'pools';
   $('show-pools').setAttribute('aria-pressed', String(state.view === 'pools'));
+  $('show-requests').hidden = !canViewRequests();
+  $('show-requests').setAttribute('aria-pressed', String(state.view === 'requests'));
   $('show-dashboard').setAttribute('aria-pressed', String(dashboard));
   $('show-probes').hidden = !canViewProbes(state.vrf);
   $('show-probes').setAttribute('aria-pressed', String(state.view === 'probes'));
@@ -429,6 +443,7 @@ function showControls() {
   revealView($('views'));
   document.querySelector('h1').textContent = dashboard ? 'IP 할당 대시보드' : followup ? '전환 후 점검' : plan ? '부서별 자원 계획' : '주소 탐색';
   if (state.view === 'pools') document.querySelector('h1').textContent = 'IP 자원 관리';
+  if (state.view === 'requests') document.querySelector('h1').textContent = $('show-requests').title;
   if (state.view === 'probes') document.querySelector('h1').textContent = '지점 감시';
   document.title = document.querySelector('h1').textContent + ' · IPAtlas';
   $('plan-scope').hidden = $('plan-basis').hidden = $('plan-time').hidden = !plan;
@@ -593,6 +608,7 @@ async function api(channel, path, params, done, onError, payload, key, previewHa
         }
         // Only a fresh list can replace a prior inbox snapshot. An unrelated
         // read can also advance the directory while a detail is on screen.
+        if (channel !== 'requests') requestCenter?.invalidate();
         if (inboxActive && !publishing && path !== 'changes') {
           clearDiff();
           $('change-id').value = '';
@@ -756,7 +772,7 @@ function releaseReview(row) {
   const blocked = [...issues.values()].join(' ');
   if (!row.release_hold) {
     return {blocked, title: blocked ? '반납 보류' : '반납 검토',
-      note: blocked || `실제 사용 여부와 의존성을 확인하세요. ${singleOperator() ? '반납' : '승인'} 후 최소 24시간은 재사용할 수 없습니다.`};
+      note: blocked || `사용 종료와 자산·DNS·보안 의존성을 확인하세요. ${singleOperator() ? '반납' : '승인'} 후 최소 24시간은 재사용할 수 없습니다. 이후 별도 반납 확정이 필요합니다.`};
   }
   const eligible = row.release_hold.eligible_at;
   const when = exactStamp(eligible);
@@ -950,7 +966,8 @@ function usageCard(row, permitted, hold, release) {
     notice.id = 'assignment-hold';
     card.append(notice);
   } else if (kind === 'FREE') {
-    card.append(node('p', (singleOperator() ? '용도를 입력해 직접 할당하세요.' : '용도를 입력해 할당을 신청하세요.') +
+    card.append(node('p', '미할당은 실제 미사용을 보장하지 않습니다. ' +
+      (singleOperator() ? '용도를 입력해 직접 할당하세요.' : '용도를 입력해 할당을 신청하세요.') +
       ' 기간을 정하려면 작업에서 예약을 선택하세요.'));
   }
   request.textContent = kind === 'FREE' ? '이 IP 사용 등록' : row.release_hold ? '반납 확정·취소 검토' : '반납 검토';
@@ -1203,6 +1220,8 @@ function render(data, query, timelinePoint) {
 }
 
 function clearMap() {
+  requestCenter?.destroy();
+  requestCenter = null;
   unmountProbes?.();
   unmountProbes = null;
   unmountPools?.();
@@ -1242,6 +1261,25 @@ function load({registration = null, appliedPool = null, appliedIp = null, keepRe
   if (state.view === 'invalid') {
     clearBlocks();
     $('message').textContent = '상위 대역 등록 링크의 VRF, CIDR 및 신청 권한을 확인하세요. 메뉴에서 다시 시작할 수 있습니다.';
+    return;
+  }
+  if (state.view === 'requests') {
+    clearBlocks();
+    $('message').textContent = '';
+    if (!canViewRequests()) return;
+    requestCenter = mountRequests($('requests'), {
+      session, vrf: state.vrf, api, cancel, node, stamp, actions, uuid, validIP, requireData,
+      openMap() {
+        $('show-map').click();
+        $('query').focus();
+      },
+      select(row, vrf) {
+        if (publishing || $('change').open) return;
+        openChange(false);
+        $('change-id').value = row.change_id;
+        lookupChange(row, vrf);
+      },
+    });
     return;
   }
   if (state.view === 'probes') {
@@ -1418,6 +1456,8 @@ function clearSession(preserveNotice = false) {
   $('views').hidden = $('plan-scope').hidden = $('plan-basis').hidden = $('plan-time').hidden = true;
   $('show-pools').hidden = $('show-followup').hidden = $('show-dashboard').hidden = $('dash-scope').hidden = true;
   $('show-probes').hidden = true;
+  $('show-requests').hidden = true;
+  $('show-requests').setAttribute('aria-pressed', 'false');
   $('show-probes').setAttribute('aria-pressed', 'false');
   $('plan-range').replaceChildren();
   $('find').hidden = false;
@@ -1454,7 +1494,7 @@ function reconnect(status, channel) {
   }
   // Retire drafts and export jobs, but revalidate the same user's explicit
   // map or report link against the new session before selecting anything.
-  const keepLink = status !== 401 && !pilotMode && ['', 'dashboard', 'plan'].includes(state.view) &&
+  const keepLink = status !== 401 && !pilotMode && ['', 'dashboard', 'plan', 'requests'].includes(state.view) &&
     new URLSearchParams(location.search).has('vrf');
   connect(true, null, {keepLink});
 }
@@ -1534,6 +1574,7 @@ function connect(reset = false, afterConnect, {keepLink = false} = {}) {
     }
     if (singleOperator()) {
       optionalNotes('선택 · 비우면 내부 번호 자동 생성');
+      $('show-requests').querySelector('span').textContent = $('show-requests').title = 'IP 변경 내역';
       $('review').querySelector('span').textContent = $('review').title = '변경 이력';
       $('permission-filter').querySelector('[value=request]').textContent = '직접 적용';
       $('permission-filter').querySelector('[value=approve]').hidden = true;
@@ -1640,6 +1681,9 @@ $('show-pools').onclick = () => {
 $('show-dashboard').onclick = () => {
   if (!pilotMode && state.view !== 'dashboard') navigate({view: 'dashboard', basis: '', range: state.range});
 };
+$('show-requests').onclick = () => {
+  if (canViewRequests() && state.view !== 'requests') navigate(initialView(state.vrf, 'requests'));
+};
 $('show-probes').onclick = () => {
   if (canViewProbes(state.vrf) && state.view !== 'probes') navigate(initialView(state.vrf, 'probes'));
 };
@@ -1669,6 +1713,7 @@ $('vrf').onchange = () => {
   const selection = mapSelection(vrf, cidr, ip, group_by);
   if (state.view === 'pools') return navigate({...initial, ...selection, view: canViewPools(vrf) ? 'pools' : ''});
   if (state.view === 'probes') return navigate(initialView(vrf, 'probes'));
+  if (state.view === 'requests') return navigate(initialView(vrf, 'requests'));
   if (state.view === 'dashboard') return navigate({...initial, ...selection, view: 'dashboard'});
   if (state.view === 'plan') return navigate({...initial, ...selection, view: 'plan', basis: state.basis});
   navigate({...selection, as_of: '', ...noFilter});
@@ -2177,10 +2222,11 @@ function actionFields() {
   if (usage) {
     const guide = action === 'ASSIGN' ? (singleOperator() ? 'IP에 사용 부서와 용도를 등록합니다.' : '할당 승인 후 이 IP에 사용 부서와 용도가 등록됩니다.') :
       '예약은 정해진 기간에만 적용됩니다. 사용 등록과는 다릅니다.';
-    $('usage-guide').textContent = guide + (singleOperator() ? ' 미리보기에서 직접 적용하세요.' :
+    $('usage-guide').textContent = guide + ' 최근 720시간 필수 관측이 충족되고 사용 흔적·보호·의존성·예정 구간이 없어야 합니다.' +
+      (singleOperator() ? ' 미리보기에서 직접 적용하세요.' :
       canQuickApply() ? ' 미리보기 후 검증용 즉시 적용도 가능합니다.' :
       canHandoff() ? ' 신청 후 이 창에서 승인자로 전환할 수 있습니다.' :
-      session.write_enabled ? ' 미리보기 후 다른 승인자에게 요청하세요.' : ' 읽기 전용으로 미리보기만 가능합니다.');
+      session.write_enabled ? ' 미리보기 후 다른 승인자에게 요청하세요. 승인 기한은 신청 후 최대 24시간입니다.' : ' 읽기 전용으로 미리보기만 가능합니다.');
   }
   const period = reservationGuide(reserving);
   $('preview').disabled = !ready || (reserving && !period) || (manual && !manualReturnReady(selected));
@@ -2424,6 +2470,16 @@ $('lookup-form').onsubmit = event => {
   lookupChange();
 };
 
+// A changed owner can make a previously visible request inaccessible without
+// changing the directory revision. Retire both the detail and its list.
+function deniedChange(id, error) {
+  clearDiff();
+  if (lastId === id) lastId = '';
+  $('change-id').value = '';
+  requestCenter?.invalidate();
+  changeError(error);
+}
+
 function lookupChange(entry, vrf) {
   if (publishing) return;
   clearDiff();
@@ -2437,13 +2493,18 @@ function lookupChange(entry, vrf) {
     if (entry) {
       requireData(entry.change_id === id && entry.requester === result.requester &&
         entry.ip === result.payload.ip && entry.action === result.payload.action && entry.force === result.payload.force &&
-        vrf === result.payload.vrf &&
+        vrf === result.payload.vrf && ['APPLIED', 'PENDING'].includes(result.status) &&
+        (!entry.decision || (entry.decision.audit_id === result.audit_id && entry.decision.approved_at === result.as_of)) &&
         entry.expires_at === result.expires_at && (result.status === 'APPLIED' ||
           (entry.status !== 'APPLIED' && entry.requested_at === result.as_of)));
     }
     review = result;
     showChange(result, timing);
-  }, changeError);
+    if (result.status === 'APPLIED' || timing.remaining === '0') requestCenter?.settled(id);
+  }, (error, code, status) => {
+    if (status === 403 || status === 404) return deniedChange(id, error);
+    changeError(error);
+  });
 }
 
 async function publish(approve, quick = false, lookupOnly = false) {
@@ -2485,8 +2546,10 @@ async function publish(approve, quick = false, lookupOnly = false) {
       $('draft').hidden = true;
       preview = review = null;
     }, (error, code, status) => {
-      if (approve && code === 'APPROVAL_EXPIRED') {
+      if (approve && (status === 403 || status === 404)) return deniedChange(review.change_id, error);
+      if (approve && status === 409 && code === 'APPROVAL_EXPIRED') {
         showChange(review, {remaining: '0'});
+        requestCenter?.settled(review.change_id);
         $('change-error').textContent = error;
         return;
       }
@@ -2550,6 +2613,7 @@ async function publish(approve, quick = false, lookupOnly = false) {
       }
     }, lookupOnly ? null : body, approve ? undefined : preview.key, !approve && (quick || payload.force) ? preview.hash : undefined);
     if (applied && !guidedReview) {
+      if (requestCenter) return requestCenter.refresh();
       if (delegation) return reloadDelegation(delegation);
       if (quick && body.ip) return navigate({...noFilter, ip: body.ip}, {appliedIp: body.ip});
       if (state.view === 'pools') save();

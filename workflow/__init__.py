@@ -9,6 +9,7 @@ from ._plan import ChangeError, approval_boundary, authorize, plan, require, sna
 
 # A decision marker, not a person. It cannot be a directory login ID.
 DIRECT = 'single:direct'
+APPROVAL_HOURS = 24
 
 
 def _uuid(value):
@@ -72,9 +73,9 @@ def submit(db, actor, payload, key, *, replay_approver=None):
         INSERT INTO ipam.change_request(requester, request_key, payload, original_departments,
                                         diff_hash, affected_count, requested_at, expires_at)
         VALUES (%s, %s, %s, %s, %s, %s, %s,
-                least(%s + interval '15 minutes', %s::timestamptz)) RETURNING *
+                least(%s + %s * interval '1 hour', %s::timestamptz)) RETURNING *
     """, (actor.subject, key, json.dumps(payload), list(current.departments), proposed["diff_hash"],
-          proposed["affected_count"], current.at, current.at, approval_boundary(payload, current)))))
+          proposed["affected_count"], current.at, current.at, APPROVAL_HOURS, approval_boundary(payload, current)))))
 
 
 def get_change(db, actor, change_id):

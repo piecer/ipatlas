@@ -40,8 +40,8 @@ class ApprovalTime(unittest.TestCase):
             return data, None
         self.assertIn(HEADER, result.headers)
         raw = result.headers[HEADER]
-        self.assertRegex(raw, r'^(0|[1-9][0-9]{0,5})$')
-        self.assertLessEqual(int(raw), 900000)
+        self.assertRegex(raw, r'^(0|[1-9][0-9]{0,7})$')
+        self.assertLessEqual(int(raw), 86_400_000)
         return data, int(raw)
 
     def test_expired_receipt_keeps_its_request_time_and_cannot_be_approved(self):
@@ -52,7 +52,9 @@ class ApprovalTime(unittest.TestCase):
         key = str(uuid4())
         self.change('changes/preview', 200, payload=payload)
         pending, remaining = self.change('changes', 202, payload=payload, key=key)
-        self.assertGreater(remaining, 0)
+        self.assertGreater(remaining, 23 * 3600 * 1000)
+        self.assertEqual(datetime.fromisoformat(pending['expires_at']) - datetime.fromisoformat(pending['as_of']),
+                         timedelta(hours=24))
         path = 'changes/' + pending['change_id']
         reviewed, left = self.change(path, 200, role='approver')
         self.assertEqual(reviewed, pending)
@@ -105,4 +107,4 @@ class ApprovalContract(unittest.TestCase):
     def test_change_header(self):
         definition = SPEC['components']['responses']['Change']
         self.assertIn(HEADER, definition.get('headers', {}))
-        self.assertEqual(definition['headers'][HEADER]['schema'], {'type': 'integer', 'minimum': 0, 'maximum': 900000})
+        self.assertEqual(definition['headers'][HEADER]['schema'], {'type': 'integer', 'minimum': 0, 'maximum': 86_400_000})
