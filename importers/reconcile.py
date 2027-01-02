@@ -95,6 +95,37 @@ def _inventory(cur, targets, when, rows):
     return roots, departments, local
 
 
+def _input_issue(row, counts, targets, roots):
+    """Checks shared by offline samples and the synthetic ledger comparison."""
+    reason = _invalid(row, counts)
+    if reason == 'INVALID_ALLOCATION' and row['allocation'] == 'DELETE':
+        return 'DELETE_REVIEW'
+    if reason:
+        return reason
+    vrf, host = row['vrf'], IPv4Address(row['ip'])
+    if vrf not in targets:
+        return 'OUT_OF_SCOPE'
+    if host not in roots[vrf]:
+        return 'OUTSIDE_MANAGEMENT'
+    if not any(host in net for net in targets[vrf]):
+        return 'OUT_OF_SCOPE'
+    return None
+
+
+def _differences(candidates, local):
+    """Compare explicit assignments; the caller handles quarantined and missing history."""
+    for key, row in candidates.items():
+        if key not in local:
+            yield row, 'NEW'
+            continue
+        state, code = local[key]
+        allocation = state != row['allocation']
+        department = code != row['department_code']
+        if allocation or department:
+            yield row, ('ALLOCATION_AND_DEPARTMENT' if allocation and department else
+                        'ALLOCATION' if allocation else 'DEPARTMENT')
+
+
 def _classify(cur, targets, when, rows, meta):
     roots, departments, local = _inventory(cur, targets, when, rows)
     counts = Counter((r['vrf'], r['ip']) for r in rows)
@@ -105,19 +136,10 @@ def _classify(cur, targets, when, rows, meta):
         issues.append({'file': row['file'], 'line': row['line_no'], 'reason': reason})
 
     for row in rows:
-        vrf, ip = key = row['vrf'], row['ip']
-        reason = _invalid(row, counts)
-        if reason == 'INVALID_ALLOCATION' and row['allocation'] == 'DELETE':
-            reason = 'DELETE_REVIEW'
+        key = row['vrf'], row['ip']
+        reason = _input_issue(row, counts, targets, roots)
         if not reason:
-            host = IPv4Address(ip)
-            if vrf not in targets:
-                reason = 'OUT_OF_SCOPE'
-            elif host not in roots[vrf]:
-                reason = 'OUTSIDE_MANAGEMENT'
-            elif not any(host in net for net in targets[vrf]):
-                reason = 'OUT_OF_SCOPE'
-            elif row['department_code'] and row['department_code'] not in departments:
+            if row['department_code'] and row['department_code'] not in departments:
                 reason = 'UNKNOWN_DEPARTMENT'
             elif key in local and local[key] is None:
                 reason = 'INCOMPLETE_HISTORY'
@@ -138,22 +160,14 @@ def _classify(cur, targets, when, rows, meta):
             rejected['INCOMPLETE_HISTORY'] += 1
             issue(candidates.pop((vrf, ip)), 'INCOMPLETE_HISTORY')
 
-    new = unchanged = 0
-    for key, row in candidates.items():
-        if key not in local:
+    new = 0
+    for row, reason in _differences(candidates, local):
+        if reason == 'NEW':
             new += 1
-            issue(row, 'NEW')
-            continue
-        state, code = local[key]
-        allocation = state != row['allocation']
-        department = code != row['department_code']
-        if not allocation and not department:
-            unchanged += 1
-            continue
-        reason = ('ALLOCATION_AND_DEPARTMENT' if allocation and department else
-                  'ALLOCATION' if allocation else 'DEPARTMENT')
-        changes[reason] += 1
+        else:
+            changes[reason] += 1
         issue(row, reason)
+    unchanged = len(candidates) - new - sum(changes.values())
 
     # Never turn a quarantined input into evidence that the source omitted
     # the corresponding key. These counts concern unique ledger keys, not rows.
@@ -212,7 +226,7 @@ def compare(db, sources, *, scopes, as_of, expect_batch=None):
     return _compare(db, _batch(sources, scopes, as_of, expect_batch))
 
 
-def _sources(paths):
+def _sources(paths, *, identities=None):
     from connectors.ingest import _file_version, _open_batch
 
     if not 1 <= len(paths) <= MAX_FILES:
@@ -223,13 +237,66 @@ def _sources(paths):
             info = os.fstat(stream.fileno())
             if _file_version(info) != version:
                 raise OSError('INPUT_CHANGED')
+            if identities is not None:
+                identities.add((info.st_dev, info.st_ino))
             yield stream
             if (stream.tell() != info.st_size or _file_version(os.fstat(stream.fileno())) != version
                     or _file_version(path.lstat()) != version):
                 raise OSError('INPUT_CHANGED')
 
 
-class _Parser(argparse.ArgumentParser):
+def inspect_sample(paths, *, vrf, management, read, verify, as_of, expect_batch=None,
+                   reference=(), expect_reference=None):
+    """Inspect one batch and optionally compare with an independent four-column snapshot."""
+    scopes = [f'{vrf}={read}']
+    inputs, references = set(), set()
+    targets, _, rows, meta = _batch(_sources(paths, identities=inputs), scopes, as_of, expect_batch)
+    counts = Counter((r['vrf'], r['ip']) for r in rows)
+    rejected = Counter()
+    roots = {vrf: management}
+    candidates = {}
+    keys = set()
+    verify_keys = 0
+    for row in rows:
+        reason = _input_issue(row, counts, targets, roots)
+        if reason:
+            rejected[reason] += 1
+        else:
+            candidates[row['vrf'], row['ip']] = row
+        # Count a syntactically valid key once, even when its rows are quarantined.
+        if row['vrf'] == vrf and reason != 'INVALID_IP':
+            host = IPv4Address(row['ip'])
+            if host in read:
+                keys.add(host)
+            if not reason and host in verify:
+                verify_keys += 1
+    sample = {'files': len(meta['files']), 'batch_sha256': meta['batch_sha256'], 'rows': len(rows),
+              'in_scope_keys': len(keys), 'candidates': len(candidates), 'verify_keys': verify_keys,
+              'quarantined': sum(rejected.values()), 'quarantine': dict(rejected)}
+    if not reference:
+        return sample
+
+    _, _, baseline, pin = _batch(_sources(reference, identities=references), scopes, as_of, expect_reference)
+    if inputs & references:
+        raise ValueError('SELF_COMPARISON')
+    frequencies = Counter((r['vrf'], r['ip']) for r in baseline)
+    if any(_input_issue(r, frequencies, targets, roots) for r in baseline):
+        # A partial reference would turn an invalid row into a false NEW key.
+        raise ValueError('INVALID_REFERENCE')
+    local = {(r['vrf'], r['ip']): (r['allocation'], r['department_code']) for r in baseline}
+    changes = Counter(reason for _, reason in _differences(candidates, local))
+    new = changes.pop('NEW', 0)
+    unmatched = local.keys() - candidates.keys()
+    sample['comparison'] = {
+        'reference_batch_sha256': pin['batch_sha256'], 'reference_rows': len(local),
+        'reference_only': len(unmatched - counts.keys()), 'reference_quarantined': len(unmatched & counts.keys()),
+        'accepted': len(candidates), 'new': new, 'unchanged': len(candidates) - new - sum(changes.values()),
+        'changed': sum(changes.values()), 'change_reasons': dict(changes),
+    }
+    return sample
+
+
+class BatchParser(argparse.ArgumentParser):
     def error(self, message):
         # Never repeat local paths or malformed values in diagnostics.
         raise ValueError('INVALID_ARGUMENT')
@@ -254,7 +321,7 @@ def _demo(batch):
 
 
 def main(argv=None):
-    parser = _Parser(description=__doc__, allow_abbrev=False)
+    parser = BatchParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--scope', action='append', required=True, metavar='VRF=CIDR')
     parser.add_argument('--as-of', action='append', required=True, type=_timestamp, metavar='UTC')
     parser.add_argument('--manifest-only', action='store_true', help='pin input files, scopes and instant without a DB')

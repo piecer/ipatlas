@@ -1,0 +1,26 @@
+[Unit]
+Description=IPAtlas account portal (HTTPS, read-only inventory)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=ipatlas
+WorkingDirectory=/opt/ipatlas
+EnvironmentFile=/etc/ipatlas/accounts.env
+ExecStart=/usr/bin/env /opt/ipatlas/.venv/bin/python -B -E -s -m ops.accounts serve --bind 127.0.0.1 --origin ${ATLAS_ORIGIN} --cert ${ATLAS_CERT} --key ${ATLAS_KEY}
+Restart=no
+TimeoutStopSec=90s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

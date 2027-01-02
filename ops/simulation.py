@@ -16,6 +16,12 @@ def tick():
             raise SystemExit('Not a synthetic database')
         instant, = db.execute('SELECT now()').fetchone()
         integrated, = db.execute("SELECT to_regclass('ipam_demo.mixed') IS NOT NULL").fetchone()
+        (site,), = db.execute("SELECT to_regclass('ipam_demo.small_site') IS NOT NULL").fetchall()
+        scopes = ['coreIPFIX', 'coreARP', 'labIPFIX', 'labARP', 'mixed:core', 'mixed:lab', 'mixed:edge', 'mixed:dr']
+        if site:
+            from ops.small_demo import FEEDS
+
+            scopes = list(FEEDS.values())
         if integrated:
             event = {'source': 'SYNTH-FLOW', 'ip': '10.10.14.1', 'vrf': 'core',
                      'event_id': 'pulse:' + uuid4().hex, 'observed_at': instant.isoformat()}
@@ -26,14 +32,13 @@ def tick():
         db.execute('LOCK TABLE ipam.coverage_interval IN SHARE ROW EXCLUSIVE MODE')
         for scope_id, last in db.execute("""WITH latest AS (
                 SELECT scope_id, max(end_at) AS through FROM ipam.coverage_interval
-                WHERE scope_id IN ('coreIPFIX','coreARP','labIPFIX','labARP',
-                                   'mixed:core','mixed:lab','mixed:edge','mixed:dr')
+                WHERE scope_id=ANY(%s)
                   AND quality='COMPLETE' GROUP BY scope_id)
             SELECT scope_id, through FROM latest l
             WHERE through >= now() - interval '300 seconds' AND through < now()
               AND NOT EXISTS (SELECT FROM ipam.coverage_interval bad
                   WHERE bad.scope_id=l.scope_id AND bad.quality <> 'COMPLETE'
-                  AND bad.end_at >= l.through AND bad.start_at <= now())"""):
+                  AND bad.end_at >= l.through AND bad.start_at <= now())""", (scopes,)):
             if scope_id.startswith('mixed:'):
                 if integrated:
                     coverage(db, scope_id.removeprefix('mixed:'), last, instant)

@@ -531,6 +531,34 @@ class Preflight(unittest.TestCase):
             result = preflight._inventory(stub, 'accounts')
             self.assertEqual((result['status'], result['next_step']), ('UNSUPPORTED_POSTGRES', None))
 
+    def test_pg17_logical_restore_preserves_checkpoint_but_not_altered_checks(self):
+        import psycopg
+
+        from ops import local, preflight, recovery
+
+        cid = recovery._private_container(self.config)
+        start = 0
+        for version in ('015', '030', '031'):
+            end = next(i + 1 for i, path in enumerate(local.MIGRATIONS) if path[3:6] == version)
+            local.install(self.config, local.MIGRATIONS[start:end])
+            start = end
+            expected = preflight.inspect(self.db, 'common')
+            self.assertEqual(expected['common_version'], version)
+            target = 'restored_' + version
+            archive = recovery._pg(cid, 'pg_dump', '--format=custom', '-d', 'ipatlas')
+            recovery._pg(cid, 'createdb', '--maintenance-db=ipatlas', '--template=template0', target)
+            recovery._pg(cid, 'pg_restore', '--exit-on-error', '--single-transaction', '-d', target, data=archive)
+            with psycopg.connect(dbname=target, autocommit=True) as restored:
+                with self.subTest(version=version):
+                    self.assertEqual(preflight.inspect(restored, 'common'), expected)
+                if version == '031':
+                    restored.execute('ALTER TABLE ipam.access_grant DROP CONSTRAINT access_grant_actions_check')
+                    restored.execute('ALTER TABLE ipam.export_job DROP CONSTRAINT export_job_wide_row_count_check')
+                    restored.execute('ALTER TABLE ipam.export_audit DROP CONSTRAINT export_audit_wide_row_count_check')
+                    drift = preflight.inspect(restored, 'common')
+                    self.assertEqual((drift['status'], drift['next_step']), ('SCHEMA_MISMATCH', None))
+                    self.assertEqual(drift['changed'], ['table:access_grant', 'table:export_audit', 'table:export_job'])
+
     def test_pg17_reference_matches_fresh_migrations(self):
         from ops import accounts, local, preflight
         from tests.test_observation_ops import invoke

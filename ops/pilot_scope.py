@@ -83,6 +83,15 @@ def _unique(pairs):
     return data
 
 
+def read_plan(stream):
+    """Read and assess exactly one bounded scope document before any sample files."""
+    raw = stream.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise ValueError('plan too large')
+    plan = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique)
+    return plan, assess(plan)
+
+
 def main():
     if sys.argv[1:] in (['--help'], ['-h']):
         print(__doc__, 'Read one UTF-8 JSON object from stdin; see docs/R1-Read-Pilot.md.')
@@ -90,10 +99,7 @@ def main():
     try:
         if len(sys.argv) != 1 or sys.stdin is None:
             raise ValueError('stdin only')
-        raw = sys.stdin.buffer.read(MAX_BYTES + 1)
-        if len(raw) > MAX_BYTES:
-            raise ValueError('plan too large')
-        report = assess(json.loads(raw.decode('utf-8'), object_pairs_hook=_unique))
+        _, report = read_plan(sys.stdin.buffer)
     except (OSError, ValueError, RecursionError):
         # Never echo input fields, invalid arguments or operator paths.
         print('INVALID_INPUT', file=sys.stderr)

@@ -92,7 +92,17 @@ const accountMode = document.body.dataset.accounts === 'true';
 const demoMode = !accountMode && !pilotMode && !rehearsal;
 const practiceMode = demoMode && document.body.dataset.practice === 'true';
 const quickPractice = practiceMode && document.body.dataset.quickApply === 'true';
-const reviewMap = accountMode || practiceMode;
+const smallSiteMode = demoMode && document.body.dataset.smallSite === 'true';
+const reviewMap = accountMode || practiceMode || smallSiteMode;
+if (smallSiteMode) {
+  Object.assign(initial, {vrf: 'branch', cidr: '10.34.32.0/24', ip: '10.34.32.1'});
+  Object.assign(state, initial);
+  actor = 'maker';
+  document.querySelector('.demo').textContent = '소규모 실습 · 합성 데이터';
+  $('actor').replaceChildren(new Option('신청자 (maker)', 'maker'), new Option('승인자 (checker)', 'checker'),
+    ...Array.from({length: 7}, (_, i) => new Option(`조회자 ${i + 1} (reader${i + 1})`, `reader${i + 1}`)),
+    new Option('권한 관리자 (access)', 'access'));
+}
 let pilot, identity;
 const credentials = () => accountMode ? identity.headers() :
   pilotMode ? pilot.headers() : {Authorization: 'Bearer demo-' + actor};
@@ -1474,7 +1484,8 @@ function connect(reset = false, afterConnect, {keepLink = false} = {}) {
   if (demoMode && !actor) {
     document.querySelector('.toolbar').hidden = true;
     $('practice-guide').hidden = !practiceMode;
-    $('message').textContent = '대역 관리자를 사용할 수 없습니다. 상단의 체험 사용자를 선택하세요.';
+    const defaultRole = smallSiteMode ? demoRoles.get('maker').label : '대역 관리자';
+    $('message').textContent = `${defaultRole}를 사용할 수 없습니다. 상단의 체험 사용자를 선택하세요.`;
     return;
   }
   api('session', 'session', null, data => {

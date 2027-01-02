@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import psycopg
@@ -16,6 +17,18 @@ REFERENCE_SHA256 = '1bab74a4c6f49863cbd795fb02b3a0ac8cfed4608582ee3cf7fa437862a2
 COMMON = MIGRATIONS[MIGRATIONS.index('db/015_pools.sql'):]
 PROFILES = {'common': (), 'accounts': ('016',), 'observations': ('016', '017'),
             'replacement': ('016', '017', '025', '027')}
+
+# PG17 pg_dump/pg_restore flattens BETWEEN's nested AND inside the actions
+# and wide row-count CHECKs. Accept only these exact whole-table signatures
+# from clean round trips, not arbitrary reformatting of constraint text.
+RESTORED_PG17 = {
+    'table:access_grant': {
+        '07dde385d060825c9032920715478d3e72ef321b3dc3278e1fcdce9f5b6efbcb': '015',
+        '5771a4e14e81dff997a7a6cfb4dc9448f1fe2c33d12d36aca7742de3c5786e4f': '028',
+    },
+    'table:export_job': {'80468572f8e98073d992e3d5ac1d417da571eec50f83695c4eda4ea4989bf434': '031'},
+    'table:export_audit': {'f8fc1aad393bb64f08071559eecd6c4630576366515a2be26d73cec5f61f0a6b': '031'},
+}
 
 # There is no migration ledger. In particular 018, 019 and 021 replace
 # functions in place: neither a name nor an OID identifies those steps.
@@ -129,6 +142,10 @@ def _inventory(db, profile):
     if hashlib.sha256(text.encode('utf-8')).hexdigest() != REFERENCE_SHA256:
         raise ValueError('wrong catalog reference')
     reference = json.loads(text)
+    for label, aliases in RESTORED_PG17.items():
+        version = aliases.get(actual.get(label))
+        if version is not None:
+            actual[label] = reference[version][label]
     base = {}
     for index, path in enumerate(COMMON):
         version = path[3:6]
@@ -148,14 +165,21 @@ def _inventory(db, profile):
             'unexpected_count': len(actual.keys() - expected.keys())}
 
 
-def inspect(db, profile):
+@contextmanager
+def snapshot(db, profile):
+    """Keep any follow-up inspection in the same read-only catalog snapshot."""
     with db.transaction():
         db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
         db.execute("SET LOCAL statement_timeout='10s'")
         db.execute("SET LOCAL lock_timeout='5s'")
         db.execute('SET LOCAL search_path = pg_catalog')
         db.execute('SET LOCAL row_security = off')
-        return _inventory(db, profile)
+        yield _inventory(db, profile)
+
+
+def inspect(db, profile):
+    with snapshot(db, profile) as report:
+        return report
 
 
 def main(argv=None):
